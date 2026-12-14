@@ -48,6 +48,7 @@ import { recordEgressTurn, EgressIdentityFaultError, EgressInvariantFaultError, 
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { buildEgressBlockSnapshots, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
+import { repairResponsesAssistantOrdering } from "../src/server/responses-ordering.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-8098-"));
@@ -458,6 +459,67 @@ test("#8098-6h-contrast: the carrier exemption is prefix-specific — a client-m
         () => turn(st, sid, [M("u1", "u"), M("m2", "m")]),
         /disappeared from the view with its whole element/,
     );
+});
+
+function orderedAssistantRun() {
+    const messages = [
+        { id: "call", role: "assistant", contentType: "tool-call", text: "lookup" },
+        { id: "reply", role: "assistant", contentType: "text", text: "answer" },
+    ] as const;
+    const ordered = repairResponsesAssistantOrdering([...messages], [...messages]);
+    assert.equal(ordered.slots.length, 1);
+    return ordered;
+}
+
+test("#8645: armed history survives retirement and re-minting of an ordering separator", () => {
+    const st = openStore();
+    const sid = "s-retire-sep";
+    const ordered = orderedAssistantRun();
+    const first = turn(st, sid, ordered.messages);
+    const marker = ordered.slots[0]!.core;
+    const stable = first.filter(r => r.msgid !== marker.id);
+    const without = ordered.messages.filter(m => m !== marker);
+    for (let i = 0; i < 2; i++) {
+        const view = turn(st, sid, without);
+        assert.deepEqual(view.map(r => r.rid), stable.map(r => r.rid));
+        assert.ok(!st.egressStateView(sid).some(r => r.msgid === marker.id));
+        turn(st, sid, orderedAssistantRun().messages);
+    }
+});
+
+test("#8645: pre-upgrade marker bytes still retire between real host rows", () => {
+    const st = openStore();
+    const sid = "s-sep-legacy";
+    const text = "[The exchange between these two assistant turns was compressed.]";
+    const legacy = {
+        id: "acp_turn_sep_12", role: "user", contentType: "text", text,
+        rawResponsesItem: { type: "message", role: "user", content: text },
+    };
+    const head = M("u1", "start");
+    const tail = M("u2", "end");
+    turn(st, sid, [head, legacy, tail]);
+    assert.deepEqual(turn(st, sid, [head, tail]).map(r => r.msgid), [EGRESS_SYSTEM_MSGID, "u1", "u2"]);
+});
+
+test("#8645: a separator cannot hide an adjacent client deletion or a client lookalike", () => {
+    const st = openStore();
+    const marker = orderedAssistantRun().slots[0]!.core;
+    const cases = [
+        [marker, M("client", "keep")],
+        [M(marker.id, "keep")],
+        [{ ...marker, wireIndex: 1 }],
+        [{ ...marker, id: "acp_turn_sep_client" }],
+    ];
+    for (const [index, middle] of cases.entries()) {
+        const sid = `s-sep-guard-${index}`;
+        const head = M("head", "start");
+        const tail = M("tail", "end");
+        turn(st, sid, [head, ...middle, tail]);
+        const seq = st.egressStateMaxSeq(sid);
+        assert.throws(() => turn(st, sid, [head, tail]), (err: unknown) =>
+            err instanceof EgressInvariantFaultError && err.message.includes(`msgid ${middle.at(-1)!.id})`));
+        assert.equal(st.egressStateMaxSeq(sid), seq);
+    }
 });
 
 test("#8152: a mid-element fold start retires the element's uncovered prefix rows (head + parts before the range) — designed D, not a fault", { timeout: 60_000 }, () => {

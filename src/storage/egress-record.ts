@@ -46,6 +46,7 @@ import { diffEgressView, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type Egre
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
+import { isRecordedResponsesTurnSeparator } from "../turn-separator.js";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
  * has NO healthy point must FAIL the turn — never run on client bytes, never
@@ -188,6 +189,7 @@ const EGRESS_COMPRESS_LOGGED = new Set<string>();
 // retired carrier D's out of the view without its content ever leaving the
 // ledger (flow is append-only, the block snapshot keeps the content).
 const EGRESS_CARRIER_LOGGED = new Set<string>();
+const EGRESS_SEPARATOR_LOGGED = new Set<string>();
 /** #8098: D-gate fault-path diagnostic log (one line per distinct deletion
  *  event; see the throw site in assertEgressOpsInvariants). */
 const EGRESS_FAULT_DIAG_LOGGED = new Set<string>();
@@ -457,6 +459,17 @@ function assertEgressOpsInvariants(
         for (const r of rows) {
             if (typeof r.rid !== "number" || r.msgid === EGRESS_SYSTEM_MSGID) continue;
             if (EGRESS_H_ROOT_RE.test(r.msgid)) continue; // degraded-turn rows: free to retire
+            // #8645: ordering repair re-mints outbound markers on each turn.
+            // Exempt only this row, even when a client deletion shares its run.
+            if (r.partNum == null && isRecordedResponsesTurnSeparator(r.msgid, r.bytes)) {
+                const key = `${sessionId}\u0000${r.msgid}`;
+                if (!EGRESS_SEPARATOR_LOGGED.has(key)) {
+                    if (EGRESS_SEPARATOR_LOGGED.size >= 4096) EGRESS_SEPARATOR_LOGGED.clear();
+                    EGRESS_SEPARATOR_LOGGED.add(key);
+                    loggerLog("warn", `[storage] egress session=${sessionId}: ordering separator ${r.msgid} retired (rid ${r.rid})`);
+                }
+                continue;
+            }
             if (r.msgid.startsWith("acp_summary_")) {
                 // (e) SUMMARY CARRIER: kernel-minted row under the reserved
                 // msgid prefix (validateMsgIds rejects the prefix — a client
