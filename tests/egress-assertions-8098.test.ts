@@ -49,6 +49,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { buildEgressBlockSnapshots, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
 import { repairResponsesAssistantOrdering } from "../src/server/responses-ordering.ts";
+import { rebuildAppendPrefix } from "../src/server/envelope.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-8098-"));
@@ -485,6 +486,23 @@ test("#8645: armed history survives retirement and re-minting of an ordering sep
         assert.ok(!st.egressStateView(sid).some(r => r.msgid === marker.id));
         turn(st, sid, orderedAssistantRun().messages);
     }
+});
+
+test("#8645: an armed append freezes the original marker bytes before retirement", () => {
+    const st = openStore();
+    const sid = "s-sep-append";
+    const ordered = orderedAssistantRun();
+    const id = ordered.slots[0]!.id;
+    const first = turn(st, sid, ordered.messages);
+    const original = first.find(r => r.msgid === id)!;
+    const { prefix } = rebuildAppendPrefix(sid, "reply");
+    assert.equal(typeof prefix.find(m => m.id === id)?.wireIndex, "number");
+    const appended = [...prefix, M("next", "next question")];
+    turn(st, sid, appended);
+    const frozen = st.egressStateView(sid).find(r => r.rid === original.rid);
+    assert.equal(frozen?.bytes, original.bytes);
+    const view = turn(st, sid, appended.filter(m => m.id !== id));
+    assert.deepEqual(view.map(r => r.msgid), [EGRESS_SYSTEM_MSGID, "call", "reply", "next"]);
 });
 
 test("#8645: pre-upgrade marker bytes still retire between real host rows", () => {
