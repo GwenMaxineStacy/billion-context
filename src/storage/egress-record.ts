@@ -365,7 +365,10 @@ function assertEgressOpsInvariants(
             );
         }
     }
-    const hostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && !EGRESS_H_ROOT_RE.test(r.msgid));
+    // A proxy-issued ordering marker cannot prove the client supplies ids.
+    const hostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID
+        && !EGRESS_H_ROOT_RE.test(r.msgid)
+        && !isRecordedResponsesTurnSeparator(r.msgid, r.bytes));
     if (hostIds) {
         // #8098 (T1 review finding 7): a content key shared by TWO prev rows
         // (two "ok" user messages → h_x, h_x_1) is AMBIGUOUS — last-wins

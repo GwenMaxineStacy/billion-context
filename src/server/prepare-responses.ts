@@ -17,6 +17,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../loop/adapter-responses.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { currentFetchTransport } from "../fetch-transport.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
@@ -638,7 +639,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // #7574: the swap (server authority) is armed by the ONE shared rule
         // (egressAuthorityArmed — same as the OpenAI lane). Every other main
         // turn is only recorded.
-        const egressSide = isCompactionTrigger || egressTinyBudget(parsed);
+        // #8643: an unanchored WS probe can contain developer context
+        // but no conversation rows. Diffing it would retire the ledger.
+        const codexProbe = msgs.length === 0 && !pluginMode && !wsAnchored && !parsed.previous_response_id
+            && req.headers["x-bili-ws-lane"] === "codex-responses-ws" && currentFetchTransport() !== undefined;
+        const egressSide = isCompactionTrigger || egressTinyBudget(parsed) || codexProbe;
         if (!egressSide && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {

@@ -472,6 +472,14 @@ function orderedAssistantRun() {
     return ordered;
 }
 
+test("#8643: an ordering marker alone does not turn a hash-only history into a host-id session", () => {
+    const st = openStore();
+    const sid = "separator-hash-only";
+    const marker = orderedAssistantRun().slots[0]!.core;
+    turn(st, sid, [M(H(1), "alpha"), marker, M(H(2), "bravo")]);
+    assert.doesNotThrow(() => turn(st, sid, [M(H(3), "alpha"), M(H(2), "bravo")]));
+});
+
 test("#8645: armed history survives retirement and re-minting of an ordering separator", () => {
     const st = openStore();
     const sid = "s-retire-sep";
