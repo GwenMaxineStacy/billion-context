@@ -3441,7 +3441,8 @@ async function handleRequest(
             let runPreparedPipeline: ((
                 respondFailFast: boolean,
                 overflowWindow?: number,
-            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
+                isOverflowRefold?: boolean,
+            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isOverflowRefold = false) => {
                 const runPrepareInner = async (): Promise<Prepared> => {
                     // #1820: this prepare consumes one unit of post-rebuild anchor
                     // validity (the last one deletes it — see session.ts).
@@ -3885,6 +3886,7 @@ async function handleRequest(
                         log,
                         instanceId,
                         v1Meta,
+                        isOverflowRefold,
                     );
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and
@@ -4081,7 +4083,7 @@ async function handleRequest(
                 // original 400 through verbatim.
                 const overflowRefold = pendingForward.prepared
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow));
+                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true));
                           if (!next || bodiesEqual(next.body, pendingForward.body)) return null;
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;

@@ -846,8 +846,28 @@ export async function prepareResponses(
     // instead of a foreign compaction blob (the prompt form alone otherwise
     // re-caches the full unfolded history, 720k tokens in the #3008 incident).
     let codexForge: Prepared["codexForge"] | undefined;
+    let uncoveredTextTokens = 0;
+    if (compactForm === "prompt" && config.modelContextLimit > 0 && originalMessages.length > 0) {
+        const coveredIds = new Set<string>();
+        for (const b of session.state.blocks) {
+            if (!b.active) continue;
+            for (const id of b.effectiveMessageIds) coveredIds.add(id);
+        }
+        const uncovered = coveredIds.size > 0
+            ? originalMessages.filter((m) => !coveredIds.has(m.id))
+            : originalMessages;
+        uncoveredTextTokens = estimateCoreMessages(uncovered);
+    }
+    const promptForgeStaleBacklog =
+        compactForm === "prompt" &&
+        config.modelContextLimit > 0 &&
+        uncoveredTextTokens >= config.modelContextLimit;
+    if (promptForgeStaleBacklog && codexCompactMode() === "intercept" && isCodexHost(req.headers)) {
+        log("warn", `[${sessionId}] codex compact (prompt form) NOT forged: unfolded history (~${uncoveredTextTokens} tok) exceeds window (${config.modelContextLimit}) — forging stale block summaries would discard unsummarized turns; forwarding through overflow-refold pipeline`);
+    }
     if (transformOk
         && compactForm !== undefined
+        && !promptForgeStaleBacklog
         && codexCompactMode() === "intercept"
         && isCodexHost(req.headers) // #3686: host policy, not wire profile
         && codexCompactGate(session, config.modelContextLimit, transformOk)) {
@@ -859,13 +879,20 @@ export async function prepareResponses(
             markDirty(session);
         }
         // Codex recomputes its ledger from the next real request, but the
-        // usage we mint here must not read as an empty context: fall back to
-        // estimating the payload itself when lastInputTokens is stale/zero.
-        // The reply honors parsed.stream (JSON body when not streaming).
-        const est = typeof parsed.input === "string"
-            ? defaultCountTokens(parsed.input)
-            : Math.ceil(estimateJsonBytes(parsed.input ?? "") / 4);
-        const total = Math.max(session.stats.lastInputTokens, est, 1);
+        // usage we mint here must not read as an empty context — and must NEVER
+        // estimate from the raw unfolded `parsed.input` (which on a 682 MiB
+        // media session reports ~179M tokens and causes Codex to immediately
+        // re-trigger auto-compact on every turn). Prefer the session's measured
+        // `lastInputTokens`; only fall back to the folded `processedMessages`
+        // estimate when `lastInputTokens` is stale/zero.
+        const est = processedMessages.length > 0
+            ? estimateCoreMessages(processedMessages)
+            : typeof parsed.input === "string"
+                ? defaultCountTokens(parsed.input)
+                : Math.ceil(estimateJsonBytes(parsed.input ?? "") / 4);
+        const total = session.stats.lastInputTokens > 0
+            ? session.stats.lastInputTokens
+            : Math.max(est, 1);
         codexForge = compactForm === "trigger"
             ? {
                 kind: "trigger",

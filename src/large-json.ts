@@ -34,42 +34,49 @@ function skipWs(buf: Buffer, pos: number, end: number): number {
 }
 
 /** Advance from the opening `"` at `pos` to the byte index immediately AFTER
- *  the closing `"`. Throws SyntaxError on unterminated string. */
+ *  the closing `"`, using native SIMD `Buffer.indexOf(0x22)` instead of a
+ *  byte-by-byte JS loop. Throws SyntaxError on unterminated string. */
 function scanStringEnd(buf: Buffer, pos: number, end: number): number {
     let i = pos + 1; // skip opening '"'
     while (i < end) {
-        const b = buf[i];
-        if (b === 0x22) return i + 1; // '"'
-        if (b === 0x5c) { // '\\'
-            i += 2;
-            continue;
-        }
-        i++;
+        const quote = buf.indexOf(0x22, i);
+        if (quote < 0 || quote >= end) break;
+        // Count consecutive backslashes immediately before `"`.
+        // Even count (including 0) means the quote is unescaped.
+        let bs = quote - 1;
+        while (bs > pos && buf[bs] === 0x5c) bs--;
+        if (((quote - 1 - bs) & 1) === 0) return quote + 1;
+        i = quote + 1;
     }
     throw new SyntaxError("Unterminated string in JSON");
 }
 
 /** Advance from the start of a JSON value at `pos` to the byte index immediately
- *  after that value, without allocating any strings. */
-function scanValueEnd(buf: Buffer, pos: number, end: number): number {
+ *  after that value, aborting and returning `-1` if the value spans more than
+ *  `maxBytes` (so callers can descend recursively in a single pass instead of
+ *  re-scanning multi-hundred-MiB containers at every nesting level). */
+function scanValueEndBounded(buf: Buffer, pos: number, end: number, maxBytes: number): number {
     if (pos >= end) throw new SyntaxError("Unexpected end of JSON input");
     const first = buf[pos];
     if (first === 0x22) return scanStringEnd(buf, pos, end);
+    const limit = maxBytes >= 0 ? Math.min(end, pos + maxBytes) : end;
     if (first === 0x7b || first === 0x5b) { // '{' or '['
         let depth = 1;
         let i = pos + 1;
-        while (i < end && depth > 0) {
+        while (i < limit && depth > 0) {
             const b = buf[i];
             if (b === 0x22) {
                 i = scanStringEnd(buf, i, end);
+                if (i > limit && depth > 0) return -1;
                 continue;
             }
             if (b === 0x7b || b === 0x5b) depth++;
             else if (b === 0x7d || b === 0x5d) depth--;
             i++;
         }
-        if (depth !== 0) throw new SyntaxError("Unterminated JSON container");
-        return i;
+        if (depth === 0) return i;
+        if (i >= limit && limit < end) return -1;
+        throw new SyntaxError("Unterminated JSON container");
     }
     // Primitive: number, true, false, null
     let i = pos;
@@ -85,57 +92,59 @@ function scanValueEnd(buf: Buffer, pos: number, end: number): number {
     return i;
 }
 
-function parseSlice(buf: Buffer, start: number, end: number): unknown {
-    const len = end - start;
-    if (len <= SUBTREE_NATIVE_BYTES) {
-        return JSON.parse(buf.subarray(start, end).toString("utf8"));
+/** Single-pass streaming recursive-descent parser: delegates any value or
+ *  sub-container `<= SUBTREE_NATIVE_BYTES` directly to native C++ `JSON.parse`,
+ *  while descending into larger containers without pre-scanning them. */
+function parseValueAt(buf: Buffer, pos: number, end: number): { value: unknown; next: number } {
+    const start = skipWs(buf, pos, end);
+    if (start >= end) throw new SyntaxError("Unexpected end of JSON input");
+    const first = buf[start];
+    if (first !== 0x7b && first !== 0x5b) {
+        const valEnd = scanValueEndBounded(buf, start, end, -1);
+        return { value: JSON.parse(buf.subarray(start, valEnd).toString("utf8")), next: valEnd };
     }
-    const pos = skipWs(buf, start, end);
-    if (pos >= end) throw new SyntaxError("Unexpected end of JSON input");
-    const first = buf[pos];
+    const fastEnd = scanValueEndBounded(buf, start, end, SUBTREE_NATIVE_BYTES);
+    if (fastEnd >= 0) {
+        return { value: JSON.parse(buf.subarray(start, fastEnd).toString("utf8")), next: fastEnd };
+    }
     if (first === 0x7b) { // '{'
         const obj: Record<string, unknown> = {};
-        let cur = skipWs(buf, pos + 1, end);
-        if (cur < end && buf[cur] === 0x7d) return obj;
+        let cur = skipWs(buf, start + 1, end);
+        if (cur < end && buf[cur] === 0x7d) return { value: obj, next: cur + 1 };
         while (cur < end) {
             if (buf[cur] !== 0x22) throw new SyntaxError(`Expected property name in JSON at byte ${cur}`);
             const keyEnd = scanStringEnd(buf, cur, end);
             const key = JSON.parse(buf.subarray(cur, keyEnd).toString("utf8")) as string;
             cur = skipWs(buf, keyEnd, end);
             if (cur >= end || buf[cur] !== 0x3a) throw new SyntaxError(`Expected ':' after property name at byte ${cur}`);
-            cur = skipWs(buf, cur + 1, end);
-            const valEnd = scanValueEnd(buf, cur, end);
-            obj[key] = parseSlice(buf, cur, valEnd);
-            cur = skipWs(buf, valEnd, end);
+            const parsed = parseValueAt(buf, cur + 1, end);
+            obj[key] = parsed.value;
+            cur = skipWs(buf, parsed.next, end);
             if (cur < end && buf[cur] === 0x2c) {
                 cur = skipWs(buf, cur + 1, end);
                 continue;
             }
-            if (cur < end && buf[cur] === 0x7d) return obj;
+            if (cur < end && buf[cur] === 0x7d) return { value: obj, next: cur + 1 };
             throw new SyntaxError(`Expected ',' or '}' in JSON object at byte ${cur}`);
         }
         throw new SyntaxError("Unterminated JSON object");
     }
-    if (first === 0x5b) { // '['
-        const arr: unknown[] = [];
-        let cur = skipWs(buf, pos + 1, end);
-        if (cur < end && buf[cur] === 0x5d) return arr;
-        while (cur < end) {
-            const elemEnd = scanValueEnd(buf, cur, end);
-            arr.push(parseSlice(buf, cur, elemEnd));
-            cur = skipWs(buf, elemEnd, end);
-            if (cur < end && buf[cur] === 0x2c) {
-                cur = skipWs(buf, cur + 1, end);
-                continue;
-            }
-            if (cur < end && buf[cur] === 0x5d) return arr;
-            throw new SyntaxError(`Expected ',' or ']' in JSON array at byte ${cur}`);
+    // '['
+    const arr: unknown[] = [];
+    let cur = skipWs(buf, start + 1, end);
+    if (cur < end && buf[cur] === 0x5d) return { value: arr, next: cur + 1 };
+    while (cur < end) {
+        const parsed = parseValueAt(buf, cur, end);
+        arr.push(parsed.value);
+        cur = skipWs(buf, parsed.next, end);
+        if (cur < end && buf[cur] === 0x2c) {
+            cur = skipWs(buf, cur + 1, end);
+            continue;
         }
-        throw new SyntaxError("Unterminated JSON array");
+        if (cur < end && buf[cur] === 0x5d) return { value: arr, next: cur + 1 };
+        throw new SyntaxError(`Expected ',' or ']' in JSON array at byte ${cur}`);
     }
-    // Single primitive > 16 MiB (e.g. a very long single string) — still safe
-    // as long as it's below V8's string limit.
-    return JSON.parse(buf.subarray(pos, end).toString("utf8"));
+    throw new SyntaxError("Unterminated JSON array");
 }
 
 /** Parse a UTF-8 JSON Buffer of arbitrary size (including > 512 MiB / > 0x1fffffe8 bytes)
@@ -144,13 +153,12 @@ export function parseJsonBuffer(buf: Buffer, thresholdBytes = SAFE_WHOLE_STRING_
     if (buf.length <= thresholdBytes) {
         return JSON.parse(buf.toString("utf8"));
     }
-    const start = skipWs(buf, 0, buf.length);
-    const valEnd = scanValueEnd(buf, start, buf.length);
-    const trailing = skipWs(buf, valEnd, buf.length);
+    const { value, next } = parseValueAt(buf, 0, buf.length);
+    const trailing = skipWs(buf, next, buf.length);
     if (trailing !== buf.length) {
         throw new SyntaxError(`Unexpected trailing content in JSON at byte ${trailing}`);
     }
-    return parseSlice(buf, start, valEnd);
+    return value;
 }
 
 /** Zero-allocation UTF-8 JSON byte estimator. Walks the JS object graph without
