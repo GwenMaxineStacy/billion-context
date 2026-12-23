@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { extractImageMedia } from "../src/media.js";
 import {
   conversationSignalGoogle,
   coreToGoogle,
@@ -131,8 +132,8 @@ test("google: model maps to assistant, user to user, thought parts to reasoning"
   assert.equal(msgs[0]!.text, "run the tests");
   assert.equal(msgs[0]!.imageMediaType, undefined);
   assert.equal(msgs[1]!.text, "[image]");
-  assert.equal(msgs[1]!.imageMediaType, "image/png");
-  assert.equal(msgs[1]!.imageBase64, IMG);
+  assert.equal(extractImageMedia(msgs[1]!)[0]?.mediaType, "image/png");
+  assert.equal(extractImageMedia(msgs[1]!)[0]?.base64, IMG);
   assert.equal(msgs[2]!.text, "List the files first.");
   assert.equal(msgs[4]!.toolName, "bash");
   assert.equal(msgs[4]!.toolCallId, "call_list");
@@ -297,9 +298,16 @@ test("google: a functionResponse without an id pairs with the earliest unmatched
 
 test("google: sidecar signature and image rebuild a core that lost its raw parts", () => {
   const { msgs } = googleToCore(ompBody());
-  // Simulate a core whose raw parts array is gone (a host-set message), where
-  // only the scalar sidecars remain.
-  const rebuilt = coreToGoogle(msgs.map(({ rawGoogleParts, ...rest }) => rest));
+  // Simulate a legacy core whose raw parts array is gone, carrying only the
+  // scalar imageBase64 / imageMediaType + thoughtSignature sidecars.
+  const rebuilt = coreToGoogle(
+    msgs.map(({ rawGoogleParts, ...rest }) => {
+      const img = extractImageMedia({ ...rest, rawGoogleParts })[0];
+      return img?.kind === "inline" && img.base64
+        ? { ...rest, imageMediaType: img.mediaType, imageBase64: img.base64 }
+        : rest;
+    }),
+  );
   // #3642: the [text, image] user run rebuilds as ONE content with the
   // text part first and the image core's sidecar re-rendered as inlineData
   // (the "[image]" marker never re-renders as a text part).

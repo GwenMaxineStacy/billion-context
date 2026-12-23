@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { extractImageMedia } from "acp-kernel";
 import { anthropicToCore, coreToAnthropic } from "acp-kernel/wire";
 import { openaiToCore, coreToOpenai } from "acp-kernel/wire";
 import { responsesToCore, coreToResponses } from "acp-kernel/wire";
@@ -146,8 +147,8 @@ test("openai: user image_url content part is restored", () => {
     assert.equal(msgs.length, 2, "one core per content part");
     assert.equal(msgs[0]?.text, "what is this?", "text core is verbatim");
     assert.equal(msgs[1]?.text, "[image]", "image core uses the canonical marker");
-    assert.equal(msgs[1]?.imageMediaType, "image/png");
-    assert.equal(msgs[1]?.imageBase64, IMG_DATA);
+    assert.equal(extractImageMedia(msgs[1]!)[0]?.mediaType, "image/png");
+    assert.equal(extractImageMedia(msgs[1]!)[0]?.base64, IMG_DATA);
     assert.ok(msgs[1]?.rawOpenaiContent, "rawOpenaiContent sidecar stored");
     const rebuilt = coreToOpenai(msgs);
     const u = rebuilt[0]!;
@@ -179,9 +180,9 @@ test("responses: user input_image is restored via rawResponsesItem", () => {
     assert.equal(msgs.length, 2, "one core per content part");
     assert.equal(msgs[0]?.text, "see this", "text core is verbatim");
     assert.equal(msgs[1]?.text, "[image]", "image core uses the canonical marker");
-    assert.equal(msgs[1]?.imageMediaType, "image/png");
-    assert.equal(msgs[1]?.imageBase64, IMG_DATA);
-    assert.ok(msgs[1]?.rawResponsesItem, "rawResponsesItem sidecar stored");
+    assert.equal(extractImageMedia(msgs[1]!)[0]?.mediaType, "image/png");
+    assert.equal(extractImageMedia(msgs[1]!)[0]?.base64, IMG_DATA);
+    assert.ok(msgs[1]?.rawResponseImagePart, "1x rawResponseImagePart sidecar stored");
     const rebuilt = coreToResponses(msgs);
     assert.equal(rebuilt.length, 1);
     const m = rebuilt[0] as { type: string; content: unknown };

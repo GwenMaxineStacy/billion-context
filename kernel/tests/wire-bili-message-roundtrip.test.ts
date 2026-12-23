@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { extractImageMedia } from "../src/media.js";
 import { anthropicToCore, coreToAnthropic } from "../src/wire/anthropic.js";
 import { openaiToCore, coreToOpenai } from "../src/wire/openai.js";
 import {
@@ -288,8 +289,8 @@ test("openai: user image_url content part is restored", () => {
   // "[image]" marker) carrying the singular raw sidecar + parsed media.
   assert.ok(msgs[0]?.text?.startsWith("what is this?"), "text preserved");
   assert.equal(msgs[1]?.text, "[image]");
-  assert.equal(msgs[1]?.imageMediaType, "image/png");
-  assert.equal(msgs[1]?.imageBase64, IMG_DATA);
+  assert.equal(extractImageMedia(msgs[1]!)[0]?.mediaType, "image/png");
+  assert.equal(extractImageMedia(msgs[1]!)[0]?.base64, IMG_DATA);
   assert.ok(msgs[1]?.rawOpenaiContent, "rawOpenaiContent sidecar stored");
   const rebuilt = coreToOpenai(msgs);
   const u = rebuilt[0]!;
@@ -505,7 +506,7 @@ test("openai: mixed data-URL + remote-URL multi-image message preserves ALL imag
   assert.equal(msgs.length, 3);
   assert.ok(msgs.slice(1).every((m) => m.rawOpenaiContent));
   assert.deepEqual(
-    msgs.slice(1).map((m) => m.imageBase64),
+    msgs.slice(1).map((m) => extractImageMedia(m)[0]?.base64),
     [IMG_DATA, undefined],
   );
   const rebuilt = coreToOpenai(msgs);
@@ -542,9 +543,9 @@ test("responses: user input_image is restored via rawResponsesItem", () => {
   // message (raw verbatim when it fully covers the run).
   assert.ok(msgs[0]?.text?.startsWith("see this"), "text preserved");
   assert.equal(msgs[1]?.text, "[image]");
-  assert.equal(msgs[1]?.imageMediaType, "image/png");
-  assert.equal(msgs[1]?.imageBase64, IMG_DATA);
-  assert.ok(msgs[1]?.rawResponsesItem, "rawResponsesItem sidecar stored");
+  assert.equal(extractImageMedia(msgs[1]!)[0]?.mediaType, "image/png");
+  assert.equal(extractImageMedia(msgs[1]!)[0]?.base64, IMG_DATA);
+  assert.ok(msgs[1]?.rawResponseImagePart, "1x rawResponseImagePart sidecar stored");
   const rebuilt = coreToResponses(msgs);
   assert.equal(rebuilt.length, 1);
   const m = rebuilt[0] as { type: string; content: unknown };
@@ -587,11 +588,11 @@ test("responses: image-only user item is tracked and round-trips verbatim", () =
   );
   assert.ok(msgs[0]?.rawResponsesItem, "rawResponsesItem sidecar stored");
   assert.equal(
-    msgs[0]?.imageMediaType,
+    extractImageMedia(msgs[0]!)[0]?.mediaType,
     "image/png",
-    "data-URL sidecar fields still populated",
+    "inline image accessible via extractImageMedia without duplicating imageBase64",
   );
-  assert.equal(msgs[0]?.imageBase64, IMG_DATA);
+  assert.equal(extractImageMedia(msgs[0]!)[0]?.base64, IMG_DATA);
   const rebuilt = coreToResponses(msgs);
   assert.equal(rebuilt.length, 1);
   assert.deepEqual(

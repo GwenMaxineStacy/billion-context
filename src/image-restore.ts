@@ -24,15 +24,13 @@ import {
     anthropicToCore,
     googleToCore,
     openaiToCore,
-    parseDataUrl,
     responsesToCore,
     type AnthropicRequestBody,
-    type BiliMessage,
     type GoogleRequestBody,
     type OpenAIRequestBody,
     type ResponsesRequestBody,
 } from "acp-kernel/wire";
-import type { CompressionState, CoreMessage } from "acp-kernel";
+import { extractImageMedia, type CompressionState, type CoreMessage } from "acp-kernel";
 import { log as loggerLog } from "./logger.js";
 import { stateDir } from "./paths.js";
 import { decodeImageDims } from "./image-tokens.js";
@@ -63,140 +61,21 @@ function isObj(v: unknown): v is Record<string, unknown> {
     return typeof v === "object" && v !== null;
 }
 
-function dataUrlRef(url: unknown): { mediaType?: string; b64?: string } | undefined {
-    if (typeof url !== "string") return undefined;
-    const d = parseDataUrl(url);
-    return d ? { mediaType: d.mediaType, b64: d.base64 } : undefined;
-}
-
-function b64Bytes(b64: string): number {
-    return Math.floor((Buffer.byteLength(b64, "base64") || 0));
-}
-
 /** The base64 images this core message carries, in wire order, across all four
- *  protocols (anthropic / openai / responses / google) — INCLUDING images nested
- *  in tool results (anthropic tool_result.content, Responses function_call_output
- *  .output, Gemini functionResponse.parts), which the strip side also removes:
- *  every stripped shape must have a recovery path or it is lost forever (#1995).
- *  URL/fileData-sourced images whose bytes we cannot obtain yield no entry —
- *  only carryable base64 payloads are indexed. Returns [] for plain-text
- *  messages (the common case). */
+ *  protocols (anthropic / openai / responses / google) — INCLUDING split
+ *  `rawResponseImagePart` cores and images nested in tool results — via the
+ *  single kernel media projection (`extractImageMedia`). */
 export function messageImageBytes(m: CoreMessage): RestorableImage[] {
-    const mm = m as BiliMessage;
+    const items = extractImageMedia(m);
+    if (items.length === 0) return [];
     const out: RestorableImage[] = [];
-    // Anthropic: each image block becomes its own core message; the same sidecar
-    // field also carries structured tool_results, so gate on type === "image".
-    const ab = mm.rawAnthropicBlock;
-    if (isObj(ab) && ab.type === "image") {
-        const s = ab.source;
-        const mediaType = isObj(s) && typeof s.media_type === "string" ? s.media_type : "image/png";
-        if (isObj(s)) {
-            if (s.type === "base64" && typeof s.data === "string") {
-                out.push({ mediaType, b64: s.data, bytes: b64Bytes(s.data) });
-            } else if (s.type === "url") {
-                const r = dataUrlRef(s.url);
-                if (r?.b64) out.push({ mediaType: r.mediaType ?? mediaType, b64: r.b64, bytes: b64Bytes(r.b64) });
-            }
-        }
-        return out;
-    }
-    // Anthropic tool_results carry images NESTED in their content array — the
-    // strip side removes them (stripNestedImages), so they must be indexed here
-    // too or that whole class would be stripped-but-unrecoverable (#1995).
-    if (isObj(ab) && ab.type === "tool_result" && Array.isArray(ab.content)) {
-        for (const c of ab.content) {
-            if (!isObj(c) || c.type !== "image") continue;
-            const s = c.source;
-            const mediaType = isObj(s) && typeof s.media_type === "string" ? s.media_type : "image/png";
-            if (!isObj(s)) continue;
-            if (s.type === "base64" && typeof s.data === "string") {
-                out.push({ mediaType, b64: s.data, bytes: b64Bytes(s.data) });
-            } else if (s.type === "url") {
-                const r = dataUrlRef(s.url);
-                if (r?.b64) out.push({ mediaType: r.mediaType ?? mediaType, b64: r.b64, bytes: b64Bytes(r.b64) });
-            }
-        }
-        return out;
-    }
-    // Responses: the original item keeps every input_image part (the singular
-    // imageBase64 sidecar covers only the first), so walk the item's content.
-    // Tool outputs (function_call_output / custom_tool_call_output) keep their
-    // parts in `.output` instead of `.content` — the strip side reads them from
-    // there, so the index must too (#1995 nested-tool-image parity).
-    const ri = mm.rawResponsesItem;
-    if (isObj(ri)) {
-        // A split Responses image core still points at the WHOLE wire item.
-        // Its imageBase64 sidecar identifies this occurrence's own pixels;
-        // walking the carrier would bind every sibling image to every ref.
-        // A URL-only occurrence has no carried bytes, even if a sibling does.
-        if (mm.imagePart === true) {
-            return typeof mm.imageBase64 === "string"
-                ? [{ mediaType: mm.imageMediaType ?? "image/png", b64: mm.imageBase64, bytes: b64Bytes(mm.imageBase64) }]
-                : [];
-        }
-        const arr = ri.type === "function_call_output" || ri.type === "custom_tool_call_output"
-            ? (Array.isArray(ri.output) ? ri.output : undefined)
-            : (Array.isArray(ri.content) ? ri.content : undefined);
-        if (arr) {
-            for (const part of arr) {
-                if (!isObj(part) || part.type !== "input_image") continue;
-                const u = isObj(part.image_url) ? part.image_url.url : part.image_url;
-                const r = dataUrlRef(u);
-                if (r?.b64) out.push({ mediaType: r.mediaType ?? "image/png", b64: r.b64, bytes: b64Bytes(r.b64) });
-            }
-            if (out.length > 0) return out;
-        }
-    }
-    // Multi-part sources come FIRST: the shared singular imageBase64 sidecar is
-    // set by every protocol for a single data-URL image, so checking it earlier
-    // would shadow the multi-part fields and drop every image after the first.
-    // Google: inlineData parts (raw base64 in .data, mime in .mimeType), plus
-    // images NESTED in functionResponse.parts — the strip side removes those
-    // too (image-mime inlineData/fileData there). fileData entries are remote
-    // references with no carried bytes, so only inlineData is indexable.
-    if (Array.isArray(mm.rawGoogleParts)) {
-        for (const part of mm.rawGoogleParts as unknown[]) {
-            if (!isObj(part)) continue;
-            const inline = part.inlineData;
-            if (isObj(inline) && typeof inline.data === "string") {
-                const mediaType = typeof inline.mimeType === "string" ? inline.mimeType : "image/png";
-                out.push({ mediaType, b64: inline.data, bytes: b64Bytes(inline.data) });
-            }
-            const fr = part.functionResponse;
-            if (isObj(fr) && Array.isArray(fr.parts)) {
-                // Gemini's $ref names an inlineData part in this same response:
-                // https://ai.google.dev/api/generate-content#FunctionResponse
-                for (const np of fr.parts) {
-                    if (!isObj(np)) continue;
-                    const ni = np.inlineData;
-                    if (isObj(ni) && typeof ni.data === "string" && typeof ni.mimeType === "string" && ni.mimeType.startsWith("image/")) {
-                        out.push({ mediaType: ni.mimeType, b64: ni.data, bytes: b64Bytes(ni.data) });
-                    }
-                }
-            }
-        }
-        if (out.length > 0) return out;
-    }
-    // OpenAI chat: multi-image → rawOpenaiContentParts; a lone image_url may also
-    // sit in rawOpenaiContent.
-    if (Array.isArray(mm.rawOpenaiContentParts)) {
-        for (const p of mm.rawOpenaiContentParts) {
-            if (!isObj(p) || p.type !== "image_url") continue;
-            const u = isObj(p.image_url) ? p.image_url.url : undefined;
-            const r = dataUrlRef(u);
-            if (r?.b64) out.push({ mediaType: r.mediaType ?? "image/png", b64: r.b64, bytes: b64Bytes(r.b64) });
-        }
-        if (out.length > 0) return out;
-    }
-    if (isObj(mm.rawOpenaiContent) && mm.rawOpenaiContent.type === "image_url") {
-        const u = isObj(mm.rawOpenaiContent.image_url) ? mm.rawOpenaiContent.image_url.url : undefined;
-        const r = dataUrlRef(u);
-        if (r?.b64) out.push({ mediaType: r.mediaType ?? "image/png", b64: r.b64, bytes: b64Bytes(r.b64) });
-        if (out.length > 0) return out;
-    }
-    // Singular fallback: the shared imageBase64 sidecar (one data-URL image).
-    if (typeof mm.imageBase64 === "string") {
-        out.push({ mediaType: typeof mm.imageMediaType === "string" ? mm.imageMediaType : "image/png", b64: mm.imageBase64, bytes: b64Bytes(mm.imageBase64) });
+    for (const item of items) {
+        if (item.kind !== "inline" || !item.base64) continue;
+        out.push({
+            mediaType: item.mediaType ?? "image/png",
+            b64: item.base64,
+            bytes: item.bytes ?? Math.floor((Buffer.byteLength(item.base64, "base64") || 0)),
+        });
     }
     return out;
 }
@@ -240,14 +119,52 @@ const GOOGLE_INLINE_DATA_MARKER = new RegExp(`"${jsonAsciiMarker("inlineData")}"
 //     raw base64 .data field, NO data: prefix.
 // JSON string characters may use Unicode escapes (RFC 8259 section 7); match the ASCII
 // markers directly without decoding or copying the complete request.
-export function bodyMightCarryImages(bodyText: string, protocol: WireProtocol): boolean {
+const BUF_DATA_LOWER = Buffer.from("\"data:", "ascii");
+const BUF_DATA_UPPER = Buffer.from("\"DATA:", "ascii");
+const BUF_BASE64_SEP = Buffer.from(";base64,", "ascii");
+const BUF_BASE64_SEP_UPPER = Buffer.from(";BASE64,", "ascii");
+const BUF_ANTHROPIC_B64 = Buffer.from("\"base64\"", "ascii");
+const BUF_GOOGLE_INLINE = Buffer.from("\"inlineData\"", "ascii");
+const BUF_ESC_D_LOWER = Buffer.from("\\u0064", "ascii");
+const BUF_ESC_D_UPPER = Buffer.from("\\u0044", "ascii");
+const BUF_ESC_I_LOWER = Buffer.from("\\u0069", "ascii");
+
+export function bodyMightCarryImages(body: string | Buffer, protocol: WireProtocol): boolean {
+    if (Buffer.isBuffer(body)) {
+        // Zero-copy Buffer.includes scan: safe on >256 MiB / >512 MiB bodies
+        // without calling Buffer.toString() (which throws ERR_STRING_TOO_LONG
+        // past V8's 0x1fffffe8 char limit). Over-approximates by design.
+        switch (protocol) {
+            case "anthropic":
+                return (
+                    body.includes(BUF_DATA_LOWER) ||
+                    body.includes(BUF_DATA_UPPER) ||
+                    body.includes(BUF_BASE64_SEP) ||
+                    body.includes(BUF_BASE64_SEP_UPPER) ||
+                    body.includes(BUF_ANTHROPIC_B64) ||
+                    body.includes(BUF_ESC_D_LOWER) ||
+                    body.includes(BUF_ESC_D_UPPER)
+                );
+            case "google":
+                return body.includes(BUF_GOOGLE_INLINE) || body.includes(BUF_ESC_I_LOWER);
+            default:
+                return (
+                    body.includes(BUF_DATA_LOWER) ||
+                    body.includes(BUF_DATA_UPPER) ||
+                    body.includes(BUF_BASE64_SEP) ||
+                    body.includes(BUF_BASE64_SEP_UPPER) ||
+                    body.includes(BUF_ESC_D_LOWER) ||
+                    body.includes(BUF_ESC_D_UPPER)
+                );
+        }
+    }
     switch (protocol) {
         case "anthropic":
-            return IMAGE_DATA_URL_MARKER.test(bodyText) || ANTHROPIC_BASE64_MARKER.test(bodyText);
+            return IMAGE_DATA_URL_MARKER.test(body) || ANTHROPIC_BASE64_MARKER.test(body);
         case "google":
-            return GOOGLE_INLINE_DATA_MARKER.test(bodyText);
+            return GOOGLE_INLINE_DATA_MARKER.test(body);
         default:
-            return IMAGE_DATA_URL_MARKER.test(bodyText);
+            return IMAGE_DATA_URL_MARKER.test(body);
     }
 }
 

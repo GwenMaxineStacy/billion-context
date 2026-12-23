@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { extractImageMedia } from "../src/media.js";
 import { anthropicToCore, type AnthropicRequestBody } from "../src/wire/anthropic.js";
 import { openaiToCore, type OpenAIRequestBody } from "../src/wire/openai.js";
 import { responsesToCore, type ResponsesRequestBody } from "../src/wire/responses.js";
@@ -173,8 +174,10 @@ test("cross-protocol golden: [text, image] multi-part user content splits to the
     assert.equal(msgs.length, 2, "one core per content part");
     assert.equal(msgs[0]!.text, "see this");
     assert.equal(msgs[1]!.text, CANONICAL_IMAGE_TEXT);
-    assert.equal(msgs[1]!.imageMediaType, "image/png");
-    assert.equal(msgs[1]!.imageBase64, IMG_DATA);
+    const media = extractImageMedia(msgs[1]!);
+    assert.equal(media.length, 1);
+    assert.equal(media[0]!.mediaType, "image/png");
+    assert.equal(media[0]!.base64, IMG_DATA);
   }
   const ids = [a, o, r, g].map((msgs) => msgs.map((m) => m.id));
   assert.deepEqual(ids[0], ids[1]);
@@ -268,7 +271,7 @@ test("#3751: one image changing re-mints only its own core, never the sibling", 
   const after = conv("c2hvcEch");
   assert.equal(before.length, 2);
   assert.equal(after.length, 2);
-  assert.equal(before[0]!.imageBase64, IMG_DATA);
+  assert.equal(extractImageMedia(before[0]!)[0]?.base64, IMG_DATA);
   // THE invariant: the untouched sibling keeps its id byte-identical.
   assert.equal(after[0]!.id, before[0]!.id, "sibling image id stable");
   assert.notEqual(after[1]!.id, before[1]!.id, "changed image re-mints only itself");

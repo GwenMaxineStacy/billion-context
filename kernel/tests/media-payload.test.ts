@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { openaiToCore, coreToOpenai } from "../src/wire/openai.js";
 import type { OpenAIRequestBody } from "../src/wire/openai.js";
 import {
+  extractImageMedia,
+} from "../src/media.js";
+import {
   hasMediaPayload,
   hasUnrecoverableMediaPayload,
 } from "../src/protected.js";
@@ -195,8 +198,8 @@ test("openai: single data-URL image keeps legacy singular sidecar shape", () => 
     undefined,
     "no plural sidecar for a lone image",
   );
-  assert.equal(msgs[1]?.imageBase64, IMG_DATA);
-  assert.equal(msgs[1]?.imageMediaType, "image/png");
+  assert.equal(extractImageMedia(msgs[1]!)[0]?.base64, IMG_DATA);
+  assert.equal(extractImageMedia(msgs[1]!)[0]?.mediaType, "image/png");
 
   const content = rebuiltUserContent(msgs);
   assert.ok(Array.isArray(content));
