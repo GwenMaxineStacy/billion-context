@@ -8,7 +8,7 @@ import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
-import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
+import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, wsCommitTailSig } from "./server/snapshot-render.js";
 import { estimateJsonBytes, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe, serializeJsonToBuffer } from "./large-json.js";
 export { estimateJsonBytes };
 import { withFetchTransport } from "./fetch-transport.js";
@@ -195,6 +195,11 @@ interface Checkpoint {
      *  carries the complete reconstruction in request.input and re-baselines
      *  the chain for every level after it. */
     tail?: unknown[];
+    /** Oversize anchor-only checkpoint: `request` holds only lightweight
+     *  non-input metadata (~20 KiB) while `tailSig` pins the unified SQLite
+     *  transcript. Eligible for #4804 anchored WS delta continuation; never
+     *  valid for legacy in-memory `expand()`. */
+    anchorOnly?: true;
 }
 
 /** #4804: output item types that are also LEGAL response.input items — the
@@ -292,6 +297,7 @@ export class ResponsesWsHistory {
         if (!Array.isArray(request.input)) throw new Error("response.create requires an input array");
         if (previous !== undefined && previous !== null) {
             if (previous !== this.checkpoint?.id) throw new Error("previous_response_not_found");
+            if (this.checkpoint?.anchorOnly) throw new Error("previous_response_not_found");
             // Replay the checkpoint chain oldest→newest. The base level always
             // carries a complete reconstruction in request.input; every later
             // level contributes only its own tail + output (its augmented body
@@ -339,18 +345,44 @@ export class ResponsesWsHistory {
         return this.checkpoint;
     }
 
-    commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[] }): void {
+    commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[]; anchorOnly?: boolean }): void {
         if (!object(response) || response.status !== "completed" || typeof response.id !== "string" || !Array.isArray(response.output)) return;
-        if (estimateJsonBytes(request) + estimateJsonBytes(response.output) > this.checkpointLimitBytes) {
-            this.clear();
+        const contId = opts?.continuedId ?? (typeof request.previous_response_id === "string" ? request.previous_response_id : undefined);
+        const prior = this.checkpoint;
+        const chained = contId !== undefined && prior !== undefined && contId === prior.id;
+        const wantsAnchorOnly =
+            opts?.anchorOnly === true ||
+            (chained && prior?.anchorOnly === true) ||
+            estimateJsonBytes(request) + estimateJsonBytes(response.output) > this.checkpointLimitBytes;
+
+        if (wantsAnchorOnly) {
+            // Preserve #4804 over-budget drop semantics when no transcript anchor
+            // (tailSig) is supplied; when tailSig IS available, pin a lightweight
+            // (~20 KiB) metadata+output+tailSig anchor so >128 MiB Codex sessions
+            // continue via anchored WS delta instead of 400 previous_response_not_found
+            // + multi-hundred-MiB full-history re-uploads on every single turn.
+            if (!opts?.tailSig) {
+                this.clear();
+                return;
+            }
+            const metaOnly: JsonObject = { ...request };
+            delete metaOnly.input;
+            if (estimateJsonBytes(metaOnly) + estimateJsonBytes(response.output) > this.checkpointLimitBytes) {
+                this.clear();
+                return;
+            }
+            this.checkpoint = {
+                id: response.id,
+                request: metaOnly,
+                output: response.output,
+                tailSig: opts.tailSig,
+                anchorOnly: true,
+            };
             return;
         }
         // #4804: chain onto the prior checkpoint when this request continued IT.
         // continuedId comes from the CALLER because the committed body has its
         // previous_response_id stripped (the provider sees a full input).
-        const contId = opts?.continuedId ?? (typeof request.previous_response_id === "string" ? request.previous_response_id : undefined);
-        const prior = this.checkpoint;
-        const chained = contId !== undefined && prior !== undefined && contId === prior.id;
         this.checkpoint = {
             id: response.id,
             request,
@@ -927,7 +959,7 @@ export class ResponsesWsSession implements WsBridgeSession {
             const cp = this.history.current();
             const continuedId = typeof frame.previous_response_id === "string" ? frame.previous_response_id : undefined;
             const deltaEligible =
-                featureEnabled("wsDeltaContinuation") &&
+                (featureEnabled("wsDeltaContinuation") || cp?.anchorOnly === true) &&
                 !this.context.source.headers["x-bili-plugin"] &&
                 cp !== undefined &&
                 continuedId !== undefined &&
@@ -1050,20 +1082,40 @@ export class ResponsesWsSession implements WsBridgeSession {
         const retainForCommit = approxBytes <= this.history.maxCheckpointBytes();
         const bodyForDispatch = body;
         let commitBody: JsonObject | undefined = retainForCommit ? bodyForDispatch : undefined;
+        // For oversize (>checkpointLimitBytes) turns, retain ONLY lightweight
+        // request metadata (without `input[]`) so we can pin a ~20 KiB anchor-only
+        // checkpoint on completion without retaining multi-hundred-MiB payloads.
+        let commitMetaOnly: JsonObject | undefined;
+        if (!retainForCommit) {
+            const stripped: JsonObject = { ...bodyForDispatch };
+            delete stripped.input;
+            commitMetaOnly = stripped;
+        }
         let cachedSerialized: Buffer | undefined;
+        const serializeBody = (): Buffer => {
+            if (cachedSerialized === undefined) cachedSerialized = serializeJsonToBuffer(bodyForDispatch);
+            return cachedSerialized;
+        };
         Object.defineProperty(req, WS_PRE_PARSED_BODY_PROP, {
             value: {
                 parsed: bodyForDispatch,
                 bytes: approxBytes,
-                serialize: () => {
-                    if (cachedSerialized === undefined) cachedSerialized = serializeJsonToBuffer(bodyForDispatch);
-                    return cachedSerialized;
-                },
+                serialize: serializeBody,
             } satisfies WsPreParsedBody,
             enumerable: false,
             configurable: true,
         });
-        req.push(null);
+        // Lazy Readable backing: production handleRequest reads WS_PRE_PARSED_BODY_PROP
+        // directly without ever pulling from the stream (zero-copy, zero serialization),
+        // while any standard IncomingMessage stream consumer (req.on("data") / readBody)
+        // still receives the exact serialized JSON body on demand.
+        let streamPushed = false;
+        req._read = (): void => {
+            if (streamPushed) return;
+            streamPushed = true;
+            req.push(serializeBody());
+            req.push(null);
+        };
         const res = new ResponsesWsResponse(req, peer);
         res.on("error", () => {});
         this.active = res;
@@ -1073,17 +1125,25 @@ export class ResponsesWsSession implements WsBridgeSession {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {
+                    const stampedTailSig = wsCommitTailSig(req);
                     if (commitBody !== undefined) {
                         this.history.commit(commitBody, res.response, {
-                            tailSig: computeTailSig(commitBody) ?? undefined,
+                            tailSig: stampedTailSig ?? computeTailSig(commitBody) ?? undefined,
                             continuedId: deltaContinuation?.id,
                             tail: deltaContinuation?.tail,
                         });
+                    } else if (commitMetaOnly !== undefined && stampedTailSig !== undefined) {
+                        // Oversize (>checkpointLimitBytes) turn: pin a ~20 KiB
+                        // anchor-only checkpoint backed by the unified SQLite
+                        // transcript instead of clearing history and forcing
+                        // 400 previous_response_not_found + full-history replay.
+                        this.history.commit(commitMetaOnly, res.response, {
+                            tailSig: stampedTailSig,
+                            anchorOnly: true,
+                        });
                     } else {
-                        // Oversize (>checkpointLimitBytes) turn: never retain the giant
-                        // request object in RAM across idle WS connections; drop stale
-                        // checkpoint so any future previous_response_id cleanly requests
-                        // a full replay instead of expanding against stale history.
+                        // Oversize turn without a verified transcript tailSig:
+                        // drop stale checkpoint safely rather than pinning huge RAM.
                         this.history.clear();
                     }
                     if (res.restoredOutputItems > 0) this.context.log("debug", `checkpoint restored ${res.restoredOutputItems} streamed output item(s) absent from terminal output`);
@@ -1104,6 +1164,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                 if (!res.writableEnded) res.end();
             } finally {
                 commitBody = undefined;
+                commitMetaOnly = undefined;
                 cachedSerialized = undefined;
                 delete (req as unknown as Record<symbol, unknown>)[WS_PRE_PARSED_BODY_PROP];
                 this.active = undefined;

@@ -482,6 +482,25 @@ export function wsAnchoredPayload(req: http.IncomingMessage): WsAnchoredPayload 
     return typeof p.tailSig === "string" && p.tailSig.length > 0 ? p : undefined;
 }
 
+/** Non-enumerable envelope property stamped by prepare-responses once the
+ *  exact persisted tail message is converted: avoids re-running
+ *  responsesToCoreWithToolImages over a multi-hundred-MiB body at WS commit
+ *  time while guaranteeing 100% identitySig parity with the stored last row. */
+const WS_COMMIT_TAIL_SIG_PROP = Symbol.for("bili.wsCommitTailSig");
+
+export function setWsCommitTailSig(req: http.IncomingMessage, tailSig: string): void {
+    Object.defineProperty(req, WS_COMMIT_TAIL_SIG_PROP, {
+        value: tailSig,
+        enumerable: false,
+        configurable: true,
+    });
+}
+
+export function wsCommitTailSig(req: http.IncomingMessage): string | undefined {
+    const v = (req as unknown as Record<symbol, unknown>)[WS_COMMIT_TAIL_SIG_PROP];
+    return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
 /** #4804 observability latch: counts anchored renders per session; logs once. */
 export function noteAnchoredRender(session: Session, log?: (level: string, msg: string) => void): void {
     const prior = typeof session.metadata["wsDeltaTurns"] === "number" ? (session.metadata["wsDeltaTurns"] as number) : 0;

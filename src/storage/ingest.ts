@@ -430,6 +430,53 @@ export function planIngestDelta(
     return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
 }
 
+/** #4804 anchored WS delta planner: appends ONLY the newly arrived delta tail
+ *  messages onto an already-persisted transcript (`trustedTailSeqs`) without
+ *  requiring the full multi-hundred-MiB raw `lastMessages` array in RAM.
+ *  Reuses `UnifiedStore.ingestSession(plan, delta)` so all session metadata,
+ *  blocks, refs, CAS refcounting, and UNIQUE guards stay unified. */
+export function planAnchoredDelta(
+    session: LegacySessionLike,
+    watermark: number,
+    trustedTailSeqs: number[],
+    deltaMessages: readonly CoreMessage[],
+): IngestPlan | null {
+    if (
+        trustedTailSeqs.length === 0 ||
+        !Number.isSafeInteger(watermark) ||
+        watermark < 0 ||
+        trustedTailSeqs[trustedTailSeqs.length - 1] !== watermark
+    ) {
+        return null;
+    }
+    const byRawRef = session.state.messageRefs.byRaw;
+    const log: LogEntry[] = [];
+    const appended: number[] = [];
+    for (const m of deltaMessages) {
+        const raw = serializeForStore(m);
+        ingestSerializations.count++;
+        const parsed = JSON.parse(raw) as { role: string; contentType?: string };
+        const split = splitMediaContent(raw);
+        const seq = watermark + 1 + log.length;
+        appended.push(seq);
+        log.push({
+            seq,
+            msgId: m.id,
+            content: split.content,
+            hash: split.hash,
+            identity: identityOfStoredContent(split.content),
+            role: parsed.role,
+            kind: parsed.contentType ?? "message",
+            ref: byRawRef[m.id] ?? null,
+            ...(split.media.length > 0 ? { media: split.media } : {}),
+            ...(typeof m.ts === "number" ? { ts: m.ts } : {}),
+        });
+    }
+    const pluginSnapshotSeqs = session.pluginSnapshot ? [] : null;
+    const tailSeqs = [...trustedTailSeqs, ...appended];
+    return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
+}
+
 /** #7474 window re-anchor planner: the pf-window lane persists only the
  *  tail window (~56 rows), so planIngestDelta's strict-append assumption
  *  (the tail EXTENDS the trusted prefix) is structurally false — equal /

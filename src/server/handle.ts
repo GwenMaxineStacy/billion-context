@@ -17,7 +17,8 @@ import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
-import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
+import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
+import { wsAnchoredPayload } from "./snapshot-render.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
@@ -3505,9 +3506,18 @@ async function handleRequest(
                     // result, minus the wasted wire→core pass).
                     // Eviction rides along (best-effort, throttled to once a minute).
                     if (protocol && !countTokens) {
-                        session.incomingImageIndex = bodyMayCarryImages
-                            ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
-                            : new Map<string, IndexedImage[]>();
+                        const isWsAnchoredDelta = protocol === "responses" && wsAnchoredPayload(req) !== undefined;
+                        if (isWsAnchoredDelta) {
+                            // #4804 anchored WS delta carries only new tail items; preserve
+                            // previously indexed historical images and merge any new ones.
+                            if (bodyMayCarryImages) {
+                                session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
+                            }
+                        } else {
+                            session.incomingImageIndex = bodyMayCarryImages
+                                ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
+                                : new Map<string, IndexedImage[]>();
+                        }
                         if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
                             session.lastImgPrune = Date.now();
                             pruneRetrieveImgExports(session.id);
@@ -3777,7 +3787,9 @@ async function handleRequest(
                 // would find nothing regardless of which refs prepare just
                 // assigned (refs gate indexing; they cannot create images).
                 if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
-                    session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
+                    session.incomingImageIndex = Array.isArray(prepared.originalMessages) && prepared.originalMessages.length > 0
+                        ? refreshIncomingImageIndexFromCores(prepared.originalMessages, session.state, session.id, session.incomingImageIndex)
+                        : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
                 }
                 // #2155 self-heal round: one evaluation per request, whenever
                 // prepare produced a nudge decision — every main round (the

@@ -3546,6 +3546,48 @@ export class SessionStore {
         return session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
     }
 
+    /** #4804 anchored WS delta persistence: appends ONLY the newly arrived
+     *  delta messages onto the verified unified transcript without overwriting
+     *  tail_json with a partial delta view. Returns true when landed cleanly. */
+    ingestAnchoredDelta(
+        session: Session,
+        deltaMessages: readonly CoreMessage[],
+        verifyBoundaryContent: (content: string) => boolean,
+    ): boolean {
+        if (!this.shadow) return false;
+        if (this.egressProjectionFrozen(session)) return false;
+        try {
+            const stamp = this.liveStorageStamp;
+            const record = this.buildRecordForSave(session, stamp);
+            const ok = this.shadow.recordAnchoredDelta(
+                toLegacyLike({
+                    id: record.id,
+                    createdAt: record.createdAt,
+                    lastSeen: session.lastSeen,
+                    meta: record.meta as unknown as Record<string, unknown>,
+                    stats: record.stats as unknown as Record<string, unknown>,
+                    metadata: record.metadata ?? {},
+                    state: record.state,
+                    blockContents: session.blockContents,
+                    lastMessages: session.lastMessages,
+                    lastMessagesFolded: session.lastMessagesFolded,
+                    pluginSnapshot: session.pluginSnapshot,
+                    contentStore: session.contentStore ?? undefined,
+                }),
+                deltaMessages,
+                verifyBoundaryContent,
+            );
+            if (ok) {
+                this.noteOwnCommit(session.id, record);
+                this.armDurabilitySkip(session, record);
+            }
+            return ok;
+        } catch (err) {
+            this.log("warn", `[persist] ingestAnchoredDelta failed for ${session.id}: ${String(err)}`);
+            return false;
+        }
+    }
+
     /** #3397 (PR #6326): durability-before-render — make a session's unified-index
      *  rows durable SYNCHRONOUSLY (the small SQLite ingest) WITHOUT writing the
      *  JSON envelope. The incremental lane calls this the instant a turn's

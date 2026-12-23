@@ -31,7 +31,7 @@
  */
 
 import { log as loggerLog } from "../logger.js";
-import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
+import { planIngest, planIngestDelta, planAnchoredDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
@@ -958,6 +958,44 @@ export class UnifiedShadow {
                 }
             }
             return false;
+        } catch {
+            return false;
+        }
+    }
+
+    /** #4804 anchored WS delta append: verifies the stored boundary row via
+     *  caller-provided `verifyBoundaryContent`, then appends ONLY `deltaMessages`
+     *  atomically through `UnifiedStore.ingestSession(plan, delta)` — zero full
+     *  re-ingest, zero raw tail clobber, O(delta) cost. */
+    recordAnchoredDelta(
+        legacy: LegacySessionLike,
+        deltaMessages: readonly CoreMessage[],
+        verifyBoundaryContent: (content: string) => boolean,
+    ): boolean {
+        if (this.sync === null) return false;
+        try {
+            this.sync.primeIngestTrust(legacy.id);
+            const mark = this.sync.ingestWatermark(legacy.id);
+            if (!mark) return false;
+            const boundary = this.sync.probeIngestBoundary(legacy.id, mark.seq);
+            if (!boundary) return false;
+            const rows = this.sync.getMessages(legacy.id, { seqs: [mark.seq] });
+            const boundaryRow = rows.find((r) => r.seq === mark.seq);
+            if (!boundaryRow || !verifyBoundaryContent(boundaryRow.content)) return false;
+            const plan = planAnchoredDelta(legacy, mark.seq, mark.tailSeqs, deltaMessages);
+            if (!plan) return false;
+            const applied = this.sync.ingestSession(plan, {
+                trustedSeq: mark.seq,
+                boundaryMsgId: boundary.msgId,
+                boundaryHash: boundary.contentHash,
+                boundaryIdentity: boundary.identity,
+                trustedTailSeqs: mark.tailSeqs,
+            });
+            if (applied) {
+                this.stats.ingests++;
+                this.stats.deltaIngests++;
+            }
+            return applied;
         } catch {
             return false;
         }

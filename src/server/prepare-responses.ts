@@ -17,7 +17,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../loop/adapter-responses.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
+import { buildAnchoredView, identitySig, maybeSnapshotView, noteAnchoredRender, setWsCommitTailSig, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
@@ -207,6 +207,7 @@ export async function prepareResponses(
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    let anchoredDeltaLanded = false;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
@@ -537,8 +538,37 @@ export async function prepareResponses(
         // snapshotMessages first: the persist build reads session.lastMessages
         // — and it stays the RAW client resend (never the D-lane view: its
         // synthetic acp_summary anchor is not a transcript message).
-        snapshotMessages(session, originalMessages);
-        snapFlush = await SessionStore.flushOrSkip(session);
+        // #4804 anchored WS delta: `originalMessages` holds ONLY the newly
+        // arrived delta tail — never clobber the full raw tail with it!
+        if (wsAnchored) {
+            const prevRaw = session.lastMessages;
+            const prevTailMatches =
+                Array.isArray(prevRaw) &&
+                prevRaw.length > 0 &&
+                session.lastMessagesFolded !== true &&
+                identitySig(prevRaw[prevRaw.length - 1] as BiliMessage) === wsAnchored.tailSig;
+            if (prevTailMatches) {
+                snapshotMessages(session, [...prevRaw, ...originalMessages]);
+                snapFlush = await SessionStore.flushOrSkip(session);
+            } else {
+                const ok = getStore().ingestAnchoredDelta(session, originalMessages, (raw) => {
+                    try {
+                        const parsedRow = JSON.parse(raw) as BiliMessage;
+                        return identitySig(parsedRow) === wsAnchored.tailSig;
+                    } catch {
+                        return false;
+                    }
+                });
+                if (!ok) throw new SnapshotAnchorFallbackError("anchor-delta-persist-miss");
+                anchoredDeltaLanded = true;
+                snapFlush = { ok: true, epoch: session.revisionEpoch };
+            }
+        } else {
+            snapshotMessages(session, originalMessages);
+            snapFlush = await SessionStore.flushOrSkip(session);
+        }
+        const lastOriginalMsg = originalMessages[originalMessages.length - 1];
+        if (lastOriginalMsg) setWsCommitTailSig(req, identitySig(lastOriginalMsg));
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();
@@ -784,6 +814,10 @@ export async function prepareResponses(
         }
         transformOk = true;
     } catch (err) {
+        // #4804: anchored snapshot render miss MUST propagate to ResponsesWsSession
+        // so the WS layer drops its stale checkpoint and requests a clean full
+        // replay instead of forwarding a partial delta body verbatim upstream.
+        if (err instanceof SnapshotAnchorFallbackError) throw err;
         // #6181 B1: the R3 identity fault is a HARD reject, not a degrade —
         // rethrow it to the server funnel (400 + x-bili-snapshot:identity)
         // BEFORE the generic 503; zero kernel side effects by construction
@@ -938,11 +972,16 @@ export async function prepareResponses(
         if (responsesPairOrigin) session.stats.lastLocalTextEstimateOrigin = responsesPairOrigin;
     }
     // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
-    getStore().ingestRowsNow(session);
-    // #5874 P2-final: the in-request snapshot flush above already persisted
-    // this revision; re-arm the debounce only if the session mutated since
-    // (stats probes land at the next flush) or the flush never landed.
-    if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    // On an anchored WS delta turn where ingestAnchoredDelta already persisted the
+    // verified tail append, skip ingestRowsNow/markDirty so a folded resident tail
+    // never overwrites the unified transcript.
+    if (!anchoredDeltaLanded) {
+        getStore().ingestRowsNow(session);
+        // #5874 P2-final: the in-request snapshot flush above already persisted
+        // this revision; re-arm the debounce only if the session mutated since
+        // (stats probes land at the next flush) or the flush never landed.
+        if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    }
     // #564/#2627: ONE serialization of the outbound body. The same string is
     // both what we send and what the separator manifest binds to, so the claims
     // can never be attributed to a body that differs by even one byte.

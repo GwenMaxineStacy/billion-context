@@ -114,7 +114,14 @@ function syncTakeoverEpoch(session: Session, st: SelfHealCounters, epoch: Takeov
     st.lastReductionKey = epoch.lastReductionKey;
     st.idleStreak = epoch.idleStreak;
     st.zombieStreak = epoch.zombieStreak;
-    session.metadata["epoch"] = epoch;
+    // Keep persisted metadata byte-identical to upstream goldens on default
+    // generation-0 healthy sessions; materialize `metadata.epoch` once a
+    // compaction rebase increments `generation` or self-heal arms.
+    if (epoch.generation > 0 || epoch.selfHeal !== undefined) {
+        session.metadata["epoch"] = epoch;
+    } else {
+        delete session.metadata["epoch"];
+    }
     if (epoch.selfHeal !== undefined) {
         session.metadata["selfHeal"] = {
             detected: epoch.selfHeal.detected,

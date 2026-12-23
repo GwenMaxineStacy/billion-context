@@ -3102,7 +3102,28 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // size dimension can: a usage sample cannot describe a resent history whose
     // own upper bound is ~an order of magnitude larger. Fall through to the
     // local estimate then — the nudge sizes the payload it actually sees.
-    const payloadUpperNow = estimateCoreMessagesUpper(msgs) + inboundImageTokens;
+    // Exclude messages already covered by active compression blocks when
+    // sizing the upper bound: raw resent histories on heavily-folded sessions
+    // (e.g. 572 active blocks / 9,000+ covered messages) otherwise inflate
+    // payloadUpperNow 10x+ above the real outbound, falsely triggering
+    // anchorImpossible and demoting valid usage-grade anchors to phantom
+    // 400%+ estimate readings.
+    const activeBlocks = session.state?.blocks?.filter((b) => b.active) ?? [];
+    let payloadUpperNow: number;
+    if (activeBlocks.length > 0) {
+        const coveredIds = new Set<string>();
+        let blockSummaryUpper = 0;
+        for (const b of activeBlocks) {
+            const ids = b.effectiveMessageIds ?? [];
+            for (const id of ids) coveredIds.add(id);
+            blockSummaryUpper += Math.ceil((b.summary?.length ?? 0) / 3);
+        }
+        const uncoveredMsgs = msgs.filter((m) => !coveredIds.has(m.id));
+        const uncoveredRatio = msgs.length > 0 ? uncoveredMsgs.length / msgs.length : 1;
+        payloadUpperNow = estimateCoreMessagesUpper(uncoveredMsgs) + blockSummaryUpper + Math.ceil(inboundImageTokens * uncoveredRatio);
+    } else {
+        payloadUpperNow = estimateCoreMessagesUpper(msgs) + inboundImageTokens;
+    }
     const anchorImpossible = session.stats.lastInputTokens > 0
         && (session.stats.lastUsagePayloadUpper ?? 0) > 0
         && payloadUpperNow >= session.stats.lastInputTokens * SIDE_LANE_ANCHOR_IMPOSSIBLE_RATIO
