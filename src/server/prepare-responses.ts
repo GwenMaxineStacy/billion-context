@@ -43,7 +43,7 @@ import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
-import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
+import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
 import { reconcilePluginFoldCallIds } from "../plugin.js";
@@ -477,6 +477,25 @@ export async function prepareResponses(
                     reconcileNativeCompactionBoundary(session);
                 }
             }
+        } else if (codexLane && session.stats.requests > 1) {
+            // Post-compaction takeover on 0-block sessions: when a new Codex
+            // conversation never accepted a nudge (0 active blocks) and Codex
+            // triggers local auto-compaction, the old branch skipped rebase,
+            // leaving lastNudgeShownTokens / selfHeal / emergencyNudgeGate
+            // pinned at pre-compaction highs so billion-context stayed silent
+            // until the next overflow. Detect a NEW Codex local compaction
+            // summary when history shrank or prior pressure existed, and rebase.
+            const knownIdsBeforeLocalCompact = new Set(Object.keys(session.state.messageRefs.byRaw));
+            const hadPriorHistory =
+                session.state.nudge.lastNudgeShownTokens > 0 ||
+                session.stats.lastInputTokens > 0 ||
+                knownIdsBeforeLocalCompact.size > msgs.length;
+            if (hadPriorHistory && carriesNewCodexLocalCompactionSummary(msgs, knownIdsBeforeLocalCompact)) {
+                recordConflict(session, "native-compaction", `codex local auto-compaction on 0-block session: new compaction summary detected; rebasing ACP state`);
+                log("warn", `[${sessionId}] codex local auto-compaction detected on 0-block session — rebasing ACP state onto compacted history`);
+                markNativeCompactionBoundary(session);
+                reconcileNativeCompactionBoundary(session);
+            }
         }
         // #3477: snapshot the active fold blocks BEFORE processTurn's syncBlocks
         // deactivates the ones whose covered ids left the shortened history; the
@@ -573,7 +592,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // advisory punches through per 3 consecutive decision failures.
         const decideTier1Arm = decide !== undefined && !!turn.nudge && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
         const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && compressSurfaceOn && !isCompactionTrigger && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined, autoFoldFloor(session)));
+        // Emergency override (>=95% context usage, imminent overflow) must punch
+        // through self-heal's suppress-nudge latch so a conversation about to
+        // blow its context window is never silently blinded.
+        const emergencyOverrideActive = turn.nudge?.breakdown.emergencyOverride === 1;
+        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && compressSurfaceOn && !isCompactionTrigger && (!nudgeSuppressed(session) || decideFallbackOverride || emergencyOverrideActive) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined, autoFoldFloor(session)));
         // #3461: pressure admitted by every standing gate but held by the backoff
         // is still an active nudge round — self-heal credit (#2155/#3004) must
         // not starve because we chose not to re-inject this round.
@@ -601,7 +624,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: isCompactionTrigger,
-            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
+            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride || emergencyOverrideActive,
             breakerArmed: compressBreakerArmed(session),
             breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),

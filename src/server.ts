@@ -351,6 +351,10 @@ export function registerRequestAbort(res: http.ServerResponse, ac: AbortControll
     requestAborts.set(res, ac);
 }
 
+export function unregisterRequestAbort(res: http.ServerResponse): void {
+    requestAborts.delete(res);
+}
+
 export function requestWatchdogBudgetMs(): number {
     return knobRequestWatchdogBudgetMs();
 }

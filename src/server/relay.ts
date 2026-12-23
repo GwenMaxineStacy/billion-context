@@ -78,7 +78,7 @@ import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
-import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, unregisterRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -1167,8 +1167,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // the rewriter loop below so fetch and loop stop together.
     const clientAbort = new AbortController();
     registerRequestAbort(res, clientAbort);
-    if (clientAbort.signal.aborted) return;
-    res.on("close", () => {
+    if (clientAbort.signal.aborted) {
+        unregisterRequestAbort(res);
+        return;
+    }
+    const onClientClose = (): void => {
         if (!res.writableEnded) {
             // #1647: without this, a client killed by its own undici bodyTimeout
             // (starved by upstream-caused silence) is indistinguishable in the log
@@ -1179,7 +1182,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             clientAbort.abort();
             if (prepared?.session) noteClientAbort(prepared.session);
         }
-    });
+    };
+    res.on("close", onClientClose);
     // #1891: seam forensics for the MAIN send path — every lane (streaming,
     // plugin pipe, non-streaming) funnels through this one chokepoint, so the
     // next settleUsageReport pairs this exact outbound byte string with the
@@ -2956,6 +2960,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         }
     }
     } finally {
+        res.off("close", onClientClose);
+        unregisterRequestAbort(res);
         // #411 safety net: clears on every exit — the early returns above, the
         // rewriter throws, and the fall-through completion. The rewriter paths
         // clear earlier in their own finallys (double-clear is idempotent);

@@ -33,6 +33,7 @@ import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { WS_PRE_PARSED_BODY_PROP, type WsPreParsedBody } from "../responses-ws.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -423,9 +424,20 @@ async function handleRequest(
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
     const passthroughMark = headerValue(req, BILI_PASSTHROUGH_HEADER) === "1";
+    const wsPreParsed = (req as unknown as Record<symbol, unknown>)[WS_PRE_PARSED_BODY_PROP] as WsPreParsedBody | undefined;
+    const ensureBodyBuffer = (): Buffer => {
+        if (bodyBuffer.length === 0 && wsPreParsed !== undefined) bodyBuffer = wsPreParsed.serialize();
+        return bodyBuffer;
+    };
+    const hasInboundBody = (): boolean => wsPreParsed !== undefined ? wsPreParsed.bytes > 0 : bodyBuffer.length > 0;
     try {
-        bodyBuffer = await readBody(req);
-        inboundBytes = bodyBuffer.length;
+        if (wsPreParsed !== undefined) {
+            bodyBuffer = Buffer.alloc(0);
+            inboundBytes = wsPreParsed.bytes;
+        } else {
+            bodyBuffer = await readBody(req);
+            inboundBytes = bodyBuffer.length;
+        }
         const url = req.url ?? "";
         urlPath = url.split("?", 2)[0];
         responsesCompact = urlPath.endsWith("/responses/compact");
@@ -466,7 +478,7 @@ async function handleRequest(
         // gate as the built-in table. Resolved through the prefix hierarchy
         // (deepest EXPLICIT declarer wins); the other fields keep findRoute's
         // single-entry longest-key semantics.
-        const declaredProtocol = req.method === "POST" && bodyBuffer.length > 0
+        const declaredProtocol = req.method === "POST" && hasInboundBody()
             ? resolveDeclaredProtocol(
                 opts.routes,
                 route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${url}`,
@@ -479,7 +491,7 @@ async function handleRequest(
         const declaredTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${urlPath}`)
             .replace(/^mitm:\/\//, "https://");
         const declared = matchModelEndpoint(opts.modelEndpoints, declaredTarget);
-        if (req.method !== "POST" || bodyBuffer.length === 0) {
+        if (req.method !== "POST" || !hasInboundBody()) {
             protocol = null;
         } else if (route?.explicitProtocol !== undefined) {
             if (declared !== undefined && route.explicitProtocol !== (declared.wire === "commandcode" ? "openai" : declared.wire)) {
@@ -573,45 +585,49 @@ async function handleRequest(
         vertexModel = protocol === "anthropic" ? vertexAnthropicModelFromPath(urlPath) : undefined;
         // Issue #99: decode body only for known protocols — passthrough requests
         // (e.g. GET /models) must forward raw bytes without content-encoding decode.
-        if (!passthroughMark && protocol !== null && bodyBuffer.length > 0) {
+        if (!passthroughMark && protocol !== null && hasInboundBody()) {
             try {
-                const decoded = await decodeRequestBody(headerValue(req, "content-encoding"), bodyBuffer, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) });
-                // #5794: identity (uncompressed) bodies never fire the onBytes
-                // hook above — it only runs inside the decompression path — so
-                // they were invisible to the large-body slot budget (a 51.2 MiB
-                // plain-JSON body consumed no slot at all). Observe the decoded
-                // size here; idempotent — a compressed body already observed
-                // via onBytes is admitted and this no-ops.
-                admission.observe(decoded.body.byteLength);
-                // #5794 item 2: the slot budget above caps CONCURRENCY of large
-                // decodes; a SINGLE oversized body still burns the event loop
-                // for seconds in the JSON.parse + normalization sweep (the
-                // 51.2 MiB / 29,619-message incident: 5.5–7.2 s per round,
-                // 54.6% of local CPU, 747 s FATAL → cold caches for every
-                // session). Any TEXT-dominated parseable body above the ingest
-                // cost band is already ≥ ~8M tokens — beyond every real model
-                // window — so refuse it HERE, after decode (which can balloon
-                // 10:1) but before the sweep that costs the seconds. DISABLED
-                // by default for all lanes (#7426: on the re-send lanes the raw
-                // inbound byte count is not a valid "beyond model window"
-                // proxy); set a byte value to re-enable.
-                //
-                // Image-bearing bodies are exempt on EVERY lane: base64 pixels
-                // are excluded from the token meter by design ("images billed
-                // separately, never doom on raw bytes" — #496/#1800/#857), so
-                // "over-band = over-window" does not hold for them. #3909's
-                // ~48 MiB image-dense chat requests and #3701's ~38.5 MiB
-                // WS-screenshot bodies are supported workloads governed by the
-                // slot budget, the receive cap and the per-request byte caps. The
-                // probe is a cheap substring gate,
-                // so the text-dump rejection (#5794's shape) stays parse-free.
-                const ingestCap = protocol === "responses" ? 0 : knobLimitsIngestBytes();
-                if (ingestCap > 0 && decoded.body.byteLength > ingestCap
-                    && countImagesInRawBody(protocol, decoded.body) === 0) {
-                    throw new IngestBodyTooLargeError(ingestCap, decoded.body.byteLength);
+                if (wsPreParsed !== undefined) {
+                    admission.observe(inboundBytes);
+                } else {
+                    const decoded = await decodeRequestBody(headerValue(req, "content-encoding"), bodyBuffer, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) });
+                    // #5794: identity (uncompressed) bodies never fire the onBytes
+                    // hook above — it only runs inside the decompression path — so
+                    // they were invisible to the large-body slot budget (a 51.2 MiB
+                    // plain-JSON body consumed no slot at all). Observe the decoded
+                    // size here; idempotent — a compressed body already observed
+                    // via onBytes is admitted and this no-ops.
+                    admission.observe(decoded.body.byteLength);
+                    // #5794 item 2: the slot budget above caps CONCURRENCY of large
+                    // decodes; a SINGLE oversized body still burns the event loop
+                    // for seconds in the JSON.parse + normalization sweep (the
+                    // 51.2 MiB / 29,619-message incident: 5.5–7.2 s per round,
+                    // 54.6% of local CPU, 747 s FATAL → cold caches for every
+                    // session). Any TEXT-dominated parseable body above the ingest
+                    // cost band is already ≥ ~8M tokens — beyond every real model
+                    // window — so refuse it HERE, after decode (which can balloon
+                    // 10:1) but before the sweep that costs the seconds. DISABLED
+                    // by default for all lanes (#7426: on the re-send lanes the raw
+                    // inbound byte count is not a valid "beyond model window"
+                    // proxy); set a byte value to re-enable.
+                    //
+                    // Image-bearing bodies are exempt on EVERY lane: base64 pixels
+                    // are excluded from the token meter by design ("images billed
+                    // separately, never doom on raw bytes" — #496/#1800/#857), so
+                    // "over-band = over-window" does not hold for them. #3909's
+                    // ~48 MiB image-dense chat requests and #3701's ~38.5 MiB
+                    // WS-screenshot bodies are supported workloads governed by the
+                    // slot budget, the receive cap and the per-request byte caps. The
+                    // probe is a cheap substring gate,
+                    // so the text-dump rejection (#5794's shape) stays parse-free.
+                    const ingestCap = protocol === "responses" ? 0 : knobLimitsIngestBytes();
+                    if (ingestCap > 0 && decoded.body.byteLength > ingestCap
+                        && countImagesInRawBody(protocol, decoded.body) === 0) {
+                        throw new IngestBodyTooLargeError(ingestCap, decoded.body.byteLength);
+                    }
+                    bodyBuffer = decoded.body;
+                    if (decoded.decoded) delete req.headers["content-encoding"];
                 }
-                bodyBuffer = decoded.body;
-                if (decoded.decoded) delete req.headers["content-encoding"];
             } catch (decErr) {
                 if (decErr instanceof DecompressedTooLargeError || decErr instanceof IngestBodyTooLargeError || decErr instanceof DecodedRequestBusyError || decodingSignal.aborted) throw decErr;
                 // #619: bili can't decode this content-encoding -> don't 400. Drop
@@ -684,7 +700,7 @@ async function handleRequest(
             return;
         }
         log("debug", `passthrough: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — unattributed in-process caller (#1117), relaying verbatim`);
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     // #5795: pre-ingest 429-hold fast path — while the egress governor holds
@@ -699,8 +715,8 @@ async function handleRequest(
         upstreamUrl: forwardUpstreamUrl(req, opts, route),
         credHeaders: earlyHoldCredHeaders(req),
         protocol,
-        bodyBytes: bodyBuffer.length,
-        requestModel: googleModel ?? vertexModel ?? (() => requestModelFromBody(bodyBuffer, req)),
+        bodyBytes: inboundBytes,
+        requestModel: googleModel ?? vertexModel ?? (() => (typeof wsPreParsed?.parsed.model === "string" ? wsPreParsed.parsed.model : requestModelFromBody(bodyBuffer, req))),
         res,
         streamErrorShape: opts.streamErrorShape,
         log,
@@ -754,7 +770,7 @@ async function handleRequest(
     if (bypass) {
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     const countTokens = isCountTokensRequest(req.method ?? "GET", urlPath, bodyBuffer.length > 0);
@@ -767,45 +783,49 @@ async function handleRequest(
     let bodyText: string | undefined;
     let bodyParseDeferred = false;
     let deferredMsgCount = 0;
-    if (protocol && bodyBuffer.length > 0) {
-        bodyText = bodyBuffer.toString("utf8");
-        // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
-        // plugin-lane resend whose conversation array the fastpath/delta lane
-        // never needs whole (byte span scan + window-only parse). The full
-        // JSON.parse costs 150-600ms here for nothing on a hit, so synthesize
-        // `parsed` from the span scan (top-level fields only; messages stays
-        // the null marker). prepareOpenai re-parses the full body exactly once
-        // if — and only if — the lanes miss. No pf header / small body /
-        // unscannable shape / any field-span parse failure = legacy parse,
-        // byte-for-byte the old behavior. materializeDeferredBody
-        // (prepare-openai) puts the array back with every OTHER field exactly
-        // as handle.ts left it. The rollout flag is part of the condition:
-        // with it off the fastpath gate in prepareOpenai can never open, so
-        // deferring would only move the same parse later.
-        const pfProto = req.headers["x-bili-pf-count"] !== undefined || req.headers["x-bili-pf-delta"] !== undefined || req.headers["x-bili-pf-tail-ids"] !== undefined;
-        if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark")) {
-            const scanCounts = { total: 0 };
-            const synth = synthesizeTopLevel(bodyText, scanCounts);
-            // #7857 review: deferral must not break conversation identity. With
-            // NO client conversation header, conversationSignalOpenai falls to a
-            // first-user-message fingerprint — which the synthesized body
-            // (messages = null marker) cannot produce: it would yield
-            // hashId("default"), one shared key for every such client =
-            // cross-conversation compression state. A prompt_cache_key (scanned
-            // top-level) keeps identity safe via the pck promotion below; a
-            // header or a pck is required, otherwise fall back to the legacy
-            // full parse (byte-for-byte the pre-#7398 behavior).
-            const synthPck = synth !== null && typeof (synth as { prompt_cache_key?: unknown }).prompt_cache_key === "string"
-                ? (synth as { prompt_cache_key: string }).prompt_cache_key
-                : "";
-            const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
-            if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
-        }
-        if (!bodyParseDeferred) {
-            try {
-                parsed = JSON.parse(bodyText);
-            } catch {
-                parsed = null;
+    if (protocol && hasInboundBody()) {
+        if (wsPreParsed !== undefined) {
+            parsed = wsPreParsed.parsed;
+        } else {
+            bodyText = bodyBuffer.toString("utf8");
+            // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
+            // plugin-lane resend whose conversation array the fastpath/delta lane
+            // never needs whole (byte span scan + window-only parse). The full
+            // JSON.parse costs 150-600ms here for nothing on a hit, so synthesize
+            // `parsed` from the span scan (top-level fields only; messages stays
+            // the null marker). prepareOpenai re-parses the full body exactly once
+            // if — and only if — the lanes miss. No pf header / small body /
+            // unscannable shape / any field-span parse failure = legacy parse,
+            // byte-for-byte the old behavior. materializeDeferredBody
+            // (prepare-openai) puts the array back with every OTHER field exactly
+            // as handle.ts left it. The rollout flag is part of the condition:
+            // with it off the fastpath gate in prepareOpenai can never open, so
+            // deferring would only move the same parse later.
+            const pfProto = req.headers["x-bili-pf-count"] !== undefined || req.headers["x-bili-pf-delta"] !== undefined || req.headers["x-bili-pf-tail-ids"] !== undefined;
+            if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark")) {
+                const scanCounts = { total: 0 };
+                const synth = synthesizeTopLevel(bodyText, scanCounts);
+                // #7857 review: deferral must not break conversation identity. With
+                // NO client conversation header, conversationSignalOpenai falls to a
+                // first-user-message fingerprint — which the synthesized body
+                // (messages = null marker) cannot produce: it would yield
+                // hashId("default"), one shared key for every such client =
+                // cross-conversation compression state. A prompt_cache_key (scanned
+                // top-level) keeps identity safe via the pck promotion below; a
+                // header or a pck is required, otherwise fall back to the legacy
+                // full parse (byte-for-byte the pre-#7398 behavior).
+                const synthPck = synth !== null && typeof (synth as { prompt_cache_key?: unknown }).prompt_cache_key === "string"
+                    ? (synth as { prompt_cache_key: string }).prompt_cache_key
+                    : "";
+                const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
+                if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
+            }
+            if (!bodyParseDeferred) {
+                try {
+                    parsed = JSON.parse(bodyText);
+                } catch {
+                    parsed = null;
+                }
             }
         }
     }
@@ -845,7 +865,7 @@ async function handleRequest(
         v1ConvId = extractConversationId(unwrapped.inner) ?? undefined;
         if (isV1BackgroundSideRequest(unwrapped.meta, unwrapped.inner)) {
             log("info", `v1internal background utility call (requestType=${typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro"}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
-            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
+            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
             return;
         }
         log("debug", `v1internal envelope unwrapped (model=${v1Model ?? "?"} convId=${v1ConvId ?? "none"})`);
@@ -872,7 +892,7 @@ async function handleRequest(
                 }
                 log("warn", `[commandcode] declared endpoint body is not a convertible streaming CLI conversation — relaying verbatim to ${maskUrlsInText(upstreamOrigin)} (#1295) — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, scrubMsgIdFields(bodyBuffer, log), null, core, config, log, route, instanceId, undefined);
+            await forward(req, res, opts, scrubMsgIdFields(ensureBodyBuffer(), log), null, core, config, log, route, instanceId, undefined);
             return;
         }
         parsed = unwrapped.body;
@@ -900,7 +920,7 @@ async function handleRequest(
                 }
                 log("warn", `[zed] /completions envelope body is not a convertible zed cloud request — relaying verbatim to ${maskUrlsInText(upstreamOrigin)} — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined);
+            await forward(req, res, opts, ensureBodyBuffer(), null, core, config, log, route, instanceId, undefined);
             return;
         }
         parsed = unwrapped.innerBody;
@@ -1027,7 +1047,7 @@ async function handleRequest(
                 }
                 log("warn", `[${protocol}] body has no "messages" array — not a model conversation; relaying verbatim to ${maskUrlsInText(upstreamOrigin)} instead of rejecting (#1284) — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, throttleModel);
             return;
         }
     }
@@ -1928,7 +1948,7 @@ async function handleRequest(
                 // the search backend keeps working instead of hard-400ing.
                 if (protocol === "responses" && isResponsesServerToolSingleShot(parsed)) {
                     log("info", `single-shot server-tool Responses call — no conversation identity possible; forwarding verbatim (#6548): ${maskUrlForLog(req.url ?? "")}`);
-                    await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+                    await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
                     return;
                 }
                 log("warn", `400: no stable conversation identity on ${protocol} request → ${maskUrlsInText(upstreamOrigin)}; refusing to create a content-fingerprint session (#286)`);
@@ -3043,7 +3063,7 @@ async function handleRequest(
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
             // the parsed body so the leak is actually gone from the wire.
-            let sideBody = scrubAnthropicPck(protocol, demotedSide ? Buffer.from(JSON.stringify(parsed)) : bodyBuffer, log);
+            let sideBody = scrubAnthropicPck(protocol, demotedSide ? Buffer.from(JSON.stringify(parsed)) : ensureBodyBuffer(), log);
             const sideInput = (parsed as ResponsesRequestBody).input;
             if (protocol === "responses" && Array.isArray(sideInput)) {
                 const { items, replaced, dropped } = replaceBiliCompactionItems(sideInput);
@@ -3601,12 +3621,12 @@ async function handleRequest(
                         : protocol === "openai"
                           ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred)
                           : pureChainContinuation
-                            ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
+                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log)
                             : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
-                            ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
+                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log)
                             : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
@@ -3662,13 +3682,27 @@ async function handleRequest(
                     // runPrepare may have mutated parsed before failing to forge.
                     // Normalize the original wire input only: fc_bili_* records
                     // are local summaries, not valid upstream compaction items.
-                    const original = JSON.parse(bodyBuffer.toString("utf8")) as ResponsesRequestBody;
+                    const rawCompactBuf = ensureBodyBuffer();
+                    const original = JSON.parse(rawCompactBuf.toString("utf8")) as ResponsesRequestBody;
                     const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
                     const normalized = replaced + dropped > 0;
-                    const forwardBody = normalized ? Buffer.from(JSON.stringify({ ...original, input: items })) : bodyBuffer;
+                    const forwardBody = normalized ? Buffer.from(JSON.stringify({ ...original, input: items })) : rawCompactBuf;
                     const why = mode !== "intercept" ? "BILI_CODEX_COMPACT=pass" : !gatePre ? "gate preconditions not met" : "transform/forge failed";
                     log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why}) — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
-                    return { body: forwardBody, prepared: null };
+                    // Schedule native compaction rebase on upstream 2xx so billion-context
+                    // cleanly takes over the post-compaction conversation instead of staying
+                    // stuck on pre-compaction nudge/suppression state.
+                    const resetPrepared: Prepared = {
+                        protocol: "responses",
+                        body: forwardBody,
+                        stream: original.stream === true,
+                        session,
+                        processedMessages: [],
+                        originalMessages: [],
+                        compressInjected: false,
+                        resetAfterSuccess: true,
+                    };
+                    return { body: forwardBody, prepared: resetPrepared };
                 }
                 // #3450: ONE wall per request — on the refold path the
                 // prepare/nudge stage must judge against the same window the
@@ -3965,7 +3999,7 @@ async function handleRequest(
                     // a stamped body on this lane rides as-is (bounded: the lane is an
                     // explicit user opt-in, and the kernel is bypassed on this lane,
                     // so no bili pin ever consumes the field).
-                    await forward(req, res, opts, bodyBuffer, null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+                    await forward(req, res, opts, ensureBodyBuffer(), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
                     return;
                 }
                 recordSignedRefusal(guardScheme, upstreamOrigin);
@@ -4079,6 +4113,6 @@ async function handleRequest(
                 logUnrecognizedPath(log, req.url ?? "");
             }
         }
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
     }
 }
