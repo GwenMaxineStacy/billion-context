@@ -34,6 +34,7 @@ import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { WS_PRE_PARSED_BODY_PROP, type WsPreParsedBody } from "../responses-ws.js";
+import { parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -547,7 +548,7 @@ async function handleRequest(
             if ((zedPath === "/completions" || (route?.rewrittenUrl !== undefined && urlPath === "/completions")) && zedPath !== "/completions/compact") {
                 let probe: Record<string, unknown> | undefined;
                 try {
-                    const raw: unknown = JSON.parse(bodyBuffer.toString("utf8"));
+                    const raw: unknown = parseJsonBuffer(bodyBuffer);
                     if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
                         const r = raw as Record<string, unknown>;
                         if (typeof r.provider === "string" && (ZED_PROVIDERS as readonly string[]).includes(r.provider)
@@ -786,6 +787,12 @@ async function handleRequest(
     if (protocol && hasInboundBody()) {
         if (wsPreParsed !== undefined) {
             parsed = wsPreParsed.parsed;
+        } else if (bodyBuffer.length > SAFE_WHOLE_STRING_BYTES) {
+            try {
+                parsed = parseJsonBuffer(bodyBuffer);
+            } catch {
+                parsed = null;
+            }
         } else {
             bodyText = bodyBuffer.toString("utf8");
             // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
@@ -3063,7 +3070,7 @@ async function handleRequest(
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
             // the parsed body so the leak is actually gone from the wire.
-            let sideBody = scrubAnthropicPck(protocol, demotedSide ? Buffer.from(JSON.stringify(parsed)) : ensureBodyBuffer(), log);
+            let sideBody = scrubAnthropicPck(protocol, demotedSide ? serializeJsonToBuffer(parsed) : ensureBodyBuffer(), log);
             const sideInput = (parsed as ResponsesRequestBody).input;
             if (protocol === "responses" && Array.isArray(sideInput)) {
                 const { items, replaced, dropped } = replaceBiliCompactionItems(sideInput);
@@ -3090,7 +3097,7 @@ async function handleRequest(
                 // would resurrect them (the #6539/#1757 contract — bili-internal
                 // fields never reach the upstream).
                 let cur: unknown = parsed;
-                try { cur = JSON.parse(sideBody.toString("utf8")); } catch { /* sideBody unparseable: keep the pre-scrub object */ }
+                try { cur = parseJsonBuffer(sideBody) as Record<string, unknown>; } catch { /* sideBody unparseable: keep the pre-scrub object */ }
                 if (cur !== null && typeof cur === "object" && !Array.isArray(cur)) {
                     const stripped = { ...(cur as Record<string, unknown>) };
                     delete stripped["x_bili_env"];
@@ -3683,10 +3690,10 @@ async function handleRequest(
                     // Normalize the original wire input only: fc_bili_* records
                     // are local summaries, not valid upstream compaction items.
                     const rawCompactBuf = ensureBodyBuffer();
-                    const original = JSON.parse(rawCompactBuf.toString("utf8")) as ResponsesRequestBody;
+                    const original = parseJsonBuffer(rawCompactBuf) as ResponsesRequestBody;
                     const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
                     const normalized = replaced + dropped > 0;
-                    const forwardBody = normalized ? Buffer.from(JSON.stringify({ ...original, input: items })) : rawCompactBuf;
+                    const forwardBody = normalized ? serializeJsonToBuffer({ ...original, input: items }) : rawCompactBuf;
                     const why = mode !== "intercept" ? "BILI_CODEX_COMPACT=pass" : !gatePre ? "gate preconditions not met" : "transform/forge failed";
                     log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why}) — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
                     // Schedule native compaction rebase on upstream 2xx so billion-context

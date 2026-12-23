@@ -44,6 +44,7 @@ import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
+import { estimateJsonBytes, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
 import { reconcilePluginFoldCallIds } from "../plugin.js";
@@ -865,7 +866,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // usage we mint here must not read as an empty context: fall back to
         // estimating the payload itself when lastInputTokens is stale/zero.
         // The reply honors parsed.stream (JSON body when not streaming).
-        const est = defaultCountTokens(typeof parsed.input === "string" ? parsed.input : JSON.stringify(parsed.input ?? ""));
+        const est = typeof parsed.input === "string"
+            ? defaultCountTokens(parsed.input)
+            : Math.ceil(estimateJsonBytes(parsed.input ?? "") / 4);
         const total = Math.max(session.stats.lastInputTokens, est, 1);
         codexForge = compactForm === "trigger"
             ? {
@@ -981,15 +984,19 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
     // #564/#2627: ONE serialization of the outbound body. The same string is
     // both what we send and what the separator manifest binds to, so the claims
     // can never be attributed to a body that differs by even one byte.
-    const sentBodyStr = JSON.stringify(rebuilt);
-    const separatorManifest = collectSeparatorManifest(
-        Array.isArray(rebuiltInput) ? rebuiltInput : undefined,
-        separatorSlots,
-        sentBodyStr,
-    );
+    const sentBody: string | Buffer = estimateJsonBytes(rebuilt) > SAFE_WHOLE_STRING_BYTES
+        ? serializeJsonToBuffer(rebuilt)
+        : JSON.stringify(rebuilt);
+    const separatorManifest = typeof sentBody === "string"
+        ? collectSeparatorManifest(
+            Array.isArray(rebuiltInput) ? rebuiltInput : undefined,
+            separatorSlots,
+            sentBody,
+        )
+        : undefined;
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     return {
-        body: sentBodyStr,
+        body: sentBody,
         parsedBody: rebuilt,
         session,
         processedMessages,
@@ -1052,7 +1059,7 @@ export function prepareResponsesCompact(
     const stripped = hadMsgIdFields || (Array.isArray(parsed.input) && cleaned.length !== parsed.input.length);
     const forgeBody: ResponsesRequestBody = { ...parsed, input: cleaned };
     const base: Prepared = {
-        body: stripped ? Buffer.from(JSON.stringify(forgeBody)) : body,
+        body: stripped ? serializeJsonToBuffer(forgeBody) : body,
         session,
         processedMessages: [],
         originalMessages: [],

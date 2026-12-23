@@ -78,6 +78,7 @@ import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
+import { parseJsonBuffer, SAFE_WHOLE_STRING_BYTES } from "../large-json.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, unregisterRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
@@ -1192,13 +1193,16 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // not clobber the slot.
     const mainSend = prepared !== null && prepared.session !== undefined && !prepared.sidePassthrough && req.method !== "GET" && req.method !== "HEAD";
     if (mainSend && prepared?.session) {
-        const sentBody = typeof wireBody === "string" ? wireBody : wireBody.toString("utf8");
+        const wireTooLargeForStr = typeof wireBody !== "string" && wireBody.length > SAFE_WHOLE_STRING_BYTES;
+        const sentBody = typeof wireBody === "string" ? wireBody : (wireTooLargeForStr ? "" : wireBody.toString("utf8"));
         // #2078: ONE parse of the outbound body for the whole seam block — the
         // estimate's projection, its wire-overhead term, and the image reserve
         // each used to re-parse this same string independently.
         let sentParsed: Record<string, unknown> | null;
         try {
-            const p = JSON.parse(sentBody);
+            const p = wireTooLargeForStr
+                ? (prepared.parsedBody ?? parseJsonBuffer(wireBody as Buffer))
+                : JSON.parse(sentBody);
             sentParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
         } catch {
             sentParsed = null;

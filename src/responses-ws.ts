@@ -9,6 +9,8 @@ import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
+import { estimateJsonBytes, parseJsonBuffer, serializeJsonToBuffer } from "./large-json.js";
+export { estimateJsonBytes };
 import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
@@ -267,39 +269,6 @@ export interface WsPreParsedBody {
     readonly parsed: JsonObject;
     readonly bytes: number;
     readonly serialize: () => Buffer;
-}
-
-/** Zero-allocation UTF-8 JSON byte estimator. Walks the JS object graph without
- *  materializing a monolithic JSON string (which blows V8 heap or throws
- *  RangeError: Invalid string length past ~512 MiB). */
-export function estimateJsonBytes(value: unknown): number {
-    let total = 0;
-    const stack: unknown[] = [value];
-    while (stack.length > 0) {
-        const cur = stack.pop();
-        if (cur === null || cur === undefined) {
-            total += 4;
-        } else if (typeof cur === "string") {
-            total += Buffer.byteLength(cur, "utf8") + 2;
-        } else if (typeof cur === "number") {
-            total += 8;
-        } else if (typeof cur === "boolean") {
-            total += cur ? 4 : 5;
-        } else if (Array.isArray(cur)) {
-            total += 2 + Math.max(0, cur.length - 1);
-            for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
-        } else if (typeof cur === "object") {
-            const entries = Object.entries(cur as Record<string, unknown>);
-            total += 2;
-            for (let i = entries.length - 1; i >= 0; i--) {
-                const [k, v] = entries[i];
-                if (v === undefined) continue;
-                total += Buffer.byteLength(k, "utf8") + 4; // "k":,
-                stack.push(v);
-            }
-        }
-    }
-    return total;
 }
 
 export class ResponsesWsHistory {
@@ -873,7 +842,7 @@ export class ResponsesWsSession implements WsBridgeSession {
         // below it would double-count history).
         let deltaContinuation: { id: string; tail: unknown[] } | undefined;
         try {
-            const rawFrame: unknown = JSON.parse(data.toString());
+            const rawFrame: unknown = parseJsonBuffer(data);
             if (!object(rawFrame) || rawFrame.type !== "response.create") {
                 refuse("invalid_request", `expected a response.create frame, got ${describeEventType(rawFrame)}`, 400);
                 return;
@@ -1023,7 +992,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                 parsed: bodyForDispatch,
                 bytes: approxBytes,
                 serialize: () => {
-                    if (cachedSerialized === undefined) cachedSerialized = Buffer.from(JSON.stringify(bodyForDispatch));
+                    if (cachedSerialized === undefined) cachedSerialized = serializeJsonToBuffer(bodyForDispatch);
                     return cachedSerialized;
                 },
             } satisfies WsPreParsedBody,
