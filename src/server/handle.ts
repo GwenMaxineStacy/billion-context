@@ -1,3 +1,5 @@
+import { constants as bufferLimits } from "node:buffer";
+import { parseResponsesBuffer, ResponsesOutputTooLarge } from "../responses-buffer.js";
 // #1440 P2 cut 3: proxy request pipeline (handle) extracted verbatim from src/server.ts — pure move, zero behavior change.
 
 import http from "node:http";
@@ -947,7 +949,10 @@ async function handleRequest(
     // lane prepare so it can decode only the delta tail instead of the whole
     // re-sent conversation. Undefined => legacy full parse.
     let incrHit: IncrProbeHit | undefined;
-    if (protocol && bodyLen > 0) {
+    const largeResponses = protocol === "responses" && bodyLen > bufferLimits.MAX_STRING_LENGTH;
+    if (largeResponses && !streamed) {
+        parsed = parseResponsesBuffer(bodyBuffer);
+    } else if (protocol && bodyLen > 0) {
         if (streamed) {
             // #8966 direction 1/4: the streaming arm. scanStreamed ran after
             // protocol resolution; run the shared probe core over that scan. The
@@ -971,9 +976,9 @@ async function handleRequest(
                 // already ran and returned null (deterministic), so the legacy
                 // re-probe would also return null — skip it, parse directly.
                 await ensureBodyBuffer();
-                bodyText = bodyBuffer.toString("utf8");
+                if (!largeResponses) bodyText = bodyBuffer.toString("utf8");
                 try {
-                    parsed = JSON.parse(bodyText);
+                    parsed = bodyText === undefined ? parseResponsesBuffer(bodyBuffer) : JSON.parse(bodyText);
                 } catch {
                     parsed = null;
                 }
@@ -1193,7 +1198,7 @@ async function handleRequest(
     //  (#1995/#2607) can find anything — a provably image-free body skips BOTH
     //  index builds (each one re-converts the full history wire→core). The
     //  predicate over-approximates by design; see bodyMightCarryImages.
-    const bodyMayCarryImages = protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false;
+    const bodyMayCarryImages = largeResponses || (protocol !== null && bodyText !== undefined && bodyMightCarryImages(bodyText, protocol));
     // #5403/#5418: the plugin full-resend watermark fastpath (prepare-openai) needs
     // the raw body text. #4753 released it unconditionally, which silently disabled
     // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
@@ -4321,6 +4326,11 @@ async function handleRequest(
             try {
                 pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
             } catch (err) {
+                if (err instanceof ResponsesOutputTooLarge && !res.headersSent && !res.destroyed) {
+                    res.writeHead(413, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ error: { type: "request_too_large", code: "request_too_large", message: err.message } }));
+                    return;
+                }
                 if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
                     log("warn", `[${session.id}] watermark delta re-anchor 400 (${err.reason}) — client resends in full form`);
                     res.writeHead(400, { "content-type": "application/json", [MSGID_MODE_HEADER]: "full" });

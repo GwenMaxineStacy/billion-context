@@ -1,3 +1,4 @@
+import { encodeResponses, parseResponsesBuffer } from "./responses-buffer.js";
 import { createHash } from "node:crypto";
 import http from "node:http";
 import type { ResponsesRequestBody } from "acp-kernel/wire";
@@ -302,9 +303,9 @@ export class ResponsesWsHistory {
         return this.checkpoint;
     }
 
-    commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[] }): void {
+    commit(request: JsonObject, response: unknown, opts?: { requestBytes?: number; tailSig?: string; continuedId?: string; tail?: unknown[] }): void {
         if (!object(response) || response.status !== "completed" || typeof response.id !== "string" || !Array.isArray(response.output)) return;
-        if (Buffer.byteLength(JSON.stringify(request)) + Buffer.byteLength(JSON.stringify(response.output)) > this.limitBytes) {
+        if ((opts?.requestBytes ?? encodeResponses(request, this.limitBytes)?.length ?? Infinity) + Buffer.byteLength(JSON.stringify(response.output)) > this.limitBytes) {
             this.clear();
             return;
         }
@@ -806,14 +807,14 @@ export class ResponsesWsSession implements WsBridgeSession {
             peer.send(errorFrame(code, message, status));
         };
         let body: JsonObject;
-        let wire = "";
+        let wire: Buffer | null;
         let anchoredTailSig: string | undefined;
         // #4804: set ONLY on the delta short-circuit — legacy full-replay turns
         // commit flat (their body is already a complete reconstruction; chaining
         // below it would double-count history).
         let deltaContinuation: { id: string; tail: unknown[] } | undefined;
         try {
-            const rawFrame: unknown = JSON.parse(data.toString());
+            const rawFrame: unknown = parseResponsesBuffer(data);
             // Codex can drain A after its terminal was sent, even while B is
             // starting. A stray error here would be consumed as B's result.
             // The client-visible completion can precede dispatch settlement
@@ -867,8 +868,8 @@ export class ResponsesWsSession implements WsBridgeSession {
                 // instead of the fixed 100 MiB cap that killed long sessions pre-dispatch.
                 body = { ...this.history.expand(frame), stream: true };
             }
-            wire = JSON.stringify(body);
-            if (Buffer.byteLength(wire) > this.budget) {
+            wire = encodeResponses(body, this.budget);
+            if (!wire) {
                 refuse("request_too_large", `response.create exceeds the ${Math.round(this.budget / (1024 * 1024))} MiB request limit`, 413);
                 return;
             }
@@ -970,7 +971,8 @@ export class ResponsesWsSession implements WsBridgeSession {
         if (anchoredTailSig !== undefined) {
             Object.defineProperty(req, WS_ANCHORED_REQ_PROP, { value: { tailSig: anchoredTailSig }, enumerable: false });
         }
-        req.push(Buffer.from(wire));
+        const requestBytes = wire.length;
+        req.push(wire);
         req.push(null);
         const res = new ResponsesWsResponse(req, peer);
         res.on("error", () => {});
@@ -981,7 +983,7 @@ export class ResponsesWsSession implements WsBridgeSession {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {
-                    this.history.commit(body, res.response, {
+                    this.history.commit(body, res.response, { requestBytes,
                         tailSig: computeTailSig(body) ?? undefined,
                         continuedId: deltaContinuation?.id,
                         tail: deltaContinuation?.tail,

@@ -1,3 +1,4 @@
+import { responsesKey, outboundResponsesText } from "../responses-buffer.js";
 import http from "node:http";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
@@ -220,7 +221,7 @@ export async function prepareResponses(
     // raw-stage strip) so an overflow-refold re-prepare — which re-prepares the
     // SAME mutated object — recomputes an identical key and the migration
     // matches (review MEDIUM-2).
-    const egressTailKey = JSON.stringify(parsed.input ?? null);
+    const egressTailKey = responsesKey(parsed.input);
     if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
@@ -1104,7 +1105,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // usage we mint here must not read as an empty context: fall back to
         // estimating the payload itself when lastInputTokens is stale/zero.
         // The reply honors parsed.stream (JSON body when not streaming).
-        const est = defaultCountTokens(typeof parsed.input === "string" ? parsed.input : JSON.stringify(parsed.input ?? ""));
+        const est = Array.isArray(parsed.input)
+            ? parsed.input.reduce((sum: number, item) => sum + defaultCountTokens(JSON.stringify(item)), 0)
+            : defaultCountTokens(parsed.input ?? "");
         const total = Math.max(session.stats.lastInputTokens, est, 1);
         codexForge = compactForm === "trigger"
             ? {
@@ -1220,7 +1223,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
     // #564/#2627: ONE serialization of the outbound body. The same string is
     // both what we send and what the separator manifest binds to, so the claims
     // can never be attributed to a body that differs by even one byte.
-    const sentBodyStr = JSON.stringify(rebuilt);
+    const sentBodyStr = outboundResponsesText(rebuilt);
     const separatorManifest = collectSeparatorManifest(
         Array.isArray(rebuiltInput) ? rebuiltInput : undefined,
         separatorSlots,

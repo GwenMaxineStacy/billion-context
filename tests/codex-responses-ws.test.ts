@@ -85,12 +85,12 @@ async function fixture(store = new SessionStore({ enabled: false })) {
         return client;
     };
     const frame = (input: Item[], extra: Item = {}): string => JSON.stringify({ type: "response.create", model: "gpt-5.2", instructions: "You are Codex", store: false, stream: true, include: ["reasoning.encrypted_content"], prompt_cache_key: sid, reasoning: { effort: "medium", summary: "auto" }, text: { verbosity: "low" }, tools: [], input, client_metadata: { session_id: sid, thread_id: sid }, ...extra });
-    async function exchange(payload: string, client: WebSocket): Promise<Item[]> {
-        client.send(payload);
+    async function exchange(payload: string | Buffer, client: WebSocket): Promise<Item[]> {
+        client.send(payload, { binary: false });
         return new Promise((resolve, reject) => {
             const events: Item[] = [];
             const cleanup = (): void => { clearTimeout(timer); client.off("message", onMessage); client.off("close", onClose); };
-            const timer = setTimeout(() => { cleanup(); reject(new Error("WS turn timed out")); }, 10000);
+            const timer = setTimeout(() => { cleanup(); reject(new Error("WS turn timed out")); }, process.env.BILI_TEST_LARGE_WS ? 150000 : 10000);
             const onClose = (): void => { cleanup(); reject(new Error("WS client closed")); };
             const onMessage = (raw: WebSocket.RawData): void => {
                 const event = JSON.parse(raw.toString()) as Item;
@@ -521,5 +521,26 @@ test("codex WS: rejection names the offending transport option in the frame and 
             await new Promise(r => setTimeout(r, 20));
         }
         assert.match(log, want);
+    } finally { await f.close(); }
+});
+
+test("Codex accepts a full replay over the string ceiling and retains the last user turn", {
+    timeout: 180000, skip: process.env.BILI_TEST_LARGE_WS !== "1",
+}, async () => {
+    const f = await fixture();
+    try {
+        const { Jimp } = await import("jimp");
+        const png = await new Jimp({ width: 512, height: 384, color: 0x2277ddff }).getBuffer("image/png", { deflateLevel: 0 });
+        const image = { type: "input_image", image_url: "data:image/png;base64," + png.toString("base64") };
+        const input = Array.from({length: 513}, (_, i) => ({
+            type: "message", role: "user", content: [{type:"input_text", text:"frame " + i}, image],
+        }));
+        const { encodeResponses } = await import("../src/responses-buffer.ts");
+        const payload = encodeResponses({ ...JSON.parse(f.frame([])), input: [...input, user("end-of-large-frame")] }, 600 * 1024 * 1024)!;
+        assert.ok(payload.length > 2 ** 29);
+        const reply = completed(await f.exchange(payload, f.peer));
+        assert.match(JSON.stringify(f.rows.at(-1)?.request.input), /end-of-large-frame/);
+        completed(await f.exchange(f.frame([user("after-large-frame")], {previous_response_id:reply.id}), f.peer));
+        assert.match(JSON.stringify(f.rows.at(-1)?.request.input), /after-large-frame/);
     } finally { await f.close(); }
 });
