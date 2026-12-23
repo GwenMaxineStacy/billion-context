@@ -631,6 +631,9 @@ export class UnifiedStore {
     private readonly db: SqliteDatabase;
     /** #3250: ingest counter driving the cadence-tick WAL checkpoint. */
     private ingestCount = 0;
+    private walCheckpointScheduled: ReturnType<typeof setImmediate> | null = null;
+    private lastWalCheckpointAt = 0;
+    private closed = false;
     /** #5744: last periodic checkpoint result (plus its wall time) for the
      * slow-ingest warn line — lets an operator attribute a stall spike to a
      * checkpoint burst instead of guessing. Null until the first tick. */
@@ -1123,6 +1126,11 @@ export class UnifiedStore {
         // moved outside this process's verified writes: skip the refresh so the
         // next boot re-scans fresh. A read-only foreign opener is a safe false
         // positive (it only costs one extra rescan, never a wrong verdict).
+        if (this.walCheckpointScheduled !== null) {
+            clearImmediate(this.walCheckpointScheduled);
+            this.walCheckpointScheduled = null;
+        }
+        this.closed = true;
         if (!backgroundIntegrityInflightForTests(this.dbPath)) {
             if (this.lastIntegrityOk && !this.sawForeignWriter) {
                 const foreign = this.activeForeignWriter();
@@ -1602,7 +1610,7 @@ export class UnifiedStore {
 
     ingestSession(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
+        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] },
         opts?: { completeLog?: boolean; envelopeImport?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
@@ -1628,21 +1636,9 @@ export class UnifiedStore {
         const runIngest = (): boolean => this.db.transaction((): boolean => {
             let messages: MessageRow[];
             let watermark: number | null;
+            let existingLiveSeqs: Set<number> | null = null;
+            let reactivatedSeqs: Set<number> | null = null;
             if (reanchor) {
-                // #7474 window re-anchor: the pf-window lane persists a
-                // SLIDING tail window, so the delta planner's strict-append
-                // assumption is structurally false and the full path paid
-                // O(all session rows) per HIT turn. Resolve every window row
-                // by ONE indexed identity point lookup instead (same
-                // answer, O(window)); existing rows keep their seq, new
-                // rows continue after max(seq) — byte-identical to what the
-                // full path's remap would write for a window plan (which
-                // also skips the sweep: completeLog is false). Every doubt
-                // returns false → the exact full path.
-                // The DEFENSE reads the STORED tail_json (the plan's
-                // SessionRow carries the planner's placeholder seqs — the
-                // stored row is the same-tick authority the watermark read
-                // came from).
                 const storedTailRow = this.db.prepare("SELECT tail_json FROM sessions WHERE session_id = ?").get(s.sessionId) as { tail_json: string } | undefined;
                 if (!storedTailRow) return false;
                 const tail = JSON.parse(storedTailRow.tail_json) as { tailSeqs?: number[] | null };
@@ -1660,6 +1656,7 @@ export class UnifiedStore {
                     "SELECT seq, content_hash, retired_at, ref FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
                 );
                 const mapped: { m: MessageRow; abs: number }[] = [];
+                existingLiveSeqs = new Set<number>();
                 let anchored = 0;
                 for (const m of input.messages) {
                     if (!m.contentHash) return false;
@@ -1667,45 +1664,38 @@ export class UnifiedStore {
                         | { seq: number; content_hash: string; retired_at: number | null; ref: string | null }
                         | undefined;
                     if (row) {
-                        // A tombstoned row is the #4390 rewind-redo case —
-                        // the full path reactivates it in place; a pointer
-                        // at a retired seq would drop the row from the view.
                         if (row.retired_at !== null) return false;
-                        // #4793: stable identity + changed bytes is the
-                        // repair case — only the full path adopts fresher
-                        // bytes at the same seq. Never keep the stale
-                        // generation silently.
                         if (row.content_hash !== m.contentHash) return false;
-                        // #6947: minted-ref backfill at first join (the
-                        // IS NULL re-check keeps it idempotent).
                         if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && row.ref === null) {
                             this.db
                                 .prepare("UPDATE messages SET ref = ?, ref_num = ? WHERE session_id = ? AND seq = ? AND ref IS NULL")
                                 .run(m.ref, m.refNum, s.sessionId, row.seq);
                         }
+                        existingLiveSeqs.add(row.seq);
                         mapped.push({ m, abs: row.seq });
                         anchored++;
                     } else {
                         mapped.push({ m, abs: ++nextSeq });
                     }
                 }
-                // Nothing anchored (first save / unknown session) — the full
-                // path establishes the rows.
                 if (anchored === 0) return false;
                 messages = mapped.map((x) => ({ ...x.m, seq: x.abs }));
-                // tailSeqs = the window's absolute seqs in ENVELOPE order —
-                // exactly the shape the full path writes for a window plan;
-                // the sweep never ran on those (no completeLog claim). Base on
-                // the PLAN's tailJson (not the stored one) so tailFolded /
-                // pluginSnapshotSeqs track the current view — the stored copy
-                // is stale for a folded save and would drift the replay header
-                // (#7474 reanchor must be byte-identical to the full path).
                 const planTail = JSON.parse(s.tailJson) as Record<string, unknown>;
                 s.tailJson = JSON.stringify({ ...planTail, tailSeqs: mapped.map((x) => x.abs) });
                 watermark = mapped[mapped.length - 1].abs;
             } else if (delta) {
                 const probe = this.probeIngestBoundary(s.sessionId, delta.trustedSeq);
-                if (!probe || probe.msgId !== delta.boundaryMsgId || probe.contentHash !== delta.boundaryHash) {
+                const boundaryMatches = probe !== null && probe.msgId === delta.boundaryMsgId && (
+                    probe.contentHash === delta.boundaryHash
+                        ? true
+                        : Boolean(
+                            delta.boundaryIdentity &&
+                            delta.boundaryIdentity.length > 0 &&
+                            probe.identity === delta.boundaryIdentity &&
+                            this.verifyBoundaryContentIdentity(probe.contentHash, delta.boundaryIdentity),
+                        )
+                );
+                if (!boundaryMatches) {
                     return false;
                 }
                 // Strictly-append guard: a delta message whose identity
@@ -1750,6 +1740,8 @@ export class UnifiedStore {
                 const full = this.remapPlanToAbsolute(input);
                 messages = full.messages;
                 watermark = full.watermark;
+                existingLiveSeqs = full.existingLiveSeqs;
+                reactivatedSeqs = full.reactivatedSeqs;
                 // #3285: authoritative-set discipline for messages — same as
                 // blocks / refs / dead_refs / ccr_entries below, but ONLY when
                 // completeLog says the plan IS the whole log (the raw tail).
@@ -1930,44 +1922,67 @@ export class UnifiedStore {
 
             // #4313: one wall-clock sample per save batch — rows without a
             //  per-message first-sight stamp all carry the same second.
+            // Existence-first CAS write path: unchanged already-live rows skip
+            // putContent/INSERT/releaseContent completely (eliminating +1/-1
+            // multi-MB overflow-page WAL rewrites). Reactivating tombstones (#4506)
+            // and new rows dedupe media hashes and check existing message_media
+            // before bumping content.refcount.
             const batchTs = Date.now();
+            const stmtInsertMsg = this.db.prepare(
+                "INSERT OR IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            );
+            const stmtSelectMediaHashes = this.db.prepare(
+                "SELECT media_hash FROM message_media WHERE session_id = ? AND seq = ?",
+            );
+            const stmtInsertMedia = this.db.prepare(
+                "INSERT OR IGNORE INTO message_media (session_id, seq, media_hash) VALUES (?, ?, ?)",
+            );
+            const linkMissingMedia = (seq: number, media: NonNullable<MessageRow["media"]>, checkExisting: boolean): void => {
+                let existingMedia: Set<string> | null = null;
+                if (checkExisting) {
+                    const rows = stmtSelectMediaHashes.all(s.sessionId, seq) as { media_hash: string }[];
+                    existingMedia = new Set(rows.map((r) => r.media_hash));
+                }
+                const seen = new Set<string>();
+                for (const md of media) {
+                    if (seen.has(md.hash)) continue;
+                    seen.add(md.hash);
+                    if (existingMedia !== null && existingMedia.has(md.hash)) continue;
+                    this.putContent(md.bytes, md.hash);
+                    const mm = stmtInsertMedia.run(s.sessionId, seq, md.hash);
+                    if (mm.changes === 0) this.releaseContent(md.hash);
+                }
+            };
             for (const m of messages) {
+                if (existingLiveSeqs !== null && existingLiveSeqs.has(m.seq)) {
+                    // Already-live row with matching content_hash: zero writes to
+                    // content, messages, or message_media (eliminates 2x WAL churn).
+                    continue;
+                }
+                if (reactivatedSeqs !== null && reactivatedSeqs.has(m.seq)) {
+                    // #4506: tombstoned row reactivated in place — text row & content_hash
+                    // stayed intact on retire; restore only missing message_media links.
+                    if (m.media && m.media.length > 0) linkMissingMedia(m.seq, m.media, true);
+                    continue;
+                }
                 const hash = this.putContent(m.content, m.contentHash);
-                const res = this.db
-                    .prepare(
-                        "INSERT OR IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    )
-                    .run(s.sessionId, m.seq, m.msgId, m.ref, m.refNum, m.role, m.kind, hash, m.identity ?? identityOfStoredContent(m.content), typeof m.ts === "number" ? m.ts : batchTs);
+                const res = stmtInsertMsg.run(
+                    s.sessionId,
+                    m.seq,
+                    m.msgId,
+                    m.ref,
+                    m.refNum,
+                    m.role,
+                    m.kind,
+                    hash,
+                    m.identity ?? identityOfStoredContent(m.content),
+                    typeof m.ts === "number" ? m.ts : batchTs,
+                );
                 if (res.changes === 0) {
-                    // Idempotent re-receipt: the CAS row is still referenced
-                    // by the existing message row — undo our refcount bump.
                     this.releaseContent(hash);
-                    // #4506: an existing row may be a tombstone REACTIVATING
-                    // (its message_media mappings were released at retire).
-                    // The same idempotent upsert below restores mapping +
-                    // refcount; for ordinary re-ingests (mapping still there)
-                    // the release-on-no-change undoes the bump — net zero.
-                    if (m.media && m.media.length > 0) {
-                        for (const md of m.media) {
-                            this.putContent(md.bytes, md.hash);
-                            const mmr = this.db
-                                .prepare("INSERT OR IGNORE INTO message_media (session_id, seq, media_hash) VALUES (?, ?, ?)")
-                                .run(s.sessionId, m.seq, md.hash);
-                            if (mmr.changes === 0) this.releaseContent(md.hash);
-                        }
-                    }
+                    if (m.media && m.media.length > 0) linkMissingMedia(m.seq, m.media, true);
                 } else if (m.media && m.media.length > 0) {
-                    // #3762: put the media bytes + mapping rows; refcount per
-                    // message row that actually landed (INSERT OR IGNORE on
-                    // the mapping keeps re-ingest of the same (seq, hash)
-                    // from double-bumping).
-                    for (const md of m.media) {
-                        this.putContent(md.bytes, md.hash);
-                        const mm = this.db
-                            .prepare("INSERT OR IGNORE INTO message_media (session_id, seq, media_hash) VALUES (?, ?, ?)")
-                            .run(s.sessionId, m.seq, md.hash);
-                        if (mm.changes === 0) this.releaseContent(md.hash);
-                    }
+                    linkMissingMedia(m.seq, m.media, false);
                 }
             }
 
@@ -2300,26 +2315,14 @@ export class UnifiedStore {
                     continue;
                 }
                 const incomingSummaryBytes = b.summaryBytes ?? b.summary;
-                const summaryHash = this.putContent(b.summary, b.summaryHash);
-                const oneHash = b.one === null ? null : this.putContent(b.one, b.oneHash ?? undefined);
-                // Re-ingest of the same block id replaces the row (dry-run
-                // idempotence). Refcount math must distinguish identical
-                // re-ingest (bump then undo) from a true replacement (release
-                // the old hash, keep the new bump) — otherwise identical
-                // re-ingest drives the surviving refcount to zero.
-                // #4242: redirect the row BEFORE the undo/release so a
-                // released-to-zero old hash is no longer FK-referenced by
-                // this blocks row when the content DELETE fires. The
-                // identical-re-ingest undo (same hash) is a pure -1
-                // against the +1 bump and cannot reach zero while the row
-                // itself holds the reference.
-                // Re-saves bind the TRANSCRIPT-resolved bounds, never the
-                // plan-local b.startSeq/endSeq: those are positions in THIS
-                // plan's log, and once a covered id's old generation is
-                // tombstoned (an in-place edit lands the new one past
-                // max(seq)) they no longer coincide with absolute seqs —
-                // writing them would clobber the durable interval with
-                // plan-relative numbers.
+                const incomingSummaryHash = b.summaryHash ?? sha256Hex(b.summary);
+                const incomingOneHash = b.one === null ? null : (b.oneHash ?? sha256Hex(b.one));
+                const summaryChanged = !ex || ex.summary_hash !== incomingSummaryHash;
+                const oneChanged = !ex || ex.one_hash !== incomingOneHash;
+                const summaryHash = summaryChanged ? this.putContent(b.summary, incomingSummaryHash) : ex.summary_hash;
+                const oneHash = oneChanged
+                    ? (b.one === null ? null : this.putContent(b.one, incomingOneHash ?? undefined))
+                    : ex.one_hash;
                 blocksUpsert.run(
                     b.blockId,
                     s.sessionId,
@@ -2341,12 +2344,8 @@ export class UnifiedStore {
                     bEndMsgid,
                 );
                 if (ex) {
-                    if (ex.summary_hash === summaryHash) this.releaseContent(summaryHash);
-                    else this.releaseContent(ex.summary_hash);
-                    if (ex.one_hash !== null) {
-                        if (ex.one_hash === oneHash && oneHash !== null) this.releaseContent(oneHash);
-                        else this.releaseContent(ex.one_hash);
-                    }
+                    if (summaryChanged) this.releaseContent(ex.summary_hash);
+                    if (oneChanged && ex.one_hash !== null) this.releaseContent(ex.one_hash);
                 }
             }
 
@@ -3259,25 +3258,33 @@ export class UnifiedStore {
 
 
     /** #3250: cadence-tick WAL reclamation (see WAL_CHECKPOINT_EVERY_INGESTS).
-     *  Never throws into the ingest path — a failed checkpoint just leaves the
-     *  WAL longer than ideal until the next tick. */
+     *  Coalesced via setImmediate (rate-limited) so a periodic PASSIVE checkpoint
+     *  never adds latency to the synchronous ingestSession return path. Strictly
+     *  PASSIVE — never TRUNCATE under live peers (#7674/#8167). */
     private maybeCheckpointWal(): void {
         this.ingestCount += 1;
         if (this.ingestCount % WAL_CHECKPOINT_EVERY_INGESTS !== 0) return;
-        try {
-            // Log the result: operators tuning storage.walJournalSizeLimitBytes
-            // need to see whether ticks are actually reclaiming frames.
-            const t0 = performance.now();
-            const row = this.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as { busy: number; log: number; checkpointed: number };
-            const ms = Math.round(performance.now() - t0);
-            this.lastWalTick = { busy: row.busy, log: row.log, checkpointed: row.checkpointed, ms };
-            loggerLog(
-                "debug",
-                `[storage] periodic WAL checkpoint at ingest ${this.ingestCount}: busy=${row.busy} log=${row.log} checkpointed=${row.checkpointed} took=${ms}ms`,
-            );
-        } catch (err) {
-            loggerLog("debug", `[storage] periodic WAL checkpoint failed at ingest ${this.ingestCount}: ${String(err)}`);
-        }
+        if (this.closed || this.walCheckpointScheduled !== null) return;
+        const now = Date.now();
+        if (now - this.lastWalCheckpointAt < 5_000) return;
+        const tickIngest = this.ingestCount;
+        this.walCheckpointScheduled = setImmediate(() => {
+            this.walCheckpointScheduled = null;
+            if (this.closed) return;
+            this.lastWalCheckpointAt = Date.now();
+            try {
+                const t0 = performance.now();
+                const row = this.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as { busy: number; log: number; checkpointed: number };
+                const ms = Math.round(performance.now() - t0);
+                this.lastWalTick = { busy: row.busy, log: row.log, checkpointed: row.checkpointed, ms };
+                loggerLog(
+                    ms >= 100 || row.busy > 0 ? "info" : "debug",
+                    `[storage] periodic WAL checkpoint at ingest ${tickIngest}: busy=${row.busy} log=${row.log} checkpointed=${row.checkpointed} took=${ms}ms`,
+                );
+            } catch (err) {
+                loggerLog("debug", `[storage] periodic WAL checkpoint failed at ingest ${tickIngest}: ${String(err)}`);
+            }
+        });
     }
 
     /** #5744: read-only WAL forensics for the slow-ingest warn line — current
@@ -3302,75 +3309,70 @@ export class UnifiedStore {
     /** Full-ingest path of ingestSession, extracted for readability: the
      *  absolute-seq remap plus the #3133 watermark alignment decision.
      *  Mutates input.session.tailJson (pointer sequences become absolute). */
-    private remapPlanToAbsolute(input: IngestSessionInput): { messages: MessageRow[]; watermark: number | null } {
+    private remapPlanToAbsolute(input: IngestSessionInput): { messages: MessageRow[]; watermark: number | null; existingLiveSeqs: Set<number>; reactivatedSeqs: Set<number> } {
         const s = input.session;
-        // Absolute-seq remap (#2671 soak finding): planIngest assigns seq
-        // RELATIVE to the current snapshot's log (pluginSnapshot first,
-        // then tail). For a folded session whose tail slides every save
-        // (and no pluginSnapshot to pin the prefix), plan seq 0 re-bases
-        // to a DIFFERENT message each save — while messages is keyed
-        // (session_id, seq) with INSERT OR IGNORE, so the FIRST row wins
-        // forever and tail pointers resolve to stale turns. Remap to
-        // stable absolute seqs: same identity (msgId + content hash)
-        // keeps its old seq; new identities continue after max(seq).
         const existing = this.db
             .prepare("SELECT seq, msg_id, identity, content_hash, retired_at, ref FROM messages WHERE session_id = ?")
             .all(s.sessionId) as { seq: number; msg_id: string; identity: string; content_hash: string; retired_at: number | null; ref: string | null }[];
         const seqByIdentity = new Map<string, number>();
+        const liveSeqByMsgId = new Map<string, number[]>();
         const hashBySeq = new Map<number, string>();
         const storedRefBySeq = new Map<number, string | null>();
+        const retiredSeqSet = new Set<number>();
         const retiredSeqs: number[] = [];
         let nextSeq = 0;
         for (const row of existing) {
-            // #4390: identity join — same logical message keeps its seq even
-            // when its bytes were re-minted with shifted wire positions.
-            // Retired rows still claim their seq (INSERT OR IGNORE would
-            // silently drop a re-mint over their PK) and reactivation below
-            // clears the tombstone when the identity comes back.
-            if (row.retired_at !== null) retiredSeqs.push(row.seq);
+            if (row.retired_at !== null) {
+                retiredSeqs.push(row.seq);
+                retiredSeqSet.add(row.seq);
+            } else {
+                const list = liveSeqByMsgId.get(row.msg_id);
+                if (list) list.push(row.seq);
+                else liveSeqByMsgId.set(row.msg_id, [row.seq]);
+            }
             seqByIdentity.set(`${row.msg_id}\u0000${row.identity}`, row.seq);
             hashBySeq.set(row.seq, row.content_hash);
             storedRefBySeq.set(row.seq, row.ref);
             if (row.seq + 1 > nextSeq) nextSeq = row.seq + 1;
         }
-        // #3133 watermark gate (full path): the watermark names the abs seq
-        // backing the plan's LAST tail message. It need not be the table's
-        // max — a fold's summary lands above surviving old rows — because
-        // delta appends anchor at max(seq)+1, never at watermark+1. NULL
-        // when the plan carries no tail (envelope-only imports): the next
-        // save runs the full ingest.
         const planToAbs = new Map<number, number>();
-        const repairs: { seq: number; msgId: string; from: string; to: string; content: string }[] = [];
-        // #6947: rows written by the turn-final handoff write-back carry
-        // ref=NULL — their ref is minted only when a LATER request re-sends
-        // the message. This join hit is the first moment the minted ref can
-        // reach the stored row; backfill NULL only (a non-null stored ref is
-        // the frozen index-time projection and must never be rewritten).
+        const existingLiveSeqs = new Set<number>();
+        const reactivatedSeqs = new Set<number>();
+        const repairedSeqs = new Set<number>();
+        const claimedSeqs = new Set<number>();
+        const repairs: { seq: number; msgId: string; from: string; to: string; content: string; media?: MessageRow["media"] }[] = [];
         const refBackfills: { seq: number; ref: string; refNum: number }[] = [];
         const messages = input.messages.map((m) => {
-            // #3133: plan rows carry the intern-pass hash; only direct
-            // callers without a planner pay the sha256 here.
             const key = `${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`;
             let abs = seqByIdentity.get(key);
+            // Zero-re-mint upgrade seam: if an image core transitions from legacy
+            // 3x sidecars to 1x sidecar, msg_id stays identical while identity shifts;
+            // reuse the unclaimed live seq in place as a repair (preserving #4390 D4-1
+            // seq stability and avoiding rewriting multi-MB media CAS blobs).
+            if (abs === undefined && m.media && m.media.length > 0) {
+                const candidates = liveSeqByMsgId.get(m.msgId);
+                if (candidates) {
+                    const hit = candidates.find((cand) => !claimedSeqs.has(cand));
+                    if (hit !== undefined) {
+                        abs = hit;
+                        seqByIdentity.set(key, abs);
+                    }
+                }
+            }
             if (abs === undefined) {
                 abs = nextSeq++;
                 seqByIdentity.set(key, abs);
             } else {
-                // #4390 review: identity match + changed bytes (a wireIndex
-                // re-mint after head truncation, sidecar drift, or external
-                // CAS corruption) — INSERT OR IGNORE would silently keep the
-                // stored generation forever: the parity oracle then drifts on
-                // every sampled save (stale wireIndex vs live view) and the
-                // heal path can never converge. Adopt the fresher bytes at
-                // the SAME seq instead: seq stability (D4-1) is preserved,
-                // the replay matches the authoritative view again, and a
-                // corrupted row heals on the next full ingest.
+                claimedSeqs.add(abs);
                 const fresh = m.contentHash ?? sha256Hex(m.content);
                 const stored = hashBySeq.get(abs);
-                if (stored !== undefined && stored !== fresh) repairs.push({ seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content });
-                // #6947: minted-ref backfill for turn-final write-back rows.
-                // Never "BLOCKED" (a byRaw-only token, #ingest note) and never
-                // over an already-stored ref.
+                if (stored !== undefined && stored !== fresh) {
+                    repairedSeqs.add(abs);
+                    repairs.push({ seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content, media: m.media });
+                } else if (stored !== undefined) {
+                    if (retiredSeqSet.has(abs)) reactivatedSeqs.add(abs);
+                    else existingLiveSeqs.add(abs);
+                }
                 if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && storedRefBySeq.get(abs) === null) {
                     refBackfills.push({ seq: abs, ref: m.ref, refNum: m.refNum });
                 }
@@ -3379,32 +3381,12 @@ export class UnifiedStore {
             return { ...m, seq: abs };
         });
         for (const b of refBackfills) {
-            // The ref IS NULL re-check inside the statement keeps the update
-            // idempotent if two plan rows join the same stored row.
             this.db.prepare("UPDATE messages SET ref = ?, ref_num = ? WHERE session_id = ? AND seq = ? AND ref IS NULL").run(b.ref, b.refNum, s.sessionId, b.seq);
         }
         for (const r of repairs) {
-            // #4793: a sibling row may already hold the target bytes for this
-            // msg_id — e.g. an old generation stamped with an EMPTY identity
-            // by a pre-#4390 build while the plan re-derives the real one,
-            // or two generations of the same edited message. identity is a
-            // pure function of stable content, so any live row holding r.to
-            // for this msg_id is a second generation of the SAME logical
-            // message. UNIQUE(session_id, msg_id, content_hash) spans the
-            // whole table including retired rows, so the UPDATE below would
-            // throw and roll back the entire ingest unless those blockers are
-            // cleared first; three such throws then trip the shadow's
-            // process-wide 3-strike disable (one stuck session degraded every
-            // other session's index, banner "SQLite storage degraded"). Same
-            // content_hash ⇒ same CAS blob ⇒ retiring the sibling loses no
-            // information, and our row keeps its stable seq (#4390 D4-1).
             this.db
                 .prepare("UPDATE messages SET retired_at = ? WHERE session_id = ? AND msg_id = ? AND content_hash = ? AND seq <> ? AND retired_at IS NULL")
                 .run(Date.now(), s.sessionId, r.msgId, r.to, r.seq);
-            // A retired duplicate still occupies the triple (the constraint
-            // is not partial): it is byte-identical, so dropping the row and
-            // its media mappings loses nothing. Rare path; common case stays
-            // single-statement above.
             const leftovers = this.db
                 .prepare("SELECT seq FROM messages WHERE session_id = ? AND msg_id = ? AND content_hash = ? AND seq <> ? AND retired_at IS NOT NULL")
                 .all(s.sessionId, r.msgId, r.to, r.seq) as { seq: number }[];
@@ -3416,12 +3398,6 @@ export class UnifiedStore {
                     const leftoverMedia = selMedia.all(s.sessionId, l.seq) as { media_hash: string }[];
                     delMedia.run(s.sessionId, l.seq);
                     delRow.run(s.sessionId, l.seq);
-                    // Every deleted row owned one refcount on r.to (bumped at
-                    // its insert) and each of its mapping rows owned one on
-                    // its media hash. Deleting without releasing is a
-                    // permanent over-count — #4800's delete-on-zero GC can
-                    // then never reclaim the blob. Same per-row discipline as
-                    // deleteSession() and the retire path above.
                     this.releaseContent(r.to);
                     for (const lm of leftoverMedia) this.releaseContent(lm.media_hash);
                 }
@@ -3429,10 +3405,30 @@ export class UnifiedStore {
             this.putContent(r.content, r.to);
             this.db.prepare("UPDATE messages SET content_hash = ? WHERE session_id = ? AND seq = ?").run(r.to, s.sessionId, r.seq);
             this.releaseContent(r.from);
+            // Media set-diff on repair: only touch added/removed media hashes so
+            // unchanged multi-MB media blobs are never rewritten into WAL.
+            if (r.media !== undefined) {
+                const storedRows = this.db.prepare("SELECT media_hash FROM message_media WHERE session_id = ? AND seq = ?").all(s.sessionId, r.seq) as { media_hash: string }[];
+                const storedSet = new Set(storedRows.map((x) => x.media_hash));
+                const incomingMap = new Map<string, string>();
+                for (const md of r.media) if (!incomingMap.has(md.hash)) incomingMap.set(md.hash, md.bytes);
+                for (const [h, bytes] of incomingMap) {
+                    if (!storedSet.has(h)) {
+                        this.putContent(bytes, h);
+                        const mm = this.db.prepare("INSERT OR IGNORE INTO message_media (session_id, seq, media_hash) VALUES (?, ?, ?)").run(s.sessionId, r.seq, h);
+                        if (mm.changes === 0) this.releaseContent(h);
+                    }
+                }
+                for (const oldH of storedSet) {
+                    if (!incomingMap.has(oldH)) {
+                        const del = this.db.prepare("DELETE FROM message_media WHERE session_id = ? AND seq = ? AND media_hash = ?").run(s.sessionId, r.seq, oldH);
+                        if (del.changes > 0) this.releaseContent(oldH);
+                    }
+                }
+            }
+            if (retiredSeqSet.has(r.seq)) reactivatedSeqs.add(r.seq);
+            else existingLiveSeqs.add(r.seq);
         }
-        // #4390: a rewound message that comes back reactivates in place —
-        // the tombstone clears, the original seq is reused, and the view
-        // heals without a duplicate row even on completeLog-less saves.
         if (retiredSeqs.length > 0) {
             const presentedSeqs = new Set(messages.map((m) => m.seq));
             for (const seq of retiredSeqs) {
@@ -3449,7 +3445,8 @@ export class UnifiedStore {
             ...(pluginSnapshotSeqs !== undefined ? { pluginSnapshotSeqs } : {}),
             ...(tailSeqs !== undefined ? { tailSeqs } : {}),
         });
-        return { messages, watermark };
+        void repairedSeqs;
+        return { messages, watermark, existingLiveSeqs, reactivatedSeqs };
     }
 
     /** #3133: the session's ingest watermark — the absolute seq backing the
@@ -3542,16 +3539,31 @@ export class UnifiedStore {
      *  strictly-above discipline as the full path's remap, so appends can
      *  never collide with an existing slot — rows above the watermark,
      *  e.g. a fold's summary, are expected and harmless). */
-    probeIngestBoundary(sessionId: string, seq: number): { msgId: string; contentHash: string; maxSeq: number } | null {
+    probeIngestBoundary(sessionId: string, seq: number): { msgId: string; contentHash: string; identity: string; maxSeq: number } | null {
         if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data (the delta path degrades to the full ingest)
         const row = this.db
-            .prepare("SELECT msg_id, content_hash FROM messages WHERE session_id = ? AND seq = ?")
-            .get(sessionId, seq) as { msg_id: string; content_hash: string } | undefined;
+            .prepare("SELECT msg_id, content_hash, identity FROM messages WHERE session_id = ? AND seq = ?")
+            .get(sessionId, seq) as { msg_id: string; content_hash: string; identity: string | null } | undefined;
         if (!row) return null;
         const max = this.db
             .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ?")
             .get(sessionId) as { m: number | null };
-        return { msgId: row.msg_id, contentHash: row.content_hash, maxSeq: max.m ?? -1 };
+        return { msgId: row.msg_id, contentHash: row.content_hash, identity: row.identity ?? "", maxSeq: max.m ?? -1 };
+    }
+
+    /** Tamper-evident verification for identity-matched delta boundaries when
+     *  contentHash differs (e.g. benign wireIndex / ledgerSeq shift): confirms
+     *  the stored content blob exists, hashes to `contentHash`, and yields
+     *  `expectedIdentity` (O(1) PK lookup on the single boundary row). */
+    verifyBoundaryContentIdentity(contentHash: string, expectedIdentity: string): boolean {
+        if (!this.legacyTablesPresent || !contentHash || !expectedIdentity) return false;
+        const row = this.db
+            .prepare("SELECT bytes FROM content WHERE hash = ?")
+            .get(contentHash) as { bytes: Uint8Array } | undefined;
+        if (!row) return false;
+        const buf = Buffer.from(row.bytes);
+        if (sha256Hex(buf) !== contentHash) return false;
+        return identityOfStoredContent(buf.toString("utf8")) === expectedIdentity;
     }
 
     /** #3919: identity-only point read backing the delta path's head probe —
@@ -5384,7 +5396,7 @@ export class UnifiedStore {
         }
     }
 
-    getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[]; fromSeqExclusive?: number }): (MessageRow & { contentHash: string; retiredAt: number | null })[] {
+    getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[]; fromSeqExclusive?: number; rawSplit?: boolean }): (MessageRow & { contentHash: string; retiredAt: number | null })[] {
         // #4390: retired rows (rewound/undo history) stay out of the unified
         // replay by default — they are history, not view. Callers that need
         // the full historian record (export/diagnostics) opt in.
@@ -5403,6 +5415,7 @@ export class UnifiedStore {
                 `SELECT seq, msg_id, ref, ref_num, role, kind, content_hash, retired_at, ts FROM messages WHERE session_id = ?${retiredFilter}${seqFilter}${afterClause} ORDER BY seq`,
             )
             .all(...params) as Record<string, unknown>[];
+        const rawSplit = opts?.rawSplit === true;
         return Array.from(this.messageContents(rows), ([r, content]) => {
             messageRowReads.count++;
             return {
@@ -5415,7 +5428,7 @@ export class UnifiedStore {
             contentHash: r.content_hash as string,
             retiredAt: (r.retired_at as number | null) ?? null,
             ts: (r.ts as number | null) ?? null,
-            content: this.hydrateMedia(content),
+            content: rawSplit ? content : this.hydrateMedia(content),
             };
         });
     }

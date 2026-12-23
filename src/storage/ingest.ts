@@ -330,7 +330,12 @@ export function planIngestDelta(
     session: LegacySessionLike,
     watermark: number,
     trustedTailSeqs: number[],
-    boundary: { msgId: string; contentHash: string },
+    boundary: {
+        msgId: string;
+        contentHash: string;
+        identity?: string;
+        verifyStoredIdentity?: (expectedIdentity: string) => boolean;
+    },
     hasRawTail: boolean,
     head?: { msgId: string } | null,
 ): IngestPlan | null {
@@ -360,15 +365,23 @@ export function planIngestDelta(
     ) {
         return null;
     }
-    // Boundary probe, content side: ONE serialization+hash of the tail slot
-    // at the trusted prefix's end. Identities are content-derived and
-    // unique within one conversion pass, so a match proves this tail slot
-    // IS the message the watermark was set from.
+    // Boundary probe, identity side: O(1) msgId fast-fail first, then ONE
+    // serialization + split. Fast path: exact contentHash match (0 extra DB
+    // reads). Fallback path: when volatile fields (wireIndex / ledgerSeq)
+    // changed contentHash, accept ONLY if position-independent identity
+    // matches AND (when a verifier is supplied) the stored content row's actual
+    // bytes still hash to boundary.contentHash and carry that identity — so
+    // foreign content_hash tampering still forces full fallback.
+    if (tail[trustedLen - 1].id !== boundary.msgId) return null;
     const probe = serializeForStore(tail[trustedLen - 1]);
     ingestSerializations.count++;
-    // #3762: the stored boundary hash covers the MEDIA-SPLIT serialization;
-    // split the probe the same way so image messages verify identically.
-    if (tail[trustedLen - 1].id !== boundary.msgId || splitMediaContent(probe).hash !== boundary.contentHash) return null;
+    const probeSplit = splitMediaContent(probe);
+    if (probeSplit.hash !== boundary.contentHash) {
+        if (!boundary.identity || boundary.identity.length === 0) return null;
+        const probeIdentity = identityOfStoredContent(probeSplit.content);
+        if (probeIdentity !== boundary.identity) return null;
+        if (boundary.verifyStoredIdentity && !boundary.verifyStoredIdentity(probeIdentity)) return null;
+    }
     // #3919 head probe: the positional assumption covers the whole trusted
     // prefix, but historically only its LAST slot was vouched for — a
     // rewrite of an older message below the boundary rode the delta until

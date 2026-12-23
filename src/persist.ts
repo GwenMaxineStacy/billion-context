@@ -563,6 +563,11 @@ export class SessionStore {
      *  synchronously on EVERY call; a microtask-batched run per turn keeps
      *  the immediate-ish semantics while coalescing same-tick calls. */
     private readonly writerOffPending = new Map<string, () => void>();
+    /** TailPersistenceGuard: defers mid-turn markDirty saves while session.inFlight > 0
+     *  and session.lastMessagesFolded === true so a pre-snapshot microtask (e.g.
+     *  s0.anchorAdvanced at yieldToEventLoop) never overwrites raw tail_json.tailSeqs
+     *  with the inter-turn folded shadow tail. Flushed by onRawTailRestored / onInFlightReleased. */
+    private readonly deferredPostSnapshot = new Set<string>();
     /** #6780 P0: armed proof that a pre-forward durability ingest (#6326,
      *  ingestRowsNow) already made THIS session's current state durable in
      *  this tick. The writer-off coalesced build (armed by prepare's
@@ -3629,6 +3634,14 @@ export class SessionStore {
         const frozen = this.envelopeFrozen(session.id);
         if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
             if (frozen) this.noteFrozenSkip(session.id, "scheduled");
+            // TailPersistenceGuard: while a request is in flight and lastMessages still
+            // holds the inter-turn folded shadow (before snapshotMessages restores the
+            // full raw incoming history), do NOT arm a microtask save that would clobber
+            // raw tail_json.tailSeqs and force path=full on the immediately following save.
+            if (session.inFlight > 0 && session.lastMessagesFolded === true) {
+                this.deferredPostSnapshot.add(session.id);
+                return;
+            }
             // Phase 3 (#2960): index-only persistence — the builder closure
             // runs the sidecar ingest (raw tail + live CCR) and the stale-disk
             // guard; no envelope write is armed, so no debounce is needed.
@@ -3787,6 +3800,23 @@ export class SessionStore {
         // resolved`). Keep the timer referenced exactly while someone waits.
         if (!this.flushWaiters.has(id)) timer.unref?.();
         this.saveTimers.set(id, timer);
+    }
+
+    /** TailPersistenceGuard hook: called by snapshotMessages once raw tail replaces
+     *  the inter-turn folded shadow. Re-arms any deferred mid-turn save. */
+    onRawTailRestored(session: Session): void {
+        if (this.deferredPostSnapshot.delete(session.id)) {
+            this.scheduleSave(session);
+        }
+    }
+
+    /** TailPersistenceGuard hook: called by releaseInFlight when inFlight drops to 0.
+     *  Ensures early-exit requests (count_tokens, aborts) that never hit snapshotMessages
+     *  still flush any deferred metadata mutation. */
+    onInFlightReleased(session: Session): void {
+        if (session.inFlight === 0 && this.deferredPostSnapshot.delete(session.id)) {
+            this.scheduleSave(session);
+        }
     }
 
     /** #5155/#4788 D2: resolves once everything currently queued or in flight

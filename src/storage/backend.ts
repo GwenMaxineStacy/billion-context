@@ -55,7 +55,7 @@ export interface StorageBackend {
     // --- ingest / session lifecycle -------------------------------------
     ingestSession(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
+        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] },
         opts?: { completeLog?: boolean; envelopeImport?: boolean },
     ): Promise<boolean>;
     sessionCounters(sessionId: string): Promise<{ requests: number; nextBlockId: number } | null>;
@@ -78,7 +78,7 @@ export interface StorageBackend {
     /** #4390/#4664: retired (tombstoned) rows stay out of the unified replay
      *  by default; historian callers (export/diagnostics) opt in via
      *  `includeRetired`. Every row carries `retiredAt` (null = live). */
-    getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]>;
+    getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[]; rawSplit?: boolean }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]>;
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): Promise<(BlockRow & { summaryHash: string; oneHash: string | null })[]>;
     getDeadRefs(sessionId: string): Promise<{ ord: number; ref: string; refNum: number; recordedAt: number }[]>;
     getRefs(sessionId: string): Promise<RefRow[]>;
@@ -99,7 +99,7 @@ export interface StorageBackend {
     /** #3285 (2026-11-21 per-session rework): first-touch trust prime — drop
      *  any FOREIGN-set watermark for one session; idempotent per process. */
     primeIngestTrust(sessionId: string): Promise<void>;
-    probeIngestBoundary(sessionId: string, seq: number): Promise<{ msgId: string; contentHash: string; maxSeq: number } | null>;
+    probeIngestBoundary(sessionId: string, seq: number): Promise<{ msgId: string; contentHash: string; identity?: string; maxSeq: number } | null>;
 
     // --- reap journal (#3841) ----------------------------------------------
     reapBlocks(sessionId: string, reapedIds: Set<string>, orphanContents: Map<string, { one: unknown; full: unknown }>): Promise<void>;
@@ -168,7 +168,7 @@ export class SqliteBackend implements StorageBackend {
         return new SqliteBackend(UnifiedStore.open(indexPath, engine));
     }
 
-    ingestSession(input: IngestSessionInput, delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] }, opts?: { completeLog?: boolean; envelopeImport?: boolean }): Promise<boolean> {
+    ingestSession(input: IngestSessionInput, delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] }, opts?: { completeLog?: boolean; envelopeImport?: boolean }): Promise<boolean> {
         return Promise.resolve(this.store.ingestSession(input, delta, opts));
     }
     sessionCounters(sessionId: string): Promise<{ requests: number; nextBlockId: number } | null> {
@@ -204,7 +204,7 @@ export class SqliteBackend implements StorageBackend {
     cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput): Promise<boolean> {
         return Promise.resolve(this.store.cloneSessionRows(parentId, childId, throughSeq, initial));
     }
-    getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]> {
+    getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[]; rawSplit?: boolean }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]> {
         return Promise.resolve(this.store.getMessages(sessionId, opts));
     }
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): Promise<(BlockRow & { summaryHash: string; oneHash: string | null })[]> {
@@ -253,7 +253,7 @@ export class SqliteBackend implements StorageBackend {
     primeIngestTrust(sessionId: string): Promise<void> {
         return Promise.resolve(this.store.primeIngestTrust(sessionId));
     }
-    probeIngestBoundary(sessionId: string, seq: number): Promise<{ msgId: string; contentHash: string; maxSeq: number } | null> {
+    probeIngestBoundary(sessionId: string, seq: number): Promise<{ msgId: string; contentHash: string; identity?: string; maxSeq: number } | null> {
         return Promise.resolve(this.store.probeIngestBoundary(sessionId, seq));
     }
     reapBlocks(sessionId: string, reapedIds: Set<string>, orphanContents: Map<string, { one: unknown; full: unknown }>): Promise<void> {
