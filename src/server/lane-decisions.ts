@@ -22,10 +22,10 @@
  * Kernel purity: host-side only, imports nothing from kernel internals.
  */
 
-import { biliToolsDeclaredOnWire, declaredToolEntries } from "../session-self-heal.js";
 import { extractBillingAttributionBlock } from "../preflight.js";
 import { ANONYMOUS, hostProfileFor, type HostProfile } from "../host-profiles.js";
 import { CODE_MODE_OMNIBUS_TOOL_NAMES, mcpBiliToolName } from "../compress-tool.js";
+import { observeWireTools } from "./tool-surface.js";
 
 type LaneProtocol = "anthropic" | "openai" | "google" | "responses";
 
@@ -52,25 +52,14 @@ interface WireObservation {
 
 function observeDeclaredTools(parsed: unknown, protocol: LaneProtocol): ReadonlySet<string> {
     const out = new Set<string>();
-    // #5527: every wire declaration location (top-level tools + Responses
-    // input[].additional_tools), not only the top-level array.
-    for (const t of declaredToolEntries(parsed, protocol)) {
-        if (t === null || typeof t !== "object") continue;
-        const rec = t as Record<string, unknown>;
-        if (typeof rec["name"] === "string" && biliToolsDeclaredOnWire({ tools: [t] }, protocol, rec["name"])) out.add(rec["name"]);
-        const fn = rec["function"];
-        if (fn !== null && typeof fn === "object" && typeof (fn as Record<string, unknown>)["name"] === "string") {
-            const n = (fn as Record<string, unknown>)["name"] as string;
-            if (biliToolsDeclaredOnWire({ tools: [t] }, protocol, n)) out.add(n);
-        }
-        const decls = rec["functionDeclarations"];
-        if (Array.isArray(decls)) {
-            for (const d of decls) {
-                if (d !== null && typeof d === "object" && typeof (d as Record<string, unknown>)["name"] === "string") {
-                    const n = (d as Record<string, unknown>)["name"] as string;
-                    if (biliToolsDeclaredOnWire({ tools: [t] }, protocol, n)) out.add(n);
-                }
-            }
+    const obs = observeWireTools(parsed, protocol);
+    for (const e of obs.entries) {
+        if (e.isMcpBili && !e.name.startsWith("mcp__bili__")) {
+            // Codex `{ type: "namespace", name: "mcp__bili", tools: [{ name: "compress" }] }`:
+            // record in the canonical MCP dialect name so mcpDialect & reachability agree.
+            out.add(mcpBiliToolName(e.name));
+        } else {
+            out.add(e.name);
         }
     }
     return out;

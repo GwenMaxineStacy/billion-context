@@ -49,10 +49,12 @@ import { runStage0 } from "../snapshot/stage0.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { serializeBodySafe } from "../large-json.js";
 import { applyImageRescalePass } from "../image-rescale.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
+import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectOpenaiTool, injectTool } from "./inject.js";
-import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
+import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
+import { reconcilePreTurnCompaction } from "./compaction-lifecycle.js";
+import { evaluateNudgePolicy } from "./nudge-policy.js";
 import { featureEnabled } from "../rollout.js";
 import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError } from "../storage/egress-record.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
@@ -176,6 +178,7 @@ export async function prepareOpenai(
         inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
     }
     ++session.stats.requests;
+    reconcilePreTurnCompaction(session, "openai", log);
     let openaiSystemText = "";
     let sysNotes: string[] = [];
     let openaiOutboundSystem: string | undefined;
@@ -792,54 +795,22 @@ export async function prepareOpenai(
             }
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
-        // #3004: a tier-1 arm that would route through the model-decided gate.
-        // Two post-gate facts hang off it: the label (PENDING until the gate
-        // answers) and the fallback override below.
-        const decideTier1Arm = decide !== undefined && !!turn.nudge && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
-        // #3004: the decide ladder's fallback is the failure-recovery path — it
-        // must reach the model even while self-heal suppression is latched, or
-        // the two mechanisms dead-lock: suppression gates willInjectNudge, which
-        // gates the very branch that breaks it, and release waits on compression
-        // that only a nudge could prompt (field report: 4h12m latch at zero
-        // blocks). Self-limiting by construction: consumeFallback resets the
-        // counter on the same round, so at most ONE legacy advisory punches
-        // through per DECIDE_FALLBACK_THRESHOLD consecutive decision failures.
-        const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
-        // #3461: pressure admitted by every standing gate but held by the backoff
-        // is still an active nudge round — self-heal credit (#2155/#3004) must
-        // not starve because we chose not to re-inject this round.
-        const emergencyPressureHeld = nudgeEligible && !!turn.nudge && !turn.nudge.shouldInject && emergencyNudgeForConfig(turn.nudge, loopConfig);
-        // #3482 Step 2.5: the ONE nudge gate (lane-decisions). No compaction trigger
-        // and no intercept health window on this wire — those differences are
-        // explicit inputs on the responses lane. The standalone `shouldInject`
-        // conjunct is subsumed by compressSurfaceOn (=== shouldInject &&
-        // compressReachable).
-        // #8193: hoist the emergency-bar check so the rescue permission and
-        // modelWantsIt share ONE call — emergencyNudgeArmed ARMS its gate on
-        // first sight (metadata side effect), so it must not run twice in one
-        // turn. The ternary mirrors the old `shouldInject ||
-        // emergencyNudgeArmed(...)` short-circuit exactly (same call count,
-        // same first-seen arm).
-        const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
-            ? false
-            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
-        // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
-        // the SAME value — the grant must cover kernel-driven decisions
-        // (shouldInject), not only the host emergency arm (see
-        // breakerRescueGrant).
-        const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
-        const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
+        const {
+            decideTier1Arm,
+            decideFallbackOverride,
+            emergencyPressureHeld,
+            willInjectNudge,
+        } = evaluateNudgePolicy({
+            session,
+            nudge: turn.nudge,
+            loopConfig,
+            tokenCount,
             injectNudge: opts.compress.injectNudge,
-            hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
-            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
-            breakerArmed: compressBreakerArmed(session),
-            breakerRescue: breakerRescueGrant(session, modelWantsIt),
-            autoFoldEngaged: autoFoldEngaged(loopConfig, session),
-            growthFoldingArmed: growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)),
-            modelWantsIt,
+            nudgeHeldAfterReject,
+            decide,
+            messages: renderMsgs,
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);

@@ -304,25 +304,34 @@ test("integration: zombie plugin session degrades to proxy tool injection, then 
 test("integration: nudge-idle loop (non-plugin) suppresses the nudge after the window", async () => {
     const WINDOW = 100_000;
     const sessionId = "idle-d1";
+    let reportTokens = 72_000; // 72% -> host escalation band (backoff-gated after 1st delivery)
     const { received, proxy, upstream, send } = await startProxyUpstream(WINDOW, sessionId, (_raw, _parsed, res) => {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(okJson(72_000)); // 72% of the declared 100k window (band basis, #8153)
+        res.end(okJson(reportTokens));
     });
     try {
         const body = { model: "m", max_tokens: 20_000, messages: turn2Compressible() };
         const len = () => ((received[received.length - 1]!.messages as unknown[]) ?? []).length;
         await send({}, body); // r1 baseline — usage lands only after its own response (no nudge yet, no idle credit)
         const base = len();
-        await send({}, body); // r2 — first pressure round: the backoff gate opens once, nudged (idle credit 1)
+        await send({}, body); // r2 — first pressure round: the backoff gate opens once, nudged (delivered idle credit 1)
         assert.equal(len(), base + 1, "the first over-limit round still carries the nudge");
-        for (let i = 0; i < SELF_HEAL_WINDOW - 2; i++) await send({}, body); // r3..r5 — #3461 backoff holds: no repeat injection, but the gated pressure rounds still earn idle credit (2..4)
+        for (let i = 0; i < SELF_HEAL_WINDOW; i++) await send({}, body); // backoff-gated rounds: no repeat injection, must NOT falsely starve D1 into suppressing nudges the model never received!
         assert.equal(len(), base, "#3461: no storm — the held rounds carry no nudge");
-        const sh = listSessions().find((x) => x.id === sessionId)!.metadata.selfHeal;
-        assert.equal(sh, undefined, "not yet armed at window-1 idle credits");
-        await send({}, body); // r6 — the 5th credited pressure round arms suppression
+        assert.equal(listSessions().find((x) => x.id === sessionId)!.metadata.selfHeal, undefined, "backoff-gated rounds that never delivered a nudge must not arm D1");
+
+        // Now cross over-limit (78% >= 75%): kernel delivers real nudges each round -> SELF_HEAL_WINDOW-1 more delivered nudges arm D1!
+        reportTokens = 78_000;
+        await send({}, body); // reports 78k (still sees previous 72k baseline on entry -> gated)
+        for (let i = 0; i < SELF_HEAL_WINDOW - 2; i++) {
+            await send({}, body); // delivered idle credits 2..4
+            assert.equal(len(), base + 1, "over-limit round delivers real nudge");
+        }
+        assert.equal(listSessions().find((x) => x.id === sessionId)!.metadata.selfHeal, undefined, "not yet armed at window-1 delivered nudges");
+        await send({}, body); // 5th actually delivered nudge arms suppression
         const armed = listSessions().find((x) => x.id === sessionId)!.metadata.selfHeal as { action: string };
         assert.equal(armed.action, "suppress-nudge");
-        await send({}, body); // r7 runs suppressed
+        await send({}, body); // subsequent round runs suppressed
         assert.equal(len(), base, "suppression keeps the nudge gone");
     } finally {
         proxy.close();

@@ -34,7 +34,8 @@ import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { WS_PRE_PARSED_BODY_PROP, type WsPreParsedBody } from "../responses-ws.js";
-import { parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
+import { bodiesEqual, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
+import { classifyCompactionRequest } from "./compaction-lifecycle.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -3673,11 +3674,9 @@ async function handleRequest(
                 // compaction_trigger item, and folding bili's state as a side
                 // effect of handling codex's own compaction is wrong.
                 // #3686: host policy, not wire profile — declared plugin hosts are exempt.
-                const isCodexCompactTrigger =
-                    protocol === "responses" &&
-                    !responsesCompact &&
-                    isCodexHost(req.headers) &&
-                    hasCompactionTrigger((parsed as ResponsesRequestBody).input);
+                const compactionKind = classifyCompactionRequest(protocol, parsed, req.headers, responsesCompact);
+                const isCodexCompactTrigger = compactionKind === "codex-trigger";
+                const isCodexCompactPrompt = compactionKind === "codex-prompt";
                 if (isCodexCompactTrigger) {
                     const mode = codexCompactMode();
                     const gatePre = codexCompactGatePre(session, reqConfig.modelContextLimit);
@@ -3726,6 +3725,13 @@ async function handleRequest(
                     reqConfig = { ...reqConfig, modelContextLimit: overflowWindow, bandBaseLimit: Math.min(reqConfig.bandBaseLimit ?? Number.MAX_SAFE_INTEGER, overflowWindow) };
                 }
                 prepared = await runPrepare();
+                if (isCodexCompactPrompt && !prepared.codexForge) {
+                    // Non-intercepted Codex local compaction prompt: schedule native
+                    // compaction rebase on upstream 2xx so billion-context takes over
+                    // the freshly compacted conversation cleanly instead of staying
+                    // stuck on pre-compaction blocks/latches.
+                    prepared.resetAfterSuccess = true;
+                }
                 memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
                 // #4528: prepare ran the per-turn O(messages) scan passes over
                 // the resent history; yield so UI/API requests queue-drained
@@ -3797,6 +3803,8 @@ async function handleRequest(
                         pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined,
                         biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol),
                         nudgeActive: prepared.nudgeOutcome === "injected" || prepared.nudgeOutcome === "gated",
+                        nudgeDelivered: prepared.nudgeOutcome === "injected",
+                        nudgeGated: prepared.nudgeOutcome === "gated",
                         biliToolUses: countBiliToolUses(prepared.processedMessages),
                         degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),
                     }, log);
@@ -4062,7 +4070,7 @@ async function handleRequest(
                 const overflowRefold = pendingForward.prepared
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
                           const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow));
-                          if (!next || String(next.body) === String(pendingForward.body)) return null;
+                          if (!next || bodiesEqual(next.body, pendingForward.body)) return null;
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;
                           return next;

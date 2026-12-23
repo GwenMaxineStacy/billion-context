@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * Chunked UTF-8 Buffer JSON parser & serializer for payloads that exceed V8's
  * maximum JS string length (`0x1fffffe8` = 536,870,888 chars ≈ 512 MiB).
@@ -246,4 +248,35 @@ export function serializeBodySafe(value: unknown): string | Buffer {
     return estimateJsonBytes(value) > SAFE_WHOLE_STRING_BYTES
         ? serializeJsonToBuffer(value)
         : (JSON.stringify(value) ?? "null");
+}
+
+/** Parse either a JS string or UTF-8 Buffer JSON body safely past V8's string limit. */
+export function parseJsonBodySafe(body: string | Buffer): unknown {
+    return typeof body === "string" ? JSON.parse(body) : parseJsonBuffer(body);
+}
+
+/** Byte/string equality without ever converting a >512 MiB Buffer into a JS string. */
+export function bodiesEqual(a: string | Buffer, b: string | Buffer): boolean {
+    if (typeof a === "string" && typeof b === "string") return a === b;
+    const ba = typeof a === "string" ? Buffer.from(a, "utf8") : a;
+    const bb = typeof b === "string" ? Buffer.from(b, "utf8") : b;
+    return ba.length === bb.length && ba.equals(bb);
+}
+
+/** Stable string key for dedup maps that never throws RangeError past V8's
+ *  0x1fffffe8 string limit: uses JSON.stringify under SAFE_WHOLE_STRING_BYTES,
+ *  and a streaming SHA-256 digest of chunked JSON bytes otherwise. */
+export function safeJsonKey(value: unknown): string {
+    if (estimateJsonBytes(value) <= SAFE_WHOLE_STRING_BYTES) {
+        return JSON.stringify(value) ?? "null";
+    }
+    const chunks: Buffer[] = [];
+    emitJsonChunks(value, chunks);
+    const hash = createHash("sha256");
+    let bytes = 0;
+    for (const c of chunks) {
+        hash.update(c);
+        bytes += c.length;
+    }
+    return `bili-large-json-sha256:${bytes}:${hash.digest("hex")}`;
 }

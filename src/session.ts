@@ -14,6 +14,8 @@ import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
+import { consumeFallback } from "./nudge-decide.js";
+import { createTakeoverEpoch, stepTakeover, type TakeoverEpoch } from "./server/takeover-machine.js";
 import { resetSelfHeal } from "./session-self-heal.js";
 
 export type BlockView = { text: string; count: number };
@@ -1915,12 +1917,22 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.postRebuildAnchor;
     // Post-compaction takeover: a rebased session begins a fresh lifecycle;
     // pre-compaction suppression latches (selfHeal suppress-nudge, emergency
-    // backoff gate, compress-loop breaker, fold epoch-confirm pause) belonged
-    // to the old context and must not silence billion-context after compaction.
+    // backoff gate, compress-loop breaker `compressFailStreak`, decide-ladder
+    // streak, fold epoch-confirm pause) belonged to the old context and must
+    // not silence billion-context after compaction. Preserve `egressAuthority`
+    // (KDD#25: authority latch is structural, not compaction-epoch state).
     resetSelfHeal(session);
+    const prevEpochRaw = session.metadata.epoch;
+    const prevEpoch =
+        prevEpochRaw && typeof prevEpochRaw === "object" && typeof (prevEpochRaw as Record<string, unknown>).generation === "number"
+            ? (prevEpochRaw as TakeoverEpoch)
+            : createTakeoverEpoch(Date.now(), 0);
+    session.metadata.epoch = stepTakeover(prevEpoch, { type: "Rebase", now: Date.now(), reason: "reset-session-compression" }).epoch;
     delete session.metadata.emergencyNudgeGate;
+    delete session.metadata.compressFailStreak;
     delete session.metadata.compressLoopStreak;
     delete session.metadata.foldEpochConfirmPending;
+    consumeFallback(session.metadata);
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
     session.metadata.nativeCompactionAt = Date.now();

@@ -52,9 +52,11 @@ import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker
 import { egressPlaneGateOn, imageRescaleMaxDim, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore, getStore } from "../persist.js";
 import { applyImageRescaleItems } from "../image-rescale.js";
-import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
+import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
-import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
+import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
+import { reconcilePostTurnCompaction, reconcilePreTurnCompaction } from "./compaction-lifecycle.js";
+import { evaluateNudgePolicy, resolveInitialTakeoverConfig } from "./nudge-policy.js";
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
@@ -93,9 +95,7 @@ export async function prepareResponses(
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
     let reasoningPlan = new Set<string>();
-    if (reconcileNativeCompactionBoundary(session)) {
-        log("info", `[${sessionId}] reconciled ACP state after native Responses compact boundary`);
-    }
+    let responsesRebased = reconcilePreTurnCompaction(session, "responses", log);
 
     // Unlike the legacy text-template heuristic, an opaque native checkpoint
     // explicitly announces a replacement history even after old blocks were
@@ -298,6 +298,7 @@ export async function prepareResponses(
             if (rebase) {
                 markNativeCompactionBoundary(session);
                 reconcileNativeCompactionBoundary(session);
+                responsesRebased = true;
             }
             session.metadata.codexNativeCompactionKey = checkpoint;
             markDirty(session);
@@ -430,27 +431,12 @@ export async function prepareResponses(
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !responsesTextProtocol;
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
-        // #2372/#2432: LOCAL auto-compaction — the client compacts on its own
-        // and the call never transits the proxy; the first the proxy hears of
-        // it is this request replaying [compaction summary, retained tail…].
-        // Without a boundary here the folded head's covered ids simply vanish:
-        // syncBlocks keeps partially-alive blocks active forever, fold anchors
-        // self-destruct on the first pass, and every later turn logs coverage
-        // drift without recovering (the #2193 escalation is observe-only).
-        // TWO producers replay that shape on this wire: codex (rollout event
-        // type:"compacted", #2372) and dsh desktop's compaction-basic
-        // checkpoint (#2432) — docs/configuration.md names responses "the lane dsh
-        // desktop's compaction actually rides" (#2360), yet before the #2451
-        // review this slot covered codex only and the dsh desktop scenario
-        // fell back into the pre-#2432 death spiral. Detect (client identity
-        // + summary template in a resent message + decimated fold coverage)
-        // and rebase through the same reset the /responses/compact endpoint
-        // path uses — mark + reconcile back-to-back resets NOW, so this turn's
-        // processTurn assigns fresh refs onto the compacted view instead of
-        // poisoning anchors first.
-        // #3686: host policy — a declared plugin host with a codex-shaped UA is not codex.
         const codexLane = !isCompactionTrigger && isCodexHost(req.headers);
+        const loopConfig = resolveInitialTakeoverConfig(
+            session,
+            ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined }),
+            { codexLane },
+        );
         const dshLane = !isCompactionTrigger && laneDecisions.profile.compactsClientSide; // #3417 registry property (dsh native compaction, #2432)
         if ((codexLane || dshLane) && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
@@ -476,6 +462,7 @@ export async function prepareResponses(
                     }
                     markNativeCompactionBoundary(session);
                     reconcileNativeCompactionBoundary(session);
+                    responsesRebased = true;
                 }
             }
         } else if (codexLane && session.stats.requests > 1) {
@@ -496,8 +483,10 @@ export async function prepareResponses(
                 log("warn", `[${sessionId}] codex local auto-compaction detected on 0-block session — rebasing ACP state onto compacted history`);
                 markNativeCompactionBoundary(session);
                 reconcileNativeCompactionBoundary(session);
+                responsesRebased = true;
             }
         }
+        const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         // #3477: snapshot the active fold blocks BEFORE processTurn's syncBlocks
         // deactivates the ones whose covered ids left the shortened history; the
         // post-turn archive below consumes the announced /__bili/plugin/compact
@@ -510,8 +499,8 @@ export async function prepareResponses(
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts).
-const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
+        const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
         if (!isCompactionTrigger) {
             noteSystemPromptFingerprint(session, responsesClientSystem, { sessionId, log });
             // #2867: the mode-independent twin — lets the ledger classify a
@@ -584,53 +573,23 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             if (t) session.meta.title = t;
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderTags));
-        // #2155: a self-heal-suppressed session stops nagging. #3004: the decide
-        // ladder's fallback is the ONE exception — it is the failure-recovery path
-        // and must reach the model even while suppression is latched, or the two
-        // mechanisms dead-lock (suppression gates this flag, which gates the branch
-        // that breaks it; release waits on compression only a nudge could prompt).
-        // Self-limiting: consumeFallback resets on the same round, so at most one
-        // advisory punches through per 3 consecutive decision failures.
-        const decideTier1Arm = decide !== undefined && !!turn.nudge && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
-        const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        // Emergency override (>=95% context usage, imminent overflow) must punch
-        // through self-heal's suppress-nudge latch so a conversation about to
-        // blow its context window is never silently blinded.
-        const emergencyOverrideActive = turn.nudge?.breakdown.emergencyOverride === 1;
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && compressSurfaceOn && !isCompactionTrigger && (!nudgeSuppressed(session) || decideFallbackOverride || emergencyOverrideActive) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined, autoFoldFloor(session)));
-        // #3461: pressure admitted by every standing gate but held by the backoff
-        // is still an active nudge round — self-heal credit (#2155/#3004) must
-        // not starve because we chose not to re-inject this round.
-        const emergencyPressureHeld = nudgeEligible && !!turn.nudge && !turn.nudge.shouldInject && emergencyNudgeForConfig(turn.nudge, loopConfig);
-        // #3482 Step 2.5: the ONE nudge gate (lane-decisions). The responses lane's
-        // two DELIBERATE differences are explicit inputs: the compaction
-        // trigger (#2155/#2432 — a trigger request never carries the nudge)
-        // and the codex-intercept health window (#2774).
-        // #8193: hoist the emergency-bar check so the rescue permission and
-        // modelWantsIt share ONE call — emergencyNudgeArmed ARMS its gate on
-        // first sight (metadata side effect), so it must not run twice in one
-        // turn. The ternary mirrors the old `shouldInject ||
-        // emergencyNudgeArmed(...)` short-circuit exactly (same call count,
-        // same first-seen arm).
-        const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
-            ? false
-            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
-        // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
-        // the SAME value — the grant must cover kernel-driven decisions
-        // (shouldInject), not only the host emergency arm (see
-        // breakerRescueGrant).
-        const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
-        const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
+        const {
+            decideTier1Arm,
+            decideFallbackOverride,
+            emergencyPressureHeld,
+            willInjectNudge,
+        } = evaluateNudgePolicy({
+            session,
+            nudge: turn.nudge,
+            loopConfig,
+            tokenCount,
             injectNudge: opts.compress.injectNudge,
-            hasNudgePlan: !!turn.nudge,
-            compressSurfaceOn: laneDecisions.compressSurfaceOn,
+            compressSurfaceOn,
             compactionTrigger: isCompactionTrigger,
-            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride || emergencyOverrideActive,
-            breakerArmed: compressBreakerArmed(session),
-            breakerRescue: breakerRescueGrant(session, modelWantsIt),
-            autoFoldEngaged: autoFoldEngaged(loopConfig, session),
-            growthFoldingArmed: growthFoldingArmed(loopConfig, codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined, autoFoldFloor(session)),
-            modelWantsIt,
+            nudgeHeldAfterReject,
+            decide,
+            healthWindow: codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined,
+            messages: renderMsgs,
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
@@ -638,15 +597,18 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
         processedMessages = ordered.messages;
         separatorSlots = ordered.slots;
-        // #3477: consume the announced native-compaction boundary (pi session_compact
-        // → /__bili/plugin/compact → markCompactionBoundary) exactly once, after the
-        // post-compaction history was processed: archives the deactivated blocks,
-        // prunes obsolete refs, clears pending. No-op when the boundary is absent or
-        // already consumed. Skipped on a compaction-generation request (trigger/prompt
-        // form) so that turn cannot eat an unrelated pending marker.
-        if (compactForm === undefined) {
-            applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
-        }
+        reconcilePostTurnCompaction({
+            session,
+            sessionId,
+            knownRefsBefore,
+            incomingMsgs: msgs,
+            activeBefore,
+            reconcileOutcome,
+            alreadyRebased: responsesRebased || compactForm !== undefined,
+            skipArchive: compactForm !== undefined,
+            attributeDshWitness: dshLane,
+            log,
+        });
         reapOrphansLogged(session, msgs, log, sessionId);
         // #7398 all-lanes (ruling 7439-4): serve this turn's outbound core
         // from the egress op-log before the item rebuild — the recorded bytes

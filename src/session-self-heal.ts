@@ -1,6 +1,13 @@
 import type { CoreMessage } from "acp-kernel";
 import { PROXY_TOOL_NAMES } from "./compress-tool.js";
 import type { Session } from "./session.js";
+import {
+    createTakeoverEpoch,
+    stepTakeover,
+    type TakeoverEpoch,
+    type TakeoverPolicy,
+} from "./server/takeover-machine.js";
+import { observeWireTools } from "./server/tool-surface.js";
 
 /**
  * #2155 session self-heal: a stuck session must not spin forever.
@@ -82,6 +89,50 @@ function selfHealOf(session: Session): SelfHealStateView | undefined {
     return { detected: rec["detected"], action: rec["action"], since: rec["since"] };
 }
 
+function readTakeoverEpoch(session: Session, st: SelfHealCounters): TakeoverEpoch {
+    const active = selfHealOf(session);
+    const raw = session.metadata["epoch"];
+    const base =
+        raw !== null && typeof raw === "object" && typeof (raw as Record<string, unknown>)["generation"] === "number"
+            ? (raw as TakeoverEpoch)
+            : createTakeoverEpoch(Date.now(), 0);
+    return {
+        generation: base.generation,
+        startedAt: base.startedAt,
+        ...(st.lastReductionKey !== undefined ? { lastReductionKey: st.lastReductionKey } : {}),
+        idleStreak: st.idleStreak,
+        zombieStreak: st.zombieStreak,
+        ...(active !== undefined &&
+        (active.detected === "plugin-lane-gone" || active.detected === "nudge-idle") &&
+        (active.action === "degrade-to-proxy" || active.action === "suppress-nudge")
+            ? { selfHeal: { detected: active.detected, action: active.action, since: active.since } }
+            : {}),
+    };
+}
+
+function syncTakeoverEpoch(session: Session, st: SelfHealCounters, epoch: TakeoverEpoch): void {
+    st.lastReductionKey = epoch.lastReductionKey;
+    st.idleStreak = epoch.idleStreak;
+    st.zombieStreak = epoch.zombieStreak;
+    session.metadata["epoch"] = epoch;
+    if (epoch.selfHeal !== undefined) {
+        session.metadata["selfHeal"] = {
+            detected: epoch.selfHeal.detected,
+            action: epoch.selfHeal.action,
+            since: epoch.selfHeal.since,
+        };
+    } else {
+        delete session.metadata["selfHeal"];
+    }
+}
+
+const SELF_HEAL_POLICY: TakeoverPolicy = {
+    selfHealWindow: SELF_HEAL_WINDOW,
+    suppressCapMs: SELF_HEAL_SUPPRESS_CAP_MS,
+    mediaByteRampBytes: 32 * 1024 * 1024,
+    mediaByteCriticalBytes: 64 * 1024 * 1024,
+};
+
 /** True when this session's nudge injection is suppressed (D1 remedy, or the
  * D2 fallback when the degrade is unavailable). Gates every willInjectNudge
  * site so both the regular and the emergency path go quiet together. */
@@ -102,22 +153,16 @@ export function pluginLaneDegraded(session: Session): boolean {
  * the round's evaluation hook runs). */
 export function pluginLaneRestore(session: Session, headerPresent: boolean, log: LogFn): boolean {
     if (!headerPresent || selfHealOf(session)?.action !== "degrade-to-proxy") return false;
-    clearSelfHeal(session);
-    const st = counters.get(session);
-    if (st) {
-        st.zombieStreak = 0;
-        st.idleStreak = 0;
-    }
+    const st = counters.get(session) ?? { lastReductionKey: undefined, zombieStreak: 0, idleStreak: 0 };
+    counters.set(session, st);
+    const res = stepTakeover(readTakeoverEpoch(session, st), { type: "PluginHeaderSeen", now: Date.now() }, SELF_HEAL_POLICY);
+    syncTakeoverEpoch(session, st, res.epoch);
     log("info", `[${session.id}] [self-heal] plugin lane is back (plugin header) — session restored to plugin mode`);
     return true;
 }
 
 function clearSelfHeal(session: Session): void {
     delete session.metadata["selfHeal"];
-}
-
-function armSelfHeal(session: Session, detected: "plugin-lane-gone" | "nudge-idle", action: SelfHealAction): void {
-    session.metadata["selfHeal"] = { detected, action, since: Date.now() };
 }
 
 /** Fingerprint of "a reduction landed": a committed fold advances
@@ -135,40 +180,13 @@ function isBiliToolName(name: string): boolean {
     return name.startsWith("mcp__bili__") || PROXY_TOOL_NAMES.has(name);
 }
 
-const TOOL_WALK_MAX_DEPTH = 8;
-// Codex serializes an MCP server on the Responses wire as a namespace entry
-// named exactly `mcp__<server>` whose members carry BARE names (openai/codex:
-// callable_namespace = format!("mcp__{server_name}")); the flat
-// `mcp__bili__<tool>` spelling is the legacy/other-host form. Both declare the
-// same MCP lane (#3522). Exact match only — `mcp__bilibili` must not count.
-const MCP_BILI_NAMESPACE_NAME = "mcp__bili";
-
-function declaresMcpBiliInList(entries: unknown, depth: number): boolean {
-    if (!Array.isArray(entries) || depth > TOOL_WALK_MAX_DEPTH) return false;
-    for (const entry of entries) {
-        if (entry === null || typeof entry !== "object") continue;
-        const rec = entry as Record<string, unknown>;
-        const name = rec["name"];
-        if (typeof name === "string" && (name.startsWith("mcp__bili__") || name === MCP_BILI_NAMESPACE_NAME)) return true;
-        const fn = rec["function"];
-        if (fn !== null && typeof fn === "object") {
-            const name = (fn as Record<string, unknown>)["name"];
-            if (typeof name === "string" && name.startsWith("mcp__bili__")) return true;
-        }
-        if (declaresMcpBiliInList(rec["functionDeclarations"], depth + 1)) return true;
-        if (declaresMcpBiliInList(rec["tools"], depth + 1)) return true;
-    }
-    return false;
-}
-
 /** Strict MCP-lane evidence: the request itself declares the fixed bili MCP
  *  server — either as flat `mcp__bili__<tool>` names (legacy/other hosts) or
  *  as a Codex-style Responses namespace entry named exactly `mcp__bili`.
  *  Bare ACP names can also be wire-injected by the proxy, so they must not
  *  authorize a pending MCP registration (#3522). */
 export function declaresMcpBiliToolsOnWire(parsed: unknown): boolean {
-    if (parsed === null || typeof parsed !== "object") return false;
-    return declaresMcpBiliInList((parsed as Record<string, unknown>)["tools"], 0);
+    return observeWireTools(parsed).declaresMcpBili;
 }
 
 export function countBiliToolUses(messages: CoreMessage[]): number {
@@ -182,9 +200,15 @@ type SelfHealRoundInputs = {
     pluginHeaderPresent: boolean;
     /** the request's own tools array declares bili tools (live MCP lane) */
     biliToolsDeclared: boolean;
-    /** a nudge was injected into this round's payload, or the round carried
-     * admitted over-limit pressure held only by the #3461 backoff ("gated") */
+    /** Legacy combined pressure flag (used when explicit nudgeDelivered/nudgeGated
+     *  are omitted by direct callers). */
     nudgeActive: boolean;
+    /** True ONLY when a nudge was actually delivered to the model this round
+     *  (`nudgeOutcome === "injected"`). Drives D1 `idleStreak`. */
+    nudgeDelivered?: boolean;
+    /** True when over-limit pressure was admitted by standing gates but held by
+     *  backoff (`nudgeOutcome === "gated"`). Drives D2 `zombieStreak` only. */
+    nudgeGated?: boolean;
     /** bili tool_use entries in the re-sent history (plugin-mode evidence the agent is still compressing) */
     biliToolUses: number;
     /** wire tool injection is available for the degrade remedy */
@@ -200,88 +224,54 @@ export function resetSelfHeal(session: Session): void {
     counters.delete(session);
 }
 
-/** Evaluate one prepared round. Pure w.r.t. inputs; mutates only the WeakMap
- * counters and (on transitions) session.metadata.selfHeal. Called once per
- * HTTP request after prepare, on EVERY main round — the kernel emits a
- * NudgeDecision whether it injects or not (#4578); bypass lanes leave nudge
- * undefined and never reach it. */
+/** Evaluate one prepared round through the pure `stepTakeover` state machine. */
 export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInputs, log: LogFn): void {
     const st = counters.get(session) ?? { lastReductionKey: undefined, zombieStreak: 0, idleStreak: 0 };
     counters.set(session, st);
-    const key = reductionKeyOf(session);
-    const reduction = st.lastReductionKey !== undefined && key !== st.lastReductionKey;
-    st.lastReductionKey = key;
-
-    const active = selfHealOf(session);
-    // #3004: time cap BEFORE evidence recovery — a suppression older than the
-    // cap clears unconditionally so the nudge channel gets a fresh chance even
-    // when no compression evidence ever arrives (the circular-wait case).
-    if (active !== undefined && active.action === "suppress-nudge" && Date.now() - active.since >= SELF_HEAL_SUPPRESS_CAP_MS) {
-        clearSelfHeal(session);
-        st.zombieStreak = 0;
-        st.idleStreak = 0;
-        log("info", `[${session.id}] [self-heal] nudge suppression expired after ${Math.round((Date.now() - active.since) / 60_000)} min without compression evidence — re-enabling the nudge channel (re-arms after ${SELF_HEAL_WINDOW} more idle rounds if still ignored) (#3004)`);
-    }
-    // Recovery: evidence first, detection second — a recovered session can
-    // re-arm later if it goes idle again (streaks restart from this round).
-    if (active !== undefined && selfHealOf(session) !== undefined) {
-        if (active.action === "degrade-to-proxy" && inputs.pluginHeaderPresent) {
-            // NOTE: biliToolsDeclared is deliberately NOT a recovery signal
-            // here — after degrading, OUR OWN wire injection puts the ACP tools
-            // on every request, so "tools on the wire" would clear the degrade
-            // on the first degraded round and the session would oscillate
-            // (degrade -> clear -> zombie streak -> degrade). Only the plugin
-            // header (the client actually re-registered) restores plugin mode.
-            clearSelfHeal(session);
-            st.zombieStreak = 0;
-            st.idleStreak = 0;
-            log("info", `[${session.id}] [self-heal] plugin lane is back (live marker on request) — session restored to plugin mode`);
-        } else if (active.action === "suppress-nudge" && (reduction || inputs.biliToolUses > 0)) {
-            clearSelfHeal(session);
-            st.zombieStreak = 0;
-            st.idleStreak = 0;
-            log("info", `[${session.id}] [self-heal] compression resumed — nudge suppression lifted`);
-        }
-    }
-
+    const now = Date.now();
     const pluginBound = typeof session.metadata["pluginAgent"] === "string";
-    // #4578: the IDLE streak counts IGNORED nudges, so its reset is NOT
-    // gated on the nudge — this hook runs on every main round (the kernel
-    // emits a NudgeDecision whether it injects or not), and a fold lands
-    // BETWEEN injections, first observed by an ordinary round. Old code
-    // consumed that reduction without resetting, so every 5th INJECTED
-    // nudge armed suppression regardless of intervening compressions.
-    // Evidence resets whenever seen; only nudge-carrying rounds earn idle
-    // credit (an idle session must not accrue it). Zombie credit stays
-    // nudge-gated: a dead lane surviving on preflight refolds must still
-    // degrade.
-    const zombieSignal = pluginBound && !inputs.pluginHeaderPresent && !inputs.biliToolsDeclared;
-    if (reduction || inputs.biliToolUses > 0) {
-        st.idleStreak = 0;
-        if (inputs.nudgeActive) st.zombieStreak = 0;
-    } else if (inputs.nudgeActive) {
-        st.idleStreak += 1;
-        st.zombieStreak = zombieSignal ? st.zombieStreak + 1 : 0;
-    }
+    const nudgeDelivered = inputs.nudgeDelivered ?? inputs.nudgeActive;
+    const nudgeGated = inputs.nudgeGated ?? false;
 
-    if (selfHealOf(session) !== undefined) return;
-    if (pluginBound && st.zombieStreak >= SELF_HEAL_WINDOW) {
-        if (inputs.degradeAvailable) {
-            armSelfHeal(session, "plugin-lane-gone", "degrade-to-proxy");
-            log("warn", `[${session.id}] [self-heal] plugin lane gone for ${st.zombieStreak} nudged rounds (no x-bili-plugin header, no bili tools declared) — session degraded to proxy mode: ACP tools re-injected wire-side, nudge kept`);
-        } else {
-            armSelfHeal(session, "plugin-lane-gone", "suppress-nudge");
-            log("warn", `[${session.id}] [self-heal] plugin lane gone for ${st.zombieStreak} nudged rounds — wire injection unavailable (compress.injectTool=false), nudge suppressed for this session`);
-        }
-        st.zombieStreak = 0;
-        st.idleStreak = 0;
-        return;
-    }
-    if (st.idleStreak >= SELF_HEAL_WINDOW) {
-        armSelfHeal(session, "nudge-idle", "suppress-nudge");
-        log("warn", `[${session.id}] [self-heal] nudge idle for ${st.idleStreak} rounds (injected but nothing ever compressed) — nudge suppressed for this session until compression resumes`);
-        st.idleStreak = 0;
-        st.zombieStreak = 0;
+    const res = stepTakeover(
+        readTakeoverEpoch(session, st),
+        {
+            type: "RoundEvaluated",
+            now,
+            reductionKey: reductionKeyOf(session),
+            biliToolUses: inputs.biliToolUses,
+            pluginBound,
+            pluginHeaderPresent: inputs.pluginHeaderPresent,
+            biliToolsDeclared: inputs.biliToolsDeclared,
+            nudgeDelivered,
+            nudgeGated,
+            degradeAvailable: inputs.degradeAvailable,
+        },
+        SELF_HEAL_POLICY,
+    );
+    syncTakeoverEpoch(session, st, res.epoch);
+
+    switch (res.transition) {
+        case "suppress-expired":
+            log("info", `[${session.id}] [self-heal] nudge suppression expired after ${Math.round((res.expiredAfterMs ?? 0) / 60_000)} min without compression evidence — re-enabling the nudge channel (re-arms after ${SELF_HEAL_WINDOW} more idle rounds if still ignored) (#3004)`);
+            break;
+        case "plugin-restored":
+            log("info", `[${session.id}] [self-heal] plugin lane is back (live marker on request) — session restored to plugin mode`);
+            break;
+        case "suppress-lifted-evidence":
+            log("info", `[${session.id}] [self-heal] compression resumed — nudge suppression lifted`);
+            break;
+        case "armed-degrade-to-proxy":
+            log("warn", `[${session.id}] [self-heal] plugin lane gone for ${res.armedStreak ?? SELF_HEAL_WINDOW} nudged rounds (no x-bili-plugin header, no bili tools declared) — session degraded to proxy mode: ACP tools re-injected wire-side, nudge kept`);
+            break;
+        case "armed-suppress-zombie":
+            log("warn", `[${session.id}] [self-heal] plugin lane gone for ${res.armedStreak ?? SELF_HEAL_WINDOW} nudged rounds — wire injection unavailable (compress.injectTool=false), nudge suppressed for this session`);
+            break;
+        case "armed-suppress-idle":
+            log("warn", `[${session.id}] [self-heal] nudge idle for ${res.armedStreak ?? SELF_HEAL_WINDOW} rounds (injected but nothing ever compressed) — nudge suppressed for this session until compression resumes`);
+            break;
+        default:
+            break;
     }
 }
 
@@ -328,31 +318,11 @@ export function declaredToolEntries(parsed: unknown, protocol: string): Array<Re
  * the healthy-plugin case. Declarations are read from EVERY wire location
  * (#5527: declaredToolEntries), not only the top-level `tools` array. */
 export function biliToolsDeclaredOnWire(parsed: unknown, protocol: string, named?: string): boolean {
-    // #3417: with `named`, reachability is judged for the SPECIFIC tool the
-    // caller is about to advertise (e.g. the nudge names "compress") — a lane
-    // that only exposes acp_status must not arm the compress surface
-    // (#3403 review follow-up). Without it, any bili tool counts (legacy use).
-    const wanted = (name: string): boolean => named === undefined ? isBiliToolName(name) : name === named;
-    for (const rec of declaredToolEntries(parsed, protocol)) {
-        // anthropic / responses: flat { name }.
-        const flat = typeof rec["name"] === "string" ? (rec["name"] as string) : undefined;
-        if (flat !== undefined && wanted(flat)) return true;
-        // openai chat: { function: { name } }.
-        const fn = rec["function"];
-        if (fn !== null && typeof fn === "object") {
-            const inner = (fn as Record<string, unknown>)["name"];
-            if (typeof inner === "string" && wanted(inner)) return true;
-        }
-        // google: { functionDeclarations: [{ name }] }.
-        const decls = rec["functionDeclarations"];
-        if (Array.isArray(decls)) {
-            for (const d of decls) {
-                if (d !== null && typeof d === "object") {
-                    const n = (d as Record<string, unknown>)["name"];
-                    if (typeof n === "string" && wanted(n)) return true;
-                }
-            }
-        }
+    const obs = observeWireTools(parsed, protocol);
+    const wanted = (name: string): boolean => (named === undefined ? isBiliToolName(name) : name === named);
+    for (const e of obs.entries) {
+        if (wanted(e.name) || wanted(e.qualifiedName)) return true;
+        if (e.isMcpBili && named === `mcp__bili__${e.name}`) return true;
     }
     return false;
 }
