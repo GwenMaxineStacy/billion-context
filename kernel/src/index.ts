@@ -33,12 +33,14 @@ export {
 } from "./refs.js";
 export {
   prune,
+  coveredRangesOf,
   baseIdOf,
   isCovered,
   SUMMARY_HEADER,
   summaryMessageId,
   isSummaryMessageId,
   isRenderedSummaryMessage,
+  summaryBlockIdOf,
 } from "./prune.js";
 export { syncBlocks } from "./sync.js";
 export {
@@ -53,6 +55,7 @@ export {
   estimateTokensFast,
   createBpeTokenizer,
   countMessageTokens,
+  thinkingTokenValue,
 } from "./tokenize.js";
 export type { TokenCountFn } from "./tokenize.js";
 export { renderNudgeText, formatRanges, ONE_CALL_HINT } from "./nudge-text.js";
@@ -275,6 +278,8 @@ export {
   renderRefsNode,
   createRenderRefsNode,
   formatTagTime,
+  acpTag,
+  classifyType,
 } from "./render-refs.js";
 export type { RenderStrategy } from "./render-refs.js";
 export { resolveTransformChannel } from "./transform-channel.js";

@@ -994,10 +994,8 @@ export function fileStorageUnified(): string | undefined {
  *  `{ percent: 100 }` config armed routing while the DDL/kv/affinity side
  *  stayed legacy. Mirrors rollout.resolveInternal's tiers minus install-id
  *  bucketing: env force ("0"/"false" = off, anything else set = on), then
- *  the explicit config boolean; percent-only configs fall closed because
- *  the built-in plan's egressPlane percent is 0 (opt-in feature). The
- *  rollout percent field for egressPlane is therefore intentionally inert —
- *  staged GA goes through `enabled: true` / the env var, not bucketing. */
+ *  the explicit config boolean. Preserve the stable branch opt-in for existing
+ *  stores. Explicit config and environment overrides still win. */
 export function egressPlaneGateOn(): boolean {
     const envRaw = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     if (envRaw !== undefined) return envRaw !== "0" && envRaw !== "false";

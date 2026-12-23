@@ -72,6 +72,11 @@ const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", 
 // ---------------------------------------------------------------------------
 
 test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 12 back in", () => {
+    // The egress plane is DEFAULT-ON since the 2026-12-09 owner ruling, and
+    // the gate-ON DDL adds the egress_debug table — pin the gate OFF here so
+    // this test keeps testing the table gate itself, not the new default.
+    const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = mkdtempSync(join(testRoot, "a1-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
@@ -86,10 +91,15 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
     } finally {
         db.close();
         rmBestEffort(dir);
+        if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
     }
 });
 
 test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this change)", () => {
+    // Gate pinned OFF (see A1): the default-ON egress plane adds egress_debug
+    // to a fresh migrate; this test pins the pre-change 20-table shape.
+    const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = mkdtempSync(join(testRoot, "a1b-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
@@ -98,6 +108,7 @@ test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this c
     } finally {
         db.close();
         rmBestEffort(dir);
+        if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
     }
 });
 
@@ -719,7 +730,7 @@ test("C5: a latched record-only turn still refreshes the identity row (title lan
         let row = db.prepare(`SELECT title, metadata_json FROM sessions WHERE session_id = ?`).get(sid) as { title: string | null; metadata_json: string };
         assert.equal(row.title, null, "title not derived yet on turn 1");
         assert.equal(JSON.parse(row.metadata_json).egressAuthority, true, "the latch PERSISTS in the row (load restores it from metadata_json)");
-        // The turn-1 record (what recordAuthorityTurn appends for the lane).
+        // The turn-1 record (what the lane's record call appends).
         store.egressAppendTurn(sid, [{ type: "I", rid: 1, msgid: "m1", after: null, tokens: 5, typeTag: "text", bytes: "hello" }], 0, Date.now());
         // Turn 2 — the pin FAILED this turn (host declared no ids): the lane
         // calls the seam with armed=false. The record-only path must STILL

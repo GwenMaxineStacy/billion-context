@@ -1,5 +1,7 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
+import { EgressInvariantFaultError, isEgressRecordingFault } from "../storage/egress-record.js";
+import { EgressFullTableLoadError } from "../storage/egress-state.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -38,7 +40,7 @@ import { applyEgressTransforms, type EgressTransformBase } from "../egress-trans
 import { currentFetchTransport } from "../fetch-transport.js";
 import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
 import { log as loggerLog } from "../logger.js";
-import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, rawDumpDir as knobRawDumpDir } from "../knobs.js";
+import { dumpReqAllowed as knobDumpReqAllowed, egressPlaneGateOn, limitsMaxMessages, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { applyLaneCredential, laneCredential } from "../lane-credentials.js";
 import { getStore } from "../persist.js";
@@ -80,6 +82,7 @@ import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { prependAcpTagToWire, appendAnchorToWire } from "./acp-tag-wire.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -377,19 +380,60 @@ async function forwardCaptured(
     onWireBody?: (body?: Buffer | string) => void,
     releaseRequestInput?: () => void,
 ): Promise<void> {
+    // #4861: persistence answers "did the upstream turn finish?", not "is the
+    // client socket still open?" — a client that hangs up on the terminal frame
+    // (pi's shape) must not lose the finished reply. Partial turns (no terminal)
+    // are still never captured.
+    const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepared.session, () => true, prepared.protocol, prepared.egressPendingHandle) : undefined;
+    // #8970: terminal booking hook. Stream pipes that never run the kernel loop
+    // (raw passthrough / JSONL strip / reasoning guard / zed / non-SSE reset-after-
+    // success / forged responses) have no save()/foldEarly() of their own — the
+    // finally below books their deferred req batch when completion.done, and
+    // drops it on every error/abort exit (no done, no book). Hooked lanes settle
+    // their own pending, so the hook is a no-op there. The try/finally lives in
+    // THIS wrapper, not inside the body: TS closure narrowing breaks under try
+    // blocks, and the body's closures reference \`prepared\` and must keep it.
+    const completion = { done: false };
+    try {
+        await forwardCapturedInner(req, res, opts, body, prepared, core, config, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModelHint, onWireBody, releaseRequestInput, reply, completion);
+    } finally {
+        try { reply?.finalizeStream(completion.done); } catch (err) {
+            loggerLog("error", `[egress] deferred finalize fault: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+}
+
+async function forwardCapturedInner(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    opts: ProxyOptions,
+    body: Buffer | string,
+    prepared: Prepared | null,
+    core: CompressionCore,
+    config: Config,
+    log: (level: string, msg: string) => void,
+    route: ReturnType<typeof resolveUpstream>,
+    instanceId: string,
+    affinity?: string,
+    overflowRefold?: (realWindow: number | undefined) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>,
+    v1Meta?: Record<string, unknown>,
+    throttleModelHint?: string,
+    onWireBody?: (body?: Buffer | string) => void,
+    releaseRequestInput?: () => void,
+    /** #8970: the turn's reply capture (created by the wrapper) + the
+     *  stream-completion flag the hook lanes set. */
+    reply?: ReturnType<typeof createHandoffReply> | undefined,
+    completion: { done: boolean } = { done: false },
+): Promise<void> {
     const forwardStartedAt = Date.now();
     const hostOwnsTruncationRecovery = req.headers[BILI_HOST_RECOVERY_OWNER_HEADER] === BILI_HOST_RECOVERY_OWNER_OMP;
-    // #4861: persistence answers "did the upstream turn finish?", not "is the
-// client socket still open?" — a client that hangs up on the terminal frame
-// (pi's shape) must not lose the finished reply. Partial turns (no terminal)
-// are still never captured.
-const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepared.session, () => true, prepared.protocol) : undefined;
-    // E2: a codex native-compaction request intercepted in prepare() carries a
+        // E2: a codex native-compaction request intercepted in prepare() carries a
     // forged success response — serve it without contacting upstream.
     if (prepared?.codexForge) {
         onWireBody?.();        releaseRequestInput?.();        log("info", `[${prepared.session.id}] codex compact served locally (${prepared.codexForge.kind}); upstream not contacted`);
         if (!res.headersSent) res.writeHead(200, { "content-type": prepared.codexForge.contentType });
         res.end(prepared.codexForge.body);
+        completion.done = true; // #8970: forged success = res done; book the req
         return;
     }
     // #2740: auto-mode classifier one-shots are answered locally — same
@@ -400,6 +444,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         log("info", `[${prepared.session.id}] auto-mode classifier served locally (${prepared.autoModeForge.variant}); upstream not contacted`);
         if (!res.headersSent) res.writeHead(200, { "content-type": prepared.autoModeForge.contentType });
         res.end(prepared.autoModeForge.body);
+        completion.done = true; // #8970: forged success = res done; book the req
         return;
     }
     // #300: stamp the chain marker ONLY when this instance actually processed
@@ -909,9 +954,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // is a SEPARATE plane: body biliMsgIds (MSG_IDS_BODY_FIELD) is a BODY
     // field (count only — it is stripped before forwarding), x-bili-pf-tail-ids
     // / x-bili-branch-
-    // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
-    // in prepare so it arrives via Prepared.envDebug (cmd/anchorId/entry
-    // count) plus its x-bili-ack reply header. Never folded into the header
+    // ids are HEADERS. Never folded into the header
     // JSON. Evidence table: never pruned, and this must NEVER break the
     // request path.
     let egDebugRowId = 0;
@@ -937,11 +980,6 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
             const branch = req.headers["x-bili-branch-ids"];
             if (typeof branch === "string" && branch.length > 0) idsObj["hdr.x-bili-branch-ids"] = branch;
-            // Envelope (discussions/7978): x_bili_env is a BODY field stripped
-            // during prepare (never forwarded upstream), so the regex above
-            // can never see it — the prepare lane hands its identity over via
-            // Prepared.envDebug. Identity only: cmd + anchorId + entry count.
-            if (prepared?.envDebug !== undefined) idsObj["body.x_bili_env"] = prepared.envDebug;
             // The matching ack (x-bili-ack, bili→client) is built at prepare
             // time and rides responseExtraHeaders — the upstream reply never
             // carries it, so it is recorded here too (it is the fence the
@@ -2108,6 +2146,25 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 respHeaders["x-bili-cause"] = "upstream-size";
                 respHeaders["x-bili-retryable"] = "false";
             }
+        } else if (
+            prepared &&
+            upstream.status === 400 &&
+            !inspectContextOverflow(upstream.status, bodyText).isOverflow &&
+            !/reasoning_(?:content|text)|content\[\]\.thinking/i.test(bodyText)
+        ) {
+            // #8509: a GENERIC 400 — no overflow marker (the #7537 size block above
+            // did not fire) and not a reasoning-echo case. A relay that wraps the real
+            // upstream error in an opaque message lands here: bili's self-heal cannot
+            // engage (no marker to act on) and the body carries no size verdict, so this
+            // is the only trace bili keeps of what it sent. The real cause is in the
+            // relay's own logs / the raw request dump; log the measurement as evidence,
+            // NOT a size verdict.
+            const genMeasured = measuredOutbound(prepared);
+            const genWindow = typeof prepared.session.metadata.effectiveContextLimit === "number" && prepared.session.metadata.effectiveContextLimit > 0
+                ? prepared.session.metadata.effectiveContextLimit
+                : 0;
+            const genInboundBytes = typeof wireBody === "string" ? wireBody.length : wireBody ? wireBody.length : 0;
+            log("warn", `[${errSid}] upstream 400 with no overflow marker and no size verdict — a generic malformed/schema rejection (#8509): the upstream rejected the body but the response carries no marker or size verdict to act on, so the cause is not encoded here — check the relay's own logs / the raw request dump for the real reason. bili measured outbound ~${genMeasured?.tokens?.toLocaleString("en-US") ?? "n/a"} TEXT tokens${genMeasured?.breakdown ? ` (${measuredBreakdownClause(genMeasured.breakdown)})` : ""}, inbound ${genInboundBytes.toLocaleString("en-US")} bytes, effective window ${genWindow.toLocaleString("en-US")} (model=${prepared.model ?? "unknown"}); NOT a size verdict — the upstream body passes through verbatim`);
         }
         if (prepared?.session && prepared.nudgeStampsBefore && upstream.status >= 400 && upstream.status < 500) rejectNudge(prepared.session, prepared.nudgeStampsBefore, upstream.status);
         // #4204: feed this send's FINAL verdict. A model-scoped KeyRing 429 is
@@ -2284,7 +2341,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 pluginBody = a;
                 dumpRaw = dumpStreamToFile(b, opts.dumpSse, `${Date.now()}-${safeSessionId(prepared.session.id)}-raw.sse`);
             }
-            if (prepared.stream) {
+            const googleJsonStream = prepared.protocol === "google" &&
+                (upstream.headers.get("content-type") ?? "").includes("application/json");
+            if (prepared.stream && !googleJsonStream) {
                 // #2328: what the pipes know about the upstream HTTP response —
                 // first attempt's status/content-type (a resolveFakeCompletion
                 // re-send is not reflected; the pipes' own diag says which
@@ -2314,6 +2373,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         prepared.session,
                         (msg) => log("info", `[${prepared.session.id}] ${msg}`),
                     );
+                    completion.done = true; // #8970: JSONL strip has no reply hook
                 } else if (prepared.protocol === "responses") {
                     // #732/#821 applies to this pipe too (#871): the agent's own
                     // body, held here with its URL and headers, is re-issued once
@@ -2415,6 +2475,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     config: rg,
                     log: (msg) => log("info", msg),
                 });
+                completion.done = true; // #8970: guard completed the turn
                 return;
             }
         }
@@ -2497,6 +2558,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // rewrites on this lane; an in-stream loop is structurally
             // unreachable, #3177 reasoning).
             await pipeThrough(responseBody, res);
+            completion.done = true; // #8970: raw passthrough completed
         } else if (prepared && prepared.resetAfterSuccess) {
             const [toClient, toObserve] = responseBody.tee();
             const observed = observeResponsesTerminalState(toObserve, prepared.stream);
@@ -2535,6 +2597,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 );
             } else {
                 await pipeThrough(toClient, res);
+                completion.done = true; // #8970: raw passthrough completed
             }
             const terminal = await observed;
             if (terminal === "completed") {
@@ -2549,6 +2612,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // same rationale as the SSE branch below).
             const p = prepared;
             await pipePluginJsonlWithStrip(responseBody, res, undefined, (msg) => log("info", `[${p.session.id}] ${msg}`));
+            completion.done = true; // #8970: JSONL strip has no reply hook
         } else if (
             prepared &&
             prepared.stream &&
@@ -2632,6 +2696,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             await pipePluginJson(responseBody, res, undefined, prepared.protocol, undefined, undefined, undefined, reply);
         } else {
             await pipeThrough(responseBody, res);
+            completion.done = true; // #8970: raw passthrough completed
         }
         // #2347: the raw-SSE dump is finished in the safety-net finally below —
         // an inline await here would be skipped when a pipe rejects.
@@ -2812,9 +2877,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 if (res.destroyed || res.writableEnded) break;
                 {
                     const s = chunk.toString("utf8");
-                    if (s.includes("\x3cacp ") || s.includes("\x3c/acp")) {
-                        log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains \x3cacp tag`);
-                    } else if (!protocolFragmentWarned && containsToolCallXmlFragment(s)) {
+                    // #8920: the acp tag riding this reply stream is the record-time
+                    // tag the compress loop prepends at the head of the content (it
+                    // mints the rid on the first text chunk — see core.ts
+                    // emitTextFrameLive) — an intentional tag, not an echo and not the
+                    // retired #8759 serve-time re-stamp — so there is nothing to strip
+                    // or echo-detect here. The tool-call XML fragment warning is
+                    // independent of the acp tag and stays.
+                    if (!protocolFragmentWarned && containsToolCallXmlFragment(s)) {
                         protocolFragmentWarned = true;
                         log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains tool-call XML fragment (left untouched)`);
                     }
@@ -2827,6 +2897,19 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             }
             res.end();
         } catch (e) {
+            // #9061 batch-3 (rule 0 — 兜底移除): an egress invariant fault or a
+            // marked eg-mode reply-recording fault (fed here by core.ts:1777
+            // ctx.reply?.save()) is a hard fault — never degrade it to an in-band
+            // "stream error" frame, which attributes it to upstream/transport and
+            // returns HTTP 200. Rethrow so the dispatch funnel answers 5xx with
+            // egress attribution; headers are already sent, so the funnel just
+            // ends the response + logs (emitStreamError is skipped).
+            if (e instanceof EgressInvariantFaultError) throw e;
+            // #9130 ruling: the full-table-load assertion is a hard fault — rethrow it
+            // so the dispatch funnel answers 5xx with egress attribution, instead of
+            // emitStreamError below degrading it to an in-band frame over HTTP 200.
+            if (e instanceof EgressFullTableLoadError) throw e;
+            if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
             emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
         } finally {
             clearUpstreamTimer();
@@ -2947,10 +3030,59 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 } else {
                     await withSessionLock(prepared.session, () => rewriteJsonResponseAsync(json, ctx, clientAbort.signal));
                 }
+                // Side requests (title/compaction/etc.) carry reply=undefined
+                // (the createHandoffReply gate above), so captureHandoffJson is
+                // a no-op for them — only main-conversation replies are captured.
                 captureHandoffJson(reply, prepared.protocol, json);
+                // save() mints the reply's rid and records the captured row in the
+                // flow table. #8759 retired the OLD serve-time wire stamp (a
+                // look-ahead re-stamp with constructive bugs — #8856); #8920 puts a
+                // tag back on the wire, but a DIFFERENT one: the record-time tag
+                // minted into the flow-table row by save(), extracted from those
+                // exact stamped bytes — derived from the correct record-time stamp,
+                // NOT a serve-time re-stamp.
                 reply?.save();
+                // #8920: carry that record-time acp tag back to the client so it
+                // can read each message's rid off the response (#8915 positions
+                // messages by rid instead of branch length). Per the owner's
+                // decision the tag is spliced verbatim into the head of the reply
+                // content (not a side field); the host strips it when rendering.
+                const acpCitationTag = reply?.citation();
+                if (acpCitationTag != null && acpCitationTag !== "") prependAcpTagToWire(json, prepared.protocol, acpCitationTag);
+                // #9036: append the wire anchor (the reply's LAST booked ledger
+                // row, ANY content type) so the client's echoed body gives the
+                // incremental probe a fork point that tracks the ledger — a
+                // tool-call / reasoning ending included. Same record-time
+                // discipline as the citation tag; a frame this codec does not
+                // recognise simply does not carry the anchor (no corruption).
+                const egressAnchor = reply?.anchorTag();
+                if (egressAnchor != null) appendAnchorToWire(json, prepared.protocol, egressAnchor);
                 res.end(JSON.stringify(json));
-            } catch {
+            } catch (err) {
+                // #8856 (review P2-3): the owner's citation-tag assertion is a hard
+                // fault — rethrow so the dispatch funnel answers it loudly instead of
+                // downgrading to the raw upstream dump below. Every other error keeps
+                // the pre-#8856 best-effort behavior.
+                if (err instanceof EgressInvariantFaultError) throw err;
+                // #9130 ruling: the full-table-load assertion is a hard fault — propagate,
+                // never the raw-upstream 200 dump below (mirrors the streaming twin above).
+                if (err instanceof EgressFullTableLoadError) throw err;
+                // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
+                // failure", #9061 batch-3): an eg-mode egress recording fault is a
+                // hard fault — rethrow so the dispatch funnel answers it loudly
+                // (5xx), never the silent raw upstream dump below. Marked at the
+                // throw site (save()) so only egress faults land here, not genuine
+                // upstream/codec errors (which keep the pre-batch best-effort dump).
+                if (egressPlaneGateOn() && isEgressRecordingFault(err)) throw err;
+                // #9072-H2: the raw dump below used to be SILENT — any error in the
+                // usage-settle / ledger-save / wire-anchor / citation chain dropped
+                // this turn from the ledger while the client still got a clean 200,
+                // with zero log. Rule 0 forbids a silent fallback: log the degraded
+                // turn loudly (naming what was skipped) so a ledger miss is visible
+                // to operators, THEN serve the raw upstream. Beyond the two hard
+                // faults above (invariant rethrow, eg recording-fault rethrow),
+                // everything else is best-effort + log, not best-effort + silence.
+                loggerLog("error", `[${prepared.session.id}] [relay-json] response finalize failed — serving RAW upstream; this turn is NOT booked in the ledger (usage settle / ledger save / wire anchor / citation tag skipped): ${err instanceof Error ? err.message : String(err)}`);
                 res.end(text);
             }
         } finally {

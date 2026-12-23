@@ -585,83 +585,6 @@ function h6Eval(roots, cell) {
   return { status: "pass", value, detail: `all identity rows carry client/kernel ids (client=${cls.client}, kernel=${cls.kernel})` };
 }
 
-// ------------------------------------- H7: NEW plugin envelope (x_bili_env)
-// issue #8117 — the NEW Envelope (PR #7983 / discussions #7978 v5): a single
-// body field `x_bili_env` {v:1, cmd: create|append, anchorId?, entries:[{id,
-// msg: <OpenAI wire msg>}]}. The client only COLLECTS ids; bili ALIGNS-AND-
-// AUTHORIZES. v5: no h_ fallback — malformed → 400 envelope_malformed (client
-// permanently bails to the legacy lane, an explicit one-way degrade).
-// The field is DELETED from the body unconditionally before the model (the
-// recorder never sees it), so — like H8 — evidence is server-side only:
-//   accepted (info, prepare-openai.ts):
-//     "envelope: create entries=N element(s)"
-//     "envelope: append anchor=<id> tail=N element(s)"
-//     "envelope: minimal body spliced"
-//   rejected (400, envelope.ts / prepare-openai.ts):
-//     "envelope_malformed"  — version skew / wrong shape / system-in-entries
-//     "envelope_reanchor"   — anchor not in the live ledger, or whole-append
-//                             replay (DESIGNED recovery: the client re-creates)
-//     "x_bili_env present while the egress envelope gate is off" — rollout drift
-//     "x_bili_env is only accepted on the OpenAI lane (v1)"       — wrong wire
-// Scope (v1): the envelope rides ONLY the OpenAI (IC) lane and needs the
-// egress plane on (egressPlane + pluginEnvelope rollout). Non-IC cells and
-// CA (egress-off) cells are skip by design.
-// Ladder: gate-off drift → fail; wrong-lane → fail; malformed (other) → fail
-// (wiring/version wrong); accepted>0 → pass (reanchor alongside accepted =
-// normal fold recovery, counted in value); reanchor/replay only, no accepted
-// → fail (stuck re-looping); nothing observed → collect (host does not
-// attach the new envelope in this build — the "which clients lack it" answer).
-const H7_ENV_SIGNALS = [
-  ["envCreate", /envelope: create entries=/],
-  ["envAppend", /envelope: append anchor=/],
-  ["envSpliced", /envelope: minimal body spliced/],
-  ["envMalformed", /envelope_malformed/],
-  ["envReanchor", /envelope_reanchor|not in the live ledger|replay: all \d+ append id/],
-  ["envGateOff", /x_bili_env present while the egress envelope gate is off/],
-  ["envWrongLane", /x_bili_env is only accepted on the OpenAI lane/],
-];
-
-function h7EnvScanLog(roots) {
-  const sig = { envCreate: 0, envAppend: 0, envSpliced: 0, envMalformed: 0, envReanchor: 0, envGateOff: 0, envWrongLane: 0 };
-  let log = null;
-  for (const r of roots) {
-    const p = path.join(r, "bili.log");
-    if (!fs.existsSync(p)) continue;
-    log = p;
-    for (const line of fs.readFileSync(p, "utf8").split("\n"))
-      for (const [k, re] of H7_ENV_SIGNALS) if (re.test(line)) sig[k]++;
-  }
-  return { sig, log };
-}
-
-function h7Eval(roots, cell) {
-  const { host, ew, c } = h6CellInfo(cell);
-  if (!host) return { status: "collect", value: {}, detail: "cell id does not parse to a host" };
-  const value = { host, ew, c };
-  const { sig, log } = h7EnvScanLog(roots);
-  value.signals = sig;
-  if (log) value.log = path.basename(path.dirname(log));
-  const accepted = sig.envCreate + sig.envAppend + sig.envSpliced;
-  // Miswiring is detectable on ANY wire/config — a client that sends the
-  // envelope where the server rejects it (wrong wire, gate off, skew) is
-  // exactly the "has it but wired wrong" case. Judge these first.
-  if (sig.envGateOff > 0)
-    return { status: "fail", value, detail: `client sends x_bili_env but the pluginEnvelope/egress gate is off in this install (×${sig.envGateOff}) — 400 config-drift, client bails to the legacy lane (host ${host})` };
-  if (sig.envWrongLane > 0)
-    return { status: "fail", value, detail: `client sends x_bili_env on a non-OpenAI lane (×${sig.envWrongLane}) — v1 accepts the envelope on the IC wire only (host ${host})` };
-  if (sig.envMalformed > 0)
-    return { status: "fail", value, detail: `client sends x_bili_env but bili rejected it as malformed (×${sig.envMalformed}) — version skew / bad shape, 400 envelope_malformed (host ${host})` };
-  if (accepted > 0)
-    return { status: "pass", value, detail: `new envelope accepted (create=${sig.envCreate}, append=${sig.envAppend}, spliced=${sig.envSpliced})${sig.envReanchor ? `, ${sig.envReanchor} reanchor/replay recovery turn(s)` : ""} (host ${host})` };
-  if (sig.envReanchor > 0)
-    return { status: "fail", value, detail: `client sends x_bili_env but every turn 400s reanchor/replay with no accepted create (×${sig.envReanchor}) — stuck re-looping, wiring broken (host ${host})` };
-  // No envelope traffic at all. Only an in-scope cell (IC wire + egress on)
-  // can "lack" the envelope; out-of-scope cells simply don't use it.
-  if (ew !== "IC" || c === "CA")
-    return { status: "skip", value, detail: `envelope out of scope for this cell (v1: OpenAI/IC lane + egress plane on; got wire=${ew}, config=${c}) — no envelope traffic observed` };
-  return { status: "collect", value, detail: `no x_bili_env observed — host ${host} does not attach the new envelope in this build (coverage gap, #8117)` };
-}
-
 // ------------------------------------- H8: LEGACY msgid channel (#5874/5825)
 // issue #8117 (legacy half) — the OLD msgid channels the pre-envelope plugins
 // stamp: body `biliMsgIds` / header `x-bili-msg-ids` / loopback harvest. Same
@@ -744,14 +667,16 @@ function h8Eval(roots, cell) {
 }
 
 // ------------------------------------- H9: block coord immutability (#8242)
-// 坐标结转门禁 — a block's coords (startMsgid/startSeq/endMsgid/endSeq) are a
-// BIRTH fact: resolved once at the I row, then carried forward from storage on
-// every later turn (#8242 owner ruling). In egress_block_flow that contract is
-// directly observable: ANY U (or terminal D) whose coord fields differ from the
-// block's I row means the derivation ran AGAIN against the (shrinking) view —
-// the covered rids are one-shot, so a re-derivation after a fold collapses the
-// coords (0/0, or a regression when the pinned head survives), emits a spurious
-// U per turn, and clobbers the stored birth value. C-A (legacy) cells: the
+// 坐标结转门禁 — a block's coverage (coveredRanges, the kernel's multi-interval
+// rid proof; pre-#9120 rows carry a startSeq/endSeq span lifted by the read
+// shim) is a BIRTH fact: resolved once at the I row, then carried forward from
+// storage on every later turn (#8242 owner ruling). In egress_block_flow that
+// contract is directly observable: ANY U (or terminal D) whose coveredRanges
+// differ from the block's I row means the derivation ran AGAIN against the
+// (shrinking) view — the covered rids are one-shot, so a re-derivation after a
+// fold collapses the ranges (to [] — the unproven shape — or a regression when
+// the pinned head survives), emits a spurious U per turn, and clobbers the
+// stored birth value. C-A (legacy) cells: the
 // egress block ledger is not their storage → skip. Plane not armed (no
 // egress_block_flow table) → skip. Block table present but empty (lazy) →
 // collect. Unreadable → collect (never a false red).
@@ -766,8 +691,16 @@ function h9Eval(roots, cell) {
   if (trows == null) return { status: "collect", value, detail: "sqlite unreadable by node:sqlite or sqlite3 CLI (no reader available)" };
   if (!trows.some((t) => t.name === "egress_block_flow"))
     return { status: "skip", value, detail: "no egress_block_flow table — the egress block plane is not armed in this run" };
-  const rows = h6Query(dbPath,
-    "SELECT session_id, block_id, row_type, op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
+  let rows = h6Query(dbPath,
+    "SELECT session_id, block_id, row_type, op_seq, flow_op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
+  // Older stores/fixtures without the watermark column: degrade to coord-only
+  // (never a false red — the watermark join simply cannot run).
+  let hasWm = true;
+  if (rows == null) {
+    rows = h6Query(dbPath,
+      "SELECT session_id, block_id, row_type, op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
+    hasWm = false;
+  }
   if (rows == null) return { status: "collect", value, detail: "egress_block_flow unreadable" };
   value.rows = rows.length;
   const byBlock = new Map();
@@ -780,17 +713,79 @@ function h9Eval(roots, cell) {
     else g.later.push(r);
   }
   value.blocks = byBlock.size;
-  if (!byBlock.size)
+  // ---- state<->flow reconciliation (#8312) -----------------------------------
+  // The materialized state must mirror the flow replay: per session, state row
+  // count == live blocks (last row per block is not D), every state row has flow
+  // rows, pos is dense 0..n-1 (a D delete packs the rows below it up), and every
+  // block watermark resolves to a real egress_flow row (cross-plane join — the
+  // fold wrote BOTH planes in ONE transaction, so a watermark pointing nowhere
+  // means the two planes were written apart: the exact split #8312 forbids).
+  const recon = [];
+  const hasState = trows.some((t) => t.name === "egress_block_state");
+  let srows = null;
+  if (hasState) {
+    srows = h6Query(dbPath, "SELECT session_id, block_id, pos FROM egress_block_state ORDER BY session_id, pos");
+    if (srows == null) recon.push("egress_block_state unreadable while egress_block_flow is readable — corruption");
+  }
+  const liveBySession = new Map();
+  let liveTotal = 0;
+  for (const [, g] of byBlock) {
+    const last = g.later.length ? g.later[g.later.length - 1] : g.birth;
+    if (last && last.row_type !== "D") {
+      liveTotal++;
+      liveBySession.set(g.session, (liveBySession.get(g.session) ?? 0) + 1);
+    }
+  }
+  if (!byBlock.size) {
+    if (srows && srows.length) {
+      recon.push(`egress_block_flow has no block rows but egress_block_state holds ${srows.length} row(s) — state without flow = orphaned corruption`);
+      return { status: "fail", value: { ...value, recon: recon.slice(0, 5) }, detail: `${recon.length} state<->flow reconciliation violation(s) (#8312): ${recon[0]}` };
+    }
     return { status: "collect", value, detail: "egress_block_flow present but no block rows yet — nothing to judge (lazy plane)" };
+  }
+  if (srows) {
+    const stateBySession = new Map();
+    const posBySession = new Map();
+    for (const s of srows) {
+      stateBySession.set(s.session_id, (stateBySession.get(s.session_id) ?? 0) + 1);
+      const poss = posBySession.get(s.session_id) ?? [];
+      poss.push(Number(s.pos));
+      posBySession.set(s.session_id, poss);
+      if (!byBlock.has(`${s.session_id}\u0000${s.block_id}`))
+        recon.push(`state row (${s.session_id}, ${s.block_id}) has no rows in egress_block_flow — orphaned`);
+    }
+    for (const sess of new Set([...stateBySession.keys(), ...liveBySession.keys()])) {
+      const n = stateBySession.get(sess) ?? 0;
+      const live = liveBySession.get(sess) ?? 0;
+      if (n !== live)
+        recon.push(`state<->flow twin mismatch: session ${sess}: ${n} state row(s) vs ${live} live block(s) in the flow replay`);
+    }
+    for (const [sess, poss] of posBySession) {
+      const sorted = [...poss].sort((a, b) => a - b);
+      if (!sorted.every((p, i) => p === i))
+        recon.push(`pos not dense in session ${sess}: [${sorted.join(", ")}] — expected 0..${sorted.length - 1} (a D delete must pack the rows below it up)`);
+    }
+    value.stateRows = srows.length;
+    value.liveBlocks = liveTotal;
+  }
+  if (hasWm && trows.some((t) => t.name === "egress_flow")) {
+    const orphans = h6Query(dbPath,
+      "SELECT COUNT(*) AS n FROM egress_block_flow b WHERE b.flow_op_seq IS NOT NULL AND NOT EXISTS (SELECT 1 FROM egress_flow f WHERE f.session_id = b.session_id AND f.op_seq = b.flow_op_seq)");
+    if (orphans != null && Number(orphans[0]?.n ?? 0) > 0)
+      recon.push(`${orphans[0].n} egress_block_flow row(s) point at a flow_op_seq that does not exist in egress_flow — cross-plane watermark broken`);
+  }
+  // #9120: the coord IS the coverage proof — multiple rid intervals
+  // (coveredRanges). A payload without the field is not a coord verdict
+  // (fresh lanes only ever write the new shape). Unproven blocks carry []
+  // and compare equal to [] — only DRIFT between an I row and its U/D
+  // rows is a violation.
   const coordsOf = (row) => {
     let o = null;
     try { o = JSON.parse(row.payload); } catch { return null; }
-    return o && typeof o === "object"
-      ? { startMsgid: o.startMsgid ?? null, startSeq: o.startSeq ?? null, endMsgid: o.endMsgid ?? null, endSeq: o.endSeq ?? null }
-      : null;
+    if (!o || typeof o !== "object" || !Array.isArray(o.coveredRanges)) return null;
+    return o.coveredRanges.map((r) => ({ start: r?.start ?? null, end: r?.end ?? null }));
   };
-  const same = (a, b) => a.startMsgid === b.startMsgid && a.startSeq === b.startSeq
-    && a.endMsgid === b.endMsgid && a.endSeq === b.endSeq;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const violations = [];
   let uRows = 0, dRows = 0;
   for (const g of byBlock.values()) {
@@ -807,10 +802,18 @@ function h9Eval(roots, cell) {
   }
   value.uRows = uRows;
   value.dRows = dRows;
-  if (violations.length)
-    return { status: "fail", value: { ...value, violations: violations.slice(0, 5) },
-      detail: `${violations.length} egress_block_flow row(s) moved a block's coords after the I row — coords are computed ONCE at birth and carried forward (#8242); a moved coord = per-turn re-derivation against the shrinking view (spurious-U shape, birth coords lost) — e.g. block ${violations[0].block}@op_seq=${violations[0].op_seq}: ${JSON.stringify(violations[0].birth)} → ${JSON.stringify(violations[0].moved)}` };
-  return { status: "pass", value, detail: `${value.blocks} block(s), ${uRows} U + ${dRows} D row(s) — every row carries its I-row coords unchanged (birth coords immutable)` };
+  if (violations.length || recon.length) {
+    const parts = [];
+    if (violations.length)
+      parts.push(`${violations.length} egress_block_flow row(s) moved a block's coords after the I row — coords are computed ONCE at birth and carried forward (#8242); a moved coord = per-turn re-derivation against the shrinking view (spurious-U shape, birth coords lost) — e.g. block ${violations[0].block}@op_seq=${violations[0].op_seq}: ${JSON.stringify(violations[0].birth)} → ${JSON.stringify(violations[0].moved)}`);
+    if (recon.length)
+      parts.push(`${recon.length} state<->flow reconciliation violation(s) (#8312): ${recon.slice(0, 3).join(" | ")}`);
+    return { status: "fail", value: { ...value, violations: violations.slice(0, 5), recon: recon.slice(0, 5) }, detail: parts.join(" — ") };
+  }
+  const reconNote = hasState
+    ? `state<->flow twin ok (${value.stateRows} state rows == ${value.liveBlocks} live blocks${hasWm ? ", watermarks join" : ""})`
+    : "state<->flow reconciliation skipped (no egress_block_state table)";
+  return { status: "pass", value, detail: `${value.blocks} block(s), ${uRows} U + ${dRows} D row(s) — every row carries its I-row coords unchanged (birth coords immutable); ${reconNote}` };
 }
 
 function evalH(ledger, b, cell, storageDir) {
@@ -821,7 +824,7 @@ function evalH(ledger, b, cell, storageDir) {
   const roots = String(storageDir ?? "").split(",").map((s) => s.trim()).filter(Boolean)
     .filter((d) => fs.existsSync(d));
   if (!roots.length) {
-    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "H9"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
+    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6", "H8", "H9"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
     return out;
   }
   // H3: oversize field scan — every JSON line in storage files, and every
@@ -869,12 +872,10 @@ function evalH(ledger, b, cell, storageDir) {
   // H6: msgid identity plane (independent of the H1/H5 block logic — run
   // before H5's early return so it is always judged).
   out.H6 = h6Eval(roots, cell);
-  // H7 (new x_bili_env envelope) + H8 (legacy msgid channel) — both always
-  // judged, storage + bili.log evidence (#8117, two generations).
-  out.H7 = h7Eval(roots, cell);
+  // H8 (legacy msgid channel) — always judged, storage + bili.log evidence (#8117).
   out.H8 = h8Eval(roots, cell);
   // H9 (block coord immutability, #8242) — always judged, storage evidence;
-  // runs before H5's early return like H6/H7/H8.
+  // runs before H5's early return like H6/H8.
   out.H9 = h9Eval(roots, cell);
   // H1/H2: fold blocks present + decompressable. In plugin mode (CA) the
   // storage seam is the sessions dir; judge "fold blocks exist in storage"

@@ -1,6 +1,6 @@
 import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
 import { remintCoveredLiveIds } from "./instance-reid.js";
-import { prune } from "./prune.js";
+import { coveredRangesOf, prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
 import { advanceSurvival, activeBlocks, blockById } from "./state.js";
 import { allocateBlockId, allocateRunId, createInitialState } from "./state.js";
@@ -19,7 +19,7 @@ import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
 import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
 import type { ApplyRetrieveResult, CcrEffect } from "./ccr.js";
-import type { EmergencyTruncateLatchEntry } from "./types.js";
+import type { CoverageRange, EmergencyTruncateLatchEntry } from "./types.js";
 import { createContentStore } from "./content-store.js";
 import type { MessageContentStore } from "./content-store.js";
 import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
@@ -36,7 +36,11 @@ import {
   isMessageProtectedWithPairing,
 } from "./protected.js";
 import { isToolMessage } from "./message-kind.js";
-import { projectUnit, collectCoverage } from "./unit-projection.js";
+import {
+  projectUnit,
+  collectCoverage,
+  buildProjectionShared,
+} from "./unit-projection.js";
 import {
   appendMediaRefsSection,
   collectFoldMediaRefs,
@@ -1297,6 +1301,16 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
   };
 }
 
+// #8878: the outbound-only turn separator (host src/turn-separator.ts,
+// prefix "acp_turn_sep_") is a wire ordering marker, never a referenceable
+// message — the model must not be able to cite it, and it must not consume a
+// ref slot (mirrors the RETRIEVED_ID_PREFIX treatment in ccr.ts). It still
+// occupies a flow rid (owner principle: anything sent on the wire is in the
+// flow and recorded); it simply carries no kernel ref and no <acp> tag. The
+// prefix is mirrored here (kernel stays host-independent) exactly as
+// RETRIEVED_ID_PREFIX mirrors the host's acp_retrieved_ injection id.
+const RESPONSES_TURN_SEPARATOR_ID_PREFIX = "acp_turn_sep_";
+
 const assignRefsNode: PipelineNode = {
   name: "assign-refs",
   run(io, ctx) {
@@ -1355,9 +1369,14 @@ const assignRefsNode: PipelineNode = {
     const refResult = assignRefs(io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
+      egressPlaneOn: ctx.config.egressPlaneOn,
       isProtected: protectedFn,
-      // Ephemeral retrieval injections never consume a ref slot.
-      shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
+      // Ephemeral retrieval injections never consume a ref slot. #8878: the
+      // outbound turn separator is likewise never referenceable — it rides the
+      // flow (occupies a rid) but carries no ref and no tag.
+      shouldSkip: (m) =>
+        m.id.startsWith(RETRIEVED_ID_PREFIX) ||
+        m.id.startsWith(RESPONSES_TURN_SEPARATOR_ID_PREFIX),
     });
     // #3939 ②/#3805: a BLOCKED→numeric migration mints the ref NOW but the
     // carrier's <acp> tag render is DEFERRED to the next fold boundary —
@@ -1513,6 +1532,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       ctx.config,
       computeProtectedRefs(screenArray, io.state, ctx.config, ctx.countTokens),
       warn,
+      ctx.countTokens,
     );
     // Production 2026-11-09 mega-turn incident: the funnel can zero out BELOW
     // the "nothing compressible" level — segments exist and hold messages, but
@@ -1825,6 +1845,10 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   // #3236: the pre-block sequence runs as ONE shared projection
   // (unit-projection.ts) that the recommendation side screens with — same
   // definition for advertise and execute; fatal errors are thrown verbatim.
+  // #8434: apply builds the SAME shared the screen uses (real covered set +
+  // the production countTokens), so turn-aligned steer classification no
+  // longer drifts between advertise and execute. For non-turnAligned
+  // configs every shared field is value-identical to the old inline path.
   const projection = projectUnit({
     messages: input.messages,
     state: input.state,
@@ -1833,6 +1857,12 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     endRef: input.spec.endRef,
     preExistingCoverage: input.preExistingCoverage,
     protectedMessageIds: input.protectedMessageIds,
+    shared: buildProjectionShared(
+      input.messages,
+      input.state,
+      input.config,
+      input.countTokens,
+    ),
     warnings,
   });
   if (projection.fatal) {
@@ -2011,10 +2041,10 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   ).map(scrubLoneSurrogates);
 
   const blockId = allocateBlockId(input.state);
-  // #4316 layer 3: resolve the fold's ledger interval before constructing the
-  // block. The claim is recorded only when it is EXACT — see
-  // resolveCoverageInterval.
-  const interval = resolveCoverageInterval(
+  // #4316 layer 3 / #9120: resolve the fold's ledger coverage ranges before
+  // constructing the block. The claim is recorded only when it is EXACT —
+  // see resolveCoverageRanges.
+  const coveredRanges = resolveCoverageRanges(
     filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
     consumedBlockIds.map((id) => blockById(input.state, id)),
   );
@@ -2053,8 +2083,8 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     compressCallId: input.spec.compressCallId,
     startRef: ledgerStartRef,
     endRef: ledgerEndRef,
-    ...(interval
-      ? { startSeq: interval.start, endSeq: interval.end }
+    ...(coveredRanges && coveredRanges.length > 0
+      ? { coveredRanges }
       : {}),
   };
   input.state.blocks.push(block);
@@ -2068,22 +2098,25 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
 }
 
 /**
- * #4316 layer 3: compute a fold's unified-ledger interval claim from its
- * direct (folded) messages and consumed blocks. Returns [start, end] ONLY
- * when the claim is exact:
+ * #4316 layer 3 / #9120: compute a fold's unified-ledger coverage claim from
+ * its direct (folded) messages and consumed blocks. Returns the merged
+ * range list ONLY when the claim is exact:
  *   - every direct message carries an integer ledgerSeq stamp;
- *   - every consumed block carries its own startSeq/endSeq bounds;
- *   - merging the resulting segments (direct seq points + consumed
- *     intervals, overlaps/adjacency merged) yields exactly ONE contiguous
- *     segment — a hole between them means [min, max] would swallow messages
- *     the fold does not actually cover, so no bounds are recorded and the
- *     id path stays authoritative for this block. Never guessed.
+ *   - every consumed block carries its own ranges (coveredRangesOf);
+ *   - merging the resulting segments (direct seq points + consumed ranges,
+ *     overlaps/adjacency merged) yields the EXACT union the fold covers.
+ * #9120: holes are FIRST-CLASS — a protected message inside the fold range
+ * is a gap between segments and simply stays a gap (the retired single
+ * [startSeq, endSeq] interval could not express a hole, so any hole used to
+ * void the whole claim and the id path — fragile to id churn — stayed
+ * authoritative). Never guessed: an unstamped message or an unbounded
+ * consumed block voids the claim entirely (undefined).
  */
-function resolveCoverageInterval(
+function resolveCoverageRanges(
   directMessages: Array<CoreMessage | undefined>,
   consumedBlocks: Array<CompressionBlock | undefined>,
-): { start: number; end: number } | undefined {
-  const segments: Array<{ start: number; end: number }> = [];
+): CoverageRange[] | undefined {
+  const segments: CoverageRange[] = [];
   for (const message of directMessages) {
     if (
       !message ||
@@ -2095,28 +2128,26 @@ function resolveCoverageInterval(
     segments.push({ start: message.ledgerSeq, end: message.ledgerSeq });
   }
   for (const consumed of consumedBlocks) {
-    if (
-      !consumed ||
-      typeof consumed.startSeq !== "number" ||
-      typeof consumed.endSeq !== "number" ||
-      consumed.endSeq < consumed.startSeq ||
-      consumed.startSeq < 0 ||
-      consumed.endSeq < 0
-    ) {
+    if (!consumed) return undefined; // missing consumed block — never guess
+    const ranges = coveredRangesOf(consumed);
+    if (ranges.length === 0) {
       return undefined; // unbounded consumed block (or legacy) — never guess
     }
-    segments.push({ start: consumed.startSeq, end: consumed.endSeq });
+    segments.push(...ranges);
   }
   if (segments.length === 0) return undefined;
   segments.sort((a, b) => a.start - b.start || a.end - b.end);
-  let merged = { ...segments[0]! };
+  // Merge adjacent/overlapping segments; holes stay as segment breaks — the
+  // union of the returned ranges is exactly the covered set (#9120).
+  const merged: CoverageRange[] = [{ ...segments[0]! }];
   for (const segment of segments.slice(1)) {
-    if (segment.start <= merged.end + 1) {
+    const last = merged[merged.length - 1]!;
+    if (segment.start <= last.end + 1) {
       // Adjacent or overlapping — merge (overlap can only shrink the union,
-      // keeping the [min,max] claim exact).
-      if (segment.end > merged.end) merged.end = segment.end;
+      // keeping the claim exact).
+      if (segment.end > last.end) last.end = segment.end;
     } else {
-      return undefined; // hole — a [min,max] claim would over-cover
+      merged.push({ ...segment });
     }
   }
   return merged;
@@ -2755,6 +2786,9 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       maxPending,
     },
     contextBreakdown: ctxBreakdown,
+    // #8432: renderer stamp — the turn-boundary rule note rides the nudge
+    // text only when the mode is on (absent = byte-identical text).
+    turnAligned: config.turnAligned === true,
   };
 }
 

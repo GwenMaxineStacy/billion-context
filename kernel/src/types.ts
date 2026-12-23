@@ -65,6 +65,13 @@ export interface EmergencyTruncateLatchEntry {
   text: string;
 }
 
+/** A closed, inclusive [start, end] range of ledger seqs (rid space on the
+ *  egress plane). #9120: the unit of block coverage. */
+export interface CoverageRange {
+  start: number;
+  end: number;
+}
+
 export interface CompressionBlock {
   blockId: string;
   runId: string;
@@ -112,16 +119,29 @@ export interface CompressionBlock {
   compressCallId?: string;
   startRef?: string;
   endRef?: string;
-  /** #4316 layer 3: the block's coverage as a unified-ledger seq interval
-   *  [startSeq, endSeq] (inclusive, 1-based display space — same space as
-   *  CoreMessage.ledgerSeq). Recorded ONLY when the fold can prove the claim
-   *  exact: every direct folded message carried a ledgerSeq stamp, every
-   *  consumed block carried its own bounds, and the union of those segments
-   *  is one contiguous span (a hole means min/max would swallow uncovered
-   *  messages, so no bounds are recorded — the id path stays authoritative).
-   *  Undefined = unstamped traffic or provably-loose coverage; never guessed. */
-  startSeq?: number;
-  endSeq?: number;
+  /** #9120: the block's coverage as MULTIPLE rid(seq) intervals (issue
+   *  #9120: one compression call can cover several disjoint segments — the
+   *  protected messages inside a fold range are holes, and a single span
+   *  cannot say so without swallowing them). Inclusive bounds in the same
+   *  1-based display space as CoreMessage.ledgerSeq (on the egress plane
+   *  that space IS the rid). Canonical form: sorted, disjoint, adjacent or
+   *  overlapping segments merged — resolveCoverageRanges produces it.
+   *  Recorded ONLY when the fold can prove the claim exact: every direct
+   *  folded message carried a ledgerSeq stamp and every consumed block
+   *  carried its own ranges. Undefined/empty = unstamped traffic or a
+   *  fold the kernel could not prove positionally; never guessed — the id
+   *  path stays authoritative for those. Replaces the #4316 layer-3 single
+   *  interval (startSeq/endSeq, retired 2026-12-22; old persisted states
+   *  are read through the coveredRangesOf compat shim). */
+  coveredRanges?: CoverageRange[];
+  /** #9004: the egress-plane rid (message number) this block's summary
+   *  carrier binds to. The host writes it back when the fold books the
+   *  carrier (diffEgressView allocates the rid); the kernel then stamps it
+   *  onto the re-rendered carrier as CoreMessage.ledgerSeq, so the record
+   *  leg binds the carrier by rid — retiring the carrier's last msgid-keyed
+   *  lookup (#9016). Undefined = not yet booked (legacy blocks, or the fold
+   *  turn before the host writes back): the carrier enters fresh (#9010). */
+  carrierRid?: number;
 }
 
 /** A compression block's current ref span, pre-resolved for display. */
@@ -552,6 +572,12 @@ export interface CompressValidationConfig {
 export interface Config {
   tiers: TierConfig;
   nudge: NudgeConfig;
+  /** Host-declared egress-plane state (#8797): true while the egress plane is
+   *  ON (host injects from its rollout gate). Gates the assignRefs tripwire:
+   *  with the plane on, a content-hash id (h_…) reaching the kernel is a
+   *  rid-channel identity violation and fails loud. Unset/false = tripwire
+   *  dormant (ledgerSeq may still ride h_ rows off the egress plane). */
+  egressPlaneOn?: boolean;
   // young→old promotion after N survivals (drives merge-blocks). Age-based
   // deactivation is GONE — blocks are never dropped for being old.
   promotionThreshold: number;
@@ -624,6 +650,16 @@ export interface Config {
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
+  /** #8432: turn-aligned folding — fold boundaries align to user turns.
+   *  Every turn-anchor user message joins the soft-protected zone (ranges
+   *  never span it; the #3953 truncation is the apply-side backstop), and
+   *  mid-turn user appends ("steers" — messages the host injects while the
+   *  model is still working) are carved like protected exchanges: span-safe,
+   *  never folded, never a fold boundary. A user message over
+   *  TURN_ANCHOR_MAX_TOKENS stays foldable (protection cap: a pasted log
+   *  must not pin un-reclaimable context). Unset = byte-identical to the
+   *  pre-#8432 behavior. See turn-anchors.ts. */
+  turnAligned?: boolean;
   /** #8153: denominator for the nudge percentage bands (usage, pressure,
    *  escalation) — the UNRESERVED window the host declares, while
    *  `modelContextLimit` may carry the output-headroom-reserved judging
@@ -767,6 +803,10 @@ export interface NudgeDecision {
   tier: CompressionTier | null;
   breakdown: NudgeBreakdown;
   contextBreakdown?: ContextBreakdown;
+  /** #8432: true when turn-aligned folding is active — the nudge renderer
+   *  appends the turn-boundary rule note. Absent/false = the note is not
+   *  rendered (byte-identical nudge text to before). */
+  turnAligned?: boolean;
 }
 
 /** Numeric debug/reason fields exposed alongside a nudge decision. Keeping
