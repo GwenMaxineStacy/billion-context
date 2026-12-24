@@ -1649,15 +1649,6 @@ export class UnifiedShadow {
                                 if (plan) {
                                     applied = await backend.ingestSession(plan, { trustedSeq: mark.seq, boundaryMsgId: boundary.msgId, boundaryHash: boundary.contentHash, trustedTailSeqs: mark.tailSeqs });
                                     if (applied) this.stats.deltaIngests++;
-                                } else if (!hasRawTail) {
-                                    // #7474 window re-anchor (async twin): sliding
-                                    // tail windows resolve per-row by indexed
-                                    // identity instead of the O(all rows) remap.
-                                    const rp = planIngestReanchor(legacy);
-                                    if (rp) {
-                                        applied = this.sync?.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs }) ?? false;
-                                        if (applied) this.stats.deltaIngests++;
-                                    }
                                 }
                             }
                         }
@@ -2044,7 +2035,7 @@ interface DriftDiagnostics {
 }
 
 /** Compare the replay by component, retaining only message fingerprints across batches. */
-class BatchedViewVerification {
+export class BatchedViewVerification {
     readonly messageSeqs: number[];
     private readonly tail: { tailSeqs: number[] | null; pluginSnapshotSeqs: number[] | null };
     private readonly remainingContents: LegacySessionLike["blockContents"];
@@ -2232,8 +2223,23 @@ function missingSlot(): DriftSlotFingerprint {
  *  `splitMediaContent(hydrate(x)) === x` was verified byte-identical on every
  *  media-bearing row sampled, so a real content edit still changes the digest.
  */
+/** Strip both volatile wire-item metadata and `m.ts` (which `serializeForStore`
+ *  moves out of `messages.content` into the dedicated `messages.ts` column,
+ *  defaulting absent timestamps to `batchTs` on insert). Stripping `ts`
+ *  symmetrically on both legs prevents false `fields: ["ts"]` DIGEST DRIFT
+ *  without injecting synthetic `batchTs` onto untimestamped rows. */
+function normalizeMessageForDigest(value: unknown): unknown {
+    const stripped = stripVolatileWireItemMetadata(value);
+    if (stripped && typeof stripped === "object" && !Array.isArray(stripped) && Object.hasOwn(stripped, "ts")) {
+        const copy = { ...(stripped as Record<string, unknown>) };
+        delete copy.ts;
+        return copy;
+    }
+    return stripped;
+}
+
 function messageSignature(value: unknown): { digest: string; slot: DriftSlotFingerprint } {
-    const cleaned = stripVolatileWireItemMetadata(value);
+    const cleaned = normalizeMessageForDigest(value);
     const json = JSON.stringify(canonicalize(cleaned)) ?? "null";
     const normalized = splitMediaContent(json).content;
     const digest = sha256(normalized);
@@ -2255,8 +2261,8 @@ function messageSignature(value: unknown): { digest: string; slot: DriftSlotFing
  *  a plain object; for two plain objects a digest mismatch always names ≥1
  *  field, so an empty result is impossible there. */
 function diffFieldNames(a: unknown, b: unknown): string[] | undefined {
-    const an = stripVolatileWireItemMetadata(a);
-    const bn = stripVolatileWireItemMetadata(b);
+    const an = normalizeMessageForDigest(a);
+    const bn = normalizeMessageForDigest(b);
     if (!an || typeof an !== "object" || Array.isArray(an) || !bn || typeof bn !== "object" || Array.isArray(bn)) return undefined;
     const ao = an as Record<string, unknown>;
     const bo = bn as Record<string, unknown>;
@@ -2279,7 +2285,7 @@ export function describeViewDivergence(expectView: unknown, gotView: unknown): D
     const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
     const serTopField = (k: string, v: unknown): string | null => {
         if ((k === "lastMessages" || k === "pluginSnapshot") && Array.isArray(v)) {
-            return ser(v.map((item) => stripVolatileWireItemMetadata(item)));
+            return ser(v.map((item) => normalizeMessageForDigest(item)));
         }
         return ser(v);
     };
@@ -2313,12 +2319,12 @@ export function describeViewDivergence(expectView: unknown, gotView: unknown): D
         const gt = g["lastMessages"] as unknown[];
         let index = -1;
         for (let i = 0; i < Math.min(et.length, gt.length); i++) {
-            if (ser(stripVolatileWireItemMetadata(et[i])) !== ser(stripVolatileWireItemMetadata(gt[i]))) { index = i; break; }
+            if (ser(normalizeMessageForDigest(et[i])) !== ser(normalizeMessageForDigest(gt[i]))) { index = i; break; }
         }
         if (index === -1 && et.length !== gt.length) index = Math.min(et.length, gt.length);
         if (index !== -1) {
             const fp = (m: unknown): DriftSlotFingerprint => {
-                const mn = stripVolatileWireItemMetadata(m);
+                const mn = normalizeMessageForDigest(m);
                 if (!mn || typeof mn !== "object") return { id: "-", role: "-", length: 0, sha8: "-" };
                 const s = mn as { id?: unknown; role?: unknown };
                 const s2 = ser(mn) ?? "";

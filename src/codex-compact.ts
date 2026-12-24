@@ -385,8 +385,8 @@ export function renderForgedSummary(block: Pick<CompressionBlock, "summary" | "t
 // Bounded retention caps for developer-message fallback summaries so repeated
 // compaction forges across a long session never accumulate unbounded stale
 // summaries (live incident: 49 blocks ≈ 53K tokens churning settings_sha256).
-export const MAX_FORGED_SUMMARIES = 16;
-export const MAX_FORGED_SUMMARY_CHARS = 32_000;
+const MAX_FORGED_SUMMARIES = 16;
+const MAX_FORGED_SUMMARY_CHARS = 32_000;
 
 // The forged compaction item is opaque to the model and codex truncates its
 // history to [compaction_item, tail…], so the kernel deactivates the blocks

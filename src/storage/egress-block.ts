@@ -456,6 +456,15 @@ function flowWatermark(db: SqliteDatabase, sessionId: string): number {
     return Number(flow?.o) || 0;
 }
 
+function sameStringArray(a: readonly string[] | null | undefined, b: readonly string[] | null | undefined): boolean {
+    const an = a ?? null;
+    const bn = b ?? null;
+    if (an === bn) return true;
+    if (an === null || bn === null || an.length !== bn.length) return false;
+    for (let i = 0; i < an.length; i++) if (an[i] !== bn[i]) return false;
+    return true;
+}
+
 function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean {
     return a.tier === b.tier
         && a.startMsgid === b.startMsgid
@@ -466,7 +475,17 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && a.active === b.active
         && a.reaped === b.reaped
         && a.one === b.one
-        && a.full === b.full;
+        && a.full === b.full
+        && (a.summaryText ?? null) === (b.summaryText ?? null)
+        && (a.runId ?? null) === (b.runId ?? null)
+        && sameStringArray(a.effectiveMessageIds, b.effectiveMessageIds)
+        && sameStringArray(a.directMessageIds, b.directMessageIds)
+        && sameStringArray(a.directBlockIds, b.directBlockIds)
+        && (a.compressedTokens ?? null) === (b.compressedTokens ?? null)
+        && (a.createdAt ?? null) === (b.createdAt ?? null)
+        && (a.survivedCount ?? null) === (b.survivedCount ?? null)
+        && (a.generation ?? null) === (b.generation ?? null)
+        && (a.expanded ?? null) === (b.expanded ?? null);
 }
 
 function parseSnapshot(sessionId: string, opSeq: number, payload: string): EgressBlockSnapshot {
@@ -612,8 +631,46 @@ export function egressBlockAppend(
  *  the save path asks for it every turn even when nothing changed).
  *  Memoize per session and revalidate with the cheap pair read. The Map is
  *  shared: callers must treat it as READ-ONLY. */
-const blockViewCache = new Map<string, { count: number; opSeq: number; view: Map<string, EgressBlockSnapshot> }>();
+interface BlockViewCacheEntry {
+    count: number;
+    opSeq: number;
+    bytes: number;
+    view: Map<string, EgressBlockSnapshot>;
+}
+
+interface DbBlockViewCache {
+    bytes: number;
+    entries: Map<string, BlockViewCacheEntry>;
+}
+
+const blockViewCaches = new WeakMap<SqliteDatabase, DbBlockViewCache>();
 const BLOCK_VIEW_CACHE_MAX = 64;
+const BLOCK_VIEW_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+
+function dbBlockCacheFor(db: SqliteDatabase): DbBlockViewCache {
+    let cache = blockViewCaches.get(db);
+    if (!cache) {
+        cache = { bytes: 0, entries: new Map() };
+        blockViewCaches.set(db, cache);
+    }
+    return cache;
+}
+
+/** Drop cached block views for one session (or the whole DB) on delete/fork/reset. */
+export function invalidateBlockViewCache(db: SqliteDatabase, sessionId?: string): void {
+    const cache = blockViewCaches.get(db);
+    if (!cache) return;
+    if (sessionId === undefined) {
+        cache.entries.clear();
+        cache.bytes = 0;
+        return;
+    }
+    const prev = cache.entries.get(sessionId);
+    if (prev !== undefined) {
+        cache.bytes = Math.max(0, cache.bytes - prev.bytes);
+        cache.entries.delete(sessionId);
+    }
+}
 
 export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<string, EgressBlockSnapshot> {
     const stamp = db
@@ -621,15 +678,23 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
         .get(sessionId) as { c: number; m: number };
     const stampCount = Number(stamp.c);
     const stampOpSeq = Number(stamp.m);
-    const hit = blockViewCache.get(sessionId);
-    if (hit !== undefined && hit.count === stampCount && hit.opSeq === stampOpSeq) return hit.view;
+    const cache = dbBlockCacheFor(db);
+    const hit = cache.entries.get(sessionId);
+    if (hit !== undefined && hit.count === stampCount && hit.opSeq === stampOpSeq) {
+        // LRU refresh
+        cache.entries.delete(sessionId);
+        cache.entries.set(sessionId, hit);
+        return hit.view;
+    }
     const rows = db
         .prepare("SELECT pos, op_seq, flow_op_seq, block_id, payload FROM egress_block_state WHERE session_id = ? ORDER BY pos ASC")
         .all(sessionId) as unknown as EgressBlockStateRow[];
     const blocks = new Map<string, EgressBlockSnapshot>();
+    let totalBytes = 0;
     for (const row of rows) {
         if (row.pos !== blocks.size) throw new EgressBlockCorruptError(sessionId, `state pos jumps from ${blocks.size} to ${row.pos} (block ${String(row.block_id)})`);
         if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `state row at op_seq=${row.op_seq} has no block_id`);
+        totalBytes += row.payload.length * 2;
         blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
     }
     if (blocks.size > 0) {
@@ -642,11 +707,25 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
             .get(sessionId) as { c: number };
         if (Number(stray.c) > 0) throw new EgressBlockCorruptError(sessionId, `${Number(stray.c)} state row(s) have no I twin in the block flow`);
     }
-    if (blockViewCache.size >= BLOCK_VIEW_CACHE_MAX) {
-        const oldest = blockViewCache.keys().next();
-        if (!oldest.done) blockViewCache.delete(oldest.value);
+    if (hit !== undefined) {
+        cache.bytes = Math.max(0, cache.bytes - hit.bytes);
+        cache.entries.delete(sessionId);
     }
-    blockViewCache.set(sessionId, { count: stampCount, opSeq: stampOpSeq, view: blocks });
+    // Only memoize entries that fit inside the 64 MiB byte cap; evict oldest
+    // entries FIFO/LRU until both entry count and total bytes stay bounded.
+    if (totalBytes <= BLOCK_VIEW_CACHE_MAX_BYTES) {
+        while (
+            cache.entries.size > 0 &&
+            (cache.entries.size >= BLOCK_VIEW_CACHE_MAX || cache.bytes + totalBytes > BLOCK_VIEW_CACHE_MAX_BYTES)
+        ) {
+            const oldest = cache.entries.entries().next();
+            if (oldest.done) break;
+            cache.bytes = Math.max(0, cache.bytes - oldest.value[1].bytes);
+            cache.entries.delete(oldest.value[0]);
+        }
+        cache.entries.set(sessionId, { count: stampCount, opSeq: stampOpSeq, bytes: totalBytes, view: blocks });
+        cache.bytes += totalBytes;
+    }
     return blocks;
 }
 
@@ -738,6 +817,7 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_flow WHERE session_id = ?").run(toSessionId);
+        invalidateBlockViewCache(db, toSessionId);
         // Usage stream (8th egress table): the child inherits the parent's
         // analytics prefix — fork-to-now copies the WHOLE stream (owner
         // ruling: one usage stream per session), a true point fork copies

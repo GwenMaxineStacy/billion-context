@@ -2187,6 +2187,14 @@ export class SessionStore {
         if (this.residentFieldsForBuild?.id === id) return this.residentFieldsForBuild.fields;
         if (!this.enabled) return null;
         const indexed = this.shadow?.readsUnified ? this.shadow.readResidentFieldsFor(id, fields) : null;
+        // In pure-SQLite mode (writerOffActive), the SQLite index IS the sole
+        // persistent copy: skip touching stale legacy JSON envelopes on disk.
+        if (this.writerOffActive() && indexed !== null) {
+            return {
+                ...(fields.metadata ? { metadata: indexed.metadata } : {}),
+                ...(fields.blockContents ? { blockContents: Object.fromEntries(restoreBlockContents(indexed.blockContents ?? [])) } : {}),
+            };
+        }
         const envelope = this.loadEnvelope(id, meta);
         let useEnvelope = indexed === null;
         if (indexed && envelope) {
@@ -3339,12 +3347,11 @@ export class SessionStore {
     }
 
     /** #3818: decoded-size proxy for budget arbitration of index-only
-     *  sessions — the serialized record the JSON writer would emit, which
-     *  is what readRawFileWithBytes measures for file-backed candidates
-     *  (#2803: the budget is a RAM proxy, not a disk one). */
+     *  sessions — pure read of the serialized record (NO guardedBuild /
+     *  SQLite shadow write side effects during boot or budget checks). */
     private estimateDecodedBytes(session: Session): number {
         try {
-            return JSON.stringify(this.guardedBuild(session)()).length;
+            return JSON.stringify(this.buildRecordForSave(session, this.liveStorageStamp)).length;
         } catch {
             return Number.MAX_SAFE_INTEGER;
         }
@@ -3543,6 +3550,7 @@ export class SessionStore {
      *  rollback resumes normal ingest at once. The JSON envelope (where
      *  active) keeps flowing — only the unified legs are skipped. */
     private egressProjectionFrozen(session: Session): boolean {
+        if (isDroppedMetadata(session.metadata)) return false;
         return session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
     }
 
@@ -4039,9 +4047,8 @@ export class SessionStore {
         const rec: { v: PersistedSession | null } = { v: null };
         try {
             await this.withPreoomSnapshot(session.id, session.meta, () => this.store.writeNow(session.id, () => { const r = this.guardedBuild(session)(); rec.v = r; return r; }));
-        } catch (err) {
+        } finally {
             this.saveWritesInFlight.delete(session.id);
-            throw err;
         }
         this.stampOwnWrite(session.id); // #3406: the write LANDED — prove our bytes are on disk
         if (rec.v) this.noteMetaFp(session.id, rec.v.metadata ?? {}); // #5506: immediate save landed
@@ -4137,15 +4144,22 @@ export class SessionStore {
         return { ...(session.metadata as Record<string, unknown>), biliVersion: VERSION, storageMode: this.liveStorageStamp };
     }
 
-    /** #5805: the persisted-shape metadata fingerprint is consumed by exactly
-     *  one gate — dropResidentMetadata's #5506 fold proof — and index-only
-     *  persistence never folds that field (there is no envelope copy to
-     *  re-materialize from). Hashing the whole metadata record with SHA-256 on
-     *  every save is therefore dead weight in that lane; both stay in step
-     *  here so a lane flip can never leave the fold gate comparing a stale
-     *  proof. */
+    /** True when resident fields (`metadata`, `blockContents`, `contentStore`)
+     *  can be safely re-materialized on demand after folding them to lazy
+     *  proxies: either JSON envelopes are being written (`!writerOffActive()`),
+     *  or pure-SQLite unified reads are active (`shadow.readsUnified`) and the
+     *  session is not egress-projection-frozen. */
+    private canDropResidentFields(session?: Session): boolean {
+        if (!this.enabled) return false;
+        if (session !== undefined && this.egressProjectionFrozen(session)) return false;
+        if (!this.writerOffActive()) return true;
+        return this.shadow?.readsUnified === true && !this.shadow.stats.disabled;
+    }
+
+    /** #5805: keep the persisted-shape metadata fingerprint in step with
+     *  dropResidentMetadata's fold gate (both envelope and pure-SQLite modes). */
     private noteMetaFp(id: string, metadata: Record<string, unknown>): void {
-        if (this.writerOffActive()) return;
+        if (!this.canDropResidentFields()) return;
         this.committedMetaFp.set(id, this.metaFingerprint(metadata));
     }
 
@@ -4169,11 +4183,7 @@ export class SessionStore {
      *  exact record a restart would restore). Same refusal semantics as
      *  ②b: an unrecoverable drop throws instead of going empty. */
     private dropResidentMetadata(session: Session): void {
-        // #5805: an index-only save never writes the envelope, so the lazy
-        // proxies below can only re-materialize from a copy OLDER than memory
-        // (or from the unified index at full cost) — dropping here buys no
-        // safety and costs a re-read on every subsequent turn. Stay resident.
-        if (this.writerOffActive() || session.inFlight > 0 || !this.enabled) return;
+        if (!this.canDropResidentFields(session) || session.inFlight > 0) return;
         if (isDroppedMetadata(session.metadata)) return;
         if (Object.keys(session.metadata).length === 0) return;
         // #5506: fold ONLY when the disk copy provably carries these exact
@@ -4199,9 +4209,7 @@ export class SessionStore {
      *  store-bound loader (one disk read per burst). Mid-turn saves keep the
      *  resident set; sessions that never persisted keep their plain map. */
     private dropResidentBlockContents(session: Session): void {
-        // #5805: same index-only rule as dropResidentMetadata — the envelope
-        // this proxy would read back from is stale by construction.
-        if (this.writerOffActive() || session.inFlight > 0 || !this.enabled) return;
+        if (!this.canDropResidentFields(session) || session.inFlight > 0) return;
         const existing = session.blockContents;
         if (existing instanceof LazyBlockContents) {
             existing.drop();
@@ -4228,10 +4236,7 @@ export class SessionStore {
      *  BILI_SESSION_CONTENT_STORE_PIN restores the previous always-resident
      *  behavior for operators who want it. */
     private dropResidentContentStore(session: Session): void {
-        // #5805: index-only saves leave the envelope stale; the lazy CCR
-        // loader would restore from the unified mirror at a full read cost
-        // while the resident set is already the freshest copy.
-        if (this.writerOffActive() || session.inFlight > 0 || !this.enabled) return;
+        if (!this.canDropResidentFields(session) || session.inFlight > 0) return;
         if (isDroppedContentStore(session.contentStore)) return;
         if (session.contentStoreDirty) return; // unsaved growth stays resident until its own save settles
         if (contentStorePinned()) return;     // owner escape hatch
@@ -4258,6 +4263,27 @@ export class SessionStore {
      *  touch find data?" WITHOUT parsing — the mirror read is one narrow index
      *  fetch, the rest is pure existence checks. Conservative by design: any
      *  uncertainty keeps the store resident. */
+    /** Drop per-session tracking map entries when a session is evicted or
+     *  deleted so long-running proxies do not accumulate dead session IDs. */
+    forgetSessionTracking(id: string): void {
+        this.lastSaveLanded.delete(id);
+        this.durableRevision.delete(id);
+        this.committedMetaFp.delete(id);
+        this.writerOffPending.delete(id);
+        this.durabilityArms.delete(id);
+    }
+
+    /** Active session IDs currently persisted in the unified SQLite index
+     *  (empty when unified storage is disabled or unavailable). */
+    unifiedActiveSessionIds(): string[] {
+        if (!this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            return this.shadow.listSessionIds();
+        } catch {
+            return [];
+        }
+    }
+
     private contentStoreLanded(id: string, meta?: { protocol?: string; upstreamOrigin?: string } | null): boolean {
         if (this.unifiedCcrFor(id) !== null) return true;
         // Same candidate set the lazy loader probes (candidateContentStorePaths);

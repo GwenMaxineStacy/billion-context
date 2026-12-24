@@ -2302,6 +2302,7 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
         return false;
     }
     sessions.delete(oldestId);
+    getStore().forgetSessionTracking(oldestId);
     stampEvictedWeight(oldestId, sessionWeight(s));
     // #3126: eviction is the trigger for the empty-view compress window (the
     // session's message bytes live only here; state reloads from disk but the

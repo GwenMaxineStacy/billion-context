@@ -534,7 +534,9 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     PRIMARY KEY (session_id, op_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_egress_state_msgid ON egress_state (session_id, msgid);
+CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
+CREATE INDEX IF NOT EXISTS idx_egress_flow_rid_type_seq ON egress_flow (session_id, rid, row_type, op_seq);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
 `;
 
@@ -610,6 +612,7 @@ CREATE TABLE IF NOT EXISTS egress_block_state (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, block_id)
 );
+CREATE INDEX IF NOT EXISTS idx_egress_block_state_pos ON egress_block_state (session_id, pos);
 `;
 
 /** Usage-event stream (owner ruling 2026-11-27): the per-request usage /
@@ -1081,6 +1084,22 @@ export function migrateSchema(db: {
         .get() : undefined;
     if (hasConversations && hasConversationsIndex === undefined) {
         db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_session ON conversations(session_id)");
+    }
+    // Covering egress indexes (probe-first for pre-existing DBs): eliminates
+    // temp B-tree sorts on `egress_state`/`egress_block_state` `ORDER BY pos`
+    // and full per-session scans inside `assertStateTwinOfFlow`.
+    const hasEgressStateTable = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_state'")
+        .get();
+    if (hasEgressStateTable) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos)");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_egress_flow_rid_type_seq ON egress_flow (session_id, rid, row_type, op_seq)");
+    }
+    const hasEgressBlockStateTable = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_block_state'")
+        .get();
+    if (hasEgressBlockStateTable) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_egress_block_state_pos ON egress_block_state (session_id, pos)");
     }
     return { from, to: STORAGE_SCHEMA_VERSION };
 }

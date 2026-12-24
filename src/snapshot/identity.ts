@@ -124,14 +124,24 @@ export function matchWindow(input: WorldMatchInput): WorldDecision {
         };
     }
 
-    const k = prefixContainLen(s.tailIds, incoming);
-    // The stored anchor fully contained in the incoming tail: the chain
+    // Align stored tail window at its true start index inside `incoming`
+    // (`tailStart = s.count - s.tailIds.length`), NOT index 0: past
+    // `WORLD_TAIL_K` (512), `s.tailIds` is the trailing 512 ids of the stored
+    // array, so comparing against `incoming[0]` broke echo/extend on every
+    // >512-message session.
+    const tailStart = s.count - s.tailIds.length;
+    const incomingSliceAtTail =
+        incoming.length >= s.count && tailStart >= 0
+            ? incoming.slice(tailStart, s.count)
+            : incoming;
+    const k = prefixContainLen(s.tailIds, incomingSliceAtTail);
+    // The stored anchor fully contained at the stored boundary: the chain
     // extends (or holds).
-    if (k >= s.tailIds.length) {
+    if (k >= s.tailIds.length && incoming.length >= s.count && sameArr(s.headIds, incoming.slice(0, WORLD_HEAD_K))) {
         // head + count + tail all agree → nothing moved (the middle is
         // invisible by design — head digest + count is the strongest claim
         // the windows can make).
-        if (incoming.length === s.count && sameArr(s.headIds, incoming.slice(0, WORLD_HEAD_K))) {
+        if (incoming.length === s.count) {
             return {
                 mode: "echo",
                 window: s,
@@ -140,10 +150,10 @@ export function matchWindow(input: WorldMatchInput): WorldDecision {
                 issuedAt: input.issuedAt,
             };
         }
-        // Extension: ids beyond the stored array length are new. The count
-        // cannot shrink across a full chain containment, so pos accounting
-        // is exact.
-        const newIdPos = incoming.slice(s.count).map((id, i) => ({ id, pos: s.count + i + 1 }));
+        // Extension: ids beyond the stored array length are new. Always draw
+        // fresh pos monotonically from `s.maxPos + 1` (never `s.count + 1`,
+        // which would regress pos after any prior shrink/reanchor).
+        const newIdPos = incoming.slice(s.count).map((id, i) => ({ id, pos: s.maxPos + i + 1 }));
         return {
             mode: "extend",
             // The head must track the INCOMING array — the next M1 full
@@ -155,9 +165,17 @@ export function matchWindow(input: WorldMatchInput): WorldDecision {
             issuedAt: input.issuedAt,
         };
     }
-    // The whole incoming is a SUFFIX of the stored tail → the client dropped
-    // head elements (a fold). D1: legal shrink, never divergent.
-    if (incoming.length < s.count && incoming.every((id, i) => s.tailIds[s.tailIds.length - incoming.length + i] === id)) {
+    // The whole incoming is a SUFFIX of the stored conversation → the client
+    // dropped head elements (a fold). Works both when `incoming.length <=
+    // s.tailIds.length` (incoming sits inside stored tail) AND when
+    // `s.tailIds.length < incoming.length < s.count` (stored tail matches the
+    // end of incoming, e.g. 600 -> 580 messages).
+    const isHeadDropShrink =
+        incoming.length < s.count &&
+        (incoming.length <= s.tailIds.length
+            ? incoming.every((id, i) => s.tailIds[s.tailIds.length - incoming.length + i] === id)
+            : sameArr(s.tailIds, incoming.slice(incoming.length - s.tailIds.length)));
+    if (isHeadDropShrink) {
         return {
             mode: "shrink",
             window: windowOf(incoming, s.maxPos),

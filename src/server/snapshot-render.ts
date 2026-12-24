@@ -265,16 +265,24 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
                 bySeq.set(row.seq, { seq: row.seq, msgId: row.msgId, msg });
             }
             let coveredSeen = 0;
+            let uncoveredMissing = false;
+            const rowSeqSet = new Set<number>();
             for (const r of rows) {
+                rowSeqSet.add(r.seq);
                 const v = bySeq.get(r.seq);
                 if (v) r.msg = v.msg;
                 else if (coveredSeqUnion.has(r.seq)) coveredSeen++;
+                else uncoveredMissing = true;
+            }
+            let expectedCoveredInRows = 0;
+            for (const seq of coveredSeqUnion) {
+                if (rowSeqSet.has(seq)) expectedCoveredInRows++;
             }
             // Every row must be accounted for: uncovered-with-bytes or
             // covered. A gap (a row neither loaded nor covered — e.g. a
             // concurrent ingest raced the two queries) falls back to one full
             // load rather than rendering a hole.
-            if (coveredSeen !== [...coveredSeqUnion].filter((seq) => rows.some((r) => r.seq === seq)).length || rows.some((r) => !r.msg && !coveredSeqUnion.has(r.seq))) {
+            if (coveredSeen !== expectedCoveredInRows || uncoveredMissing) {
                 const full = store.unifiedTailViewRows(session.id);
                 if (full !== null) {
                     const fullBySeq = new Map<number, BiliMessage>();
@@ -355,40 +363,35 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
     {
         const byId = new Map<string, number>(); // msgId -> view index (last occurrence)
         for (let i = 0; i < rows.length; i++) byId.set(rows[i].msgId, i);
-        const bySig = new Map<string, number[]>(); // sig -> descending view indices
-        for (let i = rows.length - 1; i >= 0; i--) {
-            // #4052: covered rows take no signature binds. They never render
-            // (the engine replaces them with anchors), so binding onto one buys
-            // nothing for the view — it only moves the join past the bound
-            // message, which erases its content when the message is genuinely
-            // NEW (a fresh role|type|text collision with a folded row: the
-            // latest message vanished from the view). An upgrade twin of a
-            // covered row simply loses its bind: the chain breaks at the
-            // covered region's top edge, the join stays at the boundary, and
-            // the covered region still rides the prefix behind its anchor —
-            // never loss, at worst a bounded degrade. byId keeps covered rows:
-            // an exact id is unambiguous (kernel contract: ids never reused)
-            // and steady-state seams need it.
-            if (coveredSeqUnion.has(rows[i].seq)) continue;
-            const m = rows[i].msg;
-            if (!m) continue;
-            const sig = identitySig(m);
-            const list = bySig.get(sig);
-            if (list) list.push(i);
-            else bySig.set(sig, [i]);
-        }
+        // Build signature index lazily ONLY on a byId miss: steady-state turns
+        // match every row by exact msgId in O(1) without hashing every row.
+        let bySig: Map<string, number[]> | null = null;
+        const getBySig = (): Map<string, number[]> => {
+            if (bySig !== null) return bySig;
+            bySig = new Map<string, number[]>();
+            for (let i = rows.length - 1; i >= 0; i--) {
+                if (coveredSeqUnion.has(rows[i].seq)) continue;
+                const m = rows[i].msg;
+                if (!m) continue;
+                const sig = identitySig(m);
+                const list = bySig.get(sig);
+                if (list) list.push(i);
+                else bySig.set(sig, [i]);
+            }
+            return bySig;
+        };
         let cursor = rows.length; // exclusive upper bound: matched rows must sit below this
         let started = false;
         let run = 0; // #3812: consecutive matched messages since the chain started
         let gapped = false; // #3812: one tolerated unmatched message (the reply lag)
         for (let k = clientMsgs.length - 1; k >= 0 && clientMsgs.length - 1 - k < MAX_CHAIN_WALK; k--) {
             const m = clientMsgs[k];
-            const sig = identitySig(m);
             let hit = -1;
             const byIdHit = byId.get(m.id);
             if (byIdHit !== undefined && byIdHit < cursor) hit = byIdHit;
             else {
-                const cands = bySig.get(sig);
+                const sig = identitySig(m);
+                const cands = getBySig().get(sig);
                 if (cands) {
                     for (const idx of cands) {
                         if (idx < cursor) {
@@ -506,7 +509,7 @@ export function wsCommitTailSig(req: http.IncomingMessage): string | undefined {
  *  compression rebuild or #1195 overflow refold) reuse the canonical anchored
  *  view instead of re-verifying against the already-appended SQLite tail and
  *  throwing SnapshotAnchorFallbackError("anchor-mismatch"). */
-export interface CachedAnchoredTurn {
+interface CachedAnchoredTurn {
     readonly view: BiliMessage[];
     readonly tailStart: number;
     readonly tailSig: string;

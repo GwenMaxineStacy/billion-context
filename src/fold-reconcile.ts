@@ -1979,7 +1979,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     if (mode === "repair" && expectedSize === 0 && oldOrder.length > 0
             && positions !== undefined && positions.ids.length === positions.canon.length
             && positions.ids.length === oldOrder.length
-            && msgs.length > oldOrder.length) {
+            && msgs.length >= oldOrder.length) {
         const wireIds: string[] = [];
         const wireById = new Map<string, CoreMessage>();
         for (const m of msgs) if (m.id !== undefined) { wireIds.push(m.id); wireById.set(m.id, m); }

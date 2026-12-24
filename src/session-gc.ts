@@ -436,9 +436,17 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
     // age-eligible dir is safe to drop even if its session survives (expiry
     // self-heals by re-spill). Same age gate as every other artifact here.
     const imgRoot = opts?.imgRoot ?? path.join(stateDir(), "retrieve", "img");
+    // Pure-SQLite awareness: sessions persisted in index.db have no .json
+    // envelope files on disk, so protect their retrieve/img/<dir> directories
+    // from mtime-based deletion while the session remains active in SQLite.
+    const protectedImgDirs = new Set<string>();
+    for (const sid of store.unifiedActiveSessionIds()) {
+        protectedImgDirs.add(restoreExportDirName(sid));
+    }
     try {
         for (const e of await readdir(imgRoot, { withFileTypes: true })) {
             if (!e.isDirectory()) continue;
+            if (protectedImgDirs.has(e.name)) continue;
             const full = path.join(imgRoot, e.name);
             let ist;
             try {

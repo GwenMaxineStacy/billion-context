@@ -1553,14 +1553,23 @@ function sessionRevisionOf(session: Session): string {
 // client-visible error instead of being one silent null among five.
 const reconMissGate = new Map<string, { gate: string; at: number }>();
 const reconMissLastLogMs = new Map<string, number>();
+const MAX_RECON_MISS_ENTRIES = 2048;
 
 function reconMiss(session: Session, gate: string, detail?: string): null {
     const why = detail ? `${gate} ${detail}` : gate;
     const key = `${session.id}:${gate}`;
     const now = Date.now();
     if (now - (reconMissLastLogMs.get(key) ?? 0) >= 10_000) {
+        if (reconMissLastLogMs.size >= MAX_RECON_MISS_ENTRIES) {
+            const oldest = reconMissLastLogMs.keys().next();
+            if (!oldest.done) reconMissLastLogMs.delete(oldest.value);
+        }
         reconMissLastLogMs.set(key, now);
         loggerLog("warn", `[plugin] raw-tail reconstruction unavailable for ${session.id} (${why}) — snapshot/fork falls back to the legacy path`);
+    }
+    if (reconMissGate.size >= MAX_RECON_MISS_ENTRIES && !reconMissGate.has(session.id)) {
+        const oldest = reconMissGate.keys().next();
+        if (!oldest.done) reconMissGate.delete(oldest.value);
     }
     reconMissGate.set(session.id, { gate: why, at: now });
     return null;
