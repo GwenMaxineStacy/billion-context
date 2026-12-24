@@ -4732,7 +4732,7 @@ export async function preflightCompressIfNeeded(
         log,
         imageReserve: imageTokens,
         measureImageReserve: prepared.protocol === "responses" && responsesProjection
-            ? (view) => imageReserveFor(session, "responses", { input: patchResponsesInput(responsesProjection, view) }, opts, upstreamUrl)
+            ? (view) => imageReserveFor(session, "responses", { input: patchResponsesInput(responsesProjection, view) }, opts, route?.rewrittenUrl ?? upstreamUrl)
             : undefined,
         wireOverhead: overheadEstimate,
         measureWireTokens: wireMeter?.measure,
@@ -4850,7 +4850,7 @@ export async function preflightCompressIfNeeded(
         // raw body rides; mirror outboundPayloadBreakdown's fallback).
         const rebuiltMsgs = rebuilt.processedMessages.length > 0 ? rebuilt.processedMessages : rebuilt.originalMessages;
         const rebuiltTextSize = estimateCoreMessages(rebuiltMsgs) + overheadEstimate;
-        const rebuiltImageTokens = imageReserveFor(session, rebuilt.protocol, rebuilt.body, opts, upstreamUrl);
+        const rebuiltImageTokens = imageReserveFor(session, rebuilt.protocol, rebuilt.body, opts, route?.rewrittenUrl ?? upstreamUrl);
         remainingImageTokens = rebuiltImageTokens;
         reducedImageWire = result.compressedRanges > 0 && rebuiltImageTokens < imageTokens;
         // #6865: same guard as the #5974 probe above — the post-rebuild anchor
@@ -5075,7 +5075,7 @@ export async function preflightCompressIfNeeded(
         // empty ⇒ kernel transform failure ⇒ the raw body rides.
         const outMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
         const outText = estimateCoreMessages(outMsgs);
-        const remainingImages = imageReserveFor(session, outbound.protocol, outbound.body, opts, upstreamUrl);
+        const remainingImages = imageReserveFor(session, outbound.protocol, outbound.body, opts, route?.rewrittenUrl ?? upstreamUrl);
         if (outText + overheadEstimate < limit && outText + overheadEstimate + remainingImages >= limit) {
             log("info", `[${session.id}] preflight folded ${result.compressedRanges} range(s); remaining images (~${remainingImages} estimated tokens) still exceed window ${limit}; forwarding the reduced wire for upstream billing arbitration (#496/#1800)`);
             return outbound;

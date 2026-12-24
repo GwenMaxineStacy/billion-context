@@ -587,9 +587,10 @@ export const OPENCODE_TITLE_FRAME_PREFIXES: readonly string[] = [
  *  must NEVER manage as agent conversations and must pass through transparently
  *  without touching kernel state, scanning resume-inheritance chains, or
  *  blocking with local `sideRequestGuard` 413s. Deliberately excludes
- *  interactive coding threads (`"user"`, `"subagent"`, `"collab_spawn"`). */
-const CODEX_AUXILIARY_SUBAGENTS: ReadonlySet<string> = new Set([
-    "review",
+ *  interactive coding threads (`"user"`, `"subagent"`, `"collab_spawn"`) AND
+ *  interactive tool-using `/review` subagent threads (bare `"review"` with
+ *  action tools declared). */
+const CODEX_UNCONDITIONAL_AUXILIARY_SUBAGENTS: ReadonlySet<string> = new Set([
     "auto_review",
     "auto-review",
     "guardian",
@@ -601,17 +602,22 @@ const CODEX_AUXILIARY_SUBAGENTS: ReadonlySet<string> = new Set([
     "title",
 ]);
 
-const CODEX_AUXILIARY_THREAD_SOURCES: ReadonlySet<string> = new Set([
+const CODEX_UNCONDITIONAL_AUXILIARY_THREAD_SOURCES: ReadonlySet<string> = new Set([
     "guardian",
     "guardian_review",
     "guardian_classifier",
     "auto_review",
     "auto-review",
-    "review",
     "memory_consolidation",
     "memory_extraction",
     "title",
 ]);
+
+function hasActionToolsOnBody(parsed: unknown): boolean {
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const tools = (parsed as { tools?: unknown }).tools;
+    return Array.isArray(tools) && tools.length > 0;
+}
 
 export function isCodexAuxiliaryRequest(
     headers: Record<string, string | string[] | undefined>,
@@ -626,10 +632,16 @@ export function isCodexAuxiliaryRequest(
             }
         }
     }
+    const hasTools = hasActionToolsOnBody(parsed);
     const subagentRaw = headers["x-openai-subagent"];
     const subagent = Array.isArray(subagentRaw) ? subagentRaw[0] : subagentRaw;
-    if (typeof subagent === "string" && CODEX_AUXILIARY_SUBAGENTS.has(subagent.trim().toLowerCase())) {
-        return true;
+    if (typeof subagent === "string") {
+        const norm = subagent.trim().toLowerCase();
+        if (CODEX_UNCONDITIONAL_AUXILIARY_SUBAGENTS.has(norm)) return true;
+        // Bare "review" is an interactive Codex `/review` subagent when it
+        // carries action tools (shell/read_file/etc.); only tool-less review
+        // classifiers belong on the stateless auxiliary passthrough lane.
+        if (norm === "review" && !hasTools) return true;
     }
     const turnMetaRaw = headers["x-codex-turn-metadata"];
     const turnMeta = Array.isArray(turnMetaRaw) ? turnMetaRaw[0] : turnMetaRaw;
@@ -638,8 +650,10 @@ export function isCodexAuxiliaryRequest(
             const metaObj = JSON.parse(turnMeta) as unknown;
             if (metaObj !== null && typeof metaObj === "object" && !Array.isArray(metaObj)) {
                 const source = (metaObj as { thread_source?: unknown }).thread_source;
-                if (typeof source === "string" && CODEX_AUXILIARY_THREAD_SOURCES.has(source.trim().toLowerCase())) {
-                    return true;
+                if (typeof source === "string") {
+                    const norm = source.trim().toLowerCase();
+                    if (CODEX_UNCONDITIONAL_AUXILIARY_THREAD_SOURCES.has(norm)) return true;
+                    if (norm === "review" && !hasTools) return true;
                 }
             }
         } catch {

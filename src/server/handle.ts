@@ -20,7 +20,7 @@ import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "
 import { bodyMightCarryImages, buildIncomingImageIndex, parsedBodyMightCarryImages, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
 import { wsAnchoredPayload } from "./snapshot-render.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
-import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
+import { biliToolsDeclaredOnWire, countNewBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { buildCompressSystemPrompt } from "../compress-tool.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
@@ -2181,28 +2181,22 @@ async function handleRequest(
                 releaseInFlight(session);
             }
         }
-        // Audit stamp (#730 forensics): the effective pack for the most recent
-        // request (route/model can change it — latest wins). Persisted with the
-        // session so post-hoc forensics never needs config-mtime archaeology.
-        session.meta.activePack = reqSurfacePack;
-        if (externalSummaryEnabled(reqConfig)) session.meta.summaryInstructions = buildCompressSystemPrompt(reqPrompts, messageTimestampSections(reqSurface?.promptSections));
-        else delete session.meta.summaryInstructions;
-        // #1082: rebuild-cost signal for the session-file GC — token estimate
-        // of the RAW wire payload (full history as received, pre-fold/injection).
-        // Text + images: image bytes are skipped by estimateRawBodyTokens but
-        // they DO ride every re-send, so an image-heavy idle session must not
-        // look cheap to the sweep (review: 400K image + 50K text was recorded
-        // as 50K). Latest wins: history grows monotonically within a session
-        // and shrinks after native compaction boundaries, which is when the
-        // re-send really gets cheaper.
+        // Side-lane isolation: do not overwrite the main session's pack,
+        // summary instructions, or rawInputTokens with a tiny auxiliary/title
+        // sidecar's config and payload size.
         const earlyCompactionKind = classifyCompactionRequest(protocol, parsed, req.headers, responsesCompact);
         const isTransientCompactionRequest = earlyCompactionKind !== "none";
         const isInterceptableCodexCompact =
             (earlyCompactionKind === "codex-prompt" || earlyCompactionKind === "codex-trigger") &&
             codexCompactIntercepts() &&
             isCodexHost(req.headers);
-        if (parsed !== null && typeof parsed === "object" && !isTransientCompactionRequest) {
-            session.metadata.rawInputTokens = estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin));
+        if (!sideRequestLike && !isTransientCompactionRequest) {
+            session.meta.activePack = reqSurfacePack;
+            if (externalSummaryEnabled(reqConfig)) session.meta.summaryInstructions = buildCompressSystemPrompt(reqPrompts, messageTimestampSections(reqSurface?.promptSections));
+            else delete session.meta.summaryInstructions;
+            if (parsed !== null && typeof parsed === "object") {
+                session.metadata.rawInputTokens = estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin));
+            }
         }
         if (anonAffinity) {
             prefixAffinity.note(sessionId, anonAffinity.incomingDepth, anonAffinity.tailHash, anonAffinity.itemHashes, false, anonAffinity.sketches, anonAffinity.userFlags, undefined, anonAffinity.tailFragments);
@@ -2770,22 +2764,14 @@ async function handleRequest(
         // placeholder is ever emitted; regular compress/decompress folding is unaffected
         // (the codex lane simply keeps large tool results verbatim until they are folded).
         // #3686: host policy, not wire profile — declared plugin hosts register bili's tools natively.
-        storeEffectiveCcr(session, opts.compress.injectTool && storeChannelOk && !(protocol === "responses" && isCodexHost(req.headers)) ? pluginCcrStamp : undefined);
-        // #3400: acp_read_original_image arms where the model can actually reach
-        // it — the injection lanes (proxy owns tool execution) or the plugin
-        // lanes (the agent registers it natively from handlePluginManifest,
-        // base-config gated like every other opt-in tool, #1192). Never on the
-        // codex lane: it rejects bili-injected tools ("unsupported call",
-        // #3270), so there the annotation degrades to size-only.
-        // #3686: host policy, not wire profile — declared plugin hosts register bili's tools natively.
-        const imageRescaleArmed = imageRescaleEnabled()
-            && !(protocol === "responses" && isCodexHost(req.headers))
-            && ((opts.compress.injectTool && storeChannelOk) || pluginMode);
-        storeEffectiveImageRescale(session, imageRescaleArmed || undefined);
-        // [#1336] no channel gating: search_context is already available on
-        // whichever mode served this session and the re-rank is pure output-
-        // side policy on its result — both proxy and plugin lanes apply it.
-        storeEffectiveSearchPlanAware(session, resolvedSearchPlanAware);
+        if (!sideRequestLike) {
+            storeEffectiveCcr(session, opts.compress.injectTool && storeChannelOk && !(protocol === "responses" && isCodexHost(req.headers)) ? pluginCcrStamp : undefined);
+            const imageRescaleArmed = imageRescaleEnabled()
+                && !(protocol === "responses" && isCodexHost(req.headers))
+                && ((opts.compress.injectTool && storeChannelOk) || pluginMode);
+            storeEffectiveImageRescale(session, imageRescaleArmed || undefined);
+            storeEffectiveSearchPlanAware(session, resolvedSearchPlanAware);
+        }
         // #1897: omp-style hosts register bili's ACP tools as first-class extension
         // tools and include them in EVERY model request — including side requests
         // (title-gen), which carry no host action tools of their own. omp titles with
@@ -2860,7 +2846,7 @@ async function handleRequest(
         // outputBudgetHighWater from it would poison the first starved restore
         // (title requests arrive FIRST, at session start). Starved all-bili requests
         // never reach here demoted: stripLeakedBiliTools vetoes them per #546.
-        if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility && !codexAuxSidecar && !ccAutoModeSidecar) {
+        if (!sideRequestLike && !demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility && !codexAuxSidecar && !ccAutoModeSidecar && declaredPurpose === undefined) {
             // #3438: the dsh host contract (pi-ai buildBaseOptions) stamps the model-declared
             // maxTokens on every main turn, so on this lane a below-ceiling tool-carrying
             // budget is a raw-history collapse, not intent — arm the mid-band rescue.
@@ -3885,7 +3871,7 @@ async function handleRequest(
                         nudgeActive: prepared.nudgeOutcome === "injected" || prepared.nudgeOutcome === "gated",
                         nudgeDelivered: prepared.nudgeOutcome === "injected",
                         nudgeGated: prepared.nudgeOutcome === "gated",
-                        biliToolUses: countBiliToolUses(prepared.processedMessages),
+                        biliToolUses: countNewBiliToolUses(session, prepared.processedMessages),
                         degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),
                     }, log);
                 }

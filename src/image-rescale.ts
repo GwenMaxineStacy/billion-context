@@ -224,7 +224,13 @@ async function rescaleImage(mediaType: string, b64: string, maxDim: number): Pro
     const dims = decodeImageDims(b64);
     const gated = (dims !== undefined && Math.max(dims.w, dims.h) > maxDim) || origBytes > RESCALE_TRIGGER_BYTES;
     if (!gated) return null;
-    const hash = createHash("sha256").update(`${mime}:${maxDim}:${b64}`, "utf8").digest("hex");
+    const hash = createHash("sha256")
+        .update(mime, "utf8")
+        .update(":", "utf8")
+        .update(String(maxDim), "utf8")
+        .update(":", "utf8")
+        .update(b64, "utf8")
+        .digest("hex");
     let pending = encodeCache.get(hash)?.pending;
     const cacheHit = pending !== undefined;
     if (!pending) {
@@ -586,18 +592,35 @@ export async function refForItemBytes(session: Session, mediaType: string, b64: 
     const index = session.incomingImageIndex;
     if (!index) return undefined;
     const want = b64Bytes(b64);
-    const candidates: Array<{ ref: string; mediaType: string; bytes: number; path: string }> = [];
+    const candidates: Array<{ ref: string; mediaType: string; bytes: number; path: string; sha256?: string }> = [];
     for (const [ref, entries] of index.entries()) {
         for (const e of entries) {
-            if (e.bytes === want && e.mediaType === mediaType) candidates.push({ ref, mediaType: e.mediaType, bytes: e.bytes, path: e.path });
+            if (e.bytes === want && e.mediaType === mediaType) {
+                candidates.push({ ref, mediaType: e.mediaType, bytes: e.bytes, path: e.path, sha256: e.sha256 });
+            }
         }
     }
     if (candidates.length === 0) return undefined;
-    // A resized outbound image can share its byte count with a different
-    // original. Size/MIME only narrow the search; even a sole candidate must
-    // still match its readable spill before the model is sent to that ref.
+    // Fast in-memory SHA-256 verification whenever candidates carry their
+    // spill-time digest (eliminates per-request multi-MB disk readFile +
+    // base64 conversion on every encodeCache hit). Legacy entries without
+    // sha256 fall back to reading the spill file from disk.
+    let wantSha256: string | undefined;
+    const getWantSha256 = (): string => {
+        if (wantSha256 === undefined) {
+            wantSha256 = createHash("sha256").update(Buffer.from(b64, "base64")).digest("hex");
+        }
+        return wantSha256;
+    };
     let matched: string | undefined;
     for (const c of candidates) {
+        if (typeof c.sha256 === "string" && c.sha256.length > 0) {
+            if (c.sha256 === getWantSha256()) {
+                if (matched !== undefined && matched !== c.ref) return undefined;
+                matched = c.ref;
+            }
+            continue;
+        }
         try {
             const buf = await readFile(c.path);
             if (buf.toString("base64") === b64) {
@@ -695,7 +718,11 @@ export async function executeReadOriginalImage(
     if (!entries || entries.length === 0) {
         return toolFail(`acp_read_original_image: no original image stored for ${ref} (it may no longer ride the conversation history). Work from the downscaled version you already have.`);
     }
-    const entry = entries[0];
+    const rawIdx = typeof args.index === "number" && Number.isFinite(args.index) ? Math.floor(args.index) : 1;
+    if (rawIdx < 1 || rawIdx > entries.length) {
+        return toolFail(`acp_read_original_image: index ${rawIdx} out of range for ${ref} (message carries ${entries.length} image(s), valid range 1..${entries.length}).`);
+    }
+    const entry = entries[rawIdx - 1]!;
     let buf: Buffer;
     try {
         buf = await readFile(entry.path);

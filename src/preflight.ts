@@ -905,7 +905,7 @@ export function summaryPayload(protocol: PreflightProtocol, model: string, syste
         // generationConfig (there is no top-level max_tokens).
         const payload: Record<string, unknown> = { contents: [{ role: "user", parts: [{ text: content }] }] };
         if (system) payload.systemInstruction = { parts: [{ text: system }] };
-        if (includeMaxOutputTokens) payload.generationConfig = { maxOutputTokens: MAX_SUMMARY_OUTPUT_TOKENS };
+        if (includeMaxOutputTokens) payload.generationConfig = { maxOutputTokens };
         return payload;
     }
     // #488: codex relays reject Responses calls without store:false ("Store must be set to false").
@@ -1744,7 +1744,11 @@ function relaxedConfig(config: Config): Config {
 // below truncate.threshold; compressible ranges derive from the protected zone,
 // not usage, so this is safe.
 function noEmergencyTruncate(config: Config): Config {
-    return { ...config, modelContextLimit: config.modelContextLimit * 100 };
+    return {
+        ...config,
+        modelContextLimit: config.modelContextLimit * 100,
+        ...(config.bandBaseLimit !== undefined ? { bandBaseLimit: config.bandBaseLimit * 100 } : {}),
+    };
 }
 
 // #2682: farthest ref of unprotected content under the ORIGINAL protection
@@ -2407,6 +2411,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // range behind a new block, changing the visible view; refs stay
         // stable per-session snapshots (#387), but which ranges are
         // compressible under them does not.
+        const preflightNudgeBefore = deps.session.state.nudge;
+        const preflightSuppressMintBefore = deps.session.state.suppressMintingOnce;
+        const preflightOrphanSweepBefore = deps.session.state.pendingOrphanSweepMinRef;
         const turn = deps.core.processTurn({
             messages,
             state: deps.session.state,
@@ -2415,7 +2422,17 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             renderTags: "text-only",
             contentStore: contentStoreOf(deps.session),
         });
-        deps.session.state = turn.state;
+        // Preserve live nudge cadence and one-shot latches across internal
+        // preflight probe passes so preflight rounds never advance nudge
+        // cooldowns or consume one-shot host arms.
+        const adoptedState = {
+            ...turn.state,
+            nudge: preflightNudgeBefore,
+            ...(preflightSuppressMintBefore !== undefined ? { suppressMintingOnce: preflightSuppressMintBefore } : {}),
+            ...(preflightOrphanSweepBefore !== undefined ? { pendingOrphanSweepMinRef: preflightOrphanSweepBefore } : {}),
+        };
+        if (preflightSuppressMintBefore === undefined) delete adoptedState.suppressMintingOnce;
+        deps.session.state = adoptedState;
         adoptContentStore(deps.session, turn.contentStore);
         // Absorbed pairs are hidden on the wire, so the fit check must see the
         // same reduced payload prepare* will actually forward.
@@ -2982,7 +2999,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // configured; this is the in-model path for FRESH sessions, where
             // the serial walk below would pay N sequential 15-40s ladder
             // rounds to fold a megabytes-of-raw-history first resend:
-            if (freshParallelFold && !(probeGated && probeDead)) {
+            if (!batchPlan && freshParallelFold && !(probeGated && probeDead)) {
                     type FreshNomination = {
                         skipKey: string;
                         startRef: string;
@@ -3764,6 +3781,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             if (!failure && !budgetHit && !relaxed && result.payloadEstimate + viewDeltaCorrection >= limit) {
                 activeConfig = relaxedConfig(deps.config);
                 relaxed = true;
+                foldTarget = limit;
+                textTarget = Math.max(0, foldTarget - imageReserve - viewDeltaCorrection);
                 summaryCalls = 0;
                 budgetHit = false;
                 transientRetryBudget = TRANSIENT_EMPTY_RETRY_BUDGET;

@@ -25,7 +25,7 @@ import { ladderMode, type DecideConfig } from "../nudge-decide.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed } from "../stream.js";
 import { autoFoldEngaged, autoFoldFloor, growthFoldingArmed } from "../external-summary-surface.js";
-import { emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
+import { emergencyNudgeForConfig, isEmergencyNudgeEligible, stampEmergencyNudgeGate } from "./budget.js";
 import { nudgeOn } from "./lane-decisions.js";
 import {
     DEFAULT_TAKEOVER_POLICY,
@@ -170,13 +170,13 @@ export function evaluateNudgePolicy(input: EvaluateNudgePolicyInput): NudgePolic
         autoFoldEngaged(loopConfig, session) &&
         growthFoldingArmed(loopConfig, healthWindow, autoFoldFloor(session));
 
-    // Hoist the emergency-bar check so rescue permission and modelWantsIt share
-    // ONE call (emergencyNudgeArmed mutates session.metadata.emergencyNudgeGate
-    // on first sight, #8193).
+    // Pure eligibility check before delivery-gate evaluation: never mutate
+    // session.metadata.emergencyNudgeGate on rounds blocked by
+    // nudgeHeldAfterReject, compressSurfaceOn=false, compactionTrigger, etc.
     const nudgeEmergency =
         nudge === undefined || nudge.shouldInject
             ? false
-            : emergencyNudgeArmed(
+            : isEmergencyNudgeEligible(
                   session,
                   nudge,
                   loopConfig.compress.minCompressRange,
@@ -228,6 +228,10 @@ export function evaluateNudgePolicy(input: EvaluateNudgePolicyInput): NudgePolic
             growthFoldingArmed: growthFoldingArmed(loopConfig, healthWindow, autoFoldFloor(session)),
             modelWantsIt,
         });
+
+    if (willInjectNudge && nudgeEmergency) {
+        stampEmergencyNudgeGate(session, tokenCount);
+    }
 
     const nudgeEligible = gate.standingEligible;
     const emergencyPressureHeld =

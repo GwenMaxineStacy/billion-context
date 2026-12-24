@@ -55,6 +55,10 @@ export interface IndexedImage {
     width?: number;
     height?: number;
     path: string;
+    /** Full SHA-256 hex digest of the decoded image bytes, computed once at
+     *  spill/index time so refForItemBytes resolves refs in O(1) memory
+     *  without re-reading multi-MB spill files from disk on every request. */
+    sha256?: string;
 }
 
 function isObj(v: unknown): v is Record<string, unknown> {
@@ -312,8 +316,9 @@ export function buildIncomingImageIndexFromCores(
             // #1995 review: spill at index-time so the session retains only
             // metadata + path (never base64). Skip-if-exists keeps the steady
             // state to one stat per image per turn, not a full decode + write.
-            const path = writeRestoredImage(ref, i, im, sessionId);
-            if (!path) return;
+            const written = writeRestoredImageWithDigest(ref, i, im, sessionId);
+            if (!written) return;
+            const { path, sha256 } = written;
             let width: number | undefined;
             let height: number | undefined;
             try {
@@ -325,7 +330,7 @@ export function buildIncomingImageIndexFromCores(
                 const st = statSync(path, { throwIfNoEntry: false });
                 if (st?.isFile()) actualBytes = st.size;
             } catch {}
-            const entry: IndexedImage = { mediaType: im.mediaType, bytes: actualBytes, width, height, path };
+            const entry: IndexedImage = { mediaType: im.mediaType, bytes: actualBytes, width, height, path, sha256 };
             putCachedSpill(cKey, entry);
             arr.push(entry);
         });
@@ -517,20 +522,25 @@ function extFor(mediaType: string): string {
  *  bytes — the skip stays a correct idempotency check — and different content
  *  lands in a different file, so a stale hit is impossible (orphaned old-gen
  *  files age out via the 7d prune). Returns null on write failure. */
-export function writeRestoredImage(ref: string, idx: number, img: RestorableImage, sessionId: string): string | null {
+function writeRestoredImageWithDigest(ref: string, idx: number, img: RestorableImage, sessionId: string): { path: string; sha256: string } | null {
     const safeRef = ref.replace(/[^a-zA-Z0-9_-]/g, "-");
     const dir = restoreExportDir(sessionId);
     const body = Buffer.from(img.b64, "base64");
-    const digest = createHash("sha256").update(body).digest("hex").slice(0, 8);
+    const sha256 = createHash("sha256").update(body).digest("hex");
+    const digest = sha256.slice(0, 8);
     const path = join(dir, `${safeRef}${idx > 0 ? `-${idx}` : ""}-${digest}.${extFor(img.mediaType)}`);
     try {
         const existing = statSync(path, { throwIfNoEntry: false });
-        if (existing?.isFile() && existing.size === body.length) return path;
+        if (existing?.isFile() && existing.size === body.length) return { path, sha256 };
         mkdirSync(dir, { recursive: true });
         writeFileSync(path, body, { mode: 0o600 });
-        return path;
+        return { path, sha256 };
     } catch (e) {
         loggerLog("warn", `[image-restore] write failed (${path}): ${String(e)}`);
         return null;
     }
+}
+
+export function writeRestoredImage(ref: string, idx: number, img: RestorableImage, sessionId: string): string | null {
+    return writeRestoredImageWithDigest(ref, idx, img, sessionId)?.path ?? null;
 }

@@ -914,7 +914,7 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
     try {
         const audit = uncoveredAudit({
             core: ctx.core,
-            messages: ctx.messages,
+            messages: withoutTurnSeparators(ctx.compressMessages ?? ctx.messages),
             state: ctx.session.state,
             config: ccrEnabled(ctx.session) ? ctx.config : { ...ctx.config, ccr: undefined },
             tokenCount: statusInputBaseline(ctx.session),

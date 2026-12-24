@@ -20,7 +20,7 @@ import { METADATA_CANONICAL_SYS_FP, METADATA_FOLD_COVERAGE, METADATA_LAST_RESPON
 import { clearPostRebuildAnchor, markDirty, type Session } from "./session.js";
 import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
-import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./util.js";
+import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCalibrationFactor, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
 
@@ -911,14 +911,26 @@ export function noteCalibrationPair(session: Session, pair: { estimate: number; 
     if (capture?.session === session) { capture.calibration = pair; return; }
 }
 
-function settleImageLearning(session: Session, billedTotal: number): void {
+function settleImageLearning(session: Session, billedTotal: number, upstreamOrigin?: string): void {
     const capture = captures.getStore();
     const facts = capture?.session === session ? capture.imageFacts : imageFactsLastSent.get(session);
     if (!facts) return;
     if (capture?.session === session) delete capture.imageFacts;
     else imageFactsLastSent.delete(session);
     if (facts.nImages <= 0 || billedTotal <= 0) return;
-    const observed = billedTotal - facts.textSide;
+    // Calibrate textSide with the session's learned k̂ for this route before
+    // subtracting from billedTotal: on CJK or divergent-tokenizer routes
+    // (k̂ = 2.5–4.0×), subtracting raw uncalibrated chars/4 attributes the
+    // entire text-calibration residual to images, inflating learnedImageCosts
+    // up to 15× prior (live incident: ~606K fake image tokens!).
+    const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
+    const calibratedTextSide = applyEstimateCalibration(
+        facts.textSide,
+        kFactor,
+        session.stats.calibratedEstimateOrigin,
+        normalizeUpstreamOrigin(upstreamOrigin),
+    );
+    const observed = billedTotal - calibratedTextSide;
     if (observed <= 0) return; // text estimate overshot the bill — no signal
     const per = observed / facts.nImages;
     if (!(per >= 1 && per <= LEARNED_PER_IMAGE_MAX)) return; // out-of-band sample
@@ -2348,7 +2360,7 @@ export function settleUsageReport(
     // #1843 L1: the usage total is ground truth for what the route's vision
     // encoder actually billed — fold any captured image facts into the learned
     // per-route cost (no-op when the request carried no images or no capture).
-    settleImageLearning(session, s.total);
+    settleImageLearning(session, s.total, s.upstream);
     // #1592-family seam forensics: pair this settle with the body that was
     // actually sent (noteForwardedBody), then keep it as the next pair's
     // baseline. Lanes without body capture still get the aggregate flag.

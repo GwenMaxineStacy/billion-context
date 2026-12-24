@@ -512,7 +512,12 @@ export function emergencyNudgeForConfig(
  * The escalation line is config-aware (#7605): resolveEmergencyEscalationPct
  * keeps the default 0.70 and tracks maxContextLimitPct - 0.05 once an operator
  * raises the over-limit line above the 0.75 default. */
-export function emergencyNudgeArmed(
+/** Pure eligibility predicate for the emergency nudge backoff gate: checks
+ *  whether an emergency nudge may fire right now WITHOUT mutating
+ *  `session.metadata.emergencyNudgeGate` so delivery-blocked rounds never
+ *  consume the backoff window prematurely. Call `stampEmergencyNudgeGate` once
+ *  delivery is actually authorized. */
+export function isEmergencyNudgeEligible(
     session: Session,
     nudge: NudgeDecision | null | undefined,
     minCompressRange: number,
@@ -524,27 +529,39 @@ export function emergencyNudgeArmed(
     const now = Date.now();
     const key = reductionKeyOf(session);
     const raw = session.metadata["emergencyNudgeGate"];
-    if (raw === null || typeof raw !== "object") {
-        session.metadata["emergencyNudgeGate"] = { at: now, tokens: tokenCount, reductionKey: key };
-        return true;
-    }
+    if (raw === null || typeof raw !== "object") return true;
     const g = raw as Record<string, unknown>;
     const prevAt = typeof g["at"] === "number" ? g["at"] : NaN;
     const prevTokens = typeof g["tokens"] === "number" ? g["tokens"] : NaN;
     const prevKey = typeof g["reductionKey"] === "string" ? g["reductionKey"] : undefined;
     const step = typeof growthStep === "number" && Number.isFinite(growthStep) && growthStep > 0 ? growthStep : 50_000;
-    let arm = false;
-    if (!Number.isFinite(prevAt) || !Number.isFinite(prevTokens) || prevKey === undefined) {
-        arm = true; // corrupt/legacy shape → re-stamp
-    } else if (prevKey !== key) {
-        arm = true; // a reduction landed since the last injection
-    } else if (tokenCount - prevTokens >= step) {
-        arm = true; // a full flat-growth step of new content
-    } else if (now - prevAt >= SELF_HEAL_SUPPRESS_CAP_MS) {
-        arm = true; // wall-clock safety valve
-    }
-    if (arm) session.metadata["emergencyNudgeGate"] = { at: now, tokens: tokenCount, reductionKey: key };
-    return arm;
+    if (!Number.isFinite(prevAt) || !Number.isFinite(prevTokens) || prevKey === undefined) return true;
+    if (prevKey !== key) return true;
+    if (tokenCount - prevTokens >= step) return true;
+    if (now - prevAt >= SELF_HEAL_SUPPRESS_CAP_MS) return true;
+    return false;
+}
+
+/** Commit the emergency nudge backoff gate strictly upon authorized delivery. */
+export function stampEmergencyNudgeGate(session: Session, tokenCount: number): void {
+    session.metadata["emergencyNudgeGate"] = {
+        at: Date.now(),
+        tokens: tokenCount,
+        reductionKey: reductionKeyOf(session),
+    };
+}
+
+export function emergencyNudgeArmed(
+    session: Session,
+    nudge: NudgeDecision | null | undefined,
+    minCompressRange: number,
+    tokenCount: number,
+    growthStep?: number,
+    maxContextLimitPct?: number,
+): boolean {
+    const eligible = isEmergencyNudgeEligible(session, nudge, minCompressRange, tokenCount, growthStep, maxContextLimitPct);
+    if (eligible) stampEmergencyNudgeGate(session, tokenCount);
+    return eligible;
 }
 
 export function clampOutgoingOutput(

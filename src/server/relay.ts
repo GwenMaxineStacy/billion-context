@@ -1209,7 +1209,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             sentParsed = null;
         }
         // Publish this send, not a historical usage baseline with a fresh timestamp.
-        const est = outboundContextEstimates(prepared, sentBody, opts, upstreamUrl, sentParsed);
+        // Preserve mitm:// route URL when resolving imageBilling / imageTokenCap
+        // so per-provider MITM configs match the exact same key as noteForwardedImageFacts.
+        const billingRouteUrl = route?.rewrittenUrl ?? upstreamUrl;
+        const est = outboundContextEstimates(prepared, sentBody, opts, billingRouteUrl, sentParsed);
         // The char-count upper bound stays the published context value: it is
         // the fail-closed caliber decision paths and legacy displays trust for
         // never-reporting upstreams (#553/#728/#1493). #2117 additionally

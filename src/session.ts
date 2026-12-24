@@ -794,7 +794,7 @@ export type Session = {
      *  Values
      *  hold only metadata + the on-disk path (bytes are spilled at index-time and
      *  never retained), so residency stays O(refs) regardless of image volume. */
-    incomingImageIndex?: Map<string, Array<{ mediaType: string; bytes: number; width?: number; height?: number; path: string }>>;
+    incomingImageIndex?: Map<string, Array<{ mediaType: string; bytes: number; width?: number; height?: number; path: string; sha256?: string }>>;
     /** #1995 in-memory only: timestamp of the last best-effort
      *  pruneRetrieveImgExports sweep for this session (throttled to once a
      *  minute in the request path). */

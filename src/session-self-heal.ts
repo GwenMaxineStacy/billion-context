@@ -77,6 +77,10 @@ type SelfHealCounters = {
     lastReductionKey: string | undefined;
     zombieStreak: number;
     idleStreak: number;
+    /** Set of bili tool-use identities already credited as self-heal evidence
+     *  for this session so static historical calls remaining in processedMessages
+     *  do not permanently reset D1/D2 streaks on every subsequent turn. */
+    seenBiliToolUseKeys?: Set<string>;
 };
 
 const counters = new WeakMap<Session, SelfHealCounters>();
@@ -200,6 +204,48 @@ export function countBiliToolUses(messages: CoreMessage[]): number {
     let n = 0;
     for (const m of messages) if (m.toolName !== undefined && isBiliToolName(m.toolName)) n += 1;
     return n;
+}
+
+const MAX_SEEN_BILI_TOOL_USE_KEYS = 4096;
+
+/** Count strictly NEWLY observed bili tool-use messages in `messages` for this
+ *  session. Unlike `countBiliToolUses` (which counts every historical call
+ *  still sitting in `processedMessages`), this tracks per-session tool-call
+ *  identities so:
+ *   - a static historical compress call cannot permanently blind D1/D2, AND
+ *   - a genuinely new compress call is still detected even if an older call
+ *     was folded away in the same turn (total count stayed flat or dropped). */
+export function countNewBiliToolUses(session: Session, messages: CoreMessage[]): number {
+    let st = counters.get(session);
+    if (!st) {
+        st = { lastReductionKey: undefined, zombieStreak: 0, idleStreak: 0 };
+        counters.set(session, st);
+    }
+    let seen = st.seenBiliToolUseKeys;
+    if (!seen) {
+        seen = new Set<string>();
+        st.seenBiliToolUseKeys = seen;
+    }
+    let fresh = 0;
+    let fallbackOrdinal = 0;
+    for (const m of messages) {
+        if (m.toolName === undefined || !isBiliToolName(m.toolName)) continue;
+        fallbackOrdinal += 1;
+        const key = typeof m.toolCallId === "string" && m.toolCallId.length > 0
+            ? `tc:${m.toolCallId}`
+            : typeof m.id === "string" && m.id.length > 0
+              ? `id:${m.id}`
+              : `ord:${m.toolName}:${fallbackOrdinal}`;
+        if (!seen.has(key)) {
+            fresh += 1;
+            seen.add(key);
+            if (seen.size > MAX_SEEN_BILI_TOOL_USE_KEYS) {
+                const oldest = seen.values().next().value;
+                if (oldest !== undefined) seen.delete(oldest);
+            }
+        }
+    }
+    return fresh;
 }
 
 type SelfHealRoundInputs = {

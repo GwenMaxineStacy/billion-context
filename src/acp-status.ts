@@ -358,7 +358,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     try {
         const audit = uncoveredAudit({
             core: ctx.core,
-            messages: ctx.messages,
+            messages: withoutTurnSeparators(ctx.compressMessages ?? ctx.messages),
             state: ctx.session.state,
             config: ccrLoopConfig(ctx.session, ctx.config),
             tokenCount: billed,

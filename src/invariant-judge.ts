@@ -199,8 +199,15 @@ function isCompressReceipt(m: CoreMessage): boolean {
   return isCompressToolMsg(m) && m.contentType === "tool-result" && normText(m).startsWith(COMPRESS_RECEIPT_PREFIX);
 }
 
+const RESCALE_NOTE_PREFIX = "[bili][resized] ";
+
+function isRescaleNote(m: CoreMessage): boolean {
+  return m.contentType === "text" && normText(m).startsWith(RESCALE_NOTE_PREFIX);
+}
+
 function isCarrier(m: CoreMessage): boolean {
   if (m.summaryOfBlockId !== undefined) return true;
+  if (isRescaleNote(m)) return true;
   const t = m.text ?? "";
   return t.startsWith(CHAIN_TAG_PREFIX) || t.includes(SUMMARY_MARKER) || isCompressToolMsg(m);
 }
