@@ -8,6 +8,7 @@ export type {
 } from "./compress.js";
 export {
   createInitialState,
+  cloneCompressionState,
   allocateBlockId,
   allocateRunId,
   blockById,
@@ -40,7 +41,12 @@ export {
   isSummaryMessageId,
   isRenderedSummaryMessage,
 } from "./prune.js";
-export { syncBlocks } from "./sync.js";
+export { syncBlocks, type SyncBlocksOptions } from "./sync.js";
+export {
+  STALE_COMPRESS_CALL_PREFIX,
+  isCompactedOrRetiredCompressCall,
+  planVisibleFullSummaryCarriers,
+} from "./hide-consumed.js";
 export {
   resolveBoundaries,
   parseBoundary,
@@ -314,7 +320,9 @@ export {
 export {
   extractImageMedia,
   firstInlineImage,
+  estimateHighDetailTileTokens,
   estimateMessageMediaMass,
+  FALLBACK_IMAGE_TOKENS,
   effectiveMessageTokens,
   effectiveMessageChars,
   isPlainTextMidHistorySystemItem,

@@ -4,7 +4,7 @@ import {
   extractImageMedia,
   isPlainTextMidHistorySystemItem,
 } from "./media.js";
-import { hasRefRecoverableMediaPayload, looksEphemeralSignedUrl } from "./media-refs.js";
+import { looksEphemeralSignedUrl } from "./media-refs.js";
 
 /** Tools that are ALWAYS protected, regardless of user config. These are ACP's
  *  own metadata tools whose records must remain in context: compress calls
@@ -602,14 +602,13 @@ export function hasUnrecoverableMediaPayload(msg: CoreMessage): boolean {
     if (item.kind === "inline") continue;
     if (item.kind === "ref") {
       if (item.ref && !looksEphemeralSignedUrl(item.ref)) continue;
-      return !hasRefRecoverableMediaPayload(msg);
-    }
-    // Opaque non-text media with no inline bytes and no durable handle:
-    // keep pinned unless another recoverable handle backs it (#5620).
-    if (item.source === "anthropic-block" || item.source === "anthropic-tool-result") {
+      // Ephemeral pre-signed URL or empty ref: THIS item cannot survive folding
+      // even if a sibling item in the same message carries a durable URL.
       return true;
     }
-    return !hasRefRecoverableMediaPayload(msg);
+    // Opaque non-text media with no inline bytes and no durable handle:
+    // THIS item has no restore path, so the whole message stays pinned.
+    return true;
   }
   return false;
 }

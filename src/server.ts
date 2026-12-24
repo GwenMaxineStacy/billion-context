@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
+import { createCore, isCompactedOrRetiredCompressCall, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
@@ -2920,18 +2920,27 @@ export function warnResponsesReasoningPairs(
  *  block with recorded refs needs exact matching) and each call's args are
  *  parsed at most ONCE, whereas the old per-block scan reparsed them for
  *  every block. */
-function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; compressCalls: BiliMessage[]; ensureRangePairs: () => Map<string, Set<string>> } {
-    const callIds = new Set<string>();
+function isCompactedEntrySummary(summary: unknown, blockSummary?: string): boolean {
+    if (typeof summary !== "string") return false;
+    return summary.endsWith("…") && summary.length <= 200 && (blockSummary === undefined || blockSummary.length > summary.length);
+}
+
+function buildCarrierIndex(messages: BiliMessage[]): { callById: Map<string, BiliMessage>; compressCalls: BiliMessage[]; ensureRangePairs: () => Map<string, Map<string, { msg: BiliMessage; summary?: unknown }>> } {
+    const callById = new Map<string, BiliMessage>();
     const compressCalls: BiliMessage[] = [];
     for (const m of messages) {
         if (m.contentType !== "tool-call") continue;
-        if (m.toolCallId) callIds.add(m.toolCallId);
-        if (m.toolName === COMPRESS_TOOL_NAME) compressCalls.push(m);
+        if (m.toolCallId) callById.set(m.toolCallId, m);
+        // Cheap string check only here — defer JSON.parse to ensureRangePairs
+        // so each compress call's args are parsed at most ONCE (#2042).
+        if (m.toolName === COMPRESS_TOOL_NAME && !(m.text ?? "").includes("[stale compress")) {
+            compressCalls.push(m);
+        }
     }
-    let rangePairs: Map<string, Set<string>> | null = null;
-    const ensureRangePairs = (): Map<string, Set<string>> => {
+    let rangePairs: Map<string, Map<string, { msg: BiliMessage; summary?: unknown }>> | null = null;
+    const ensureRangePairs = (): Map<string, Map<string, { msg: BiliMessage; summary?: unknown }>> => {
         if (!rangePairs) {
-            rangePairs = new Map<string, Set<string>>();
+            rangePairs = new Map<string, Map<string, { msg: BiliMessage; summary?: unknown }>>();
             for (const c of compressCalls) {
                 let parsed: unknown;
                 try {
@@ -2939,38 +2948,49 @@ function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; com
                 } catch {
                     continue;
                 }
-                const obj = parsed as { startId?: string; endId?: string; content?: unknown };
-                const ranges: Array<{ startId?: string; endId?: string }> = Array.isArray(obj?.content) ? (obj.content as Array<{ startId?: string; endId?: string }>) : [obj];
+                const obj = parsed as { startId?: string; endId?: string; summary?: unknown; content?: unknown };
+                const ranges: Array<{ startId?: string; endId?: string; summary?: unknown }> = Array.isArray(obj?.content)
+                    ? (obj.content as Array<{ startId?: string; endId?: string; summary?: unknown }>)
+                    : [obj];
                 for (const r of ranges) {
                     if (typeof r?.startId !== "string" || !r.startId || typeof r?.endId !== "string" || !r.endId) continue;
                     let ends = rangePairs.get(r.startId);
-                    if (!ends) { ends = new Set<string>(); rangePairs.set(r.startId, ends); }
-                    ends.add(r.endId);
+                    if (!ends) { ends = new Map<string, { msg: BiliMessage; summary?: unknown }>(); rangePairs.set(r.startId, ends); }
+                    ends.set(r.endId, { msg: c, summary: r.summary });
                 }
             }
         }
         return rangePairs;
     };
-    return { callIds, compressCalls, ensureRangePairs };
+    return { callById, compressCalls, ensureRangePairs };
 }
 
 export function stripKernelSummaries(messages: BiliMessage[], state: CompressionState): BiliMessage[] {
-    const { callIds, compressCalls, ensureRangePairs } = buildCarrierIndex(messages);
+    const { callById, compressCalls, ensureRangePairs } = buildCarrierIndex(messages);
     const carried = new Set<string>();
     for (const b of state.blocks) {
         if (!b.active || !b.compressCallId) continue;
         // #1567: plugin tool API folds are minted a synthetic plugin_<ts> callId
         // the client can never echo, so the plain id match is unsatisfiable for
         // them — yet the client's own re-sent compress pair IS their carrier by
-        // contract, making the in-place anchor redundant. Strip it, but only
-        // while that pair actually rides the (post-prepare) history: a pruned
-        // or contract-violating client must never lose the summary outright
-        // (zero carriers).
+        // contract, making the in-place anchor redundant. Strip it ONLY when a
+        // full, non-retired, non-compacted compress call actually rides the
+        // (post-prepare) history: a retired #8153 stub or #336 200-char stub
+        // cannot stand in for acp_summary_<blockId>.
         // Preflight blocks (no compressCallId) keep skipping above: no tool
         // call exists for them, so their anchor is the only carrier.
-        const present = isPluginFoldCallId(b.compressCallId)
-            ? (!b.startRef || !b.endRef ? compressCalls.length > 0 : ensureRangePairs().get(b.startRef)?.has(b.endRef) ?? false)
-            : callIds.has(b.compressCallId);
+        let present = false;
+        if (isPluginFoldCallId(b.compressCallId)) {
+            if (!b.startRef || !b.endRef) {
+                present = compressCalls.some((c) => !isCompactedOrRetiredCompressCall(c.text, b.summary));
+            } else {
+                const match = ensureRangePairs().get(b.startRef)?.get(b.endRef);
+                present = match !== undefined && !isCompactedEntrySummary(match.summary, b.summary);
+            }
+        } else {
+            const match = callById.get(b.compressCallId);
+            present = match !== undefined && !isCompactedOrRetiredCompressCall(match.text, b.summary);
+        }
         if (present) {
             carried.add(`acp_summary_${b.blockId}`);
         }

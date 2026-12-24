@@ -26,6 +26,7 @@
 //            serving a true byte-billing relay set imageBilling:"bytes" on that
 //            route (or BILI_IMAGE_BILLING=bytes).
 
+import { estimateHighDetailTileTokens } from "acp-kernel";
 import { responsesToolImageParts } from "./responses-tool-output.js";
 import { parseJsonBuffer, SAFE_WHOLE_STRING_BYTES } from "./large-json.js";
 
@@ -167,30 +168,11 @@ export function decodeImageDims(b64: string): Dims | undefined {
     return undefined;
 }
 
-const TILE_EDGE = 512;
-const TILE_SHORT_SIDE = 768;
-const TILE_MAX_EDGE = 2048;
-
-/** OpenAI high-detail tile model (published formula): short side scaled UP to
- *  768, long side capped at 2048, then 512px tiles at 170 tokens each plus an
- *  85-token base. Bounds: [~765, 2805]. Anthropic's own model (area ≤ 1.568M
- *  px², 170/tile + 4) tops out near 1534, so this overestimates both
- *  first-party billings for typical screenshots — the safe direction for gate
- *  decisions (an undercount would forward a genuinely over-window payload). */
+/** OpenAI high-detail tile model (canonical formula delegated to acp-kernel):
+ *  scale DOWN to fit inside 2048×2048, then scale DOWN short side to 768px
+ *  (never upscale), then 85 + 170 × ceil(w/512) × ceil(h/512). */
 export function pixelTileEstimate(w: number, h: number): number {
-    let sw = w, sh = h;
-    const shortSide = Math.min(sw, sh);
-    if (shortSide > 0 && shortSide < TILE_SHORT_SIDE) {
-        const s = TILE_SHORT_SIDE / shortSide;
-        sw *= s; sh *= s;
-    }
-    const longSide = Math.max(sw, sh);
-    if (longSide > TILE_MAX_EDGE) {
-        const s = TILE_MAX_EDGE / longSide;
-        sw *= s; sh *= s;
-    }
-    const tiles = Math.ceil(sw / TILE_EDGE) * Math.ceil(sh / TILE_EDGE);
-    return 85 + 170 * tiles;
+    return estimateHighDetailTileTokens(w, h);
 }
 
 function base64ImageCost(b64: string, billing: ResolvedImageBilling, configuredCap?: number): number {

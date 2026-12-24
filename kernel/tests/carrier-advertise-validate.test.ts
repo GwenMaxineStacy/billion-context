@@ -315,26 +315,15 @@ test("integrity withdrawal is judged on the original array class (#2663 facet 3)
     { id: "C", role: "assistant", contentType: "tool-call", toolName: "read", toolCallId: "c1", text: "{}" },
     { id: "R", role: "tool", contentType: "tool-result", toolCallId: "c1", toolName: "read", text: "out" },
   ];
+  // prunedLike omits visible partner R (simulating an array-class mismatch
+  // where R is visible in original but absent from the passed view — not
+  // covered by a block, since a covered partner is already invisible and
+  // folding the stranded visible partner is now legal per INV2 invisibleIds).
   const prunedLike: CoreMessage[] = [original[0]!, original[1]!];
   state.messageRefs = assignRefs(original, {
     existing: state.messageRefs,
     nextIndex: 1,
   }).map;
-  const synthetic: CompressionBlock = {
-    blockId: "b1",
-    runId: "run-t4",
-    tier: 1,
-    summary: "covers the result only",
-    directMessageIds: ["R"],
-    effectiveMessageIds: ["R"],
-    directBlockIds: [],
-    compressedTokens: 10,
-    createdAt: Date.now(),
-    survivedCount: 0,
-    generation: "young",
-    active: true,
-  };
-  state.blocks.push(synthetic);
 
   const callIdx = prunedLike.findIndex((m) => m.id === "C");
   const oldJudgment = buildCompressibleRanges(prunedLike, state, cfg, undefined);

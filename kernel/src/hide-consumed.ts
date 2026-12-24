@@ -333,12 +333,56 @@ function staleResultStub(blockIds: string): string {
   return `[Compressed — stale pair retired to a recall pointer; summary archived${blockIds ? ` in block(s) ${blockIds}` : ""}, restore with decompress; see the block ledger above for the full record`;
 }
 
-export function hideConsumedCompressCalls(
+export const STALE_COMPRESS_CALL_PREFIX = "[stale compress";
+
+/** True when a visible compress tool-call's args have already been retired to
+ *  a #8153 recall stub OR truncated to a #336 200-char summary stub. Shared by
+ *  kernel summary-carrier planning (prune.ts) and host stripKernelSummaries so
+ *  neither side drops acp_summary_<blockId> when the tool call no longer
+ *  carries the full summary text. */
+export function isCompactedOrRetiredCompressCall(
+  text: string | undefined,
+  blockSummary?: string,
+): boolean {
+  const raw = text ?? "";
+  if (raw.includes(STALE_COMPRESS_CALL_PREFIX)) return true;
+  const parsed = parseCallText(raw);
+  if (!parsed) return false;
+  for (const entry of parsed.content) {
+    if (!entry || typeof entry !== "object") continue;
+    const summary = (entry as Record<string, unknown>).summary;
+    if (typeof summary !== "string") continue;
+    if (
+      summary.endsWith("…") &&
+      summary.length <= SUMMARY_STUB_CHARS &&
+      (blockSummary === undefined || blockSummary.length > summary.length)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface CompressCallPlan {
+  infos: { isCompressCall: boolean; fate: "active" | "inactive" | "orphan" }[];
+  keepCallIds: Set<string>;
+  hiddenCallIds: Set<string>;
+  staleLineFormCallIds: Set<string>;
+  staleBlockIdsByCall: Map<string, string>;
+  fateByCallId: Map<string, "active" | "inactive" | "orphan">;
+  liveRangeKeysByCallId: Map<string, Set<string>>;
+  legacyLiveByCallId: Set<string>;
+  activeRangeKeys: Set<string>;
+  newlySweptCallIds: string[];
+  willCompactCallIds: Set<string>;
+}
+
+function analyzeCompressCalls(
   state: CompressionState,
   messages: CoreMessage[],
   isCompressTool: (toolName: string) => boolean = (name) =>
     name === COMPRESS_TOOL_NAME,
-): HideConsumedResult {
+): CompressCallPlan {
   const allBlockCallIds = new Set<string>();
   const activeCallIds = new Set<string>();
   const liveRangeKeysByCallId = new Map<string, Set<string>>();
@@ -604,6 +648,112 @@ export function hideConsumedCompressCalls(
       staleBlockIdsByCall.set(callId, staleBlockIds(callId) || preferActive(blocks).join(", "));
     }
   }
+
+  // Predict which kept array-form calls will be truncated/compacted by
+  // rewriteCompressText / compactCompressText so prune() keeps acp_summary_bN
+  // whenever the call args won't carry the full summary verbatim.
+  const willCompactCallIds = new Set<string>();
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    const info = infos[i]!;
+    const callId = message.toolCallId;
+    if (
+      !info.isCompressCall ||
+      !callId ||
+      hiddenCallIds.has(callId) ||
+      staleLineFormCallIds.has(callId) ||
+      !keepCallIds.has(callId)
+    ) {
+      continue;
+    }
+    let liveKeys = liveRangeKeysByCallId.get(callId);
+    if (
+      !liveKeys &&
+      !legacyLiveByCallId.has(callId) &&
+      message.toolName !== COMPRESS_TOOL_NAME
+    ) {
+      const derived = new Set<string>();
+      for (const k of quotedRangeKeys(message.text)) {
+        if (activeRangeKeys.has(k)) derived.add(k);
+      }
+      liveKeys = derived;
+    }
+    let nextText: string | null = null;
+    if (liveKeys && liveKeys.size > 0 && !legacyLiveByCallId.has(callId)) {
+      nextText = rewriteCompressText(message.text, liveKeys);
+    }
+    if (nextText === null) {
+      nextText = compactCompressText(message.text);
+    }
+    if (
+      (nextText !== null && isCompactedOrRetiredCompressCall(nextText)) ||
+      isCompactedOrRetiredCompressCall(message.text)
+    ) {
+      willCompactCallIds.add(callId);
+    }
+  }
+
+  return {
+    infos,
+    keepCallIds,
+    hiddenCallIds,
+    staleLineFormCallIds,
+    staleBlockIdsByCall,
+    fateByCallId,
+    liveRangeKeysByCallId,
+    legacyLiveByCallId,
+    activeRangeKeys,
+    newlySweptCallIds,
+    willCompactCallIds,
+  };
+}
+
+/** Single-owner summary-carrier plan consumed by prune(): returns the exact
+ *  set of visible compress toolCallIds that will survive hideConsumedCompressCalls
+ *  carrying their FULL, un-retired, un-compacted summary text. Only blocks
+ *  whose compressCallId is in this set may safely suppress acp_summary_<blockId>
+ *  (#4311), guaranteeing every active unretired block has a full summary carrier
+ *  even when #8153 retires aged line-form calls or #336 compacts array-form args. */
+export function planVisibleFullSummaryCarriers(
+  state: CompressionState,
+  messages: CoreMessage[],
+  isCompressTool: (toolName: string) => boolean = (name) =>
+    name === COMPRESS_TOOL_NAME,
+): Set<string> {
+  const plan = analyzeCompressCalls(state, messages, isCompressTool);
+  const fullCarriers = new Set<string>();
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    const info = plan.infos[i]!;
+    const callId = message.toolCallId;
+    if (!info.isCompressCall || !callId) continue;
+    if (plan.hiddenCallIds.has(callId)) continue;
+    if (plan.staleLineFormCallIds.has(callId)) continue;
+    if (plan.willCompactCallIds.has(callId)) continue;
+    if (isCompactedOrRetiredCompressCall(message.text)) continue;
+    fullCarriers.add(callId);
+  }
+  return fullCarriers;
+}
+
+export function hideConsumedCompressCalls(
+  state: CompressionState,
+  messages: CoreMessage[],
+  isCompressTool: (toolName: string) => boolean = (name) =>
+    name === COMPRESS_TOOL_NAME,
+): HideConsumedResult {
+  const {
+    infos,
+    keepCallIds,
+    hiddenCallIds,
+    staleLineFormCallIds,
+    staleBlockIdsByCall,
+    fateByCallId,
+    liveRangeKeysByCallId,
+    legacyLiveByCallId,
+    activeRangeKeys,
+    newlySweptCallIds,
+  } = analyzeCompressCalls(state, messages, isCompressTool);
 
   let hidden = 0;
   const hiddenOrphanRefs: string[] = [];

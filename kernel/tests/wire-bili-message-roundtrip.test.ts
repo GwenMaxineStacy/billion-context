@@ -1068,7 +1068,10 @@ test("responses: call items (computer_call/mcp_call) enter msgs[] not preamble",
     "only definitions stay in the preamble",
   );
   const calls = msgs.filter(
-    (m) => m.contentType === "reasoning" && m.rawResponsesItem,
+    (m) =>
+      m.rawResponsesItem &&
+      ((m.rawResponsesItem as { type?: string }).type === "computer_call" ||
+        (m.rawResponsesItem as { type?: string }).type === "mcp_call"),
   );
   assert.equal(calls.length, 2, "both call items routed into msgs[]");
   const rebuilt = coreToResponses(msgs);
@@ -1096,8 +1099,8 @@ test("responses: call items drop from output after their turn is compressed", ()
   const { msgs } = responsesToCore(body);
   const callMsg = msgs.find(
     (m) =>
-      m.contentType === "reasoning" &&
-      (m.rawResponsesItem as { type?: string }).type === "computer_call",
+      m.contentType === "tool-call" &&
+      (m.rawResponsesItem as { type?: string })?.type === "computer_call",
   );
   assert.ok(callMsg, "computer_call entered msgs[]");
   const pruned = msgs.filter((m) => m.id !== callMsg!.id);
@@ -1161,8 +1164,8 @@ test("responses: ACP_REASONING_KEEP=none drops reasoning but keeps call items", 
     );
     const calls = msgs.filter(
       (m) =>
-        (m.rawResponsesItem as { type?: string }).type !== "reasoning" &&
-        m.contentType === "reasoning",
+        (m.rawResponsesItem as { type?: string })?.type === "computer_call" ||
+        (m.rawResponsesItem as { type?: string })?.type === "mcp_call",
     );
     assert.equal(
       reasoning.length,

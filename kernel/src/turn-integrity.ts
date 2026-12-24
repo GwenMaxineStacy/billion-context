@@ -28,15 +28,19 @@ function isAssistantAct(msg: CoreMessage): boolean {
  * @returns disjoint member-id arrays; a message appears in at most one group.
  */
 export function computeTurnGroups(messages: CoreMessage[]): string[][] {
-  const resultIdByCallId = new Map<string, string>();
+  const resultIdsByCallId = new Map<string, string[]>();
   for (const msg of messages) {
     if (
       msg.contentType === "tool-result" &&
       typeof msg.toolCallId === "string" &&
       msg.id
     ) {
-      if (!resultIdByCallId.has(msg.toolCallId))
-        resultIdByCallId.set(msg.toolCallId, msg.id);
+      let ids = resultIdsByCallId.get(msg.toolCallId);
+      if (!ids) {
+        ids = [];
+        resultIdsByCallId.set(msg.toolCallId, ids);
+      }
+      ids.push(msg.id);
     }
   }
 
@@ -97,8 +101,8 @@ export function computeTurnGroups(messages: CoreMessage[]): string[][] {
         m.contentType === "tool-call" &&
         typeof m.toolCallId === "string"
       ) {
-        const rid = resultIdByCallId.get(m.toolCallId);
-        if (rid) members.add(rid);
+        const rids = resultIdsByCallId.get(m.toolCallId);
+        if (rids) for (const rid of rids) members.add(rid);
       }
     }
     for (const id of members) grouped.add(id);
@@ -129,6 +133,7 @@ export interface IntegrityPre {
   callMessages: CoreMessage[];
   callIdByMessageId: Map<string, string>;
   resultIdByCallId: Map<string, string>;
+  resultIdsByCallId: Map<string, string[]>;
   groups: string[][];
 }
 
@@ -139,6 +144,7 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
   const callMessages: CoreMessage[] = [];
   const callIdByMessageId = new Map<string, string>();
   const resultIdByCallId = new Map<string, string>();
+  const resultIdsByCallId = new Map<string, string[]>();
   for (const m of messages) {
     if (!m.id) continue;
     if (m.contentType === "reasoning") reasoningIds.add(m.id);
@@ -153,6 +159,12 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
       if (!resultIdByCallId.has(m.toolCallId)) {
         resultIdByCallId.set(m.toolCallId, m.id);
       }
+      let ids = resultIdsByCallId.get(m.toolCallId);
+      if (!ids) {
+        ids = [];
+        resultIdsByCallId.set(m.toolCallId, ids);
+      }
+      ids.push(m.id);
     }
   }
   return {
@@ -161,6 +173,7 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
     callMessages,
     callIdByMessageId,
     resultIdByCallId,
+    resultIdsByCallId,
     groups: computeTurnGroups(messages),
   };
 }
@@ -210,7 +223,7 @@ export function computeIntegrityWithdrawals(
   const reasoningIds = built.reasoningIds;
   const callIds = built.callIds;
   const callIdByMessageId = built.callIdByMessageId;
-  const resultIdByCallId = built.resultIdByCallId;
+  const resultIdsByCallId = built.resultIdsByCallId;
   const groups = built.groups;
   let changed = true;
   while (changed) {
@@ -241,14 +254,28 @@ export function computeIntegrityWithdrawals(
     for (const m of built.callMessages) {
       const callId = callIdByMessageId.get(m.id);
       if (callId === undefined || handledPairs.has(callId)) continue;
-      const resultId = resultIdByCallId.get(callId);
-      if (resultId === undefined) continue;
-      if (remaining.has(m.id) === remaining.has(resultId)) continue;
+      // Coverage is not "kept": if the tool-call itself is already hidden by an
+      // active block (invisibleIds), its stranded visible tool-result partner(s)
+      // must remain foldable rather than permanently locked out of folding.
+      if (invisibleIds?.has(m.id)) continue;
+      const resultIds = resultIdsByCallId.get(callId);
+      if (!resultIds || resultIds.length === 0) continue;
+      const visibleResultIds = invisibleIds
+        ? resultIds.filter((rid) => !invisibleIds.has(rid))
+        : resultIds;
+      if (visibleResultIds.length === 0) continue;
+      const callFolding = remaining.has(m.id);
+      const split = visibleResultIds.some(
+        (rid) => remaining.has(rid) !== callFolding,
+      );
+      if (!split) continue;
       handledPairs.add(callId);
       remaining.delete(m.id);
-      remaining.delete(resultId);
       withdrawn.add(m.id);
-      withdrawn.add(resultId);
+      for (const rid of visibleResultIds) {
+        remaining.delete(rid);
+        withdrawn.add(rid);
+      }
       changed = true;
     }
   }

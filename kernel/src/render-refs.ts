@@ -135,12 +135,14 @@ function renderMessage(
 
   // Snapshot mode: token count is fixed at first render (stable prefix cache).
   // Live mode (snapshot = null): recompute every render — legacy behavior.
-  // The tag carries the metered total (text + host-projected thinking), so the
-  // size the model sees per message matches block/range/breakdown accounting.
-  const textTokens = snapshot
-    ? (snapshot[ref] ?? (snapshot[ref] = countTokens(cleanText)))
-    : countTokens(cleanText);
-  const tokens = textTokens + thinkingTokenValue(message.thinkingTokens);
+  // Include initial thinkingTokens INSIDE the snapshot so fluctuating
+  // host-projected thinking mass on later turns never mutates historical
+  // <acp tokens="..."> tags mid-prefix.
+  const tokens = snapshot
+    ? (snapshot[ref] ??
+      (snapshot[ref] =
+        countTokens(cleanText) + thinkingTokenValue(message.thinkingTokens)))
+    : countTokens(cleanText) + thinkingTokenValue(message.thinkingTokens);
   const type = classifyType(message);
   // #4313 (toggle, PR #5236): render the message's immutable first-sight
   // timestamp into the tag ONLY when the host opted in (compress.

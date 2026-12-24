@@ -1,3 +1,4 @@
+import { planVisibleFullSummaryCarriers } from "./hide-consumed.js";
 import { activeBlocks, coveredMessageIds } from "./state.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
@@ -180,28 +181,15 @@ export function prune(
       summaryIndexById.set(message.id, index);
   });
 
-  // #4311: a wire-visible compress call already carries the full summary
-  // draft in its arguments, and the call+receipt pair stays protected —
-  // re-rendering the block summary duplicates that text on the wire. Skip
-  // the anchor for blocks whose ORIGINATING call is visible in THIS view
-  // (the exchange itself is the model-visible recap); blocks whose call is
-  // gone (folded away, gateway-dropped) or that never had one (system folds,
-  // codex/dsh forged-summary lanes) keep their render. The skip must key on
-  // the exact compressCallId — never on range overlap — so a RE-FOLD that
-  // covers similar ground still renders its own summary.
-  const visibleCompressCallIds = new Set<string>();
-  if (inject) {
-    for (const message of messages) {
-      if (
-        message.contentType === "tool-call" &&
-        message.toolCallId &&
-        typeof message.toolName === "string" &&
-        isCompressTool(message.toolName)
-      ) {
-        visibleCompressCallIds.add(message.toolCallId);
-      }
-    }
-  }
+  // #4311 + #8153 + #336: a wire-visible compress call suppresses the block's
+  // acp_summary anchor ONLY when the unified carrier plan confirms that call
+  // will survive hideConsumedCompressCalls with its full, un-retired,
+  // un-compacted summary text intact. Retired line-form pairs (#8153) and
+  // compacted array-form calls (#336) drop out of this set so prune emits
+  // acp_summary_<blockId> and no active block ever suffers summary amnesia.
+  const visibleCompressCallIds = inject
+    ? planVisibleFullSummaryCarriers(state, messages, isCompressTool)
+    : new Set<string>();
   const anchors = inject
     ? collectSummaryAnchors(
         state,
@@ -680,6 +668,24 @@ function hasPrePruneReasoningGap(
   return false;
 }
 
+const RESPONSES_SERVER_CALL_TYPES = new Set([
+  "file_search_call",
+  "web_search_call",
+  "image_generation_call",
+  "code_interpreter_call",
+  "mcp_call",
+]);
+
+function isTrueReasoningMessage(message: CoreMessage): boolean {
+  if (message.contentType !== "reasoning") return false;
+  const raw = (message as CoreMessage & { rawResponsesItem?: { type?: unknown } })
+    .rawResponsesItem;
+  if (typeof raw?.type === "string" && RESPONSES_SERVER_CALL_TYPES.has(raw.type)) {
+    return false;
+  }
+  return true;
+}
+
 function stripOrphanedReasoning(
   messages: CoreMessage[],
   prePrune?: CoreMessage[],
@@ -694,11 +700,11 @@ function stripOrphanedReasoning(
   }
   for (let i = 0; i < messages.length; i++) {
     if (drop.has(i)) continue;
-    if (messages[i]!.contentType !== "reasoning") continue;
+    if (!isTrueReasoningMessage(messages[i]!)) continue;
     let j = i;
     while (
       j + 1 < messages.length &&
-      messages[j + 1]!.contentType === "reasoning"
+      isTrueReasoningMessage(messages[j + 1]!)
     ) {
       j++;
     }

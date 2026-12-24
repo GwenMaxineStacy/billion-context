@@ -22,8 +22,9 @@ import { learnedImageReserve, noteForwardedImageFacts, settleUsageReport, type L
 // write-side fingerprint reset so a reconfigured route stops EMA-ing off a
 // poisoned base).
 
-// The incident's exact per-image prior: 1920x1080 -> 12 tiles -> 85 + 170*12.
-const PRIOR_PER_IMAGE = 2125;
+// The real OpenAI high-detail per-image prior: 1920x1080 -> scale short side
+// down to 768 (1365x768) -> 3x2 = 6 tiles -> 85 + 170*6 = 1,105.
+const PRIOR_PER_IMAGE = 1105;
 // The incident's converged poisoned per-image cost (seen=791, fp="pixels:0").
 const POISONED_COST = 448_724.59893398033;
 const VARIANCE_BAND = 15;
@@ -32,7 +33,7 @@ function seed(session: Session, host: string, entry: LearnedImageCostEntry): voi
     session.metadata.learnedImageCosts = { [host]: entry };
 }
 
-test("#4153: the pixels prior is the documented 2,125 tok for a 1080p frame", () => {
+test("#4153: the pixels prior is the OpenAI high-detail 1,105 tok for a 1080p frame", () => {
     assert.equal(pixelTileEstimate(1920, 1080), PRIOR_PER_IMAGE);
 });
 

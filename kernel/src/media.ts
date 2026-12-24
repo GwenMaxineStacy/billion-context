@@ -548,20 +548,26 @@ function parseImageDims(b64: string): ImageDims | undefined {
 const TILE_EDGE = 512;
 const TILE_SHORT_SIDE = 768;
 const TILE_MAX_EDGE = 2048;
-const FALLBACK_IMAGE_TOKENS = 1105;
+export const FALLBACK_IMAGE_TOKENS = 1105;
 
-function pixelTileTokens(w: number, h: number): number {
+/** Canonical OpenAI high-detail Vision tile token estimate:
+ *  1) scale DOWN to fit inside 2048×2048 if max(w, h) > 2048;
+ *  2) scale DOWN so the shortest side is 768px if min(w, h) > 768 (never upscale);
+ *  3) 85 base + 170 per 512×512 tile.
+ *  Single source of truth shared between kernel/src/media.ts and src/image-tokens.ts. */
+export function estimateHighDetailTileTokens(w: number, h: number): number {
+  if (!(w > 0 && h > 0)) return FALLBACK_IMAGE_TOKENS;
   let sw = w;
   let sh = h;
-  const shortSide = Math.min(sw, sh);
-  if (shortSide > 0 && shortSide < TILE_SHORT_SIDE) {
-    const s = TILE_SHORT_SIDE / shortSide;
-    sw *= s;
-    sh *= s;
-  }
   const longSide = Math.max(sw, sh);
   if (longSide > TILE_MAX_EDGE) {
     const s = TILE_MAX_EDGE / longSide;
+    sw *= s;
+    sh *= s;
+  }
+  const shortSide = Math.min(sw, sh);
+  if (shortSide > TILE_SHORT_SIDE) {
+    const s = TILE_SHORT_SIDE / shortSide;
     sw *= s;
     sh *= s;
   }
@@ -589,7 +595,9 @@ export function estimateMessageMediaMass(msg: CoreMessage): MessageMediaMass {
       const bytes = item.bytes ?? decodedBase64Bytes(item.base64);
       inlineBytes += bytes;
       const dims = parseImageDims(item.base64);
-      tokens += dims ? pixelTileTokens(dims.w, dims.h) : FALLBACK_IMAGE_TOKENS;
+      tokens += dims
+        ? estimateHighDetailTileTokens(dims.w, dims.h)
+        : FALLBACK_IMAGE_TOKENS;
     } else {
       tokens += FALLBACK_IMAGE_TOKENS;
     }

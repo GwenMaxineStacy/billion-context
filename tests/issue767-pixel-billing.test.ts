@@ -187,10 +187,11 @@ test("JPEG fill without a complete frame header still falls back within the scan
 });
 
 test("#767 unit: pixelTileEstimate matches the OpenAI high-detail tile model", () => {
-    assert.equal(pixelTileEstimate(100, 100), 765, "small square scales up to 768×768 = 4 tiles");
-    assert.equal(pixelTileEstimate(2048, 2048), 2805, "max-size square = 16 tiles (the ceiling)");
-    assert.equal(pixelTileEstimate(3584, 1024), 1445, "long side capped at 2048 → 4×2 tiles");
-    assert.equal(pixelTileEstimate(1000, 200), 765, "double scale: up short side, then cap long side");
+    assert.equal(pixelTileEstimate(100, 100), 255, "small square is NOT upscaled → 1 tile = 255");
+    assert.equal(pixelTileEstimate(2048, 2048), 765, "2048×2048 scales short side down to 768×768 = 4 tiles");
+    assert.equal(pixelTileEstimate(3584, 1024), 1445, "long side capped at 2048 → 2048×585 → 4×2 tiles");
+    assert.equal(pixelTileEstimate(1000, 200), 425, "short side 200 <= 768 and long side 1000 <= 2048 → 2×1 tiles");
+    assert.equal(pixelTileEstimate(1920, 1080), 1105, "1920×1080 scales short side down to 768 → 1365×768 → 3×2 tiles");
 });
 
 test("BMP core headers use 16-bit dimensions without reading plane/depth fields as height", () => {
@@ -247,8 +248,8 @@ test("#767 unit: parsed-body costs — pixels vs bytes, fallback, remote URLs, c
     const bytesCost = Math.ceil(big.length / 4);
     assert.ok(bytesCost > WINDOW / 2, "fixture really overflows the window under byte billing");
     assert.equal(imageTokensInParsedBody("responses", body, "bytes"), bytesCost);
-    // 2048×1536 → tiles ceil(2048/512)*ceil(1536/512) = 4*3 = 12 → 85 + 170*12
-    assert.equal(imageTokensInParsedBody("responses", body, "pixels"), 85 + 170 * 12);
+    // 2048×1536 → short side scaled down to 768 (1024×768) → tiles 2*2 = 4 → 85 + 170*4 = 765
+    assert.equal(imageTokensInParsedBody("responses", body, "pixels"), 85 + 170 * 4);
 
     const remote = { input: [{ type: "message", role: "user", content: [{ type: "input_image", image_url: "https://example.com/screenshot.png" }] }] };
     assert.equal(imageTokensInParsedBody("responses", remote, "pixels"), REMOTE_IMAGE_TOKENS);
@@ -270,7 +271,7 @@ test("#767 unit: parsed-body costs — pixels vs bytes, fallback, remote URLs, c
     // the same seam and applies with no env set.
     assert.equal(imageTokensInParsedBody("responses", body, "pixels", 500), 500, "config cap clamps pixels mode");
     assert.equal(imageTokensInParsedBody("responses", body, "bytes", 200), 200, "config cap clamps bytes mode");
-    assert.equal(imageTokensInParsedBody("responses", body, "pixels", 0), 85 + 170 * 12, "cap of 0 means no cap (unset)");
+    assert.equal(imageTokensInParsedBody("responses", body, "pixels", 0), 85 + 170 * 4, "cap of 0 means no cap (unset)");
 });
 
 test("#1843 unit: parseImageTokenCap — positive integer only, lenient", () => {

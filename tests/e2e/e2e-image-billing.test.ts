@@ -345,9 +345,9 @@ test("parser probe: decodeImageDims recovers every written dimension", () => {
     const garbageDims = decodeImageDims(b64("garbage.png"));
     if (garbageDims) {
         // Random IHDR fields can parse as absurd dimensions — the tile model
-        // must clamp them into its documented [765, 2805] band, never explode.
+        // must clamp them into its documented [255, 2805] band, never explode.
         const t = pixelTileEstimate(garbageDims.w, garbageDims.h);
-        assert.ok(t >= 765 && t <= 2805, `garbage dims clamped (got ${t})`);
+        assert.ok(t >= 255 && t <= 2805, `garbage dims clamped (got ${t})`);
     }
     assert.equal(resolveImageBilling("auto", "https://relay.example/v1"), "pixels", "unknown host defaults to pixels");
 });

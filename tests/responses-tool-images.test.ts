@@ -135,7 +135,7 @@ test("#4767: summary carriers stay separate from a neighboring multipart source"
 test("Responses tool output images are charged by pixels or bytes, not ignored", () => {
     for (const type of ["function_call_output", "custom_tool_call_output"]) {
         const body = toolBody(type);
-        assert.equal(imageTokensInParsedBody("responses", body, "pixels"), 2125);
+        assert.equal(imageTokensInParsedBody("responses", body, "pixels"), 1105);
         assert.equal(imageTokensInParsedBody("responses", body, "bytes"), 100_000);
     }
 });
@@ -177,7 +177,7 @@ test("Responses rebuild patches tool text without losing images, metadata, or fo
         body.input[0].status = "completed";
         const projection = responsesToCore(body);
         const updated = [{ ...projection.msgs[0], text: "updated screenshot explanation" }];
-        const expected = [{ ...body.input[0], output: [{ ...output[0], text: updated[0].text }, output[1], { ...output[2], text: "" }, output[3]] }];
+        const expected = [{ ...body.input[0], output: [{ ...output[0], text: updated[0].text }, output[1], output[3]] }];
         assert.deepEqual(patchResponsesInput(projection, updated), expected);
         assert.deepEqual(coreToResponses(updated, projection.customToolCallIds), expected);
         for (const layout of [projection, undefined]) {

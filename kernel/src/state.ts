@@ -98,3 +98,97 @@ export function advanceSurvival(
     }
   }
 }
+
+/** Single-owner exhaustive deep clone of CompressionState shared by syncBlocks
+ *  and applyCompression so schema additions (latches, timestamps, alignment
+ *  gates) can never silently vanish on one clone path while surviving another. */
+export function cloneCompressionState(
+  state: CompressionState,
+): CompressionState {
+  const out: CompressionState = {
+    blocks: state.blocks.map((block) => ({
+      ...block,
+      directMessageIds: [...block.directMessageIds],
+      effectiveMessageIds: [...block.effectiveMessageIds],
+      directBlockIds: [...block.directBlockIds],
+    })),
+    messageRefs: {
+      byRaw: { ...state.messageRefs.byRaw },
+      byRef: { ...state.messageRefs.byRef },
+    },
+    tokenSnapshot: { ...(state.tokenSnapshot ?? {}) },
+    nudge: {
+      ...state.nudge,
+      anchors: { ...state.nudge.anchors },
+      ...(state.nudge.lastShownByTier !== undefined
+        ? { lastShownByTier: { ...state.nudge.lastShownByTier } }
+        : {}),
+    },
+    stats: { ...state.stats },
+    absorbed: (state.absorbed ?? []).map((record) => ({ ...record })),
+    rules: (state.rules ?? []).map((rule) => ({ ...rule })),
+    nextRuleId: state.nextRuleId,
+    terminalStreak: state.terminalStreak,
+    nextBlockId: state.nextBlockId,
+    nextRunId: state.nextRunId,
+    deadRefs: state.deadRefs ? [...state.deadRefs] : undefined,
+    hiddenOrphanRefs: state.hiddenOrphanRefs
+      ? [...state.hiddenOrphanRefs]
+      : undefined,
+    sweptOrphanCallIds: state.sweptOrphanCallIds
+      ? [...state.sweptOrphanCallIds]
+      : undefined,
+    pendingOrphanSweepMinRef: state.pendingOrphanSweepMinRef,
+    emergencyTruncateLatch: state.emergencyTruncateLatch
+      ? state.emergencyTruncateLatch.map((e) => ({ ref: e.ref, text: e.text }))
+      : undefined,
+    renderDeferredRefs: state.renderDeferredRefs
+      ? [...state.renderDeferredRefs]
+      : undefined,
+    viewLatches: state.viewLatches
+      ? Object.fromEntries(
+          Object.entries(state.viewLatches).map(([k, v]) => [k, { ...v }]),
+        )
+      : undefined,
+    viewLatchConfigDigest: state.viewLatchConfigDigest,
+    refLedgerAligned: state.refLedgerAligned,
+    lastPassIds: state.lastPassIds ? [...state.lastPassIds] : undefined,
+    tsStamps: state.tsStamps ? { ...state.tsStamps } : undefined,
+    ...(state.timestampsHighWaterRefSeq !== undefined
+      ? { timestampsHighWaterRefSeq: state.timestampsHighWaterRefSeq }
+      : {}),
+    ...(state.suppressMintingOnce !== undefined
+      ? { suppressMintingOnce: state.suppressMintingOnce }
+      : {}),
+  };
+  // Compile-time exhaustiveness guard: adding a field to CompressionState
+  // without cloning it above fails tsc immediately.
+  const _exhaustive: Record<keyof CompressionState, true> = {
+    blocks: true,
+    messageRefs: true,
+    tokenSnapshot: true,
+    nudge: true,
+    stats: true,
+    absorbed: true,
+    terminalStreak: true,
+    rules: true,
+    nextRuleId: true,
+    hiddenOrphanRefs: true,
+    sweptOrphanCallIds: true,
+    pendingOrphanSweepMinRef: true,
+    emergencyTruncateLatch: true,
+    refLedgerAligned: true,
+    timestampsHighWaterRefSeq: true,
+    suppressMintingOnce: true,
+    renderDeferredRefs: true,
+    viewLatches: true,
+    viewLatchConfigDigest: true,
+    deadRefs: true,
+    tsStamps: true,
+    lastPassIds: true,
+    nextBlockId: true,
+    nextRunId: true,
+  };
+  void _exhaustive;
+  return out;
+}

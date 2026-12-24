@@ -66,12 +66,19 @@ function rebuildToolImages(message: CoreMessage): ResponseInputItem | undefined 
     const text = message.text ?? "";
     if (text === outputText(parts) && message.toolCallId === raw.call_id) return raw;
     let written = false;
-    const output = parts.map((part) => {
-        if (part.type !== "input_text") return part;
-        const next = { ...part, text: written ? "" : text };
-        written = true;
-        return next;
-    });
+    const output: ResponseContentPart[] = [];
+    for (const part of parts) {
+        if (part.type !== "input_text") {
+            output.push(part);
+            continue;
+        }
+        if (!written) {
+            if (text.length > 0) output.push({ ...part, text });
+            written = true;
+        }
+        // Drop overflow input_text parts rather than emitting { text: "" }
+        // (strict Responses backends reject empty input_text.text with 400, #3089).
+    }
     if (!written && text) output.unshift({ type: "input_text", text });
     return { ...raw, call_id: message.toolCallId ?? raw.call_id, output };
 }

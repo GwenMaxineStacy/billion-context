@@ -2,7 +2,7 @@ import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refTo
 import { remintCoveredLiveIds } from "./instance-reid.js";
 import { prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
-import { advanceSurvival, activeBlocks, blockById } from "./state.js";
+import { advanceSurvival, activeBlocks, blockById, cloneCompressionState } from "./state.js";
 import { allocateBlockId, allocateRunId, createInitialState } from "./state.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
 import { effectiveMessageChars, effectiveMessageTokens } from "./media.js";
@@ -1286,6 +1286,17 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
       if (ts === undefined) return m;
       stamps[m.id] = ts;
       changed = true;
+      // Apply the exact same #5608-C hwm visibility gate to newly recorded
+      // carried timestamps on pre-existing refs (seq <= hwm) so turn T does
+      // not render time="..." only for turn T+1 (wire replay without m.ts)
+      // to drop it mid-history.
+      const existingRef = knownIds[m.id];
+      const existingSeq = existingRef === undefined ? null : refToIndex(existingRef);
+      if (existingSeq !== null && existingSeq <= hwm) {
+        if (m.ts === undefined) return m;
+        const { ts: _omitted, ...withoutTs } = m;
+        return withoutTs;
+      }
       return { ...m, ts };
     });
     if (!changed && !hwmFresh && !suppressed) return io;
@@ -1383,7 +1394,9 @@ const assignRefsNode: PipelineNode = {
 const syncBlocksNode: PipelineNode = {
   name: "sync-blocks",
   run(io, ctx) {
-    const synced = syncBlocks(io.messages, io.state);
+    const synced = syncBlocks(io.messages, io.state, {
+      isCompressTool: ctx.config.isCompressTool,
+    });
     advanceSurvival(synced.state, ctx.config.promotionThreshold);
     return { ...io, state: synced.state };
   },
@@ -2789,55 +2802,7 @@ function computeContextBreakdown(
 }
 
 function cloneState(state: CompressionState): CompressionState {
-  return {
-    blocks: state.blocks.map((block) => ({
-      ...block,
-      directMessageIds: [...block.directMessageIds],
-      effectiveMessageIds: [...block.effectiveMessageIds],
-      directBlockIds: [...block.directBlockIds],
-    })),
-    messageRefs: {
-      byRaw: { ...state.messageRefs.byRaw },
-      byRef: { ...state.messageRefs.byRef },
-    },
-    tokenSnapshot: { ...(state.tokenSnapshot ?? {}) },
-    // #4313: first-sight time stamps ride every clone — dropping them here
-    // loses the block coverage window (and re-arm nothing: already-refed ids
-    // are never re-minted, so the loss would be silent).
-    tsStamps: state.tsStamps ? { ...state.tsStamps } : undefined,
-    nudge: { ...state.nudge, anchors: { ...state.nudge.anchors } },
-    stats: { ...state.stats },
-    absorbed: (state.absorbed ?? []).map((record) => ({ ...record })),
-    rules: (state.rules ?? []).map((rule) => ({ ...rule })),
-    nextRuleId: state.nextRuleId,
-    terminalStreak: state.terminalStreak,
-    nextBlockId: state.nextBlockId,
-    nextRunId: state.nextRunId,
-    hiddenOrphanRefs: state.hiddenOrphanRefs
-      ? [...state.hiddenOrphanRefs]
-      : undefined,
-    sweptOrphanCallIds: state.sweptOrphanCallIds
-      ? [...state.sweptOrphanCallIds]
-      : undefined,
-    pendingOrphanSweepMinRef: state.pendingOrphanSweepMinRef,
-    deadRefs: state.deadRefs ? [...state.deadRefs] : undefined,
-    lastPassIds: state.lastPassIds ? [...state.lastPassIds] : undefined,
-    // #4797: the one-time ledger-alignment gate must survive the fold clone
-    // too — same contract as the sync clone (kernel/src/sync.ts); dropping it
-    // re-arms the restamp on every applyCompression.
-    refLedgerAligned: state.refLedgerAligned,
-    // #5608-C/#5608-B: the visibility mark and the honest-NULL arm ride the
-    // fold clone with the same contract — losing either re-opens its window.
-    // Conditional spread: legacy states carry neither key and must stay
-    // key-free (an explicit undefined would materialize a phantom key that
-    // every state-shape / state-key digest compares).
-    ...(state.timestampsHighWaterRefSeq !== undefined
-        ? { timestampsHighWaterRefSeq: state.timestampsHighWaterRefSeq }
-        : {}),
-    ...(state.suppressMintingOnce !== undefined
-        ? { suppressMintingOnce: state.suppressMintingOnce }
-        : {}),
-  };
+  return cloneCompressionState(state);
 }
 
 function scoreRelevance(block: CompressionBlock, terms: string[]): number {

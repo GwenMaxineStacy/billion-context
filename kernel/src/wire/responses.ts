@@ -550,8 +550,47 @@ export function responsesToCore(
         });
         break;
       }
-      case "computer_call":
-      case "computer_call_output":
+      case "computer_call": {
+        const comp = item as { call_id?: string };
+        const rid = canonicalOpaqueSeed(item);
+        const callId = comp.call_id ?? `call_${idx}`;
+        coreId = clusters.next(
+          deriveCanonicalMessageId("assistant", "tool-call", rid, {
+            toolName: "computer_call",
+          }),
+        );
+        msgs.push({
+          id: coreId,
+          role: "assistant",
+          contentType: "tool-call",
+          toolName: "computer_call",
+          toolCallId: callId,
+          text: rid,
+          rawResponsesItem: item,
+        });
+        toolNames.set(callId, "computer_call");
+        break;
+      }
+      case "computer_call_output": {
+        const compOut = item as { call_id?: string };
+        const rid = canonicalOpaqueSeed(item);
+        const callId = compOut.call_id;
+        coreId = clusters.next(
+          deriveCanonicalMessageId("tool", "tool-result", rid, {
+            toolName: "computer_call",
+          }),
+        );
+        msgs.push({
+          id: coreId,
+          role: "tool",
+          contentType: "tool-result",
+          toolName: "computer_call",
+          ...(callId !== undefined ? { toolCallId: callId } : {}),
+          text: rid,
+          rawResponsesItem: item,
+        });
+        break;
+      }
       case "file_search_call":
       case "web_search_call":
       case "image_generation_call":
@@ -1072,6 +1111,10 @@ export function coreToResponses(
           content: message.text ?? "",
         });
       } else if (message.contentType === "tool-call") {
+        if (raw?.type === "computer_call") {
+          out.push(raw);
+          continue;
+        }
         const callId = message.toolCallId ?? `call_${message.id}`;
         if (customToolCallIds.has(callId)) {
           out.push({
@@ -1103,6 +1146,10 @@ export function coreToResponses(
         }
       }
     } else if (message.role === "tool") {
+      if (raw?.type === "computer_call_output") {
+        out.push(raw);
+        continue;
+      }
       const callId = message.toolCallId;
       if (callId !== undefined && customToolCallIds.has(callId)) {
         out.push({

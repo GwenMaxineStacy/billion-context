@@ -394,8 +394,8 @@ test("a message whose only handles expire keeps pinning (#5865-P2: no fold-out d
       FILE_PART,
     ],
   });
-  assert.equal(hasRefRecoverableMediaPayload(signedAndDurable), true, "a durable handle beside an expiring one still makes it foldable");
-  assert.equal(hasUnrecoverableMediaPayload(signedAndDurable), false);
+  assert.equal(hasRefRecoverableMediaPayload(signedAndDurable), true, "extractMediaRefs still finds the durable handle");
+  assert.equal(hasUnrecoverableMediaPayload(signedAndDurable), true, "an expiring signed URL item beside another handle still loses the expiring item on fold — keep pinned");
 });
 
 // --- Legacy sessions: BLOCKED refs minted pre-#5620 migrate to numbers ---
