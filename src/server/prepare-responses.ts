@@ -17,7 +17,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../loop/adapter-responses.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { buildAnchoredView, identitySig, maybeSnapshotView, noteAnchoredRender, setWsCommitTailSig, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
+import { buildAnchoredView, getCachedAnchoredTurn, identitySig, maybeSnapshotView, noteAnchoredRender, setCachedAnchoredTurn, setWsCommitTailSig, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
@@ -43,7 +43,7 @@ import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
-import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
+import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_FORGED_HANDOFF_HEADER, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import { estimateJsonBytes, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
@@ -59,7 +59,7 @@ import { reconcilePostTurnCompaction, reconcilePreTurnCompaction, shouldPreserve
 import { evaluateNudgePolicy, resolveInitialTakeoverConfig } from "./nudge-policy.js";
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
-import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareResponses(
@@ -204,6 +204,64 @@ export async function prepareResponses(
     const responsesTextProtocol = FORCE_TEXT_PROTOCOL ||
         resolveCompressProtocol(opts.routes, upstreamOrigin) === "marker";
     const renderTags: "text-only" | "none" = knobRenderNone() || isCompactionTrigger ? "none" : "text-only";
+
+    // Pre-decode / pre-kernel fast-path for trigger-form Codex compaction:
+    // when the gate already passes with active blocks, forge directly from
+    // session.state.blocks WITHOUT running responsesToCore, fold-reconcile, or
+    // core.processTurn over a 100+ MiB compaction payload whose wire output is
+    // discarded anyway (eliminates multi-second event-loop stalls on compact).
+    if (compactForm === "trigger" && isCodexHost(req.headers)) {
+        const fastCompactMode = codexCompactMode();
+        const fastGate =
+            codexCompactIntercepts(fastCompactMode) &&
+            (codexCompactGatePre(session, config.modelContextLimit) ||
+                (fastCompactMode === "takeover" && session.state.blocks.some((b) => b.active)));
+        if (fastGate) {
+            const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
+            const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
+            const captured = mergeForgedSummaries(prevForged, session.state.blocks);
+            if (captured.length !== (prevForged?.length ?? 0) || captured.some((s, i) => s !== prevForged?.[i])) {
+                session.metadata.codexForgedSummaries = captured;
+                markDirty(session);
+            }
+            const est = typeof parsed.input === "string"
+                ? defaultCountTokens(parsed.input)
+                : Math.max(1, Math.ceil(estimateJsonBytes(parsed.input ?? "") / 4));
+            const rawTotal = session.stats.lastInputTokens > 0 ? session.stats.lastInputTokens : est;
+            const forgeCeiling = config.modelContextLimit > 0
+                ? Math.max(1, Math.floor(config.modelContextLimit * 0.5))
+                : rawTotal;
+            const total = rawTotal > forgeCeiling ? Math.min(est, forgeCeiling) : rawTotal;
+            const forged = {
+                kind: "trigger" as const,
+                ...buildTriggerForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream),
+            };
+            log("info", `[${sessionId}] codex compact intercepted (trigger form fast-path); forged ${stream ? "SSE" : "JSON"} with ${summaries.length} block summary(s), upstream not contacted`);
+            return {
+                body: "",
+                session,
+                processedMessages: [],
+                originalMessages: [],
+                judgeBaseline: undefined,
+                responsesProjection: undefined,
+                systemNotes: sysNotes,
+                protocol: "responses",
+                stream,
+                compressInjected: false,
+                pluginMode,
+                mcpDialectNote: laneDecisions.mcpDialect,
+                responsesTextProtocol,
+                nudge: undefined,
+                nudgeOutcome: undefined,
+                prompts,
+                surface,
+                renderTags,
+                resetAfterSuccess: false,
+                codexForge: forged,
+                dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId),
+            };
+        }
+    }
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
@@ -400,14 +458,26 @@ export async function prepareResponses(
         // the session layer turns it into the 400 the client answers with a
         // full replay (lossless recovery).
         const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;
+        const deltaMsgs: BiliMessage[] = msgs;
+        const cachedAnchored = wsAnchored ? getCachedAnchoredTurn(req) : undefined;
+        let anchoredTailStart: number | undefined;
         let renderMsgs: BiliMessage[];
         if (wsAnchored) {
-            const anchored = buildAnchoredView(session, msgs, wsAnchored.tailSig);
-            if (!anchored.ok) throw new SnapshotAnchorFallbackError(anchored.reason);
-            delete session.metadata["snapshotRenderDegradeReason"];
-            session.metadata["snapshotRenderTailStart"] = anchored.tailStart;
-            noteAnchoredRender(session, log);
-            renderMsgs = anchored.view;
+            if (cachedAnchored) {
+                delete session.metadata["snapshotRenderDegradeReason"];
+                session.metadata["snapshotRenderTailStart"] = cachedAnchored.tailStart;
+                anchoredTailStart = cachedAnchored.tailStart;
+                anchoredDeltaLanded = true;
+                renderMsgs = cachedAnchored.view;
+            } else {
+                const anchored = buildAnchoredView(session, deltaMsgs, wsAnchored.tailSig);
+                if (!anchored.ok) throw new SnapshotAnchorFallbackError(anchored.reason);
+                delete session.metadata["snapshotRenderDegradeReason"];
+                session.metadata["snapshotRenderTailStart"] = anchored.tailStart;
+                anchoredTailStart = anchored.tailStart;
+                noteAnchoredRender(session, log);
+                renderMsgs = anchored.view;
+            }
         } else {
             renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
         }
@@ -415,6 +485,14 @@ export async function prepareResponses(
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
         renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        // On anchored WS delta turns, `deltaMsgs` holds ONLY the 2-6 new items,
+        // while `renderMsgs` is the full canonical conversation view. Every
+        // whole-conversation pass (orphan GC, fold coverage, compaction checks,
+        // preflight, #1195 overflow refold, refreshFolded) MUST observe the
+        // canonical view — passing tail-only deltaMsgs reaps all active blocks
+        // on delta turn 3 and truncates preflight/refold to 2 messages.
+        const canonicalMsgs: BiliMessage[] = wsAnchored ? renderMsgs : msgs;
+        originalMessages = canonicalMsgs;
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -443,13 +521,15 @@ export async function prepareResponses(
         const dshLane = !isCompactionTrigger && laneDecisions.profile.compactsClientSide; // #3417 registry property (dsh native compaction, #2432)
         if ((codexLane || dshLane) && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
-            const localGap = foldCoverage(coveredBeforeLocalCompact, msgs.map((m) => m.id));
+            const localGap = foldCoverage(coveredBeforeLocalCompact, canonicalMsgs.map((m) => m.id));
             // #2621: pre-turn ref map for the dsh novelty gate — a freshly-landed
             // checkpoint is a NEW id; historical quotes/replays hit old ids.
             const knownIdsBeforeLocalCompact = new Set(Object.keys(session.state.messageRefs.byRaw));
-            const codexHit = codexLane && carriesCodexLocalCompactionSummary(msgs);
-            const dshHit = dshLane && (carriesDshLocalCompactionSummary(msgs, knownIdsBeforeLocalCompact) || carriesBiliSnapshotCheckpoint(msgs, knownIdsBeforeLocalCompact));
-            const dshAuthored = dshLane && carriesBiliSnapshotCheckpoint(msgs, knownIdsBeforeLocalCompact);
+            // Never mistake bili's own echoed forge handoff (`echoReplaced`) for
+            // an irreversible native Codex compaction that wipes active blocks.
+            const codexHit = codexLane && !echoReplaced && carriesCodexLocalCompactionSummary(canonicalMsgs);
+            const dshHit = dshLane && (carriesDshLocalCompactionSummary(canonicalMsgs, knownIdsBeforeLocalCompact) || carriesBiliSnapshotCheckpoint(canonicalMsgs, knownIdsBeforeLocalCompact));
+            const dshAuthored = dshLane && carriesBiliSnapshotCheckpoint(canonicalMsgs, knownIdsBeforeLocalCompact);
             if (localGap && (codexHit || dshHit)) {
                 const missing = localGap.expected - localGap.matched;
                 const minMissing = dshHit ? DSH_LOCAL_COMPACTION_MIN_MISSING : CODEX_LOCAL_COMPACTION_MIN_MISSING;
@@ -468,7 +548,7 @@ export async function prepareResponses(
                     responsesRebased = true;
                 }
             }
-        } else if (codexLane && session.stats.requests > 1) {
+        } else if (codexLane && !echoReplaced && session.stats.requests > 1) {
             // Post-compaction takeover on 0-block sessions: when a new Codex
             // conversation never accepted a nudge (0 active blocks) and Codex
             // triggers local auto-compaction, the old branch skipped rebase,
@@ -480,8 +560,8 @@ export async function prepareResponses(
             const hadPriorHistory =
                 session.state.nudge.lastNudgeShownTokens > 0 ||
                 session.stats.lastInputTokens > 0 ||
-                knownIdsBeforeLocalCompact.size > msgs.length;
-            if (hadPriorHistory && carriesNewCodexLocalCompactionSummary(msgs, knownIdsBeforeLocalCompact)) {
+                knownIdsBeforeLocalCompact.size > canonicalMsgs.length;
+            if (hadPriorHistory && carriesNewCodexLocalCompactionSummary(canonicalMsgs, knownIdsBeforeLocalCompact)) {
                 recordConflict(session, "native-compaction", `codex local auto-compaction on 0-block session: new compaction summary detected; rebasing ACP state`);
                 log("warn", `[${sessionId}] codex local auto-compaction detected on 0-block session — rebasing ACP state onto compacted history`);
                 markNativeCompactionBoundary(session);
@@ -498,13 +578,18 @@ export async function prepareResponses(
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         // #3587: keep native Pi compress carrier identity — plugin lanes re-send
         // their own compress call pairs; reconcile their ids before the re-anchor.
-        if (pluginMode && !isCompactionTrigger && !hasCompactionPrompt(parsed.input)) reconcilePluginFoldCallIds(session, msgs);
+        if (pluginMode && !isCompactionTrigger && !hasCompactionPrompt(parsed.input)) reconcilePluginFoldCallIds(session, canonicalMsgs);
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts).
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-        const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
-        if (!isCompactionTrigger) {
+        const reconcileOutcome = wsAnchored
+            ? undefined
+            : reconcileFoldCoverage(session, canonicalMsgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, canonicalMsgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+        // On anchored WS delta turns where instructions/system items were
+        // omitted from the delta body, keep the session's established system
+        // prompt fingerprint intact instead of flapping 18739 -> 2 -> 18739.
+        if (!isCompactionTrigger && !(wsAnchored && responsesClientSystem.trim().length <= 2)) {
             noteSystemPromptFingerprint(session, responsesClientSystem, { sessionId, log });
             // #2867: the mode-independent twin — lets the ledger classify a
             // forwarded-system flip as host-side vs proxy-projection-side.
@@ -551,34 +636,46 @@ export async function prepareResponses(
         // `path=full` SQLite ingest on the compaction turn itself.
         if (compactForm === undefined) {
             if (wsAnchored) {
-                const prevRaw = session.lastMessages;
-                const prevTailMatches =
-                    Array.isArray(prevRaw) &&
-                    prevRaw.length > 0 &&
-                    session.lastMessagesFolded !== true &&
-                    identitySig(prevRaw[prevRaw.length - 1] as BiliMessage) === wsAnchored.tailSig;
-                if (prevTailMatches) {
-                    snapshotMessages(session, [...prevRaw, ...originalMessages]);
-                    snapFlush = await SessionStore.flushOrSkip(session);
-                } else {
-                    const ok = getStore().ingestAnchoredDelta(session, originalMessages, (raw) => {
-                        try {
-                            const parsedRow = JSON.parse(raw) as BiliMessage;
-                            return identitySig(parsedRow) === wsAnchored.tailSig;
-                        } catch {
-                            return false;
-                        }
+                if (!cachedAnchored) {
+                    const prevRaw = session.lastMessages;
+                    const prevTailMatches =
+                        Array.isArray(prevRaw) &&
+                        prevRaw.length > 0 &&
+                        session.lastMessagesFolded !== true &&
+                        identitySig(prevRaw[prevRaw.length - 1] as BiliMessage) === wsAnchored.tailSig;
+                    if (prevTailMatches) {
+                        snapshotMessages(session, [...prevRaw, ...deltaMsgs]);
+                        snapFlush = await SessionStore.flushOrSkip(session);
+                    } else {
+                        const ok = getStore().ingestAnchoredDelta(session, deltaMsgs, (raw) => {
+                            try {
+                                const parsedRow = JSON.parse(raw) as BiliMessage;
+                                return identitySig(parsedRow) === wsAnchored.tailSig;
+                            } catch {
+                                return false;
+                            }
+                        });
+                        if (!ok) throw new SnapshotAnchorFallbackError("anchor-delta-persist-miss");
+                        // Drop stale pre-delta session.lastMessages so a later
+                        // markDirty flush cannot overwrite SQLite with stale rows
+                        // and trigger block-unanchored fallbacks on the next turn.
+                        session.lastMessages = undefined;
+                        session.lastMessagesFolded = undefined;
+                        anchoredDeltaLanded = true;
+                        snapFlush = { ok: true, epoch: session.revisionEpoch };
+                    }
+                    setCachedAnchoredTurn(req, {
+                        view: renderMsgs,
+                        tailStart: anchoredTailStart ?? 0,
+                        tailSig: wsAnchored.tailSig,
                     });
-                    if (!ok) throw new SnapshotAnchorFallbackError("anchor-delta-persist-miss");
-                    anchoredDeltaLanded = true;
-                    snapFlush = { ok: true, epoch: session.revisionEpoch };
                 }
             } else {
-                snapshotMessages(session, originalMessages);
+                snapshotMessages(session, deltaMsgs);
                 snapFlush = await SessionStore.flushOrSkip(session);
             }
-            const lastOriginalMsg = originalMessages[originalMessages.length - 1];
-            if (lastOriginalMsg) setWsCommitTailSig(req, identitySig(lastOriginalMsg));
+            const lastDeltaMsg = deltaMsgs[deltaMsgs.length - 1];
+            if (lastDeltaMsg) setWsCommitTailSig(req, identitySig(lastDeltaMsg));
         }
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
@@ -586,8 +683,8 @@ export async function prepareResponses(
         // The fold from last turn's compress has now materialized in state —
         // future usage reports are post-fold reality, drop the credit.
         session.stats.compressCreditTokens = 0;
-        if (foldCoveredBefore !== null && !isCompactionTrigger && msgs.length >= REWRITE_MIN_INCOMING_TOTAL) {
-            const gap = foldCoverage(foldCoveredBefore, msgs.map((m) => m.id));
+        if (foldCoveredBefore !== null && !isCompactionTrigger && canonicalMsgs.length >= REWRITE_MIN_INCOMING_TOTAL) {
+            const gap = foldCoverage(foldCoveredBefore, canonicalMsgs.map((m) => m.id));
             if (gap) log("warn", `[${sessionId}] [acp-drift] fold coverage mismatch: ${gap.matched}/${gap.expected} covered message id(s) present in resent history — ${gap.expected - gap.matched} covered id(s) missing from resent history — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire); observability complement to the #1328 overflow rescue (#1195)`);
         }
         storeEffectiveAbsorb(session, loopConfig);
@@ -600,7 +697,7 @@ export async function prepareResponses(
         session.stats.contextTokens = tokenCount;
         session.stats.contextTokensSource = tokenCountSource;
         if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
-            const t = deriveTitle(msgs);
+            const t = deriveTitle(canonicalMsgs);
             if (t) session.meta.title = t;
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderTags));
@@ -623,22 +720,22 @@ export async function prepareResponses(
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
+        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), canonicalMsgs);
         processedMessages = ordered.messages;
         separatorSlots = ordered.slots;
         reconcilePostTurnCompaction({
             session,
             sessionId,
             knownRefsBefore,
-            incomingMsgs: msgs,
+            incomingMsgs: canonicalMsgs,
             activeBefore,
             reconcileOutcome,
-            alreadyRebased: responsesRebased || compactForm !== undefined,
+            alreadyRebased: responsesRebased || compactForm !== undefined || wsAnchored !== undefined,
             skipArchive: compactForm !== undefined,
             attributeDshWitness: dshLane,
             log,
         });
-        reapOrphansLogged(session, msgs, log, sessionId);
+        reapOrphansLogged(session, canonicalMsgs, log, sessionId);
 
         // Fast-path E2 Codex compaction interception (`trigger` and `#3008`
         // inline `prompt` forms): decide and forge BEFORE paying outbound wire
@@ -785,9 +882,24 @@ export async function prepareResponses(
         // dropped it / restarted), the history-borne handoff is absent and the
         // forge-time captured summaries are re-injected into the developer
         // message so the pre-compaction content is never lost. When the echo
-        // DID come back, the replacement message carries the summaries and
-        // the injection is suppressed to avoid duplicating them.
-        const forgedSummaries = echoReplaced
+        // DID come back (or the anchored WS delta continues a transcript that
+        // already carries the handoff/echo), suppress re-injection so delta↔full
+        // switches never churn developer bytes / settings_sha256 or duplicate
+        // prompt-form compaction summaries.
+        const historyCarriesForgedHandoff =
+            echoReplaced ||
+            canonicalMsgs.some((m) => (m.text ?? "").includes(CODEX_FORGED_HANDOFF_HEADER));
+        if (!wsAnchored && compactForm === undefined) {
+            if (historyCarriesForgedHandoff) {
+                session.metadata.codexForgedEchoPresent = true;
+            } else {
+                delete session.metadata.codexForgedEchoPresent;
+            }
+        }
+        const suppressForgedInjection =
+            historyCarriesForgedHandoff ||
+            (wsAnchored !== undefined && session.metadata.codexForgedEchoPresent === true);
+        const forgedSummaries = suppressForgedInjection
             ? []
             : (session.metadata.codexForgedSummaries as string[] | undefined) ?? [];
         // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
@@ -934,6 +1046,7 @@ export async function prepareResponses(
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        if (err instanceof EgressInvariantFaultError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }
@@ -1025,14 +1138,12 @@ export async function prepareResponses(
             + countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
             + loadedToolTokens
             + imageReserve;
-        // #1933 F1: billed-caliber twin (chars/4) for the k̂ learning pair —
-        // see the anthropic-lane counterpart above. #4166: mid-history sys/dev
-        // items are cores now, so both estimators see the same wire set the
-        // preflight base measures.
+        // #1933 F1: billed-caliber TEXT-ONLY twin (chars/4) for the k̂ learning
+        // pair — imageReserve is kept strictly out of this text denominator so
+        // image-bearing sessions never contaminate text calibration (#5952).
         session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
             + countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
-            + loadedToolTokens
-            + imageReserve;
+            + loadedToolTokens;
         const responsesPairOrigin = billingUpstream ?? upstreamOrigin;
         if (responsesPairOrigin) session.stats.lastLocalTextEstimateOrigin = responsesPairOrigin;
     }

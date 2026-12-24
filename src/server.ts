@@ -4472,7 +4472,7 @@ export async function preflightCompressIfNeeded(
         upstreamEndpoint: route?.rewrittenUrl,
         knownKeys: Object.keys(opts.routes),
     });
-    const probeForEvidence = !isOverflowRefold && !compactionTakeover && !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
+    const probeForEvidence = !isOverflowRefold && !compactionTakeover && !codexProactiveTakeover && !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
     if (probeForEvidence && !wireMeter) {
         // #2490: mathematically-doomed probe guard. The forward-once below bets
         // one request on "the estimator might be wrong about size"; that bet has
@@ -4829,6 +4829,13 @@ export async function preflightCompressIfNeeded(
         }
         pendingRebuild = undefined;
         outbound = rebuilt;
+        // Local Codex compaction forge sends 0 bytes upstream — return
+        // immediately instead of measuring rebuilt.body === "" as Infinity
+        // and failing fast with 502 / discarding the forged reply.
+        if (rebuilt.codexForge !== undefined) {
+            log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s) and forged local Codex compaction reply in ${Date.now() - started}ms`);
+            return outbound;
+        }
         // #1987: anchor the usage baseline to what ACTUALLY ships — the rebuilt
         // normal-config payload (text + wire overhead; images excluded per the
         // #857 never-persist-the-image-floor rule: a bytes-mode image floor

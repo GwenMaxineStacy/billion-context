@@ -3466,15 +3466,18 @@ async function handleRequest(
             // #4753: `let` + `| undefined` so releaseRequestInput below can drop
             // the closure (and with it its captured input-only state) once the
             // upstream response boundary is reached.
+            let prepareCallCount = 0;
             let runPreparedPipeline: ((
                 respondFailFast: boolean,
                 overflowWindow?: number,
                 isOverflowRefold?: boolean,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isOverflowRefold = false) => {
                 const runPrepareInner = async (): Promise<Prepared> => {
-                    // #1820: this prepare consumes one unit of post-rebuild anchor
-                    // validity (the last one deletes it — see session.ts).
-                    tickPostRebuildAnchor(session);
+                    const isFirstPrepare = prepareCallCount++ === 0;
+                    // #1820: consume one unit of post-rebuild anchor validity
+                    // once per HTTP request (re-prepares during preflight or
+                    // #1195 overflow refold must not double-tick).
+                    if (isFirstPrepare) tickPostRebuildAnchor(session);
                     const cs = resolveCompress(opts.routes, providerDestUrl, requestModel, opts.compress);
                     preparedCs = cs;
                     // #2228: model-decided nudge timing — resolved through the standard
@@ -3554,7 +3557,13 @@ async function handleRequest(
                     } else if (!protocol || countTokens) {
                         if (session.incomingImageIndex) session.incomingImageIndex = undefined;
                     }
-                    const work = parsed;
+                    // Pass a shallow top-level clone into prepare* so deleting
+                    // biliMsgIds/biliLedgerSeqs/x_bili_env/x_bili_system inside
+                    // prepare* never strips them from `parsed` before preflight
+                    // or #1195 overflow-refold re-prepare calls.
+                    const work = (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+                        ? { ...(parsed as Record<string, unknown>) }
+                        : parsed;
                     // #3211: pair this request's per-route k̂ calibration policy
                     // (providers[<key>].calibration) onto the session so the NEXT
                     // usage settle applies it at k̂ publication time — same

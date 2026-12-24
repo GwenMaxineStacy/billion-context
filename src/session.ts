@@ -1932,6 +1932,11 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.compressFailStreak;
     delete session.metadata.compressLoopStreak;
     delete session.metadata.foldEpochConfirmPending;
+    delete session.metadata.codexForgedSummaries;
+    delete session.metadata.codexForgedEchoPresent;
+    session.incomingImageIndex = undefined;
+    session.retrieveCountsByRef = undefined;
+    session.transient = undefined;
     consumeFallback(session.metadata);
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;

@@ -501,6 +501,27 @@ export function wsCommitTailSig(req: http.IncomingMessage): string | undefined {
     return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
+/** Per-request cache for an already-verified and persisted #4804 anchored WS
+ *  delta turn so re-entrant prepareResponses calls on the same req (preflight
+ *  compression rebuild or #1195 overflow refold) reuse the canonical anchored
+ *  view instead of re-verifying against the already-appended SQLite tail and
+ *  throwing SnapshotAnchorFallbackError("anchor-mismatch"). */
+export interface CachedAnchoredTurn {
+    readonly view: BiliMessage[];
+    readonly tailStart: number;
+    readonly tailSig: string;
+}
+
+const anchoredTurnByReq = new WeakMap<http.IncomingMessage, CachedAnchoredTurn>();
+
+export function getCachedAnchoredTurn(req: http.IncomingMessage): CachedAnchoredTurn | undefined {
+    return anchoredTurnByReq.get(req);
+}
+
+export function setCachedAnchoredTurn(req: http.IncomingMessage, entry: CachedAnchoredTurn): void {
+    anchoredTurnByReq.set(req, entry);
+}
+
 /** #4804 observability latch: counts anchored renders per session; logs once. */
 export function noteAnchoredRender(session: Session, log?: (level: string, msg: string) => void): void {
     const prior = typeof session.metadata["wsDeltaTurns"] === "number" ? (session.metadata["wsDeltaTurns"] as number) : 0;

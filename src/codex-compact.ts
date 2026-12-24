@@ -382,19 +382,53 @@ export function renderForgedSummary(block: Pick<CompressionBlock, "summary" | "t
     return body.length === 0 ? topicLine : `${topicLine}\n${body}`;
 }
 
+// Bounded retention caps for developer-message fallback summaries so repeated
+// compaction forges across a long session never accumulate unbounded stale
+// summaries (live incident: 49 blocks ≈ 53K tokens churning settings_sha256).
+export const MAX_FORGED_SUMMARIES = 16;
+export const MAX_FORGED_SUMMARY_CHARS = 32_000;
+
 // The forged compaction item is opaque to the model and codex truncates its
 // history to [compaction_item, tail…], so the kernel deactivates the blocks
 // covering the truncated prefix on the next replay and their summaries would
 // vanish from the model's view. Capture them (kernel render format) at forge
 // time; the server re-injects them into the developer message every turn
-// (endpoint-form semantics). Append-only + exact-text dedup: a second forge
-// accumulates, re-capture of deactivated blocks adds nothing.
+// (endpoint-form semantics). Append-only + exact-text dedup + consumed-block
+// supersession + bounded cap: a second forge accumulates new active summaries,
+// drops summaries of blocks explicitly consumed by an active higher-tier block,
+// and bounds total entries/chars by dropping the oldest entries.
 export function mergeForgedSummaries(existing: string[] | undefined, blocks: readonly CompressionBlock[]): string[] {
-    const merged = existing ? [...existing] : [];
+    // Drop previously captured summaries belonging to blocks that an active
+    // higher-tier block has explicitly superseded via directBlockIds.
+    const consumedIds = new Set<string>();
+    for (const block of blocks) {
+        if (!block.active) continue;
+        for (const cid of block.directBlockIds ?? []) consumedIds.add(cid);
+    }
+    const supersededTexts = new Set<string>();
+    if (consumedIds.size > 0) {
+        for (const block of blocks) {
+            if (consumedIds.has(block.blockId)) {
+                supersededTexts.add(renderForgedSummary(block));
+            }
+        }
+    }
+    const merged = existing
+        ? existing.filter((text) => !supersededTexts.has(text))
+        : [];
     for (const block of blocks) {
         if (!block.active) continue;
         const rendered = renderForgedSummary(block);
         if (!merged.includes(rendered)) merged.push(rendered);
+    }
+    // Enforce bounded count + total char budget, preserving the newest entries.
+    while (merged.length > MAX_FORGED_SUMMARIES) {
+        merged.shift();
+    }
+    let totalChars = merged.reduce((sum, s) => sum + s.length, 0);
+    while (merged.length > 1 && totalChars > MAX_FORGED_SUMMARY_CHARS) {
+        const dropped = merged.shift()!;
+        totalChars -= dropped.length;
     }
     return merged;
 }

@@ -2,7 +2,7 @@ import snapshot from "./codex-models-snapshot.json" with { type: "json" };
 import fs from "node:fs";
 import path from "node:path";
 import { readCodexConfig, resolveCodexHome, type CodexConfig } from "./client-config.js";
-import { isCodexClient } from "./codex-compact.js";
+import { isCodexClient, isCodexHost } from "./codex-compact.js";
 
 export { isCodexClient };
 
@@ -203,7 +203,7 @@ export function codexAlignedWindow(
     clientWindow?: number,
     canRaise = false,
 ): { limit: number; clamped: boolean; raised?: boolean; source?: CodexWindowSource } {
-    if (!isCodexClient(headers)) return { limit, clamped: false };
+    if (!isCodexHost(headers)) return { limit, clamped: false };
     const cw = positiveWindow(clientWindow);
     // Client-declared window stays NO-RAISE: the client's own declaration is
     // authoritative for itself (it may deliberately cap below the model max).

@@ -1048,11 +1048,10 @@ export async function prepareOpenai(
         session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
             + countSystemAndToolsTokens(openaiOutboundSystem || openaiSystemText, toolsOut)
             + imageReserve;
-        // #1933 F1: billed-caliber twin (chars/4) for the k̂ learning pair —
-        // see the anthropic-lane counterpart above.
+        // #1933 F1: billed-caliber TEXT-ONLY twin (chars/4) for the k̂ learning
+        // pair — imageReserve stays out of this denominator (#5952).
         session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(openaiOutboundSystem || openaiSystemText, toolsOut)
-            + imageReserve;
+            + countSystemAndToolsTokens(openaiOutboundSystem || openaiSystemText, toolsOut);
         const openaiPairOrigin = billingUpstream ?? upstreamOrigin;
         if (openaiPairOrigin) session.stats.lastLocalTextEstimateOrigin = openaiPairOrigin;
         // #4805/#8163: id-membership evidence for the settle gate (see the
