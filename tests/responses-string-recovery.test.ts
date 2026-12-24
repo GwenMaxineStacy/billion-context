@@ -22,7 +22,8 @@ for (const { name, build, hint } of builders) {
                 const serialized = JSON.stringify(request);
                 const result = build("responses", buffer ? Buffer.from(serialized) : serialized);
                 assert.notEqual(result, null);
-                assert.deepEqual(JSON.parse(result!), { ...request, input: `${prompt}\n\n${hint}` });
+                const resultStr = typeof result === "string" ? result : result!.toString("utf8");
+                assert.deepEqual(JSON.parse(resultStr), { ...request, input: `${prompt}\n\n${hint}` });
             }
         });
     }

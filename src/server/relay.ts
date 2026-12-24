@@ -78,7 +78,7 @@ import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
-import { parseJsonBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES } from "../large-json.js";
+import { parseJsonBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, unregisterRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
@@ -509,13 +509,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         return await applyEgressTransforms(body, { ...egressBaseFields, headers, stage }, egressEntries, log);
     };
     // Single egress chokepoint for every recovery re-send (#6003 groundwork): the
-    // re-sign (#1884) then v1internal re-wrap (#3129) each retry rung used to
-    // re-inline now lives here once. The egress pipeline (runEgress above) hooks in
-    // before the re-sign so the signature always covers the shipped bytes.
+    // egress transform, v1internal re-wrap (#3129), and final re-sign (#1884) live
+    // here once — signing AFTER v1Wrap so the HMAC always covers the exact shipped
+    // wire bytes.
     const finalizeEgress = async (variant: string | Buffer): Promise<string | Buffer> => {
         const transformed = await runEgress(variant, "retry", headers);
-        applyResign(headers, transformed);
-        return v1Wrap(transformed);
+        const wrapped = v1Wrap(transformed);
+        applyResign(headers, wrapped);
+        return wrapped;
     };
     // #1093 output-side compression: resolve through the standard three-level
     // compress cascade (global → provider); default off = byte-for-byte passthrough.
@@ -566,19 +567,29 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // serialized AND the manifest still proves each carrier sits at its claimed
         // index — identity without that proof would re-anchor a claim the producer
         // never actually made.
+        const wireBodyMatchesPrepared =
+            prepared !== null && prepared !== undefined &&
+            ((typeof wireBody === "string" && wireBody === prepared.body) ||
+                (Buffer.isBuffer(wireBody) && wireBody === prepared.body));
         const seedable = separatorManifest !== undefined
+            && wireBodyMatchesPrepared
             && typeof wireBody === "string"
-            && wireBody === prepared?.body
             && separatorManifestAnchored(
                 separatorManifest,
                 (prepared?.parsedBody as { input?: unknown } | undefined)?.input as readonly unknown[] | undefined,
                 wireBody,
             );
-        if (typeof wireBody === "string") {
-            if (seedable) {
-                parsed = prepared?.parsedBody;
-            } else {
-                try { parsed = JSON.parse(wireBody); } catch { parsed = null; }
+        if (seedable) {
+            parsed = prepared?.parsedBody;
+        } else if (typeof wireBody === "string") {
+            try { parsed = JSON.parse(wireBody); } catch { parsed = null; }
+        } else if (Buffer.isBuffer(wireBody) && prepared !== null) {
+            try {
+                parsed = wireBodyMatchesPrepared && prepared.parsedBody !== undefined
+                    ? prepared.parsedBody
+                    : parseJsonBuffer(wireBody);
+            } catch {
+                parsed = null;
             }
         }
         wireObj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
@@ -591,24 +602,30 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     };
     // Publish an in-place mutation of `wireGraph()` as the new body: exactly one
     // serialization per rewrite, and the manifest is re-anchored against THAT
-    // string so the judge's byte-equality binding stays honest.
+    // string so the judge's byte-equality binding stays honest. Uses
+    // serializeBodySafe so >256 MiB Buffer bodies never throw ERR_STRING_TOO_LONG.
     const commitGraph = (): void => {
         if (wireObj === null) return;
-        const serialized = JSON.stringify(wireObj);
+        const serialized = serializeBodySafe(wireObj);
         wireBody = serialized;
         if (separatorManifest !== undefined) {
             const input = wireObj.input;
-            if (!Array.isArray(input)) {
-                // The container the carriers lived in is gone entirely — we cannot
-                // say whether they were deleted deliberately or the graph was
-                // replaced under us, so ownership is UNKNOWN.
+            if (!Array.isArray(input) || typeof serialized !== "string") {
+                // The container the carriers lived in is gone entirely (or
+                // serialized as a >256 MiB Buffer) — we cannot prove byte
+                // lineage, so ownership is UNKNOWN.
                 invalidateSeparatorOwnership();
                 return;
             }
             separatorManifest = reanchorSeparatorManifest(separatorManifest, input, serialized);
         }
     };
-    if (typeof body === "string") {
+    // Prepared bodies >256 MiB are serialized as UTF-8 Buffers by serializeBodySafe
+    // to stay under V8's string length limit; they are still processed JSON bodies
+    // and must run the exact same wire transforms (compat roles, output steering,
+    // compat dropFields, envelope rewraps, checkpoint stamp) via wireGraph().
+    const isProcessedJsonBody = typeof body === "string" || (prepared !== null && Buffer.isBuffer(body));
+    if (isProcessedJsonBody) {
         // upstreamUrl (the real destination) — not route?.rewrittenUrl, which
         // is undefined for zero-config requests and would skip provider compat.
         const configured = resolveCompatRoles(opts.routes, upstreamUrl, opts.compat?.roles);
@@ -634,30 +651,21 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // wrapper re-serializes from an independent parse, which invalidates
                 // the claim binding with no way to re-prove it. Rewrite in place
                 // (identity-preserving) and re-anchor; anything opaque fails closed.
-                const graph = separatorManifest !== undefined && protocol === "responses" ? wireGraph() : null;
+                const graph = (separatorManifest !== undefined && protocol === "responses") || Buffer.isBuffer(wireBody) ? wireGraph() : null;
                 if (graph !== null) {
                     const rewritten = applyCompatRolesJson(graph, protocol, roles);
                     if (rewritten > 0) {
                         commitGraph();
                         log("info", `[${prepared?.session.id ?? "passthrough"}] [compat] rewrote ${rewritten} message role(s) per compat.roles (${Object.entries(roles).map(([f, t]) => `${f}→${t}`).join(",")})`);
-                        // Kiro: remember which items the BUILT-IN map re-voiced, so the
-                        // invariant judge can see bili's own injected prompt as what it is
-                        // (a developer item) instead of an unexplained user insertion.
-                        if (Object.keys(builtin).length > 0) judgeRoleRestore = builtinRoleRestorePoints(body, protocol, builtin, roles);
+                        if (Object.keys(builtin).length > 0 && typeof body === "string") judgeRoleRestore = builtinRoleRestorePoints(body, protocol, builtin, roles);
                     }
-                } else {
+                } else if (typeof body === "string") {
                     const applied = applyCompatRoles(body, protocol, roles);
                     if (applied.rewritten > 0) {
                         wireBody = applied.body;
                         log("info", `[${prepared?.session.id ?? "passthrough"}] [compat] rewrote ${applied.rewritten} message role(s) per compat.roles (${Object.entries(roles).map(([f, t]) => `${f}→${t}`).join(",")})`);
-                        // Kiro: remember which items the BUILT-IN map re-voiced, so the
-                        // invariant judge can see bili's own injected prompt as what it is
-                        // (a developer item) instead of an unexplained user insertion.
                         if (Object.keys(builtin).length > 0) judgeRoleRestore = builtinRoleRestorePoints(body, protocol, builtin, roles);
                     }
-                    // Unchanged bytes keep the prepare-time binding honest; a rewrite
-                    // here came from an independent parse, so no carrier lineage can
-                    // be proven against it — ownership is UNKNOWN from here on.
                     if (applied.rewritten > 0) invalidateSeparatorOwnership();
                 }
             }
@@ -666,18 +674,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // above) so the turn classifier sees the final message list. All wires, not
         // just the compat pair; idempotent, byte-identical when nothing changes.
         steerProtocol = protocol;
-        if (steerCfg && steerCfg.enabled && typeof wireBody === "string") {
-            // #564/#2627: same object-graph rule as the role rewrite above — when a
-            // manifest rides this turn, the steering must land on the carriers' own
-            // graph so the claims can be re-anchored instead of dropped.
-            const graph = separatorManifest !== undefined ? wireGraph() : null;
+        if (steerCfg && steerCfg.enabled && (typeof wireBody === "string" || isProcessedJsonBody)) {
+            const graph = separatorManifest !== undefined || Buffer.isBuffer(wireBody) ? wireGraph() : null;
             if (graph !== null) {
                 const labels = applyOutputSteeringJson(graph, protocol, steerCfg);
                 if (labels.length > 0) {
                     commitGraph();
                     log("info", `[${prepared?.session.id ?? "passthrough"}] [output-steering] applied (${labels.join(", ")})`);
                 }
-            } else {
+            } else if (typeof wireBody === "string") {
                 const applied = applyOutputSteering(wireBody, protocol, steerCfg);
                 if (applied.changed) {
                     wireBody = applied.body;
@@ -692,20 +697,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // bytes. Protocol-neutral (any JSON-object body), unlike the role
         // rewrite above which is openai/responses-only.
         compatDropPaths = resolveCompatDropFields(opts.routes, upstreamUrl, opts.compat?.dropFields);
-        if (compatDropPaths.length > 0 && typeof wireBody === "string") {
-            // #564/#2627: drops run on the SAME graph as every other transform, so
-            // identity decides — not the drop path's shape. A drop that deletes or
-            // rewrites a carrier simply removes it from the identity Map (or fails
-            // isSeparatorCarrier), while carriers it never touches keep their object
-            // identity and re-anchor. No path pattern is pre-judged.
-            const graph = separatorManifest !== undefined ? wireGraph() : null;
+        if (compatDropPaths.length > 0 && (typeof wireBody === "string" || isProcessedJsonBody)) {
+            const graph = separatorManifest !== undefined || Buffer.isBuffer(wireBody) ? wireGraph() : null;
             if (graph !== null) {
                 const dropped = dropCompatFieldsJson(graph, compatDropPaths);
                 if (dropped > 0) {
                     commitGraph();
                     log("info", `[${prepared?.session.id ?? "passthrough"}] [compat] dropped ${dropped} field(s) per compat.dropFields (${compatDropPaths.join(", ")}) (#1757)`);
                 }
-            } else {
+            } else if (typeof wireBody === "string") {
                 const applied = applyCompatDropFields(wireBody, compatDropPaths);
                 if (applied.dropped > 0) {
                     wireBody = applied.body;
@@ -718,15 +718,19 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // #1295: restore the CLI envelope at the final forward boundary — AFTER
     // every flat-body mutation above (compat roles, output steering) so the
     // client's provider plugin receives its exact native shape.
-    if (prepared?.commandcode && typeof wireBody === "string") {
+    if (prepared?.commandcode && (typeof wireBody === "string" || isProcessedJsonBody)) {
         try {
-            wireBody = JSON.stringify(rewrapCommandcodeBody(JSON.parse(wireBody) as Record<string, unknown>, prepared.commandcode.meta));
+            const parsedInner = (wireObj ?? parseJsonBodySafe(wireBody)) as Record<string, unknown>;
+            wireBody = serializeBodySafe(rewrapCommandcodeBody(parsedInner, prepared.commandcode.meta));
+            wireObj = null;
         } catch { /* malformed flat body — pass through unchanged */ }
     }
     // zed cloud wire: same final-boundary rewrap for the /completions envelope.
-    if (prepared?.zed && typeof wireBody === "string") {
+    if (prepared?.zed && (typeof wireBody === "string" || isProcessedJsonBody)) {
         try {
-            wireBody = JSON.stringify(rewrapZedEnvelope(JSON.parse(wireBody) as Record<string, unknown>, prepared.zed.meta));
+            const parsedInner = (wireObj ?? parseJsonBodySafe(wireBody)) as Record<string, unknown>;
+            wireBody = serializeBodySafe(rewrapZedEnvelope(parsedInner, prepared.zed.meta));
+            wireObj = null;
         } catch { /* malformed inner body — pass through unchanged */ }
     }
     // #1421/#1683: outbound chain checkpoint — when egress stamping is enabled
@@ -790,16 +794,25 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // expects the CLI envelope.
     const ccMetaForResend = prepared?.commandcode?.meta;
     const zedMetaForResend = prepared?.zed?.meta;
-    const wireTransform = compatProtocol || (steerCfg !== null && steerCfg.enabled) || compatDropPaths.length > 0 || v1Active || ccMetaForResend !== undefined || zedMetaForResend !== undefined
+    // Inner transforms (everything BEFORE v1Wrap) — shared by overflowRefold so
+    // refolded retries carry compat roles, output steering, dropFields, and CLI
+    // envelopes without double-wrapping v1internal when finalizeEgress runs.
+    const innerWireTransform = compatProtocol || (steerCfg !== null && steerCfg.enabled) || compatDropPaths.length > 0 || ccMetaForResend !== undefined || zedMetaForResend !== undefined
         ? (b: Record<string, unknown>): Record<string, unknown> => {
             let out = b;
             if (compatProtocol && compatRoles) applyCompatRolesJson(out, compatProtocol, compatRoles);
             if (steerCfg && steerCfg.enabled && steerProtocol) applyOutputSteeringJson(out, steerProtocol, steerCfg);
             if (compatDropPaths.length > 0) dropCompatFieldsJson(out, compatDropPaths);
-            // #3129: re-nest the rebuilt inner request into the CloudCode envelope.
-            out = v1Active ? wrapV1Internal(out, v1Meta) : out;
             if (ccMetaForResend !== undefined) out = rewrapCommandcodeBody(out, ccMetaForResend);
             if (zedMetaForResend !== undefined) out = rewrapZedEnvelope(out, zedMetaForResend);
+            return out;
+        }
+        : undefined;
+    const wireTransform = innerWireTransform || v1Active
+        ? (b: Record<string, unknown>): Record<string, unknown> => {
+            let out = innerWireTransform ? innerWireTransform(b) : b;
+            // #3129: re-nest the rebuilt inner request into the CloudCode envelope.
+            out = v1Active ? wrapV1Internal(out, v1Meta) : out;
             return out;
         }
         : undefined;
@@ -996,7 +1009,6 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 invalidateSeparatorOwnership();
             }
         }
-        applyResign(headers, wireBody);
     }
     // #7587: make telemetry-bloat visible at the point where the final bytes
     // are known. Parsing every request would be wasteful, so this runs only
@@ -1121,6 +1133,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         }
     }
     const requestBody = req.method === "GET" || req.method === "HEAD" ? undefined : v1Wrap(wireBody);
+    // #1884: sign AFTER stripUnsignedThinkingFromWire AND AFTER v1Wrap so the
+    // HMAC signature covers the exact final bytes transmitted on the wire.
+    if (requestBody !== undefined) {
+        applyResign(headers, requestBody);
+    }
     const init: Omit<RequestInit, "dispatcher"> & { dispatcher?: object } = {
         method: req.method ?? "GET",
         headers,
@@ -1136,28 +1153,22 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // image mass = billed total - textSide. Retries within this forward
     // (#5708/#5835 refolds) re-send near-identical image sets — first-send
     // facts stay the pairing source, same as noteForwardedBody's semantics.
-    if (prepared && prepared.protocol && req.method !== "GET" && req.method !== "HEAD" && typeof wireBody === "string") {
-        // parsedBody (the pre-serialization object) avoids re-parsing the
-        // whole wire body here; a body that fails to parse carries no image
-        // facts to learn — skip exactly like the old raw-probe miss. When the
-        // egress transforms rewrote the bytes, though, the pre-rewrite object
-        // no longer describes the sent body — count the final string then.
+    if (prepared && prepared.protocol && req.method !== "GET" && req.method !== "HEAD" && (typeof wireBody === "string" || Buffer.isBuffer(wireBody))) {
         let nImages = 0;
         try {
             nImages = outboundCopyRewritten
                 ? countImagesInRawBody(prepared.protocol, wireBody)
-                : countImagesInParsedBody(prepared.protocol, prepared.parsedBody ?? JSON.parse(wireBody));
+                : countImagesInParsedBody(prepared.protocol, prepared.parsedBody ?? parseJsonBodySafe(wireBody));
         } catch { /* unparseable — no image facts */ }
         if (nImages > 0) {
             const learnUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             const msgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+            const overheadInput = outboundCopyRewritten
+                ? wireBody
+                : ((prepared.parsedBody as Record<string, unknown> | undefined) ?? wireBody);
             noteForwardedImageFacts(prepared.session, {
                 nImages,
-                // Overhead against the SENT bytes: parsedBody drifts from wireBody
-                // once an egress transform rewrites the body; when nothing was
-                // rewritten, measuring the serialized bytes is exactly what
-                // pre-#5131 measured — one fewer branch, identical value.
-                textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, wireBody),
+                textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, overheadInput),
                 host: upstreamHost(learnUpstream),
                 fp: `${imageBillingFor(opts, learnUpstream)}:${imageTokenCapFor(opts, learnUpstream)}`,
             });
@@ -1186,6 +1197,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         }
     };
     res.on("close", onClientClose);
+    let clearUpstreamTimer: (() => void) | undefined;
+    let dumpRaw: Promise<void> | undefined;
+    let clearFakeRetryTimer: (() => void) | undefined;
+    try {
     // #1891: seam forensics for the MAIN send path — every lane (streaming,
     // plugin pipe, non-streaming) funnels through this one chokepoint, so the
     // next settleUsageReport pairs this exact outbound byte string with the
@@ -1941,7 +1956,24 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     if (rejection?.isOverflow && !clientAbort.signal.aborted) {
                         const refolded = await overflowRefold(rejection.window ?? armedWindow).catch(() => null);
                         if (refolded) {
-                            const retryBody = typeof refolded.body === "string" ? scrubLoneSurrogatesOnWire(refolded.body) : refolded.body;
+                            let retryBody: string | Buffer = refolded.body;
+                            if (innerWireTransform) {
+                                try {
+                                    const parsedRefold = parseJsonBodySafe(retryBody);
+                                    if (parsedRefold && typeof parsedRefold === "object" && !Array.isArray(parsedRefold)) {
+                                        retryBody = serializeBodySafe(innerWireTransform(parsedRefold as Record<string, unknown>));
+                                    }
+                                } catch { /* unparseable — keep raw refold body */ }
+                            }
+                            if (typeof retryBody === "string") retryBody = scrubLoneSurrogatesOnWire(retryBody);
+                            if (
+                                refolded.prepared?.protocol === "anthropic" &&
+                                typeof retryBody === "string" &&
+                                thinkingPostureIsStrict(s)
+                            ) {
+                                const dropped = stripUnsignedThinkingFromWire(retryBody);
+                                if (dropped.removed > 0) retryBody = dropped.body;
+                            }
                             rejection = await resendOverflow(retryBody);
                             if (mayRetryWithCap && rejection?.isOverflow && !clientAbort.signal.aborted) {
                                 const foldedCap = capOverflowOutput(retryBody, rejection);
@@ -1949,6 +1981,16 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                             }
                             if (rejection === null) {
                                 prepared = refolded.prepared;
+                                if (prepared?.session && !prepared.sidePassthrough) {
+                                    const acceptedStr = typeof wireBody === "string" ? wireBody : (wireBody.length <= SAFE_WHOLE_STRING_BYTES ? wireBody.toString("utf8") : "");
+                                    let acceptedParsed: Record<string, unknown> | null = null;
+                                    try {
+                                        const p = acceptedStr ? JSON.parse(acceptedStr) : (prepared.parsedBody ?? parseJsonBodySafe(wireBody));
+                                        acceptedParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
+                                    } catch { acceptedParsed = null; }
+                                    const acceptedArr = acceptedParsed !== null ? (acceptedParsed.messages ?? acceptedParsed.input ?? acceptedParsed.contents) : null;
+                                    noteForwardedBody(prepared.session, acceptedStr, Array.isArray(acceptedArr) ? acceptedArr.length : null, credentialFingerprint(headers), generationParamFp(acceptedParsed));
+                                }
                                 log("info", `[${s.id}] context overflow — refolded and re-sent within the same request, upstream accepted (#1195)`);
                             }
                         }
@@ -1964,7 +2006,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     releaseRequestInput?.();
     releaseRequestInput = undefined;
     overflowRefold = undefined;
-    const { response: upstream, clearTimer: clearUpstreamTimer } = upstreamResult;
+    const upstream = upstreamResult.response;
+    clearUpstreamTimer = upstreamResult.clearTimer;
     // [#1343] delivery decided: the attached full text rode THIS request's body, so settle
     // its lifecycle here — delivered on a 2xx, dropped-and-logged otherwise. The ack is
     // already out to the agent, so a failure must be observable + correctable, not silent.
@@ -2231,7 +2274,6 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // endpoint; the outer upstreamOrigin is the configured route target).
     let targetOrigin: string | undefined;
     try { targetOrigin = new URL(upstreamUrl).origin; } catch { targetOrigin = undefined; }
-    let dumpRaw: Promise<void> | undefined;
     // #7666: three-level resolved degenerate-retry budget (global → provider →
     // model), shared by every plugin strip pipe below (plugin-mode streamed,
     // reset-after-success, title-gen).
@@ -2316,39 +2358,40 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // both the live and replayed paths are guarded; byte-verbatim otherwise.
                 // Sits AFTER the #2347 plugin-lane tee on purpose: the dump twin must
                 // observe the raw upstream bytes even when the guard aborts them.
+                const pPlugin = prepared;
                 pluginBody = wrapStreamWithRunawayGuard(pluginBody, (v) => {
-                    log("error", `[${prepared.session.id}] output-side runaway guard tripped (${v.reason}; ${JSON.stringify(v.detail)}) — aborting upstream stream`);
+                    log("error", `[${pPlugin.session.id}] output-side runaway guard tripped (${v.reason}; ${JSON.stringify(v.detail)}) — aborting upstream stream`);
                     clientAbort.abort();
                 });
-                if (prepared.commandcode) {
+                if (pPlugin.commandcode) {
                     // #1295: bare JSONL events — no SSE framing, no [DONE]; the
                     // pipe strips render tags from the two prose fields only.
                     await pipePluginJsonlWithStrip(
                         pluginBody,
                         res,
-                        prepared.session,
-                        (msg) => log("info", `[${prepared.session.id}] ${msg}`),
+                        pPlugin.session,
+                        (msg) => log("info", `[${pPlugin.session.id}] ${msg}`),
                     );
-                } else if (prepared.protocol === "responses") {
+                } else if (pPlugin.protocol === "responses") {
                     // #732/#821 applies to this pipe too (#871): the agent's own
                     // body, held here with its URL and headers, is re-issued once
                     // when the turn completes with nothing visible.
                     await pipePluginResponsesWithStrip(
                         pluginBody,
                         res,
-                        prepared.session,
-                        (msg) => log("info", `[${prepared.session.id}] ${msg}`),
+                        pPlugin.session,
+                        (msg) => log("info", `[${pPlugin.session.id}] ${msg}`),
                         makeContinuationRefetch({
                             protocol: "responses",
-                            body,
-                            model: throttleModel ?? prepared.google?.model,
+                            body: wireBody,
+                            model: throttleModel ?? pPlugin.google?.model,
                             upstreamUrl,
                             reqHeaders: buildForwardHeaders(headers), resign: applyResign,
                             proxyUrl,
                             dispatcher,
                             signal: clientAbort.signal,
                             log,
-                            label: prepared.session.id,
+                            label: pPlugin.session.id,
                             nudges: degenerateRetryCfg?.nudges,
                         }),
                         targetOrigin,
@@ -2367,13 +2410,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     await pipePluginChatWithStrip(
                         pluginBody,
                         res,
-                        prepared.protocol,
-                        prepared.session,
-                        (msg) => log("info", `[${prepared.session.id}] ${msg}`),
+                        pPlugin.protocol,
+                        pPlugin.session,
+                        (msg) => log("info", `[${pPlugin.session.id}] ${msg}`),
                         makeContinuationRefetch({
                             protocol: prepared.protocol,
-                            body,
+                            body: wireBody,
                             model: throttleModel ?? prepared.google?.model,
+                            wrapBody: v1Active ? v1Wrap : undefined,
                             upstreamUrl,
                             reqHeaders: buildForwardHeaders(headers), resign: applyResign,
                             proxyUrl,
@@ -2437,12 +2481,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // response (any turn, not just compress-injected). Buffering is required:
     // the retry re-requests before the client sees the fake completion.
     let responseBody: ReadableStream<Uint8Array> = upstream.body;
-    let clearFakeRetryTimer: (() => void) | undefined;
-    // #411: every body-consuming path below must clear the upstream idle timer
-    // even when it throws (client abort / upstream cut) — previously an abort
-    // skipped the trailing clearUpstreamTimer and leaked a live idle
-    // timer plus its socket for the full window.
-    try {
+    {
         // #1295: commandcode streams terminate with their own finish event —
         // no fake-completion shape exists to buffer-and-retry (#371 off).
         if (prepared !== null && prepared.stream && !prepared.commandcode && !prepared.zed && !prepared.sidePassthrough && maxFakeCompletionRetries() > 0) {
@@ -2512,50 +2551,60 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // unreachable, #3177 reasoning).
             await pipeThrough(responseBody, res);
         } else if (prepared && prepared.resetAfterSuccess) {
+            const pReset = prepared;
             const [toClient, toObserve] = responseBody.tee();
-            const observed = observeResponsesTerminalState(toObserve, prepared.stream);
-            const tagLog = (msg: string) => log("info", `[${prepared.session.id}] ${msg}`);
-            // #460 residual: a native compaction turn is by definition the
-            // compression-triggered one, so its context necessarily carries
-            // render tags — its echoed prose is the likeliest leak of any
-            // Responses stream. Same pipe as the non-injected branch below;
-            // no session, so usage accounting stays off.
-            if ((upstream.headers.get("content-type") ?? "").includes("text/event-stream")) {
-                await pipePluginResponsesWithStrip(
-                    toClient,
-                    res,
-                    undefined,
-                    tagLog,
-                    makeContinuationRefetch({
-                        protocol: "responses",
-                        body,
-                        model: throttleModel ?? prepared.google?.model,
-                        upstreamUrl,
-                        reqHeaders: buildForwardHeaders(headers), resign: applyResign,
-                        proxyUrl,
-                        dispatcher,
-                        signal: clientAbort.signal,
-                        log,
-                        label: prepared.session.id,
-                        nudges: degenerateRetryCfg?.nudges,
-                    }),
-                    undefined,
-                    undefined,
-                    undefined,
-                    upstreamMeta,
-                    reply,
-                    hostOwnsTruncationRecovery,
-                    degenerateRetryCfg?.maxAttempts,
-                );
-            } else {
-                await pipeThrough(toClient, res);
+            const observed = observeResponsesTerminalState(toObserve, pReset.stream);
+            const tagLog = (msg: string) => log("info", `[${pReset.session.id}] ${msg}`);
+            let clientStreamOk = false;
+            try {
+                // #460 residual: a native compaction turn is by definition the
+                // compression-triggered one, so its context necessarily carries
+                // render tags — its echoed prose is the likeliest leak of any
+                // Responses stream. Same pipe as the non-injected branch below;
+                // no session, so usage accounting stays off.
+                if ((upstream.headers.get("content-type") ?? "").includes("text/event-stream")) {
+                    await pipePluginResponsesWithStrip(
+                        toClient,
+                        res,
+                        undefined,
+                        tagLog,
+                        makeContinuationRefetch({
+                            protocol: "responses",
+                            body: wireBody,
+                            model: throttleModel ?? prepared.google?.model,
+                            upstreamUrl,
+                            reqHeaders: buildForwardHeaders(headers), resign: applyResign,
+                            proxyUrl,
+                            dispatcher,
+                            signal: clientAbort.signal,
+                            log,
+                            label: prepared.session.id,
+                            nudges: degenerateRetryCfg?.nudges,
+                        }),
+                        undefined,
+                        undefined,
+                        undefined,
+                        upstreamMeta,
+                        reply,
+                        hostOwnsTruncationRecovery,
+                        degenerateRetryCfg?.maxAttempts,
+                    );
+                } else {
+                    await pipeThrough(toClient, res);
+                }
+                clientStreamOk = true;
+            } finally {
+                if (!clientStreamOk) {
+                    void toObserve.cancel().catch(() => {});
+                    await observed.catch(() => undefined);
+                }
             }
             const terminal = await observed;
             if (terminal === "completed") {
-                await withSessionLock(prepared.session, () => markNativeCompactionBoundary(prepared.session));
-                log("info", `[${prepared.session.id}] native Responses compact completed; rebase scheduled for next Responses turn`);
+                await withSessionLock(pReset.session, () => markNativeCompactionBoundary(pReset.session));
+                log("info", `[${pReset.session.id}] native Responses compact completed; rebase scheduled for next Responses turn`);
             } else {
-                log("warn", `[${prepared.session.id}] native compact response terminal=${terminal}; rebase NOT scheduled`);
+                log("warn", `[${pReset.session.id}] native compact response terminal=${terminal}; rebase NOT scheduled`);
             }
         } else if (prepared && prepared.commandcode && prepared.stream) {
             // #1295: bare JSONL response on a non-injected turn — same prose-only
@@ -2583,7 +2632,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     tagLog,
                     makeContinuationRefetch({
                         protocol: "responses",
-                        body,
+                        body: wireBody,
                         model: throttleModel ?? p.google?.model,
                         upstreamUrl,
                         reqHeaders: buildForwardHeaders(headers), resign: applyResign,
@@ -2611,7 +2660,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     tagLog,
                     makeContinuationRefetch({
                         protocol: p.protocol,
-                        body,
+                        body: wireBody,
                         model: throttleModel ?? p.google?.model,
                         wrapBody: v1Active ? v1Wrap : undefined,
                         upstreamUrl,
@@ -2651,24 +2700,19 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // an inline await here would be skipped when a pipe rejects.
         return;
     }
+    const pRewrite = prepared;
     const ctx: RewriteCtx = {
         core,
         config,
-        messages: prepared.originalMessages,
-        session: prepared.session,
-        log: (msg: string) => log("info", `[${prepared.session.id}] ${msg}`),
+        messages: pRewrite.originalMessages,
+        session: pRewrite.session,
+        log: (msg: string) => log("info", `[${pRewrite.session.id}] ${msg}`),
         debug: opts.debug,
-        lastNudge: prepared.nudge,
+        lastNudge: pRewrite.nudge,
     };
-    if (prepared.stream) {
-        // #2346: intrinsic runaway-enumeration terminator for the streamed response —
-        // aborts the upstream and ends the stream cleanly when one message degenerates
-        // into an unbounded marker flood. Forwards every byte verbatim otherwise.
-        // Master moved the #2347 dump tee ahead of the branch split (it reassigns
-        // responseBody), so the guard wraps the post-tee body: the dump twin still
-        // observes raw upstream bytes even when the guard aborts them.
+    if (pRewrite.stream) {
         responseBody = wrapStreamWithRunawayGuard(responseBody, (v) => {
-            log("error", `[${prepared.session.id}] output-side runaway guard tripped (${v.reason}; ${JSON.stringify(v.detail)}) — aborting upstream stream`);
+            log("error", `[${pRewrite.session.id}] output-side runaway guard tripped (${v.reason}; ${JSON.stringify(v.detail)}) — aborting upstream stream`);
             clientAbort.abort();
         });
         // P1.1: wrap the rewriter loops in try/catch. If a rewriter throws
@@ -2741,61 +2785,24 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // continuity judge sees the same producer record prepare sees.
             let loopSeparatorSlots: readonly SeparatorSlot[] = [];
             const refreshFolded = async (current: CoreMessage[]): Promise<CoreMessage[]> => {
-                return withSessionLock(prepared.session, async () => {
-                    // #422: mirror the prepare's fold with the post-compress state so
-                    // the re-request shows the compression the model just performed.
-                    // Records from this loop round (acp_loop_* namespace) ride on top
-                    // so the model still sees its own compress call + result.
+                return withSessionLock(pRewrite.session, async () => {
                     const turn = core.processTurn({
-                        messages: prepared.originalMessages,
-                        state: prepared.session.state,
+                        messages: pRewrite.originalMessages,
+                        state: pRewrite.session.state,
                         config: loopConfig,
-                        // #1492 doctrine (secondary processTurn feeds): the round-2
-                        // re-render must never light the kernel's emergency bands on
-                        // an estimate-grade poison — e.g. a fake/zeroed usage report
-                        // (lastInput=0 after the compress credit nets out) falls
-                        // through to the inflated pre-fold estimate, arms
-                        // emergency-truncate against a context the fold just
-                        // shrank, and the truncation marker oscillates per fold
-                        // cycle (round-2 truncated, next steady full) — a
-                        // mid-history cache break on every fold (#1592 family).
-                        // Usage-grade baselines pass through; estimate-grade reads
-                        // as 0 ("unknown") and leaves the bands dark.
-                        tokenCount: usageGradeInputBaseline(prepared.session),
-                        renderTags: prepared.renderTags ?? "text-plus-tool-result",
-                        contentStore: contentStoreOf(prepared.session),
+                        tokenCount: usageGradeInputBaseline(pRewrite.session),
+                        renderTags: pRewrite.renderTags ?? "text-plus-tool-result",
+                        contentStore: contentStoreOf(pRewrite.session),
                     });
-                    prepared.session.state = turn.state;
-                    adoptContentStore(prepared.session, turn.contentStore);
-                    // #1592-family seam: the absorb view must be fed by the SAME
-                    // token-count source the steady prepare* paths use. Feeding
-                    // raw lastInputTokens here made round-2 and the neighboring
-                    // steady requests disagree across absorb.contextThresholdPct
-                    // crossings — absorb prompts appeared/disappeared mid-history
-                    // and broke the prefix cache on every fold while the
-                    // threshold was being straddled (probe: cache-seam-probes).
-                    const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(prepared.session, turn.messages).tokens);
+                    pRewrite.session.state = turn.state;
+                    adoptContentStore(pRewrite.session, turn.contentStore);
+                    const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(pRewrite.session, turn.messages).tokens);
                     const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_"));
-                    // #1548: strip only when the compress call rides INBOUND history (client persists
-                    // it). Ephemeral acp_loop_* pairs are never re-sent by proxy-mode clients; stripping
-                    // against them drops the only cross-turn summary carrier and breaks the byte-prefix
-                    // at the fold anchor (post-fold cache floor reset to the stable head).
                     const outBase = [...stripKernelSummaries(viewed as BiliMessage[], turn.state), ...(records as BiliMessage[])] as BiliMessage[];
                     const out = outBase;
-                    // [#1592] Mirror the steady path's per-wire post-processing EXACTLY:
-                    // the reasoning drop each prepare* applied, and — only on the
-                    // Responses wire — the run-ordering repair (#564). Applying the
-                    // repair on chat/anthropic/google round-2s injected acp_turn_sep_*
-                    // user messages and split assistant runs that the steady paths
-                    // never emit, so the folded re-request and the very next client
-                    // turn rendered one history with two different shapes and the
-                    // byte prefix broke mid-history on every fold.
-                    const dropped = prepared.dropReasoning ? prepared.dropReasoning(out) : out;
-                    if (prepared.protocol === "responses") {
-                        const ordered = repairResponsesAssistantOrdering(dropped, prepared.originalMessages);
-                        // #564/#2627: the round-2+ body is built from THIS array, so
-                        // re-minted separator positions must travel with it or the
-                        // continuity judge reads a newly added marker as a mid-insertion.
+                    const dropped = pRewrite.dropReasoning ? pRewrite.dropReasoning(out) : out;
+                    if (pRewrite.protocol === "responses") {
+                        const ordered = repairResponsesAssistantOrdering(dropped, pRewrite.originalMessages);
                         loopSeparatorSlots = ordered.slots;
                         return ordered.messages;
                     }
@@ -2841,7 +2848,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             }
             res.end();
         } catch (e) {
-            emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
+            emitStreamError(res, pRewrite.commandcode ? "commandcode" : pRewrite.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${pRewrite.session.id}] ${m}`), opts.streamErrorShape);
         } finally {
             clearUpstreamTimer();
             if (dumpRaw) await dumpRaw;
@@ -2970,6 +2977,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             markDirty(prepared.session);
         }
     }
+    }
     } finally {
         res.off("close", onClientClose);
         unregisterRequestAbort(res);
@@ -2978,7 +2986,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // clear earlier in their own finallys (double-clear is idempotent);
         // this one must sit at the very end so clearing never happens while a
         // live stream still needs the external-abort listener.
-        clearUpstreamTimer();
+        clearUpstreamTimer?.();
         // #2347: finish the raw-SSE dump before the turn closes — its value is
         // the full upstream tail, which the client may have stopped reading
         // early. Idempotent where the rewriter lane already awaited it in its

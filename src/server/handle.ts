@@ -15,7 +15,7 @@ import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, p
 import { stampBillingPrice } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
-import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
+import { DecodedRequestAdmission, DecodedRequestBusyError, LARGE_DECODED_ADMISSION_BYTES } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
 import { bodyMightCarryImages, buildIncomingImageIndex, parsedBodyMightCarryImages, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
 import { wsAnchoredPayload } from "./snapshot-render.js";
@@ -226,7 +226,7 @@ export async function handle(
                 return;
             }
             await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, new DecodedRequestAdmission(), new AbortController().signal));
+                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal));
             return;
         }
         // #3248 capabilities probe: GET on the turn path (loopback-gated like
@@ -318,7 +318,7 @@ export async function handle(
                     return;
                 }
                 await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, new DecodedRequestAdmission(), new AbortController().signal), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
+                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
                 return;
             }
             // Marker'd but full-resend: replay through the normal pipeline with
@@ -362,6 +362,40 @@ function hasNonEmptyHeader(h: Record<string, unknown>, name: string): boolean {
     if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
     return false;
 }
+/** Decode a compressed inbound body under the shared large-decoded admission
+ *  gate. Enforces `admission.tryObserve(bytes)` on every decompressed chunk so
+ *  a decompression bomb aborts immediately at the 32 MiB threshold instead of
+ *  inflating unbounded bytes in RAM. If all decode slots are busy, destroys
+ *  the partial stream first (holding zero decompressed bytes while waiting),
+ *  waits FIFO via `waitAndObserve`, and retries decoding once a slot is held. */
+async function decodeRequestBodyWithAdmission(
+    admission: DecodedRequestAdmission,
+    contentEncoding: string | undefined,
+    input: Buffer,
+    maxOutputBytes: number,
+    signal: AbortSignal,
+): Promise<{ body: Buffer; decoded: boolean }> {
+    await admission.waitAndObserve(input.byteLength, { signal });
+    const runDecode = () => decodeRequestBody(contentEncoding, input, maxOutputBytes, {
+        signal,
+        onBytes: (bytes) => {
+            if (!admission.tryObserve(bytes)) throw new DecodedRequestBusyError();
+        },
+    });
+    let decoded: { body: Buffer; decoded: boolean };
+    try {
+        decoded = await runDecode();
+    } catch (err) {
+        if (!(err instanceof DecodedRequestBusyError)) throw err;
+        // Partial decompressed chunks were destroyed by streamDecode; wait for
+        // a large-decode slot with zero decompressed bytes resident, then decode.
+        await admission.waitAndObserve(LARGE_DECODED_ADMISSION_BYTES + 1, { signal });
+        decoded = await runDecode();
+    }
+    await admission.waitAndObserve(decoded.body.byteLength, { signal });
+    return decoded;
+}
+
 async function handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -554,28 +588,10 @@ async function handleRequest(
                     zedPath = "";
                 }
             }
-            let zedProtocol: WireProtocol | null = null;
-            if ((zedPath === "/completions" || (route?.rewrittenUrl !== undefined && urlPath === "/completions")) && zedPath !== "/completions/compact") {
-                let probe: Record<string, unknown> | undefined;
-                try {
-                    const raw: unknown = parseJsonBuffer(bodyBuffer);
-                    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
-                        const r = raw as Record<string, unknown>;
-                        if (typeof r.provider === "string" && (ZED_PROVIDERS as readonly string[]).includes(r.provider)
-                            && r.provider_request !== null && typeof r.provider_request === "object" && !Array.isArray(r.provider_request)) {
-                            probe = r;
-                        }
-                    }
-                } catch {
-                    probe = undefined;
-                }
-                if (probe !== undefined) {
-                    wireFamily = "zed";
-                    zedProtocol = ZED_PROVIDER_PROTOCOL[probe.provider as ZedProvider];
-                    req.headers["x-bili-zed-lane"] = "1";
-                }
-            }
-            protocol = zedProtocol ?? (zedPath.endsWith("/chat/completions") || zedPath.endsWith("/llm_raw_chat")
+            const isZedCompletionsPath =
+                (zedPath === "/completions" || (route?.rewrittenUrl !== undefined && urlPath === "/completions")) &&
+                zedPath !== "/completions/compact";
+            protocol = zedPath.endsWith("/chat/completions") || zedPath.endsWith("/llm_raw_chat")
                     ? "openai"
                     : zedPath.endsWith("/v1/messages") || zedPath.endsWith("/messages")
                       ? "anthropic"
@@ -583,7 +599,72 @@ async function handleRequest(
                         ? "responses"
                         : googlePathKind(zedPath) !== null
                           ? "google"
-                          : null);
+                          : null;
+            // Decode BEFORE probing Zed /completions envelopes so gzip/br/zstd
+            // compressed Zed requests decode cleanly instead of failing JSON
+            // parse on raw compressed bytes.
+            if (!passthroughMark && (protocol !== null || isZedCompletionsPath) && hasInboundBody()) {
+                try {
+                    if (wsPreParsed !== undefined) {
+                        // Pre-parsed WebSocket `response.create` dispatches carry an
+                        // already-parsed JS object from `ResponsesWsSession` (zero
+                        // content-encoding decompression and zero second JSON.parse
+                        // in handle.ts); per-connection turn serialization and byte
+                        // caps are already enforced on the WS session. Charging a
+                        // decode slot here caused 503 WS error frames that tore down
+                        // Codex WebSockets (close_code=1006) and wiped delta state.
+                    } else {
+                        const decoded = await decodeRequestBodyWithAdmission(
+                            admission,
+                            headerValue(req, "content-encoding"),
+                            bodyBuffer,
+                            knobLimitsDecodedBytes(),
+                            decodingSignal,
+                        );
+                        let matchedZedProtocol: WireProtocol | null = null;
+                        if (protocol === null && isZedCompletionsPath) {
+                            let probe: Record<string, unknown> | undefined;
+                            try {
+                                const raw: unknown = parseJsonBuffer(decoded.body);
+                                if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+                                    const r = raw as Record<string, unknown>;
+                                    if (typeof r.provider === "string" && (ZED_PROVIDERS as readonly string[]).includes(r.provider)
+                                        && r.provider_request !== null && typeof r.provider_request === "object" && !Array.isArray(r.provider_request)) {
+                                        probe = r;
+                                    }
+                                }
+                            } catch {
+                                probe = undefined;
+                            }
+                            if (probe !== undefined) {
+                                wireFamily = "zed";
+                                matchedZedProtocol = ZED_PROVIDER_PROTOCOL[probe.provider as ZedProvider];
+                                protocol = matchedZedProtocol;
+                                req.headers["x-bili-zed-lane"] = "1";
+                            }
+                        }
+                        if (protocol !== null) {
+                            // #5794 item 2: optional ingest cost band check.
+                            const ingestCap = protocol === "responses" ? 0 : knobLimitsIngestBytes();
+                            if (ingestCap > 0 && decoded.body.byteLength > ingestCap
+                                && countImagesInRawBody(protocol, decoded.body) === 0) {
+                                throw new IngestBodyTooLargeError(ingestCap, decoded.body.byteLength);
+                            }
+                            bodyBuffer = decoded.body;
+                            if (decoded.decoded) delete req.headers["content-encoding"];
+                        }
+                    }
+                } catch (decErr) {
+                    if (decErr instanceof DecompressedTooLargeError || decErr instanceof IngestBodyTooLargeError || decErr instanceof DecodedRequestBusyError || decodingSignal.aborted) throw decErr;
+                    // #619: bili can't decode this content-encoding -> don't 400. Drop
+                    // protocol so the request falls to the verbatim passthrough below,
+                    // relaying the ORIGINAL still-encoded bytes (the reassignment never
+                    // ran and the content-encoding header stays intact) so the upstream
+                    // applies its own decode - mirroring the JSON.parse path.
+                    protocol = null;
+                    log("warn", `decode body failed (${String(decErr)}) - forwarding raw body verbatim to ${maskUrlsInText(upstreamOrigin)}`);
+                }
+            }
         }
         // Gemini carries the model in the PATH, not the body — resolve it here so
         // the window/config block below and every later model-keyed decision see
@@ -594,63 +675,6 @@ async function handleRequest(
         // body holds none, so this is the only source for every model-keyed
         // decision on that wire.
         vertexModel = protocol === "anthropic" ? vertexAnthropicModelFromPath(urlPath) : undefined;
-        // Issue #99: decode body only for known protocols — passthrough requests
-        // (e.g. GET /models) must forward raw bytes without content-encoding decode.
-        if (!passthroughMark && protocol !== null && hasInboundBody()) {
-            try {
-                if (wsPreParsed !== undefined) {
-                    // Pre-parsed WebSocket `response.create` dispatches carry an
-                    // already-parsed JS object from `ResponsesWsSession` (zero
-                    // content-encoding decompression and zero second JSON.parse
-                    // in handle.ts); per-connection turn serialization and byte
-                    // caps are already enforced on the WS session. Charging a
-                    // decode slot here caused 503 WS error frames that tore down
-                    // Codex WebSockets (close_code=1006) and wiped delta state.
-                } else {
-                    await admission.waitAndObserve(bodyBuffer.byteLength, { signal: decodingSignal });
-                    const decoded = await decodeRequestBody(headerValue(req, "content-encoding"), bodyBuffer, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => { admission.tryObserve(bytes); } });
-                    await admission.waitAndObserve(decoded.body.byteLength, { signal: decodingSignal });
-                    // #5794 item 2: the slot budget above caps CONCURRENCY of large
-                    // decodes; a SINGLE oversized body still burns the event loop
-                    // for seconds in the JSON.parse + normalization sweep (the
-                    // 51.2 MiB / 29,619-message incident: 5.5–7.2 s per round,
-                    // 54.6% of local CPU, 747 s FATAL → cold caches for every
-                    // session). Any TEXT-dominated parseable body above the ingest
-                    // cost band is already ≥ ~8M tokens — beyond every real model
-                    // window — so refuse it HERE, after decode (which can balloon
-                    // 10:1) but before the sweep that costs the seconds. DISABLED
-                    // by default for all lanes (#7426: on the re-send lanes the raw
-                    // inbound byte count is not a valid "beyond model window"
-                    // proxy); set a byte value to re-enable.
-                    //
-                    // Image-bearing bodies are exempt on EVERY lane: base64 pixels
-                    // are excluded from the token meter by design ("images billed
-                    // separately, never doom on raw bytes" — #496/#1800/#857), so
-                    // "over-band = over-window" does not hold for them. #3909's
-                    // ~48 MiB image-dense chat requests and #3701's ~38.5 MiB
-                    // WS-screenshot bodies are supported workloads governed by the
-                    // slot budget, the receive cap and the per-request byte caps. The
-                    // probe is a cheap substring gate,
-                    // so the text-dump rejection (#5794's shape) stays parse-free.
-                    const ingestCap = protocol === "responses" ? 0 : knobLimitsIngestBytes();
-                    if (ingestCap > 0 && decoded.body.byteLength > ingestCap
-                        && countImagesInRawBody(protocol, decoded.body) === 0) {
-                        throw new IngestBodyTooLargeError(ingestCap, decoded.body.byteLength);
-                    }
-                    bodyBuffer = decoded.body;
-                    if (decoded.decoded) delete req.headers["content-encoding"];
-                }
-            } catch (decErr) {
-                if (decErr instanceof DecompressedTooLargeError || decErr instanceof IngestBodyTooLargeError || decErr instanceof DecodedRequestBusyError || decodingSignal.aborted) throw decErr;
-                // #619: bili can't decode this content-encoding -> don't 400. Drop
-                // protocol so the request falls to the verbatim passthrough below,
-                // relaying the ORIGINAL still-encoded bytes (the reassignment never
-                // ran and the content-encoding header stays intact) so the upstream
-                // applies its own decode - mirroring the JSON.parse path.
-                protocol = null;
-                log("warn", `decode body failed (${String(decErr)}) - forwarding raw body verbatim to ${maskUrlsInText(upstreamOrigin)}`);
-            }
-        }
     } catch (err) {
         if (decodingSignal.aborted || res.destroyed) return;
         if (err instanceof DecodedRequestBusyError) {
@@ -693,9 +717,7 @@ async function handleRequest(
         // encoding intact.
         if (protocol !== null && req.method === "POST" && bodyBuffer.length > 0
             && await detectPassthroughDshCompactionCall(protocol, bodyBuffer, headerValue(req, "content-encoding"), async (enc, buf) => {
-                await admission.waitAndObserve(buf.byteLength, { signal: decodingSignal });
-                const dec = await decodeRequestBody(enc, buf, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => { admission.tryObserve(bytes); } });
-                await admission.waitAndObserve(dec.body.byteLength, { signal: decodingSignal });
+                const dec = await decodeRequestBodyWithAdmission(admission, enc, buf, knobLimitsDecodedBytes(), decodingSignal);
                 return dec.body;
             })) {
             dshPassthroughGuardStats.refusals += 1;
@@ -2127,6 +2149,11 @@ async function handleRequest(
         // #4942: async seam — on network storage backends a memory miss must
         // be able to reload from the DB instead of starting a fresh session.
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
+        // Pin the session IMMEDIATELY after getSessionAsync (RAII lease released
+        // in the outer finally below) so evictOldest() cannot evict & split-brain
+        // this Session across the async operations between lookup and forward.
+        acquireInFlight(session);
+        try {
         if (clientProvided && !anonAffinity && !countTokens && !responsesCompact && !sideRequestLike && !session.legacyForkChecked && protocol !== null) {
             try {
                 await maybeAdoptLegacyForkLane({ session, protocol, parsed, upstreamOrigin, log });
@@ -2146,9 +2173,7 @@ async function handleRequest(
         if (designNamespaced && session.metadata.personaNamespace !== true) session.metadata.personaNamespace = true;
         let publicForkPrefix = false;
         if (!countTokens && !responsesCompact && session.metadata.publicForkReceipt !== undefined) {
-            acquireInFlight(session);
-            try {
-                const accepted = await withSessionLock(session, () => {
+            const accepted = await withSessionLock(session, () => {
                     const verdict = publicForkInputCheck(session, protocol, parsed);
                     if (verdict.ok || session.stats.requests > 0) {
                         publicForkPrefix = true;
@@ -2173,13 +2198,10 @@ async function handleRequest(
                     // publicForkPrefix stays false on mismatch: the side-lane
                     // heuristics below keep their normal say instead of trusting an
                     // unverified inherited prefix to veto demotion.
-                    loggerLog("warn", `[fork-prefix] ${sessionId}: inherited prefix mismatch — adopting anyway (${verdict.reason}; protocol=${protocol})`);
-                    return true;
-                });
-                if (!accepted) return;
-            } finally {
-                releaseInFlight(session);
-            }
+                loggerLog("warn", `[fork-prefix] ${sessionId}: inherited prefix mismatch — adopting anyway (${verdict.reason}; protocol=${protocol})`);
+                return true;
+            });
+            if (!accepted) return;
         }
         // Side-lane isolation: do not overwrite the main session's pack,
         // summary instructions, or rawInputTokens with a tiny auxiliary/title
@@ -3424,11 +3446,7 @@ async function handleRequest(
         storeEffectiveConfig(session, reqConfig);
         const durableClassifier = pluginAgent ? durableMessageToolPaths[pluginAgent] : undefined;
         if (durableClassifier !== undefined) reqConfig = withDurableProtection(reqConfig, durableClassifier);
-        // acquireInFlight must precede the lock so evictOldest() cannot flush
-        // this session between getSession and lock acquisition (inFlight===0
-        // window). Released in the outer finally after forward completes.
-        acquireInFlight(session);
-        try {
+        {
             // #970: lock covers ONLY the fast state-mutating prep (prepare +
             // preflight). forward() runs UNLOCKED below on purpose — holding it
             // here would head-of-line-block every concurrent request sharing this
@@ -4195,6 +4213,7 @@ async function handleRequest(
                     await withSessionLock(session, () => rememberPluginMessages(sessionId, preparedToRemember.processedMessages, preparedToRemember.originalMessages, preparedToRemember.nudge, rawWireMetadata));
                 }
             }
+        }
         } finally {
             releaseInFlight(session);
             // #4788 D2: request-end boundary — nothing in this process holds

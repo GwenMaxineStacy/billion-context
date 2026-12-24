@@ -387,6 +387,11 @@ export function _resetRequestWatchdogSeamsForTest(): void {
     requestWatchdogRearmCount = 0;
 }
 
+/** Symbol allowing non-SSE synthetic responses (e.g. `ResponsesWsResponse`)
+ *  to opt out of `: bili-keepalive\n\n` SSE comment injection. */
+export const SKIP_SSE_KEEPALIVE_PROP = Symbol.for("bili.skipSseKeepalive");
+const WRITE_WITHOUT_WATCHDOG_REARM_PROP = Symbol.for("bili.writeWithoutWatchdogRearm");
+
 function armRequestWatchdog(req: http.IncomingMessage, res: http.ServerResponse, log: (level: string, msg: string) => void): void {
     const budgetMs = requestWatchdogBudgetMs();
     if (!Number.isFinite(budgetMs) || budgetMs <= 0) return; // operator opted out
@@ -412,10 +417,13 @@ function armRequestWatchdog(req: http.IncomingMessage, res: http.ServerResponse,
         timer = setTimeout(fire, requestWatchdogDelayOverrideMs ?? budgetMs);
         timer.unref?.();
     };
-    // Re-arm on every byte written toward the client. Bind the original so the
+    // Re-arm on every REAL byte written toward the client. Bind the original so the
     // patch is transparent to backpressure (returns the same boolean) and works
     // with any write signature (string/Buffer/Uint8Array, encoding, callback).
+    // Expose `origWrite` on a private symbol so `beginStreamKeepalive` can emit
+    // synthetic `: bili-keepalive\n\n` comments without resetting the watchdog.
     const origWrite = res.write.bind(res);
+    (res as unknown as Record<symbol, unknown>)[WRITE_WITHOUT_WATCHDOG_REARM_PROP] = origWrite;
     res.write = ((...args: Parameters<typeof origWrite>) => {
         arm();
         requestWatchdogRearmCount += 1;
@@ -3748,6 +3756,7 @@ function streamKeepaliveMs(): number {
 export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log: (level: string, msg: string) => void): void {
     const idleMs = streamKeepaliveMs();
     if (idleMs <= 0 || res.destroyed || res.writableEnded) return;
+    if ((res as unknown as Record<symbol, unknown>)[SKIP_SSE_KEEPALIVE_PROP] === true) return;
     const sock = res.socket;
     if (!sock) return;
     let baseline = sock.bytesWritten;
@@ -3808,7 +3817,11 @@ export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log:
             // skips — effective cadence ≈ 2×interval. Harmless vs the 300s
             // budget; noted here so the 2× isn't mistaken for a bug.)
             if (anyRes.__biliKeepaliveBoundary === false) return;
-            res.write(": bili-keepalive\n\n");
+            // Write keepalive without resetting armRequestWatchdog so a hung
+            // upstream cannot keep the proxy watchdog alive indefinitely.
+            const rawKeepaliveWrite = (res as unknown as Record<symbol, unknown>)[WRITE_WITHOUT_WATCHDOG_REARM_PROP] as typeof res.write | undefined;
+            if (typeof rawKeepaliveWrite === "function") rawKeepaliveWrite(": bili-keepalive\n\n");
+            else res.write(": bili-keepalive\n\n");
             if (!warned) {
                 warned = true;
                 log("info", `[${sid}] stream silent ${idleMs}ms — holding client with SSE keep-alive comments past its undici body timeout (#1647)`);
@@ -3817,6 +3830,7 @@ export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log:
             stop();
         }
     }, Math.max(50, Math.floor(idleMs / 3)));
+    iv.unref?.();
 }
 
 /** #1493: the OUTBOUND payload size (what would actually be sent upstream):

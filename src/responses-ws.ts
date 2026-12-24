@@ -201,6 +201,11 @@ interface Checkpoint {
      *  transcript. Eligible for #4804 anchored WS delta continuation; never
      *  valid for legacy in-memory `expand()`. */
     anchorOnly?: true;
+    /** Lazily cached canonical non-input fields hash & per-item baseline hashes
+     *  for O(N) continuation() matching without re-canonicalizing the prior
+     *  request+output on every turn. */
+    cachedPriorFieldsHash?: string;
+    cachedBaselineHashes?: string[];
 }
 
 /** #4804: output item types that are also LEGAL response.input items — the
@@ -335,11 +340,25 @@ export class ResponsesWsHistory {
         if (!prior || !Array.isArray(request.input) || !Array.isArray(prior.request.input)) return request;
         const { input: _input, ...fields } = request;
         const items = request.input;
-        const { input: _priorInput, ...priorFields } = prior.request;
-        if (canonical(fields) !== canonical(priorFields)) return request;
-        const baseline = [...prior.request.input, ...prior.output];
-        if (items.length <= baseline.length || !baseline.every((item, i) => canonical(comparable(item)) === canonical(comparable(items[i])))) return request;
-        return { ...fields, input: items.slice(baseline.length), previous_response_id: prior.id };
+        const baselineLen = prior.request.input.length + prior.output.length;
+        if (items.length <= baselineLen) return request;
+        if (prior.cachedPriorFieldsHash === undefined) {
+            const { input: _priorInput, ...priorFields } = prior.request;
+            prior.cachedPriorFieldsHash = cacheDiagnosticHash(canonical(priorFields));
+        }
+        if (cacheDiagnosticHash(canonical(fields)) !== prior.cachedPriorFieldsHash) return request;
+        if (prior.cachedBaselineHashes === undefined) {
+            const hashes: string[] = new Array(baselineLen);
+            let k = 0;
+            for (const item of prior.request.input) hashes[k++] = cacheDiagnosticHash(canonical(comparable(item)));
+            for (const item of prior.output) hashes[k++] = cacheDiagnosticHash(canonical(comparable(item)));
+            prior.cachedBaselineHashes = hashes;
+        }
+        const hashes = prior.cachedBaselineHashes;
+        for (let i = 0; i < baselineLen; i++) {
+            if (hashes[i] !== cacheDiagnosticHash(canonical(comparable(items[i])))) return request;
+        }
+        return { ...fields, input: items.slice(baselineLen), previous_response_id: prior.id };
     }
 
     current(): Checkpoint | undefined {
@@ -611,18 +630,21 @@ export class ResponsesWsUpstream {
             // relay.ts's #1195 in-request overflow refold to every WS context overflow.
             const preamble: Array<{ type: string; raw: string }> = [];
             const encoder = new TextEncoder();
+            // Bound upstream WS stream queue highWaterMark & retained cap to 64 MiB
+            // instead of limitsReceiveBytes() (5 GiB default -> 10 GiB retained cap).
+            const streamBackpressureCap = Math.min(this.requestBytes, 64 * 1024 * 1024);
             const settleStream = (): void => {
                 if (settled) return;
                 settled = true;
                 const readable = new ReadableStream<Uint8Array>({
                     start: c => { controller = c; },
                     cancel: () => { fail(new DOMException("Aborted", "AbortError"), "response-cancel"); this.close("response-cancel"); },
-                }, { highWaterMark: this.requestBytes, size: chunk => chunk.byteLength });
+                }, { highWaterMark: streamBackpressureCap, size: chunk => chunk.byteLength });
                 resolve(new Response(readable, { headers: { "content-type": "text/event-stream" } }));
                 for (const p of preamble) {
                     const pBlock = `event: ${p.type}\ndata: ${p.raw}\n\n`;
                     const pDesired = controller?.desiredSize ?? 0;
-                    retained = pDesired > 0 ? this.requestBytes - pDesired : retained + Buffer.byteLength(pBlock);
+                    retained = pDesired > 0 ? streamBackpressureCap - pDesired : retained + Buffer.byteLength(pBlock);
                     controller?.enqueue(encoder.encode(pBlock));
                 }
                 preamble.length = 0;
@@ -771,9 +793,9 @@ export class ResponsesWsUpstream {
                     settleStream();
                     const block = `event: ${frame.type}\ndata: ${event.data}\n\n`;
                     const desired = controller?.desiredSize ?? 0;
-                    retained = desired > 0 ? this.requestBytes - desired : retained + Buffer.byteLength(block);
+                    retained = desired > 0 ? streamBackpressureCap - desired : retained + Buffer.byteLength(block);
                     controller?.enqueue(encoder.encode(block));
-                    if (retained > 2 * this.requestBytes) throw new Error("Responses WebSocket upstream buffer limit exceeded");
+                    if (retained > 2 * streamBackpressureCap) throw new Error("Responses WebSocket upstream buffer limit exceeded");
                     if (frame.type === "response.completed" || frame.type === "response.failed" || frame.type === "response.incomplete" || frame.type === "error") {
                         clean();
                         if (completed) this.history.clear();
@@ -804,12 +826,16 @@ function errorFrame(code: string, message: string, status = 400): string {
     return JSON.stringify({ type: "error", status, error: { type: "invalid_request_error", code, message } });
 }
 
+const SKIP_SSE_KEEPALIVE_PROP = Symbol.for("bili.skipSseKeepalive");
+const WS_SSE_BUFFER_CAP = 64 * 1024 * 1024;
+
 class ResponsesWsResponse extends http.ServerResponse {
     private ended = false;
     private sent = false;
     private buffer = "";
+    private readOffset = 0;
     private readonly decoder = new TextDecoder();
-    private readonly limitBytes = limitsReceiveBytes();
+    private readonly limitBytes = Math.min(limitsReceiveBytes(), WS_SSE_BUFFER_CAP);
     private readonly output = new ResponsesWsOutput();
     response?: JsonObject;
     restoredOutputItems = 0;
@@ -817,6 +843,7 @@ class ResponsesWsResponse extends http.ServerResponse {
 
     constructor(req: http.IncomingMessage, private readonly peer: WebSocket) {
         super(req);
+        (this as unknown as Record<symbol, unknown>)[SKIP_SSE_KEEPALIVE_PROP] = true;
         Object.defineProperty(this, "headersSent", { get: () => this.sent });
         Object.defineProperty(this, "writableEnded", { get: () => this.ended });
         Object.defineProperty(this, "socket", { get: () => req.socket });
@@ -837,10 +864,18 @@ class ResponsesWsResponse extends http.ServerResponse {
     override write(chunk: string | Uint8Array, encoding?: BufferEncoding | ((error?: Error | null) => void), callback?: (error?: Error | null) => void): boolean {
         this.sent = true;
         const cb = typeof encoding === "function" ? encoding : callback;
-        this.buffer += typeof chunk === "string" ? chunk : this.decoder.decode(chunk, { stream: true });
-        if (this.buffer.length > this.limitBytes) throw new Error("Responses WebSocket output buffer limit exceeded");
-        this.buffer = normalizeSseLineEndings(this.buffer);
-        this.drainSse();
+        const piece = typeof chunk === "string" ? chunk : this.decoder.decode(chunk, { stream: true });
+        if (piece.length > 0) {
+            if (this.readOffset > 0) {
+                this.buffer = this.buffer.slice(this.readOffset);
+                this.readOffset = 0;
+            }
+            const trailingCr = this.buffer.endsWith("\r");
+            const normalized = normalizeSseLineEndings(trailingCr ? "\r" + piece : piece);
+            this.buffer = (trailingCr ? this.buffer.slice(0, -1) : this.buffer) + normalized;
+            if (this.buffer.length > this.limitBytes) throw new Error("Responses WebSocket output buffer limit exceeded");
+            this.drainSse();
+        }
         cb?.();
         if (this.peer.bufferedAmount > this.limitBytes) {
             this.peer.close(1013, "Output buffer limit exceeded");
@@ -851,12 +886,19 @@ class ResponsesWsResponse extends http.ServerResponse {
 
     private drainSse(): void {
         let index: number;
-        while ((index = this.buffer.indexOf("\n\n")) >= 0) {
-            const block = this.buffer.slice(0, index);
-            this.buffer = this.buffer.slice(index + 2);
+        while ((index = this.buffer.indexOf("\n\n", this.readOffset)) >= 0) {
+            const block = this.buffer.slice(this.readOffset, index);
+            this.readOffset = index + 2;
             const data = block.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
             if (!data || data === "[DONE]") continue;
-            const frame: unknown = JSON.parse(data);
+            let frame: unknown;
+            try {
+                frame = JSON.parse(data);
+            } catch {
+                // Malformed non-JSON SSE data frame must not throw uncaught out
+                // of write(); drop safely so the stream remains resilient.
+                continue;
+            }
             if (object(frame)) {
                 const completed = this.output.observe(frame);
                 if (completed) {
@@ -868,6 +910,10 @@ class ResponsesWsResponse extends http.ServerResponse {
             }
             if (this.peer.readyState === WebSocket.OPEN) this.peer.send(data, { binary: false });
         }
+        if (this.readOffset > 0 && (this.readOffset >= this.buffer.length || this.readOffset >= 64 * 1024)) {
+            this.buffer = this.buffer.slice(this.readOffset);
+            this.readOffset = 0;
+        }
     }
 
     override end(callback?: () => void): this;
@@ -876,11 +922,21 @@ class ResponsesWsResponse extends http.ServerResponse {
     override end(chunk?: unknown, encoding?: BufferEncoding | (() => void), callback?: () => void): this {
         if (this.ended) return this;
         if (typeof chunk === "string" || chunk instanceof Uint8Array) this.write(chunk);
+        const flushed = this.decoder.decode();
+        if (this.readOffset > 0) {
+            this.buffer = this.buffer.slice(this.readOffset);
+            this.readOffset = 0;
+        }
+        if (flushed.length > 0) this.buffer += flushed;
         // #2323: resolve a CRLF/lone-CR whose final byte arrived last (held back by
         // the streaming normalizer) so a complete terminal frame isn't lost.
         this.buffer = finalizeSseLineEndings(this.buffer);
         this.drainSse();
-        if (!this.terminal && this.peer.readyState === WebSocket.OPEN) {
+        if (this.readOffset > 0) {
+            this.buffer = this.buffer.slice(this.readOffset);
+            this.readOffset = 0;
+        }
+        if (!this.terminal && !this.destroyed && this.peer.readyState === WebSocket.OPEN) {
             let details: unknown;
             try { details = JSON.parse(this.buffer); } catch { details = undefined; }
             const status = this.statusCode >= 400 ? this.statusCode : 502;
@@ -927,6 +983,7 @@ export class ResponsesWsSession implements WsBridgeSession {
     private readonly history = new ResponsesWsHistory();
     private readonly budget = limitsReceiveBytes();
     private active?: ResponsesWsResponse;
+    private warmupAbort?: AbortController;
     private busy = false;
 
     constructor(private readonly context: WsBridgeContext) {
@@ -967,6 +1024,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                     this.context.log("info", `forwarded client control frame upstream type=${frameType}`);
                 } else {
                     this.context.log("info", `cancelling active non-WS exchange for client control frame type=${frameType}`);
+                    this.warmupAbort?.abort();
                     this.active?.destroy();
                 }
                 return;
@@ -1068,11 +1126,18 @@ export class ResponsesWsSession implements WsBridgeSession {
         // overwriting `session.lastMessages` with `[]`. Forward verbatim on the
         // upstream transport and commit the warmup checkpoint on completion.
         if (Array.isArray(body.input) && body.generate === false) {
+            const warmupAbort = new AbortController();
+            this.warmupAbort = warmupAbort;
             void (async () => {
-                const sendFrame = (payload: string): void => { if (peer.readyState === WebSocket.OPEN) peer.send(payload); };
+                const sendFrame = (payload: string): void => { if (!warmupAbort.signal.aborted && peer.readyState === WebSocket.OPEN) peer.send(payload); };
                 let sawTerminal = false;
                 try {
-                    const response = await this.transport.fetch(this.context.upstreamUrl, { method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: serializeBodySafe(body) });
+                    const response = await this.transport.fetch(this.context.upstreamUrl, {
+                        method: "POST",
+                        headers: { ...handshakeHeaders, "content-type": "application/json" },
+                        body: serializeBodySafe(body),
+                        signal: warmupAbort.signal,
+                    });
                     if (response.body === null) {
                         const text = await response.text();
                         if (!response.ok) {
@@ -1120,9 +1185,12 @@ export class ResponsesWsSession implements WsBridgeSession {
                     }
                 } catch {
                     this.history.clear();
-                    this.context.log("warn", "probe relay failed");
-                    sendFrame(errorFrame("invalid_request", "Probe relay failed", 502));
+                    if (!warmupAbort.signal.aborted) {
+                        this.context.log("warn", "probe relay failed");
+                        sendFrame(errorFrame("invalid_request", "Probe relay failed", 502));
+                    }
                 } finally {
+                    if (this.warmupAbort === warmupAbort) this.warmupAbort = undefined;
                     this.active = undefined;
                     this.busy = false;
                 }
@@ -1234,6 +1302,7 @@ export class ResponsesWsSession implements WsBridgeSession {
 
     onClose(code: number): void {
         this.context.log("debug", `client closed phase=${this.busy ? "active" : "idle"} close_code=${code}`);
+        this.warmupAbort?.abort();
         this.active?.destroy();
         this.transport.close("client-close");
         this.history.clear();
@@ -1241,6 +1310,7 @@ export class ResponsesWsSession implements WsBridgeSession {
     }
 
     shutdown(reason: string): void {
+        this.warmupAbort?.abort();
         this.transport.close(reason);
         this.history.clear();
         this.active?.destroy();

@@ -4,6 +4,7 @@ import { hasCompactionTrigger } from "./codex-compact.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import type { WireProtocol } from "./util.js";
 import { appendTrailingUserText } from "./wire-body.js";
+import { parseJsonBodySafe } from "./large-json.js";
 
 const MAX_THROTTLE_ERROR_BODY_BYTES = 16 * 1024;
 // Keep callback latency separate from the bounded body read used for scope refinement.
@@ -57,7 +58,9 @@ export const DEFAULT_DEGENERATE_RETRY_NUDGES: readonly string[] = [
 
 /** The retry body: the forwarded body with the continuation nudge appended as a
  *  trailing user turn. Null when the body cannot carry one. */
-export function injectContinuationNudge(protocol: WireProtocol, body: string | Buffer, model?: string, nudge: string = DEGENERATE_RETRY_NUDGE): string | null {
+export function injectContinuationNudge(protocol: WireProtocol, body: string, model?: string, nudge?: string): string | null;
+export function injectContinuationNudge(protocol: WireProtocol, body: string | Buffer, model?: string, nudge?: string): string | Buffer | null;
+export function injectContinuationNudge(protocol: WireProtocol, body: string | Buffer, model?: string, nudge: string = DEGENERATE_RETRY_NUDGE): string | Buffer | null {
     return appendTrailingUserText(protocol, body, nudge, model);
 }
 
@@ -142,7 +145,7 @@ export function makeContinuationRefetch(opts: ContinuationRetryOpts): () => Prom
         // here, at retry time, so healthy turns pay nothing.
         if (opts.protocol === "responses") {
             try {
-                const parsed = JSON.parse(typeof opts.body === "string" ? opts.body : opts.body.toString("utf8")) as Record<string, unknown>;
+                const parsed = parseJsonBodySafe(opts.body) as Record<string, unknown>;
                 if (hasCompactionTrigger(parsed["input"])) {
                     opts.log("warn", `[${opts.label}] [plugin] degenerate-terminal retry skipped: request ends on a compaction trigger`);
                     return null;

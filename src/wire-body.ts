@@ -1,5 +1,6 @@
 import { trailingSystemRunStart, type WireProtocol } from "./util.js";
 import { normalizeGoogleUserPartOrder, type GooglePart } from "acp-kernel/wire";
+import { parseJsonBodySafe, serializeBodySafe } from "./large-json.js";
 
 /** Append `text` as a trailing user turn on the wire's own request body.
  *
@@ -12,11 +13,14 @@ import { normalizeGoogleUserPartOrder, type GooglePart } from "acp-kernel/wire";
  *
  *  Returns null when the body is unparseable or carries no supported turn input — the
  *  caller skips the mutation rather than sending a body it has mangled. */
-export function appendTrailingUserText(protocol: WireProtocol, body: string | Buffer, text: string, model?: string): string | null {
-    const raw = typeof body === "string" ? body : body.toString("utf8");
+export function appendTrailingUserText(protocol: WireProtocol, body: string, text: string, model?: string): string | null;
+export function appendTrailingUserText(protocol: WireProtocol, body: string | Buffer, text: string, model?: string): string | Buffer | null;
+export function appendTrailingUserText(protocol: WireProtocol, body: string | Buffer, text: string, model?: string): string | Buffer | null {
     let obj: Record<string, unknown>;
     try {
-        obj = JSON.parse(raw) as Record<string, unknown>;
+        const parsed = parseJsonBodySafe(body);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        obj = parsed as Record<string, unknown>;
     } catch {
         return null;
     }
@@ -24,7 +28,7 @@ export function appendTrailingUserText(protocol: WireProtocol, body: string | Bu
         const input = obj.input;
         if (typeof input === "string") {
             obj.input = `${input}\n\n${text}`;
-            return JSON.stringify(obj);
+            return serializeBodySafe(obj);
         }
         if (!Array.isArray(input)) return null;
         const arr = input as Record<string, unknown>[];
@@ -37,7 +41,7 @@ export function appendTrailingUserText(protocol: WireProtocol, body: string | Bu
         } else {
             arr.push({ role: "user", content: [{ type: "input_text", text }] });
         }
-        return JSON.stringify(obj);
+        return serializeBodySafe(obj);
     }
     if (protocol === "google") {
         // Gemini has no `messages` array: the conversation is `contents`, and a
@@ -55,7 +59,7 @@ export function appendTrailingUserText(protocol: WireProtocol, body: string | Bu
         } else {
             arr.push({ role: "user", parts: [{ text }] });
         }
-        return JSON.stringify(obj);
+        return serializeBodySafe(obj);
     }
     const messages = obj.messages;
     if (!Array.isArray(messages)) return null;
@@ -76,5 +80,5 @@ export function appendTrailingUserText(protocol: WireProtocol, body: string | Bu
     } else {
         arr.push({ role: "user", content: text });
     }
-    return JSON.stringify(obj);
+    return serializeBodySafe(obj);
 }

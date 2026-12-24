@@ -161,9 +161,27 @@ export function parseJsonBuffer(buf: Buffer, thresholdBytes = SAFE_WHOLE_STRING_
     return value;
 }
 
-/** Zero-allocation UTF-8 JSON byte estimator. Walks the JS object graph without
- *  materializing a monolithic JSON string. */
-export function estimateJsonBytes(value: unknown): number {
+/** Fast UTF-8 byte length of a JS string AFTER JSON stringification (including
+ *  opening/closing quotes and escape expansion for `"`, `\`, `\b`, `\f`, `\n`,
+ *  `\r`, `\t`, and `\u00xx` control characters). Prevents underestimating
+ *  heavily-escaped ~240 MiB strings that blow past V8's 512 MiB string limit. */
+function jsonEscapedStringBytes(s: string): number {
+    let bytes = Buffer.byteLength(s, "utf8") + 2;
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c === 0x22 || c === 0x5c || c === 0x08 || c === 0x0c || c === 0x0a || c === 0x0d || c === 0x09) {
+            bytes += 1; // 1 byte -> 2 bytes (\X)
+        } else if (c < 0x20) {
+            bytes += 5; // 1 byte -> 6 bytes (\u00XX)
+        }
+    }
+    return bytes;
+}
+
+/** Bounded zero-allocation UTF-8 JSON byte estimator. Walks the JS object graph
+ *  without materializing a monolithic JSON string and short-circuits as soon as
+ *  `total > limit` so recursive container serialization stays strictly O(N). */
+function estimateJsonBytesBounded(value: unknown, limit: number): number {
     let total = 0;
     const stack: unknown[] = [value];
     while (stack.length > 0) {
@@ -171,13 +189,16 @@ export function estimateJsonBytes(value: unknown): number {
         if (cur === null || cur === undefined) {
             total += 4;
         } else if (typeof cur === "string") {
-            total += Buffer.byteLength(cur, "utf8") + 2;
+            // Fast lower-bound bailout before scanning characters on huge strings
+            if (total + cur.length + 2 > limit) return limit + 1;
+            total += jsonEscapedStringBytes(cur);
         } else if (typeof cur === "number") {
             total += 8;
         } else if (typeof cur === "boolean") {
             total += cur ? 4 : 5;
         } else if (Array.isArray(cur)) {
             total += 2 + Math.max(0, cur.length - 1);
+            if (total > limit) return limit + 1;
             for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
         } else if (typeof cur === "object") {
             const entries = Object.entries(cur as Record<string, unknown>);
@@ -185,12 +206,20 @@ export function estimateJsonBytes(value: unknown): number {
             for (let i = entries.length - 1; i >= 0; i--) {
                 const [k, v] = entries[i];
                 if (v === undefined) continue;
-                total += Buffer.byteLength(k, "utf8") + 4; // "k":,
+                total += jsonEscapedStringBytes(k) + 2; // "k":,
+                if (total > limit) return limit + 1;
                 stack.push(v);
             }
         }
+        if (total > limit) return limit + 1;
     }
     return total;
+}
+
+/** Zero-allocation UTF-8 JSON byte estimator (escape-aware). Walks the JS
+ *  object graph without materializing a monolithic JSON string. */
+export function estimateJsonBytes(value: unknown): number {
+    return estimateJsonBytesBounded(value, Number.MAX_SAFE_INTEGER);
 }
 
 const COMMA_BUF = Buffer.from(",");
@@ -200,15 +229,46 @@ const RBRACE_BUF = Buffer.from("}");
 const LBRACKET_BUF = Buffer.from("[");
 const RBRACKET_BUF = Buffer.from("]");
 const NULL_BUF = Buffer.from("null");
+const QUOTE_BUF = Buffer.from('"');
+const STRING_CHUNK_CHARS = 4 * 1024 * 1024;
+
+/** Emit a JS string as valid UTF-8 JSON chunks without ever asking V8's
+ *  JSON.stringify to allocate a >512 MiB string when a huge string contains
+ *  heavy escape characters (quotes/backslashes/control chars). */
+function emitJsonStringChunks(s: string, chunks: Buffer[]): void {
+    if (s.length * 6 <= SUBTREE_NATIVE_BYTES || jsonEscapedStringBytes(s) <= SAFE_WHOLE_STRING_BYTES) {
+        chunks.push(Buffer.from(JSON.stringify(s), "utf8"));
+        return;
+    }
+    chunks.push(QUOTE_BUF);
+    let i = 0;
+    while (i < s.length) {
+        let end = Math.min(s.length, i + STRING_CHUNK_CHARS);
+        // Never split a UTF-16 surrogate pair across chunk boundaries
+        if (end < s.length) {
+            const code = s.charCodeAt(end - 1);
+            if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+        }
+        const sliceJson = JSON.stringify(s.slice(i, end));
+        chunks.push(Buffer.from(sliceJson.slice(1, -1), "utf8"));
+        i = end;
+    }
+    chunks.push(QUOTE_BUF);
+}
 
 function emitJsonChunks(value: unknown, chunks: Buffer[]): void {
+    if (typeof value === "string") {
+        emitJsonStringChunks(value, chunks);
+        return;
+    }
     if (value === null || value === undefined || typeof value !== "object") {
         const s = JSON.stringify(value);
         chunks.push(s === undefined ? NULL_BUF : Buffer.from(s, "utf8"));
         return;
     }
-    const est = estimateJsonBytes(value);
-    if (est <= SUBTREE_NATIVE_BYTES) {
+    // Short-circuiting bounded estimate: stops as soon as subtree exceeds
+    // SUBTREE_NATIVE_BYTES, keeping deep nested serialization strictly O(N).
+    if (estimateJsonBytesBounded(value, SUBTREE_NATIVE_BYTES) <= SUBTREE_NATIVE_BYTES) {
         chunks.push(Buffer.from(JSON.stringify(value) ?? "null", "utf8"));
         return;
     }
@@ -232,7 +292,7 @@ function emitJsonChunks(value: unknown, chunks: Buffer[]): void {
         if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
         if (!first) chunks.push(COMMA_BUF);
         first = false;
-        chunks.push(Buffer.from(JSON.stringify(k), "utf8"));
+        emitJsonStringChunks(k, chunks);
         chunks.push(COLON_BUF);
         emitJsonChunks(v, chunks);
     }
@@ -242,7 +302,7 @@ function emitJsonChunks(value: unknown, chunks: Buffer[]): void {
 /** Serialize an arbitrarily large JS value (including > 512 MiB) to a UTF-8 Buffer
  *  without ever creating a monolithic JS string exceeding V8's string limit. */
 export function serializeJsonToBuffer(value: unknown, thresholdBytes = 128 * 1024 * 1024): Buffer {
-    if (estimateJsonBytes(value) <= thresholdBytes) {
+    if (estimateJsonBytesBounded(value, thresholdBytes) <= thresholdBytes) {
         return Buffer.from(JSON.stringify(value) ?? "null", "utf8");
     }
     const chunks: Buffer[] = [];
@@ -253,7 +313,7 @@ export function serializeJsonToBuffer(value: unknown, thresholdBytes = 128 * 102
 /** Serialize an outbound request body to a string when safely under V8's string
  *  limit, or to a UTF-8 Buffer when > SAFE_WHOLE_STRING_BYTES. */
 export function serializeBodySafe(value: unknown): string | Buffer {
-    return estimateJsonBytes(value) > SAFE_WHOLE_STRING_BYTES
+    return estimateJsonBytesBounded(value, SAFE_WHOLE_STRING_BYTES) > SAFE_WHOLE_STRING_BYTES
         ? serializeJsonToBuffer(value)
         : (JSON.stringify(value) ?? "null");
 }
@@ -275,7 +335,7 @@ export function bodiesEqual(a: string | Buffer, b: string | Buffer): boolean {
  *  0x1fffffe8 string limit: uses JSON.stringify under SAFE_WHOLE_STRING_BYTES,
  *  and a streaming SHA-256 digest of chunked JSON bytes otherwise. */
 export function safeJsonKey(value: unknown): string {
-    if (estimateJsonBytes(value) <= SAFE_WHOLE_STRING_BYTES) {
+    if (estimateJsonBytesBounded(value, SAFE_WHOLE_STRING_BYTES) <= SAFE_WHOLE_STRING_BYTES) {
         return JSON.stringify(value) ?? "null";
     }
     const chunks: Buffer[] = [];
