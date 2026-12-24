@@ -47,7 +47,7 @@ import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectGoogleTool, injectTool } from "./inject.js";
 import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { reconcilePreTurnCompaction } from "./compaction-lifecycle.js";
+import { reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./compaction-lifecycle.js";
 import { evaluateNudgePolicy } from "./nudge-policy.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
@@ -100,7 +100,7 @@ export async function prepareGoogle(
 ): Promise<Prepared> {
     const sessionId = session.id;
     ++session.stats.requests;
-    reconcilePreTurnCompaction(session, "google", log);
+    let googleRebased = reconcilePreTurnCompaction(session, "google", log);
     // #6525: the client may stamp the envelope (`biliMsgIds`) on plugin-wire
     // full-resend turns. Read + strip it before anything can reach the real
     // upstream, then pin behind the rollout gate (same contract as the openai/
@@ -160,6 +160,7 @@ export async function prepareGoogle(
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    let emptyTurnPreserved = false;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     try {
         // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY: an
@@ -348,6 +349,13 @@ export async function prepareGoogle(
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
         await yieldToEventLoop();
+        let willInjectNudge = false;
+        let emergencyPressureHeld = false;
+        emptyTurnPreserved = shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, googleRebased);
+        if (emptyTurnPreserved) {
+            log("info", `[${sessionId}] zero-message google request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
+            processedMessages = [];
+        } else {
         // #5293: re-anchor the nudge growth reference after a user-aborted turn (no-op otherwise).
         absorbAbortedTurnGrowth(session, tokenCount);
         // #6531: snapshot before the kernel pass so a 4xx reject of the
@@ -359,19 +367,9 @@ export async function prepareGoogle(
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
         adoptContentStore(session, turn.contentStore);
-        // In-request ledger flush: the transcript up to THIS user message is
-        // durable before the model call (#3397 durability-before-render) and
-        // the stage-0 envelope / M2 evidence read a current ledger.
-        // snapshotMessages first: the persist build reads session.lastMessages
-        // — and it stays the RAW client resend (never the D-lane view: its
-        // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
         snapFlush = await SessionStore.flushOrSkip(session);
-        // #4528: split the kernel pass from its post-processing scan passes so
-        // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();
-        // The fold from last turn's compress has now materialized in state —
-        // future usage reports are post-fold reality, drop the credit.
         session.stats.compressCreditTokens = 0;
         if (foldCoveredBefore !== null && !isTitleGen && msgs.length >= REWRITE_MIN_INCOMING_TOTAL) {
             const gap = foldCoverage(foldCoveredBefore, msgs.map((m) => m.id));
@@ -382,13 +380,6 @@ export async function prepareGoogle(
         storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
         turn.messages = attachSubagentSessions(turn.messages, session);
-        // #3204: also drop DEAD-ref-bracketing spans at this single point so
-        // every downstream consumer (decision prompt + directive, prose nudge,
-        // emergency override, preflight length gates) sees only spans the
-        // submit gate can accept — no surface advertises a doomed span.
-        // #2638: also drop remembered structurally-dead spans (kernel preview
-        // returned "no new compressible messages") — a nudge advertising them
-        // steers the model into an atomically-refused compress call.
         if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
         nudge = turn.nudge;
         session.stats.contextTokens = tokenCount;
@@ -398,12 +389,7 @@ export async function prepareGoogle(
             if (t) session.meta.title = t;
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
-        const {
-            decideTier1Arm,
-            decideFallbackOverride,
-            emergencyPressureHeld,
-            willInjectNudge,
-        } = evaluateNudgePolicy({
+        const nudgePolicy = evaluateNudgePolicy({
             session,
             nudge: turn.nudge,
             loopConfig,
@@ -415,18 +401,16 @@ export async function prepareGoogle(
             decide,
             messages: renderMsgs,
         });
+        const { decideTier1Arm, decideFallbackOverride } = nudgePolicy;
+        emergencyPressureHeld = nudgePolicy.emergencyPressureHeld;
+        willInjectNudge = nudgePolicy.willInjectNudge;
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = stripKernelSummaries(turn.messages, turn.state);
-        // #1001: a silent client history rewrite takes the same archive+prune path
-        // as an announced /compact boundary — syncBlocks above has already
-        // deactivated the blocks whose sources left the context.
         {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
-                // #4131: cross-build id re-mint (#3642) — fold-reconcile found every
-                // covered id on the wire; adopt instead of destroying.
                 recordConflict(session, "id-churn-adoption", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known; fold-reconcile re-anchored every covered id (0 unmatched) — bili-side id re-mint across builds (#3642), not a client rewrite — no compaction boundary (#4131)`);
                 log("info", `[${sessionId}] cross-build id churn adopted: hash-identity collapse (${rewrite.knownIncoming}/${rewrite.incomingTotal} pre-turn refs of ${rewrite.knownBefore} known) explained by fold-reconcile full re-anchor (0 unmatched) — skipping compaction boundary (#4131/#3642)`);
             } else if (rewrite.detected) {
@@ -437,6 +421,8 @@ export async function prepareGoogle(
         }
         applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
         reapOrphansLogged(session, msgs, log, sessionId);
+        if (emergencyPressureHeld && nudgeOutcome === undefined) nudgeOutcome = "gated";
+        }
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
         let egressMessages = await applyImageRescalePass(processedMessages as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
@@ -509,18 +495,18 @@ export async function prepareGoogle(
         if (sysNotes.length > 0) {
             rebuiltContents = appendGoogleNudge(rebuiltContents, sysNotes.join("\n\n---\n\n"), model);
         }
-        if (willInjectNudge && turn.nudge) {
+        if (willInjectNudge && nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
             // gentle/over-limit T1 arms ask the model first; EMERGENCY and
             // tier>=2 keep the legacy advisory.
-            const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
+            const useDecide = decide !== undefined && nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1;
             if (useDecide && ladderMode(session.metadata) === "fallback") {
                 consumeFallback(session.metadata);
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
+                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "google");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
+                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -529,14 +515,14 @@ export async function prepareGoogle(
                     nudgeOutcome = "skipped";
                 }
             } else if (useDecide) {
-                const ranges = turn.nudge.compressibleRanges ?? [];
+                const ranges = nudge.compressibleRanges ?? [];
                 const sideBody: Record<string, unknown> = { ...parsed, contents: [...rebuiltContents, { role: "user", parts: [{ text: buildDecisionPrompt(ranges) }] }], tools: toolsOut, systemInstruction, generationConfig: { ...(parsed.generationConfig ?? {}), maxOutputTokens: decide.maxTokens } };
                 stripDecisionReasoningFields("google", sideBody);
                 const outcome = await runNudgeDecision({ req, opts, protocol: "google", sideBody, session, log });
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
+                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -549,10 +535,10 @@ export async function prepareGoogle(
                 }
             } else {
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
+                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "google");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
+                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -598,11 +584,13 @@ export async function prepareGoogle(
         if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     }
     // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
-    getStore().ingestRowsNow(session);
-    // #5874 P2-final: the in-request snapshot flush above already persisted
-    // this revision; re-arm the debounce only if the session mutated since
-    // (stats probes land at the next flush) or the flush never landed.
-    if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    if (!emptyTurnPreserved) {
+        getStore().ingestRowsNow(session);
+        // #5874 P2-final: the in-request snapshot flush above already persisted
+        // this revision; re-arm the debounce only if the session mutated since
+        // (stats probes land at the next flush) or the flush never landed.
+        if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    }
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
     // ack (op_seq + element count) — unparseable/absent → it re-creates.

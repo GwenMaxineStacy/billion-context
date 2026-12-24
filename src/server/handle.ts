@@ -17,7 +17,7 @@ import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
-import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
+import { bodyMightCarryImages, buildIncomingImageIndex, parsedBodyMightCarryImages, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
 import { wsAnchoredPayload } from "./snapshot-render.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
@@ -939,11 +939,20 @@ async function handleRequest(
         // the ENVELOPE's `model` is the only source on this wire.
         if (protocol === "google" && googleModel === undefined) googleModel = zedMeta.model;
     }
-    // #2824: one cheap raw-text pass decides whether the incoming-image index
+    // #2824: one cheap pre-check decides whether the incoming-image index
     //  (#1995/#2607) can find anything — a provably image-free body skips BOTH
-    //  index builds (each one re-converts the full history wire→core). The
-    //  predicate over-approximates by design; see bodyMightCarryImages.
-    const bodyMayCarryImages = protocol !== null ? bodyMightCarryImages(bodyText ?? ensureBodyBuffer(), protocol) : false;
+    //  index builds (each one re-converts the full history wire→core). On
+    //  already-parsed WebSocket frames (`wsPreParsed`, where `bodyText` is
+    //  undefined), inspect `parsed` structurally in O(items) instead of calling
+    //  `ensureBodyBuffer()` — which otherwise re-serializes multi-hundred-MiB
+    //  image sessions (682+ MiB, ~15s stall) solely for a substring scan.
+    const bodyMayCarryImages = protocol !== null
+        ? (bodyText !== undefined
+            ? bodyMightCarryImages(bodyText, protocol)
+            : parsed !== null
+                ? parsedBodyMightCarryImages(parsed, protocol)
+                : bodyMightCarryImages(ensureBodyBuffer(), protocol))
+        : false;
     // #5403/#5418: the plugin full-resend watermark fastpath (prepare-openai) needs
     // the raw body text. #4753 released it unconditionally, which silently disabled
     // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
@@ -1047,14 +1056,23 @@ async function handleRequest(
         // fast path with its egress record + response ingest). Relaying them
         // verbatim here would skip all of that.
         const responsesOwnsShape = protocol === "responses" && (responsesCompact || typeof p?.previous_response_id === "string");
-        if (!envelopeConversation && !responsesOwnsShape && noVendorConversation) {
-            const relayKey = `${upstreamOrigin}${urlPath}`;
-            if (!nonConversationRelayWarned.has(relayKey)) {
-                nonConversationRelayWarned.add(relayKey);
-                if (nonConversationRelayWarned.size > NON_CONVERSATION_RELAY_WARN_CAP) {
-                    nonConversationRelayWarned.delete(nonConversationRelayWarned.values().next().value as string);
+        // OpenAI/Codex `generate: false` Responses requests are prefix-cache
+        // prewarm probes, never conversational generation turns — relaying them
+        // verbatim avoids `0`-message kernel passes that deactivate active fold
+        // blocks and avoids injecting ACP tools/prompts into a warmup payload.
+        const responsesNoGenPrewarm = protocol === "responses" && !responsesCompact && p?.generate === false;
+        if (!envelopeConversation && (responsesNoGenPrewarm || (!responsesOwnsShape && noVendorConversation))) {
+            if (responsesNoGenPrewarm) {
+                log("debug", `[responses] generate:false prewarm probe — relaying verbatim without touching session/kernel state: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
+            } else {
+                const relayKey = `${upstreamOrigin}${urlPath}`;
+                if (!nonConversationRelayWarned.has(relayKey)) {
+                    nonConversationRelayWarned.add(relayKey);
+                    if (nonConversationRelayWarned.size > NON_CONVERSATION_RELAY_WARN_CAP) {
+                        nonConversationRelayWarned.delete(nonConversationRelayWarned.values().next().value as string);
+                    }
+                    log("warn", `[${protocol}] body has no "messages" array — not a model conversation; relaying verbatim to ${maskUrlsInText(upstreamOrigin)} instead of rejecting (#1284) — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
                 }
-                log("warn", `[${protocol}] body has no "messages" array — not a model conversation; relaying verbatim to ${maskUrlsInText(upstreamOrigin)} instead of rejecting (#1284) — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
             await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, throttleModel);
             return;
@@ -2163,7 +2181,13 @@ async function handleRequest(
         // as 50K). Latest wins: history grows monotonically within a session
         // and shrinks after native compaction boundaries, which is when the
         // re-send really gets cheaper.
-        if (parsed !== null && typeof parsed === "object") {
+        const earlyCompactionKind = classifyCompactionRequest(protocol, parsed, req.headers, responsesCompact);
+        const isTransientCompactionRequest = earlyCompactionKind !== "none";
+        const isInterceptableCodexCompact =
+            (earlyCompactionKind === "codex-prompt" || earlyCompactionKind === "codex-trigger") &&
+            codexCompactIntercepts() &&
+            isCodexHost(req.headers);
+        if (parsed !== null && typeof parsed === "object" && !isTransientCompactionRequest) {
             session.metadata.rawInputTokens = estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin));
         }
         if (anonAffinity) {
@@ -2179,7 +2203,7 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined && !sideRequestLike &&
+        } else if (clientProvided && zcodeMemory === undefined && !sideRequestLike && !isTransientCompactionRequest &&
             // KDD #25 (discussions/7735): an egress-on session resolves identity
             // from the op log + its sessions identity row, not from the
             // content-chain map — skip the #1486 identified-client tracking for
@@ -3496,7 +3520,7 @@ async function handleRequest(
                     // without the full-history conversion (today's no-image
                     // result, minus the wasted wire→core pass).
                     // Eviction rides along (best-effort, throttled to once a minute).
-                    if (protocol && !countTokens) {
+                    if (protocol && !countTokens && !isInterceptableCodexCompact) {
                         const isWsAnchoredDelta = protocol === "responses" && wsAnchoredPayload(req) !== undefined;
                         if (isWsAnchoredDelta) {
                             // #4804 anchored WS delta carries only new tail items; preserve
@@ -3513,8 +3537,8 @@ async function handleRequest(
                             session.lastImgPrune = Date.now();
                             pruneRetrieveImgExports(session.id);
                         }
-                    } else if (session.incomingImageIndex) {
-                        session.incomingImageIndex = undefined;
+                    } else if (!protocol || countTokens) {
+                        if (session.incomingImageIndex) session.incomingImageIndex = undefined;
                     }
                     const work = parsed;
                     // #3211: pair this request's per-route k̂ calibration policy
@@ -3807,7 +3831,7 @@ async function handleRequest(
                 // #2824: skipped for provably image-free bodies — the rebuild
                 // would find nothing regardless of which refs prepare just
                 // assigned (refs gate indexing; they cannot create images).
-                if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
+                if (!countTokens && !responsesCompact && protocol && prepared && !prepared.codexForge && bodyMayCarryImages) {
                     session.incomingImageIndex = Array.isArray(prepared.originalMessages) && prepared.originalMessages.length > 0
                         ? refreshIncomingImageIndexFromCores(prepared.originalMessages, session.state, session.id, session.incomingImageIndex)
                         : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);

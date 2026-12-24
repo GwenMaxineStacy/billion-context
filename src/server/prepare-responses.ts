@@ -55,7 +55,7 @@ import { applyImageRescaleItems } from "../image-rescale.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { reconcilePostTurnCompaction, reconcilePreTurnCompaction } from "./compaction-lifecycle.js";
+import { reconcilePostTurnCompaction, reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./compaction-lifecycle.js";
 import { evaluateNudgePolicy, resolveInitialTakeoverConfig } from "./nudge-policy.js";
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
@@ -143,6 +143,7 @@ export async function prepareResponses(
     let rebuiltInput: ResponseInputItem[] | string = parsed.input;
     let toolsOut = parsed.tools;
     let transformOk = false;
+    let codexForge: Prepared["codexForge"] | undefined;
     let responsesDevContent: string | undefined;
     let sysNotes: string[] = [];
     // #3713: billed tokens of the #1638-masked mid-history sys/dev items — they
@@ -208,6 +209,7 @@ export async function prepareResponses(
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     let anchoredDeltaLanded = false;
+    let emptyTurnPreserved = false;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
@@ -521,6 +523,13 @@ export async function prepareResponses(
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
         await yieldToEventLoop();
+        let willInjectNudge = false;
+        let emergencyPressureHeld = false;
+        emptyTurnPreserved = !wsAnchored && shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, responsesRebased);
+        if (emptyTurnPreserved) {
+            log("info", `[${sessionId}] zero-message responses request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
+            processedMessages = [];
+        } else {
         // #5293: re-anchor the nudge growth reference after a user-aborted turn (no-op otherwise).
         absorbAbortedTurnGrowth(session, tokenCount);
         // #6531: snapshot before the kernel pass so a 4xx reject of the
@@ -535,40 +544,42 @@ export async function prepareResponses(
         // In-request ledger flush: the transcript up to THIS user message is
         // durable before the model call (#3397 durability-before-render) and
         // the stage-0 envelope / M2 evidence read a current ledger.
-        // snapshotMessages first: the persist build reads session.lastMessages
-        // — and it stays the RAW client resend (never the D-lane view: its
-        // synthetic acp_summary anchor is not a transcript message).
-        // #4804 anchored WS delta: `originalMessages` holds ONLY the newly
-        // arrived delta tail — never clobber the full raw tail with it!
-        if (wsAnchored) {
-            const prevRaw = session.lastMessages;
-            const prevTailMatches =
-                Array.isArray(prevRaw) &&
-                prevRaw.length > 0 &&
-                session.lastMessagesFolded !== true &&
-                identitySig(prevRaw[prevRaw.length - 1] as BiliMessage) === wsAnchored.tailSig;
-            if (prevTailMatches) {
-                snapshotMessages(session, [...prevRaw, ...originalMessages]);
-                snapFlush = await SessionStore.flushOrSkip(session);
+        // Transient compaction turns (`compactForm !== undefined`) append an
+        // ephemeral `SUMMARIZATION_PROMPT` / `compaction_trigger` tail that
+        // Codex discards right after compaction — never overwrite
+        // `session.lastMessages` with it or trigger a synchronous multi-second
+        // `path=full` SQLite ingest on the compaction turn itself.
+        if (compactForm === undefined) {
+            if (wsAnchored) {
+                const prevRaw = session.lastMessages;
+                const prevTailMatches =
+                    Array.isArray(prevRaw) &&
+                    prevRaw.length > 0 &&
+                    session.lastMessagesFolded !== true &&
+                    identitySig(prevRaw[prevRaw.length - 1] as BiliMessage) === wsAnchored.tailSig;
+                if (prevTailMatches) {
+                    snapshotMessages(session, [...prevRaw, ...originalMessages]);
+                    snapFlush = await SessionStore.flushOrSkip(session);
+                } else {
+                    const ok = getStore().ingestAnchoredDelta(session, originalMessages, (raw) => {
+                        try {
+                            const parsedRow = JSON.parse(raw) as BiliMessage;
+                            return identitySig(parsedRow) === wsAnchored.tailSig;
+                        } catch {
+                            return false;
+                        }
+                    });
+                    if (!ok) throw new SnapshotAnchorFallbackError("anchor-delta-persist-miss");
+                    anchoredDeltaLanded = true;
+                    snapFlush = { ok: true, epoch: session.revisionEpoch };
+                }
             } else {
-                const ok = getStore().ingestAnchoredDelta(session, originalMessages, (raw) => {
-                    try {
-                        const parsedRow = JSON.parse(raw) as BiliMessage;
-                        return identitySig(parsedRow) === wsAnchored.tailSig;
-                    } catch {
-                        return false;
-                    }
-                });
-                if (!ok) throw new SnapshotAnchorFallbackError("anchor-delta-persist-miss");
-                anchoredDeltaLanded = true;
-                snapFlush = { ok: true, epoch: session.revisionEpoch };
+                snapshotMessages(session, originalMessages);
+                snapFlush = await SessionStore.flushOrSkip(session);
             }
-        } else {
-            snapshotMessages(session, originalMessages);
-            snapFlush = await SessionStore.flushOrSkip(session);
+            const lastOriginalMsg = originalMessages[originalMessages.length - 1];
+            if (lastOriginalMsg) setWsCommitTailSig(req, identitySig(lastOriginalMsg));
         }
-        const lastOriginalMsg = originalMessages[originalMessages.length - 1];
-        if (lastOriginalMsg) setWsCommitTailSig(req, identitySig(lastOriginalMsg));
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();
@@ -584,16 +595,6 @@ export async function prepareResponses(
         storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
         turn.messages = attachSubagentSessions(turn.messages, session);
-        // Drop sub-viability fragments before any consumer sees them: a tiny
-        // range in the list makes batched compress attempts fail atomically
-        // (kernel validates the whole batch). Mirrors billion-context-pi.
-        // #3204: also drop DEAD-ref-bracketing spans at this single point so
-        // every downstream consumer (decision prompt + directive, prose nudge,
-        // emergency override, preflight length gates) sees only spans the
-        // submit gate can accept — no surface advertises a doomed span.
-        // #2638: also drop remembered structurally-dead spans (kernel preview
-        // returned "no new compressible messages") — a nudge advertising them
-        // steers the model into an atomically-refused compress call.
         if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
         nudge = turn.nudge;
         session.stats.contextTokens = tokenCount;
@@ -603,12 +604,7 @@ export async function prepareResponses(
             if (t) session.meta.title = t;
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderTags));
-        const {
-            decideTier1Arm,
-            decideFallbackOverride,
-            emergencyPressureHeld,
-            willInjectNudge,
-        } = evaluateNudgePolicy({
+        const nudgePolicy = evaluateNudgePolicy({
             session,
             nudge: turn.nudge,
             loopConfig,
@@ -621,6 +617,9 @@ export async function prepareResponses(
             healthWindow: codexLane && codexCompactIntercepts() ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined,
             messages: renderMsgs,
         });
+        const { decideTier1Arm, decideFallbackOverride } = nudgePolicy;
+        emergencyPressureHeld = nudgePolicy.emergencyPressureHeld;
+        willInjectNudge = nudgePolicy.willInjectNudge;
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
@@ -640,6 +639,108 @@ export async function prepareResponses(
             log,
         });
         reapOrphansLogged(session, msgs, log, sessionId);
+
+        // Fast-path E2 Codex compaction interception (`trigger` and `#3008`
+        // inline `prompt` forms): decide and forge BEFORE paying outbound wire
+        // reconstruction (`patchResponsesInput`), Sharp `applyImageRescaleItems`,
+        // `clampOutgoingOutput` (`imageReserveFor`), synchronous SQLite
+        // `ingestRowsNow`, and multi-hundred-MiB `serializeJsonToBuffer(rebuilt)`
+        // on an outbound payload that `codexForge` discards anyway.
+        if (compactForm !== undefined) {
+            const compactMode = codexCompactMode();
+            const compactIntercepts = codexCompactIntercepts(compactMode);
+            let uncoveredTextTokens = 0;
+            if (config.modelContextLimit > 0 && originalMessages.length > 0) {
+                const coveredIds = new Set<string>();
+                for (const b of session.state.blocks) {
+                    if (!b.active) continue;
+                    for (const id of b.effectiveMessageIds) coveredIds.add(id);
+                }
+                const uncovered = coveredIds.size > 0
+                    ? originalMessages.filter((m) => !coveredIds.has(m.id))
+                    : originalMessages;
+                uncoveredTextTokens = estimateCoreMessages(uncovered);
+            }
+            const promptForgeStaleBacklog =
+                compactForm === "prompt" &&
+                config.modelContextLimit > 0 &&
+                uncoveredTextTokens >= config.modelContextLimit;
+            if (promptForgeStaleBacklog && compactIntercepts && isCodexHost(req.headers)) {
+                log("warn", `[${sessionId}] codex compact (prompt form) NOT forged: unfolded history (~${uncoveredTextTokens} tok) exceeds window (${config.modelContextLimit}) — forging stale block summaries would discard unsummarized turns; forwarding through overflow-refold pipeline`);
+            }
+            const promptCaughtUpWithBlocks =
+                compactForm === "prompt" &&
+                !promptForgeStaleBacklog &&
+                config.modelContextLimit > 0 &&
+                uncoveredTextTokens < config.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO &&
+                session.state.blocks.some((b) => b.active);
+            const strictTakeoverWithBlocks =
+                compactMode === "takeover" &&
+                !promptForgeStaleBacklog &&
+                session.state.blocks.some((b) => b.active);
+            if (!promptForgeStaleBacklog
+                && compactIntercepts
+                && isCodexHost(req.headers)
+                && (codexCompactGate(session, config.modelContextLimit, true) || promptCaughtUpWithBlocks || strictTakeoverWithBlocks)) {
+                const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
+                const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
+                const captured = mergeForgedSummaries(prevForged, session.state.blocks);
+                if (captured.length !== (prevForged?.length ?? 0)) {
+                    session.metadata.codexForgedSummaries = captured;
+                    markDirty(session);
+                }
+                const est = processedMessages.length > 0
+                    ? estimateCoreMessages(processedMessages)
+                    : typeof parsed.input === "string"
+                        ? defaultCountTokens(parsed.input)
+                        : Math.ceil(estimateJsonBytes(parsed.input ?? "") / 4);
+                const rawTotal = session.stats.lastInputTokens > 0
+                    ? session.stats.lastInputTokens
+                    : Math.max(est, 1);
+                const forgeCeiling = config.modelContextLimit > 0
+                    ? Math.max(1, Math.floor(config.modelContextLimit * 0.5))
+                    : rawTotal;
+                const total = rawTotal > forgeCeiling
+                    ? Math.min(Math.max(est, 1), forgeCeiling)
+                    : rawTotal;
+                codexForge = compactForm === "trigger"
+                    ? {
+                        kind: "trigger",
+                        ...buildTriggerForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream),
+                    }
+                    : {
+                        kind: "prompt",
+                        ...buildPromptForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream),
+                    };
+                transformOk = true;
+                log("info", `[${sessionId}] codex compact intercepted (${compactForm} form); forged ${stream ? "SSE" : "JSON"} with ${summaries.length} block summary(s), upstream not contacted`);
+                return {
+                    body: "",
+                    session,
+                    processedMessages,
+                    originalMessages,
+                    judgeBaseline,
+                    responsesProjection,
+                    systemNotes: sysNotes,
+                    protocol: "responses",
+                    stream,
+                    compressInjected: false,
+                    pluginMode,
+                    mcpDialectNote: laneDecisions.mcpDialect,
+                    responsesTextProtocol,
+                    nudge: undefined,
+                    nudgeOutcome: undefined,
+                    prompts,
+                    surface,
+                    renderTags,
+                    resetAfterSuccess: false,
+                    codexForge,
+                    dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId),
+                };
+            }
+        }
+        if (emergencyPressureHeld && nudgeOutcome === undefined) nudgeOutcome = "gated";
+        }
         // #7398 all-lanes (ruling 7439-4): serve this turn's outbound core
         // from the egress op-log before the item rebuild — the recorded bytes
         // are this session's server truth. Compaction-generation turns
@@ -737,21 +838,21 @@ export async function prepareResponses(
         // nudge channel of their own, so this proxy-side nudge is the proactive
         // trigger (preflight alone fires only at the hard limit). Ephemeral user
         // message — not persisted, prefix-cache-anchor safe.
-        if (willInjectNudge && turn.nudge) {
+        if (willInjectNudge && nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
             // gentle/over-limit T1 arms ask the model first; EMERGENCY and
             // tier>=2 keep the legacy advisory.
-            const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
+            const useDecide = decide !== undefined && nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1;
             if (useDecide && ladderMode(session.metadata) === "fallback") {
                 consumeFallback(session.metadata);
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "responses");
+                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "responses");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
+                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
                         log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
                         nudgeOutcome = "injected";
@@ -762,7 +863,7 @@ export async function prepareResponses(
                     nudgeOutcome = "skipped";
                 }
             } else if (useDecide) {
-                const ranges = turn.nudge.compressibleRanges ?? [];
+                const ranges = nudge.compressibleRanges ?? [];
                 // Mirror the post-try strict-echo repair on the stable prefix so
                 // the side call's bytes match the main request's cache line.
                 const stableItems: ResponseInputItem[] = typeof rebuiltInput === "string"
@@ -777,7 +878,7 @@ export async function prepareResponses(
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : [...stableItems];
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
+                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
                         log("debug", `[${sessionId}] [inject] compress directive appended as trailing user turn`);
                         nudgeOutcome = "injected";
@@ -792,13 +893,13 @@ export async function prepareResponses(
                 }
             } else {
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "responses");
+                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "responses");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
+                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
                         log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
                         nudgeOutcome = "injected";
@@ -837,91 +938,10 @@ export async function prepareResponses(
         processedMessages = [];
     }
 
-    // E2 compaction forms: codex's native remote-compaction request (final
-    // input item is compaction_trigger) — and, since #3008, the LOCAL inline
-    // auto-compact that travels as an ordinary turn opening with codex's
-    // SUMMARIZATION_PROMPT template (prompt form). When the kill-switch is
-    // on, the client is codex, and the safety gate passes, forge a success
-    // reply and skip upstream — a deterministic handoff to the ACP state
-    // instead of a foreign compaction blob (the prompt form alone otherwise
-    // re-caches the full unfolded history, 720k tokens in the #3008 incident).
-    let codexForge: Prepared["codexForge"] | undefined;
-    const compactMode = codexCompactMode();
-    const compactIntercepts = codexCompactIntercepts(compactMode);
-    let uncoveredTextTokens = 0;
-    if (compactForm !== undefined && config.modelContextLimit > 0 && originalMessages.length > 0) {
-        const coveredIds = new Set<string>();
-        for (const b of session.state.blocks) {
-            if (!b.active) continue;
-            for (const id of b.effectiveMessageIds) coveredIds.add(id);
-        }
-        const uncovered = coveredIds.size > 0
-            ? originalMessages.filter((m) => !coveredIds.has(m.id))
-            : originalMessages;
-        uncoveredTextTokens = estimateCoreMessages(uncovered);
-    }
-    const promptForgeStaleBacklog =
-        compactForm === "prompt" &&
-        config.modelContextLimit > 0 &&
-        uncoveredTextTokens >= config.modelContextLimit;
-    if (promptForgeStaleBacklog && compactIntercepts && isCodexHost(req.headers)) {
-        log("warn", `[${sessionId}] codex compact (prompt form) NOT forged: unfolded history (~${uncoveredTextTokens} tok) exceeds window (${config.modelContextLimit}) — forging stale block summaries would discard unsummarized turns; forwarding through overflow-refold pipeline`);
-    }
-    const promptCaughtUpWithBlocks =
-        compactForm === "prompt" &&
-        !promptForgeStaleBacklog &&
-        config.modelContextLimit > 0 &&
-        uncoveredTextTokens < config.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO &&
-        session.state.blocks.some((b) => b.active);
-    const strictTakeoverWithBlocks =
-        compactMode === "takeover" &&
-        !promptForgeStaleBacklog &&
-        session.state.blocks.some((b) => b.active);
-    if (transformOk
-        && compactForm !== undefined
-        && !promptForgeStaleBacklog
-        && compactIntercepts
-        && isCodexHost(req.headers) // #3686: host policy, not wire profile
-        && (codexCompactGate(session, config.modelContextLimit, transformOk) || promptCaughtUpWithBlocks || strictTakeoverWithBlocks)) {
-        const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
-        const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
-        const captured = mergeForgedSummaries(prevForged, session.state.blocks);
-        if (captured.length !== (prevForged?.length ?? 0)) {
-            session.metadata.codexForgedSummaries = captured;
-            markDirty(session);
-        }
-        // Codex recomputes its ledger from the next real request, but the
-        // usage we mint here must not read as an empty context — and must NEVER
-        // estimate from the raw unfolded `parsed.input` (which on a 682 MiB
-        // media session reports ~179M tokens) or echo a stale pre-fold spike
-        // above the auto-compact threshold (which would make Codex immediately
-        // re-trigger auto-compact in an endless loop). Report the lean folded
-        // context estimate, bounded below 50% of the model window.
-        const est = processedMessages.length > 0
-            ? estimateCoreMessages(processedMessages)
-            : typeof parsed.input === "string"
-                ? defaultCountTokens(parsed.input)
-                : Math.ceil(estimateJsonBytes(parsed.input ?? "") / 4);
-        const rawTotal = session.stats.lastInputTokens > 0
-            ? session.stats.lastInputTokens
-            : Math.max(est, 1);
-        const forgeCeiling = config.modelContextLimit > 0
-            ? Math.max(1, Math.floor(config.modelContextLimit * 0.5))
-            : rawTotal;
-        const total = rawTotal > forgeCeiling
-            ? Math.min(Math.max(est, 1), forgeCeiling)
-            : rawTotal;
-        codexForge = compactForm === "trigger"
-            ? {
-                kind: "trigger",
-                ...buildTriggerForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream),
-            }
-            : {
-                kind: "prompt",
-                ...buildPromptForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream),
-            };
-        log("info", `[${sessionId}] codex compact intercepted (${compactForm} form); forged ${stream ? "SSE" : "JSON"} with ${summaries.length} block summary(s), upstream not contacted`);
-    }
+    // E2 compaction forms were already evaluated and fast-returned inside the
+    // `try` block above whenever `codexForge` applied; any non-forged compaction
+    // (`BILI_CODEX_COMPACT=pass`, or stale-backlog catchup waiting for preflight
+    // refold) reaches here with `codexForge === undefined`.
 
     // #1479: Responses-wire twin of the #762 repair — fold + kernel round-trip
     // can leave a tool-call run without its reasoning item. Repair BEFORE the
@@ -1020,7 +1040,7 @@ export async function prepareResponses(
     // On an anchored WS delta turn where ingestAnchoredDelta already persisted the
     // verified tail append, skip ingestRowsNow/markDirty so a folded resident tail
     // never overwrites the unified transcript.
-    if (!anchoredDeltaLanded) {
+    if (!anchoredDeltaLanded && !emptyTurnPreserved && compactForm === undefined) {
         getStore().ingestRowsNow(session);
         // #5874 P2-final: the in-request snapshot flush above already persisted
         // this revision; re-arm the debounce only if the session mutated since

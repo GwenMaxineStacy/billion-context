@@ -53,7 +53,7 @@ import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } 
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectOpenaiTool, injectTool } from "./inject.js";
 import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { reconcilePreTurnCompaction } from "./compaction-lifecycle.js";
+import { reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./compaction-lifecycle.js";
 import { evaluateNudgePolicy } from "./nudge-policy.js";
 import { featureEnabled } from "../rollout.js";
 import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError } from "../storage/egress-record.js";
@@ -178,7 +178,7 @@ export async function prepareOpenai(
         inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
     }
     ++session.stats.requests;
-    reconcilePreTurnCompaction(session, "openai", log);
+    let openaiRebased = reconcilePreTurnCompaction(session, "openai", log);
     let openaiSystemText = "";
     let sysNotes: string[] = [];
     let openaiOutboundSystem: string | undefined;
@@ -296,6 +296,7 @@ export async function prepareOpenai(
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    let emptyTurnPreserved = false;
     // #7064 §8: hoisted so the end-of-prepare response-header block can stamp
     // the pin-mode signal (stage 0 runs inside the try below).
     let s0PinMode: "full" | "incremental" | null = null;
@@ -673,6 +674,13 @@ export async function prepareOpenai(
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
         await yieldToEventLoop();
+        let willInjectNudge = false;
+        let emergencyPressureHeld = false;
+        emptyTurnPreserved = wpHit === undefined && shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, openaiRebased || dshRebased || codexRebased);
+        if (emptyTurnPreserved) {
+            log("info", `[${sessionId}] zero-message openai request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
+            processedMessages = [];
+        } else {
         // #5293: re-anchor the nudge growth reference after a user-aborted turn (no-op otherwise).
         absorbAbortedTurnGrowth(session, tokenCount);
         // #6531: snapshot before the kernel pass so a 4xx reject of the
@@ -701,49 +709,11 @@ export async function prepareOpenai(
         // for every presentation below; unpinned turns fall back to the
         // legacy windowCores and are byte-identical to pre-fix behavior.
         if (wpHit !== undefined && s0.pinned !== null && s0.pinned.length === wpHit.view.length) {
-            // PINNED HIT turn: present the FULL stamped view as the raw tail
-            // and claim rawness. The full view is honest rawness — every
-            // position carries a stable id (declared host ids, re-stamped
-            // from the ledger prefix), so the #3285 authoritative-set sweep
-            // sees the complete set, retires nothing, and the pin ledger
-            // densifies by the window's worth. That is what tryIncrementalPin
-            // needs: with the ledger lagging the view (the #7064 pruned
-            // envelope only lands ~2-3 rows/turn while a tool_calling host
-            // appends ~5 wire elements/turn), n = T-C outruns the client's
-            // tail list L, the tail form degrades to the full signal every
-            // turn, and the anchor/unpinned ping-pong re-mints the id
-            // namespace turn after turn (h_ <-> host) — the ref/ts churn
-            // that rewrites acp tags mid-history and forks the prompt-cache
-            // prefix. Dense ledger + stable restamp = steady-state pure
-            // append. UNPINNED hit turns keep the #7064 behavior below.
-            // (The guard itself compares in CORE space: s0.pinned is the core
-            // array — one assistant message with tool_calls is ONE wire
-            // element but several cores — while wpHit.totalT is the RAW wire
-            // element count including the system row; comparing them only
-            // held in tool-call-free conversations, so every agent session
-            // fell through to the h_ windowCores fallback. On hit turns
-            // pinned derives from msgs, which IS wpHit.view, so view.length
-            // is the same-space shape check.)
             snapshotMessages(session, s0.pinned);
             session.lastMessagesFolded = false;
         } else {
             const ledgerWindow = wpHit?.windowCores;
             snapshotMessages(session, ledgerWindow ?? originalMessages);
-            // #7064 ledger drain (UNPINNED hit turns only): that snapshot is
-            // the ~2-row tail WINDOW — a verified suffix of the ledger (head
-            // check + pf-seq vouch for the prefix), NOT the complete log.
-            // Claiming rawness (lastMessagesFolded=false) makes the save
-            // present it as the raw tail, and the #3285 authoritative-set
-            // sweep then retires every prefix row the window omits — draining
-            // the msgid pin ledger (snapMsgIdLiveIds) to the window, so
-            // tryIncrementalPin sees ledger≈2 and the KDD#22 tail form
-            // degrades to the full form every turn (full-list body + 100k id
-            // validation + path=full ingest, alternating with window turns).
-            // Mark the tail non-raw: persist presents the envelope view, the
-            // sweep stays off, and the ledger keeps the watermark-protected
-            // prefix live (KDD#21 水位线以下存活行). Pinned hit turns take
-            // the full-view branch above and claim rawness there instead
-            // (complete authoritative set — the sweep retires nothing).
             if (wpHit !== undefined) session.lastMessagesFolded = true;
         }
         snapFlush = await SessionStore.flushOrSkip(session);
@@ -762,16 +732,6 @@ export async function prepareOpenai(
         storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
         turn.messages = attachSubagentSessions(turn.messages, session);
-        // Drop sub-viability fragments before any consumer sees them: a tiny
-        // range in the list makes batched compress attempts fail atomically
-        // (kernel validates the whole batch). Mirrors billion-context-pi.
-        // #3204: also drop DEAD-ref-bracketing spans at this single point so
-        // every downstream consumer (decision prompt + directive, prose nudge,
-        // emergency override, preflight length gates) sees only spans the
-        // submit gate can accept — no surface advertises a doomed span.
-        // #2638: also drop remembered structurally-dead spans (kernel preview
-        // returned "no new compressible messages") — a nudge advertising them
-        // steers the model into an atomically-refused compress call.
         if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
         nudge = turn.nudge;
         session.stats.contextTokens = tokenCount;
@@ -780,12 +740,6 @@ export async function prepareOpenai(
             const t = deriveTitle(msgs);
             if (t) session.meta.title = t;
         }
-        // #B3: resolveEgressAuthority (above) upserted the egress identity row
-        // BEFORE this derived-title block, so a fresh session's turn-1 title
-        // was stored as null and only landed on the next turn (the upsert runs
-        // per turn; a single-turn egress-on session then listed with a NULL
-        // title). Re-upsert now that session.meta.title is set. egressArmed
-        // excludes title-gen side requests, so this is a no-op there.
         if (egressArmed && session.meta.title) {
             try {
                 const st = getStore().egressOpLogStore();
@@ -795,12 +749,7 @@ export async function prepareOpenai(
             }
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
-        const {
-            decideTier1Arm,
-            decideFallbackOverride,
-            emergencyPressureHeld,
-            willInjectNudge,
-        } = evaluateNudgePolicy({
+        const nudgePolicy = evaluateNudgePolicy({
             session,
             nudge: turn.nudge,
             loopConfig,
@@ -812,27 +761,19 @@ export async function prepareOpenai(
             decide,
             messages: renderMsgs,
         });
+        const { decideTier1Arm, decideFallbackOverride } = nudgePolicy;
+        emergencyPressureHeld = nudgePolicy.emergencyPressureHeld;
+        willInjectNudge = nudgePolicy.willInjectNudge;
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId);
-        // #1001: a silent client history rewrite takes the same archive+prune path
-        // as an announced /compact boundary — syncBlocks above has already
-        // deactivated the blocks whose sources left the context. Skipped when
-        // the rewrite was just classified as dsh native compaction above
-        // (#2432) or codex local auto-compaction (#2372/#4521): it is already
-        // recorded as "native-compaction" and rebased — a second
-        // "unannounced-rewrite" entry beside it would present the substrate
-        // destruction as "another compressor fighting you".
         if (!dshRebased && !codexRebased) {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
-                // #4131: cross-build id re-mint (#3642) — fold-reconcile found every
-                // covered id on the wire; adopt instead of destroying.
                 recordConflict(session, "id-churn-adoption", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known; fold-reconcile re-anchored every covered id (0 unmatched) — bili-side id re-mint across builds (#3642), not a client rewrite — no compaction boundary (#4131)`);
                 log("info", `[${sessionId}] cross-build id churn adopted: hash-identity collapse (${rewrite.knownIncoming}/${rewrite.incomingTotal} pre-turn refs of ${rewrite.knownBefore} known) explained by fold-reconcile full re-anchor (0 unmatched) — skipping compaction boundary (#4131/#3642)`);
             } else if (rewrite.detected) {
-                // #2709: attribute a framing-absent rewrite to client-native compaction when bili witnessed the client's own compaction being refused — stops the phantom-second-compressor errand.
                 const dshWitness = dshNativeCompactionWitness(session, { incomingTotal: rewrite.incomingTotal, knownBefore: rewrite.knownBefore });
                 log("warn", `[${sessionId}] ${dshWitness !== undefined ? "client-native compaction landing (framing absent; attributed from refusal ledger)" : "unannounced client history rewrite"} detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001${dshWitness !== undefined ? "/#2709" : ""})`);
                 if (dshWitness !== undefined) {
@@ -845,6 +786,8 @@ export async function prepareOpenai(
         }
         applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
         reapOrphansLogged(session, msgs, log, sessionId);
+        if (emergencyPressureHeld && nudgeOutcome === undefined) nudgeOutcome = "gated";
+        }
         // [#1271/#1343] plugin mode: acp_retrieve already acked via the tool API; snapshot
         // the queued full text onto THIS forward (stays in the queue until commit/drop, so an
         // upstream failure drops-and-logs it instead of vanishing it).
@@ -945,22 +888,22 @@ export async function prepareOpenai(
         // trigger (preflight alone fires only at the hard limit). Ephemeral user
         // message — not persisted, never enters the agent's re-sent history,
         // prefix-cache-anchor safe.
-        if (willInjectNudge && turn.nudge) {
+        if (willInjectNudge && nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
             // gentle/over-limit T1 arms ask the model first; EMERGENCY and
             // tier>=2 keep the legacy advisory.
-            const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
+            const useDecide = decide !== undefined && nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1;
             // Nudge debug record fields (billion-context-pi #326 parity) —
             // computed from the PRE-nudge array so the turnKey is the user
             // message, stable across the turn's re-injections.
-            const nudgeMeta = nudgeDebugMeta(turn.nudge, rebuiltMessages);
+            const nudgeMeta = nudgeDebugMeta(nudge, rebuiltMessages);
             if (useDecide && ladderMode(session.metadata) === "fallback") {
                 consumeFallback(session.metadata);
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "openai");
+                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "openai");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
                         rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -971,7 +914,7 @@ export async function prepareOpenai(
                     nudgeOutcome = "skipped";
                 }
             } else if (useDecide) {
-                const ranges = turn.nudge.compressibleRanges ?? [];
+                const ranges = nudge.compressibleRanges ?? [];
                 // Mirror the post-try strict-echo repair on the stable prefix so
                 // the side call's bytes match the main request's cache line.
                 const stable = normalizeStrictEchoReasoning([...rebuiltMessages], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
@@ -983,7 +926,7 @@ export async function prepareOpenai(
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
                         rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -1000,10 +943,10 @@ export async function prepareOpenai(
                 }
             } else {
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "openai");
+                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "openai");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
                         rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -1126,11 +1069,13 @@ export async function prepareOpenai(
     // stashed prefix lives OUTSIDE the Session by design; the fold machinery
     // applies to the pin exactly as it already does for folded sessions.
     // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
-    getStore().ingestRowsNow(session);
-    // #5874 P2-final: the in-request snapshot flush above already persisted
-    // this revision; re-arm the debounce only if the session mutated since
-    // (stats probes land at the next flush) or the flush never landed.
-    if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    if (!emptyTurnPreserved) {
+        getStore().ingestRowsNow(session);
+        // #5874 P2-final: the in-request snapshot flush above already persisted
+        // this revision; re-arm the debounce only if the session mutated since
+        // (stats probes land at the next flush) or the flush never landed.
+        if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    }
     let wpResponseHeaders: Record<string, string> | undefined;
     if (wpFullText !== undefined && wpOutcome !== null && wpTurnStrip !== undefined) {
         wpResponseHeaders = finalizeWatermarkTurn(session, wpOutcome, {

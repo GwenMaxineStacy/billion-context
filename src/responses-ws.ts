@@ -1025,13 +1025,21 @@ export class ResponsesWsSession implements WsBridgeSession {
                 body = { ...priorRequest, ...requestFields, input: [...cp.output, ...(frame.input as unknown[])], stream: true };
                 anchoredTailSig = cp.tailSig;
                 deltaContinuation = { id: continuedId!, tail: frame.input as unknown[] };
+                approxBytes = estimateJsonBytes(body);
             } else {
                 // One serialization per turn (#4804 part A): admission measures the same wire
                 // string the envelope pushes below, against the receive budget knob
                 // instead of the fixed 100 MiB cap that killed long sessions pre-dispatch.
+                // Fast-path full replays (no previous_response_id, array input): `expand()`
+                // only strips `type` and `previous_response_id` while we add `"stream":true`,
+                // so `data.length + 32` bounds the serialized UTF-8 byte length in O(1)
+                // without walking a multi-hundred-MiB object tree.
+                const isDirectFullReplay =
+                    (frame.previous_response_id === undefined || frame.previous_response_id === null) &&
+                    Array.isArray(frame.input);
                 body = { ...this.history.expand(frame), stream: true };
+                approxBytes = isDirectFullReplay ? data.length + 32 : estimateJsonBytes(body);
             }
-            approxBytes = estimateJsonBytes(body);
             if (approxBytes > this.budget) {
                 refuse("request_too_large", `response.create exceeds the ${Math.round(this.budget / (1024 * 1024))} MiB request limit`, 413);
                 return;
@@ -1051,20 +1059,20 @@ export class ResponsesWsSession implements WsBridgeSession {
         for (const [key, value] of Object.entries(source.headers)) {
             if (!UPSTREAM_HOP_HEADERS.has(key) && !connectionHeaders.has(key) && !key.startsWith("sec-websocket-") && key !== "content-encoding") handshakeHeaders[key] = Array.isArray(value) ? value.join(", ") : String(value);
         }
-        // Prewarm probes (empty input, generate:false) are transport-layer
-        // noise, not conversation turns. Codex sends one on every new
-        // connection and expects only a terminal event back. Routing them
-        // through the ACP pipeline would normalize the empty input into a
-        // synthesized message (#1862) and record a phantom turn in the
-        // kernel's ref sequence, shifting every later fold anchor; injecting
-        // tools and compression prompts into a no-generation request is pure
-        // byte inflation. Forward verbatim on the upstream transport.
-        if (Array.isArray(body.input) && body.input.length === 0 && body.generate === false) {
+        // Prewarm probes (`generate: false` — either empty `input: []` on older
+        // Codex builds or prefix-warming `input: [developer, additional_tools]`
+        // on newer `codex-rs` builds) are transport/cache warmups, never
+        // conversational generation turns. Routing a non-empty `generate: false`
+        // probe through the ACP pipeline projects to `0` CoreMessages and causes
+        // `syncBlocks` to deactivate every active compression block while
+        // overwriting `session.lastMessages` with `[]`. Forward verbatim on the
+        // upstream transport and commit the warmup checkpoint on completion.
+        if (Array.isArray(body.input) && body.generate === false) {
             void (async () => {
                 const sendFrame = (payload: string): void => { if (peer.readyState === WebSocket.OPEN) peer.send(payload); };
                 let sawTerminal = false;
                 try {
-                    const response = await this.transport.fetch(this.context.upstreamUrl, { method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: JSON.stringify(body) });
+                    const response = await this.transport.fetch(this.context.upstreamUrl, { method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: serializeBodySafe(body) });
                     if (response.body === null) {
                         const text = await response.text();
                         if (!response.ok) {
