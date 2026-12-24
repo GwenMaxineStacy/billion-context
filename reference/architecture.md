@@ -16,6 +16,7 @@ billion-context/
 │   │   ├── budget.ts             #   chars/4 overhead measure outside the kernel fold space
 │   │   ├── chain-artifacts.ts    #   Allocation-free byte pre-filter for chain artifacts (#1421)
 │   │   ├── codex-catalog-cache.ts #   Same-credential, bounded offline model metadata for Codex discovery
+│   │   ├── compaction-lifecycle.ts #   Shared native-compaction rebase, 0-message preservation, and rewrite lifecycle helpers
 │   │   ├── context-window.ts     #   Context-window resolution (launcher model channel, beta headers)
 │   │   ├── dsh-compaction-guard.ts #   Rejects dsh whole-prefix compaction replays (#1729)
 │   │   ├── egress-lane-io.ts     #   Egress plane record/serve seam for the non-OpenAI lanes: serve rebuilds the recorded core view from the flow tables, record appends the turn's outbound core as sparse ops (#7398 ruling 7439-4)
@@ -41,11 +42,14 @@ billion-context/
 │   │   ├── fastpath.ts           #   Watermark fastpath: full-resend turns decode head + tail only (#5403)
 │   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
 │   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417)
+│   │   ├── nudge-policy.ts       #   Unified cross-protocol nudge eligibility and emergency self-heal override policy
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
+│   │   ├── takeover-machine.ts   #   Cross-protocol ACP context takeover state machine
 │   │   ├── thread-tracking.ts    #   Anthropic Threads previous_message_id repair (#2701)
 │   │   ├── threads-lane.ts       #   Anthropic Threads lane: mirror, budget, reforge (#2926)
 │   │   ├── thinking-posture.ts   #   Signature-less thinking posture: 400-wording detector + wire strip + session memory (#5998)
+│   │   ├── tool-surface.ts       #   Recursive Codex namespace and wire tool-declaration observer
 │   │   ├── update-actions.ts     #   Web Updates tab actions over the self-updater (#3719)
 │   │   └── stream-io.ts          #   Small response-body reader for non-2xx inspection
 │   ├── knobs.ts                  # Single knob resolver: env > config file > default (#2030)
@@ -308,6 +312,7 @@ billion-context/
 │   ├── install-ref.ts            # bili install <ref>: source build from a git ref (branch/tag/PR) + auto-pin (#7806)
 │   ├── invariant-judge.ts        # Outbound-invariant judge: did bili rewrite client history this request (#3842)
 │   ├── lane-credentials.ts       # Per-lane upstream credential override (apiKeyEnv/credentialRef) (#2336)
+│   ├── large-json.ts             # Single-pass SIMD Buffer JSON parser and chunked serializer for >512 MiB payloads
 │   ├── listen-policy.ts          # EADDRINUSE decision table: same-port wait, twin exit, newer adoption (#3044)
 │   ├── liveness.ts               # Three-state alive/busy/dead liveness probing (#3654)
 │   ├── mitm-domains.ts           # Default MITM domain list + subdomain matcher (cycle-free leaf)

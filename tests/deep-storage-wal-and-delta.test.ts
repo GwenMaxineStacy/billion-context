@@ -156,6 +156,10 @@ test("P1.3: planIngestDelta stays on path=delta when only volatile wireIndex shi
 
 test("P1.4: mid-turn markDirty while inFlight>0 and lastMessagesFolded=true must defer until snapshotMessages so tail_json is not clobbered", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-tail-guard-"));
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    const prevWriter = process.env.BILI_STORAGE_JSON_WRITER;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_STORAGE_JSON_WRITER = "off";
     const ss = new SessionStore({ enabled: true, dir });
     _setStoreForTest(ss);
     try {
@@ -197,6 +201,10 @@ test("P1.4: mid-turn markDirty while inFlight>0 and lastMessagesFolded=true must
         const markAfterSnap = store?.ingestWatermark(s.id);
         assert.equal(markAfterSnap?.tailSeqs.length, 12, "deferred save must land full 12-msg raw tail after snapshotMessages");
     } finally {
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        if (prevWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+        else process.env.BILI_STORAGE_JSON_WRITER = prevWriter;
         (ss as unknown as { shadow?: { close?: () => void } }).shadow?.close?.();
         fs.rmSync(dir, { recursive: true, force: true });
     }

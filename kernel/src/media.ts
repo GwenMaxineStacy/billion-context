@@ -639,6 +639,13 @@ const BENIGN_RESPONSES_SYSTEM_KEYS = new Set([
   "internal_chat_message_metadata_passthrough",
 ]);
 
+function isBenignResponsesItemMetadata(v: unknown): boolean {
+  if (v === undefined || v === null) return true;
+  const o = asObj(v);
+  if (!o) return false;
+  return Object.keys(o).every((k) => k === "turn_id" && typeof o[k] === "string");
+}
+
 function isBenignResponsesTextPart(part: unknown): boolean {
   const o = asObj(part);
   if (!o) return false;
@@ -666,7 +673,13 @@ export function isPlainTextMidHistorySystemItem(
   const m = asObj(raw);
   if (!m) return false;
   if (wire === "responses") {
-    if (Object.keys(m).some((k) => !BENIGN_RESPONSES_SYSTEM_KEYS.has(k))) {
+    if (
+      Object.keys(m).some((k) =>
+        k === "metadata"
+          ? !isBenignResponsesItemMetadata(m.metadata)
+          : !BENIGN_RESPONSES_SYSTEM_KEYS.has(k),
+      )
+    ) {
       return false;
     }
     if (typeof m.content === "string") return true;

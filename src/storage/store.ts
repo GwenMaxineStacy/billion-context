@@ -1610,7 +1610,14 @@ export class UnifiedStore {
 
     ingestSession(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] },
+        delta?: {
+            trustedSeq: number;
+            boundaryMsgId: string;
+            boundaryHash: string;
+            boundaryIdentity?: string;
+            boundaryProbeIdentity?: string;
+            trustedTailSeqs: number[];
+        },
         opts?: { completeLog?: boolean; envelopeImport?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
@@ -1685,14 +1692,15 @@ export class UnifiedStore {
                 watermark = mapped[mapped.length - 1].abs;
             } else if (delta) {
                 const probe = this.probeIngestBoundary(s.sessionId, delta.trustedSeq);
+                const expectedBoundaryIdentity = delta.boundaryProbeIdentity ?? delta.boundaryIdentity;
                 const boundaryMatches = probe !== null && probe.msgId === delta.boundaryMsgId && (
                     probe.contentHash === delta.boundaryHash
                         ? true
                         : Boolean(
-                            delta.boundaryIdentity &&
-                            delta.boundaryIdentity.length > 0 &&
-                            probe.identity === delta.boundaryIdentity &&
-                            this.verifyBoundaryContentIdentity(probe.contentHash, delta.boundaryIdentity),
+                            expectedBoundaryIdentity &&
+                            expectedBoundaryIdentity.length > 0 &&
+                            (probe.identity === expectedBoundaryIdentity || delta.boundaryProbeIdentity !== undefined) &&
+                            this.verifyBoundaryContentIdentity(probe.contentHash, expectedBoundaryIdentity),
                         )
                 );
                 if (!boundaryMatches) {
@@ -3375,13 +3383,21 @@ export class UnifiedStore {
                 }
             }
             // Zero-re-mint upgrade seam: if an image core transitions from legacy
-            // 3x sidecars to 1x sidecar, msg_id stays identical while identity shifts;
-            // reuse the unclaimed live seq in place as a repair (preserving #4390 D4-1
-            // seq stability and avoiding rewriting multi-MB media CAS blobs).
-            if (abs === undefined && m.media && m.media.length > 0) {
+            // 3x sidecars to 1x sidecar, OR a pre-upgrade row's `messages.identity`
+            // column predates volatile wire-item metadata stripping while its
+            // tamper-evident CAS content blob yields the exact same normalized
+            // `ident`, reuse the unclaimed live seq in place as a repair
+            // (preserving #4390 D4-1 seq stability and avoiding duplicate rows).
+            if (abs === undefined) {
                 const candidates = liveSeqByMsgId.get(m.msgId);
                 if (candidates) {
-                    const hit = candidates.find((cand) => !claimedSeqs.has(cand));
+                    const isMediaRow = Boolean(m.media && m.media.length > 0);
+                    const hit = candidates.find((cand) => {
+                        if (claimedSeqs.has(cand)) return false;
+                        if (isMediaRow) return true;
+                        const storedHash = hashBySeq.get(cand);
+                        return storedHash !== undefined && this.verifyBoundaryContentIdentity(storedHash, ident);
+                    });
                     if (hit !== undefined) {
                         abs = hit;
                         seqByIdentity.set(key, abs);
