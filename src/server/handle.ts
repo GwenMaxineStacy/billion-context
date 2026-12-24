@@ -33,7 +33,7 @@ import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient
 import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
-import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { WS_PRE_PARSED_BODY_PROP, type WsPreParsedBody } from "../responses-ws.js";
 import { bodiesEqual, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import { classifyCompactionRequest } from "./compaction-lifecycle.js";
@@ -73,7 +73,7 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
+import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isCodexAuxiliaryRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
@@ -1581,6 +1581,10 @@ async function handleRequest(
         const opencodeTitleSidecar = isOpencodeTitleRequest(protocol, parsed)
             && (typeof req.headers["user-agent"] === "string"
                 && req.headers["user-agent"].startsWith("opencode/"));
+        const codexAuxSidecar = sideAgent !== "main" && isCodexAuxiliaryRequest(req.headers, parsed);
+        const ccAutoModeSidecar = protocol === "anthropic" && sideAgent !== "main"
+            && !autoModeForgeEnabled()
+            && isAutoModeClassifier(parsed as AnthropicRequestBody);
         const sideRequestLike = !countTokens && !responsesCompact && protocol !== null
             && (isSideRequest(parsed, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose)
                 // #2503: dsh title sidecar — its output budget grew past the
@@ -1611,6 +1615,8 @@ async function handleRequest(
                  // #5135: the claude code title sidecar stays off the raw-key
                  // anchor claim and off the kernel pipeline entirely.
                  || ccTitleSidecar
+                 || ccAutoModeSidecar
+                 || codexAuxSidecar
                  // #6884: the wire-client auxiliary sidecars (clause evidence
                  // above) — same raw-key/anchor discipline as ccTitleSidecar:
                  // verbatim passthrough, kernel state untouched, no |sub: fork.
@@ -2173,7 +2179,7 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined &&
+        } else if (clientProvided && zcodeMemory === undefined && !sideRequestLike &&
             // KDD #25 (discussions/7735): an egress-on session resolves identity
             // from the op log + its sessions identity row, not from the
             // content-chain map — skip the #1486 identified-client tracking for
@@ -2371,7 +2377,7 @@ async function handleRequest(
         // now set) skips the redundant read-only link; on a miss the link
         // lands on the SAME first request (pi RLM children: no replay, link
         // as before — no deferral, no timing change).
-        if (clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
+        if (clientProvided && !anonAffinity && !sideRequestLike && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
             const loadParent = (id: string): Session | undefined => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined;
             // #5608-B: where the honest-NULL arm actually lives — the PROVEN
             // identity paths only: weak/strong resume adoptions (maybeAdoptResume,
@@ -2816,7 +2822,7 @@ async function handleRequest(
         // outputBudgetHighWater from it would poison the first starved restore
         // (title requests arrive FIRST, at session start). Starved all-bili requests
         // never reach here demoted: stripLeakedBiliTools vetoes them per #546.
-        if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility) {
+        if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility && !codexAuxSidecar && !ccAutoModeSidecar) {
             // #3438: the dsh host contract (pi-ai buildBaseOptions) stamps the model-declared
             // maxTokens on every main turn, so on this lane a below-ceiling tool-carrying
             // budget is a raw-history collapse, not intent — arm the mid-band rescue.
@@ -3011,7 +3017,7 @@ async function handleRequest(
         // #5135: ccTitleSidecar joins the intent set so the title call rides
         // the #388 passthrough (kernel state untouched) like every other
         // recognized side request.
-        const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
+        const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar || ccAutoModeSidecar || codexAuxSidecar
             || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || opencodeTitleSidecar;
         // #388/#2157 follow-up: side requests must not touch kernel state under
         // a public-fork receipt either. The receipt's first-request check above
@@ -3036,37 +3042,34 @@ async function handleRequest(
         // #2500 server-tool utility shape) diverts under a receipt.
         // #2170 measure 1: the decision itself is resolveSideLane() (pure,
         // truth-table-tested); demotedSide ⊆ lane==="side" by construction.
-        const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : undefined });
+        const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : codexAuxSidecar ? "codex auxiliary/review sidecar" : ccAutoModeSidecar ? "claude-code auto-mode classifier passthrough (#2740)" : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : undefined });
         if (sideLane.lane === "side") {
-            // #554: the passthrough below skips EVERY input-side guard by design
-            // (#388) — a full-history side request over the window is a
-            // guaranteed upstream 400 (and title-gen/probe clients re-issue it,
-            // hammering the upstream). Gate on the raw body estimate and fail
-            // fast locally instead of forwarding (#301 precedent).
-            const reqModel = requestModel;
-            // #1110: only a genuine overflow arm bounds the guard — never the
-            // nudge baseline (lastInputTokens). A healthy compressed host turn
-            // keeps that baseline low, which permanently 413'd an unrelated
-            // in-process caller's fixed-size request even though it fit the
-            // model's real window. overflowArmTokens is set ONLY by an upstream
-            // context-overflow 400 and cleared by the next real usage report.
-            const armedForGuard = typeof session.stats.overflowArmTokens === "number" && session.stats.overflowArmTokens > 0 ? session.stats.overflowArmTokens : 0;
-            const guard = sideRequestGuard(parsed, protocol, reqConfig.modelContextLimit, imageBillingFor(opts, route?.rewrittenUrl ?? upstreamOrigin), imageTokenCapFor(opts, route?.rewrittenUrl ?? upstreamOrigin), headroomCap, armedForGuard, imageReserveFor(session, protocol, parsed, opts, route?.rewrittenUrl ?? upstreamOrigin), shouldReserveOutputHeadroom(protocol, normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin), requestModel));
-            if (guard.blocked) {
-                log("warn", `[${session.id}] side request (~${guard.estimate} tokens) ≥ effective window ${guard.limit} (model=${reqModel ?? "?"}) — NOT forwarded: guaranteed upstream 400 (side requests bypass preflight by design, #388)`);
-                if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-                    res.writeHead(413, { "content-type": "application/json" });
-                    res.end(JSON.stringify({
-                        error: {
-                            type: "server_error",
-                            code: "side_request_payload_too_large",
-                            message: `side request payload ~${guard.estimate} tokens reaches the effective context window ${guard.limit} (model=${reqModel ?? "unknown"}); NOT forwarded — side requests bypass compression by design (#388). Shrink the conversation or raise the model's context window.`,
-                            retryable: false,
-                        },
-                    }));
+            // Host authorization / approval-reviewer / Codex internal auxiliary
+            // planes (Codex `codex-auto-review` / Guardian / memory sidecars,
+            // dsh auto-review, Claude Code auto-mode classifier with forge off)
+            // are owned by the host/upstream, NOT bili's compression budget:
+            // never locally 413-block them against `compress.modelContextLimit`.
+            const unconditionalReviewPassthrough = codexAuxSidecar || dshReviewSidecar || ccAutoModeSidecar;
+            if (!unconditionalReviewPassthrough) {
+                const reqModel = requestModel;
+                const armedForGuard = typeof session.stats.overflowArmTokens === "number" && session.stats.overflowArmTokens > 0 ? session.stats.overflowArmTokens : 0;
+                const guard = sideRequestGuard(parsed, protocol, reqConfig.modelContextLimit, imageBillingFor(opts, route?.rewrittenUrl ?? upstreamOrigin), imageTokenCapFor(opts, route?.rewrittenUrl ?? upstreamOrigin), headroomCap, armedForGuard, imageReserveFor(session, protocol, parsed, opts, route?.rewrittenUrl ?? upstreamOrigin), shouldReserveOutputHeadroom(protocol, normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin), requestModel));
+                if (guard.blocked) {
+                    log("warn", `[${session.id}] side request (~${guard.estimate} tokens) ≥ effective window ${guard.limit} (model=${reqModel ?? "?"}) — NOT forwarded: guaranteed upstream 400 (side requests bypass preflight by design, #388)`);
+                    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+                        res.writeHead(413, { "content-type": "application/json" });
+                        res.end(JSON.stringify({
+                            error: {
+                                type: "server_error",
+                                code: "side_request_payload_too_large",
+                                message: `side request payload ~${guard.estimate} tokens reaches the effective context window ${guard.limit} (model=${reqModel ?? "unknown"}); NOT forwarded — side requests bypass compression by design (#388). Shrink the conversation or raise the model's context window.`,
+                                retryable: false,
+                            },
+                        }));
+                    }
+                    logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
+                    return;
                 }
-                logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
-                return;
             }
             const sideReason = sideLane.reason;
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
@@ -3077,34 +3080,21 @@ async function handleRequest(
             if (protocol === "responses" && Array.isArray(sideInput)) {
                 const { items, replaced, dropped } = replaceBiliCompactionItems(sideInput);
                 if (replaced + dropped > 0) {
-                    sideBody = Buffer.from(JSON.stringify({ ...parsed, input: items }));
+                    sideBody = serializeJsonToBuffer({ ...parsed, input: items });
                     log("info", `[${session.id}] side request normalized bili compaction handoffs (replaced=${replaced}, dropped=${dropped})`);
                 }
             }
             sideBody = scrubCompatDrop(sideBody, compatDropPaths, log);
             sideBody = scrubMsgIdFields(sideBody, log);
-            // #6880 + envelope (egressplane gate finding 2026-12-05): a side
-            // request that still carries the envelope fields (clients must
-            // not attach them on declared-purpose dispatches — dsh-native
-            // skips them) has no splice on this lane: the side lane is
-            // passthrough. Strip both bili-only carriers before the relay so
-            // the upstream never sees them; the minimal body then carries no
-            // vendor conversation and the upstream rejects it loudly, by
-            // design (loud failure beats a silent leak of internal fields).
             if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
                 && ("x_bili_env" in parsed || "x_bili_system" in parsed)) {
-                // Re-serialize from the post-scrub buffer, not the pre-scrub
-                // `parsed`: scrubCompatDrop/scrubMsgIdFields removed fields
-                // from their own copies, and spreading the original object
-                // would resurrect them (the #6539/#1757 contract — bili-internal
-                // fields never reach the upstream).
                 let cur: unknown = parsed;
                 try { cur = parseJsonBuffer(sideBody) as Record<string, unknown>; } catch { /* sideBody unparseable: keep the pre-scrub object */ }
                 if (cur !== null && typeof cur === "object" && !Array.isArray(cur)) {
                     const stripped = { ...(cur as Record<string, unknown>) };
                     delete stripped["x_bili_env"];
                     delete stripped["x_bili_system"];
-                    sideBody = Buffer.from(JSON.stringify(stripped));
+                    sideBody = serializeJsonToBuffer(stripped);
                     log("warn", `[${session.id}] side request carried the envelope field — stripped before relay (no vendor conversation left; the upstream rejects it by design)`);
                 }
             }
@@ -3691,9 +3681,39 @@ async function handleRequest(
                 if (isCodexCompactTrigger) {
                     const mode = codexCompactMode();
                     const gatePre = codexCompactGatePre(session, reqConfig.modelContextLimit);
-                    if (mode === "intercept" && gatePre) prepared = await runPrepare();
+                    if ((mode === "intercept" && gatePre) || mode === "takeover") {
+                        prepared = await runPrepare();
+                        if (mode === "takeover" && prepared && !prepared.codexForge) {
+                            const catchup = await preflightCompressIfNeeded(
+                                prepared,
+                                runPrepare,
+                                req,
+                                bodyBuffer,
+                                res,
+                                opts,
+                                core,
+                                reqConfig,
+                                nativeWindow,
+                                requestModel,
+                                resolvedNativeWindow,
+                                windowShrinkReason,
+                                route,
+                                affinity,
+                                anonAffinity !== null,
+                                log,
+                                instanceId,
+                                v1Meta,
+                                true,
+                                true,
+                            );
+                            if (!isPreflightFailFast(catchup)) {
+                                prepared = catchup;
+                            }
+                        }
+                    }
                     if (prepared) memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
                     if (prepared?.codexForge) {
+                        prepared.resetAfterSuccess = undefined;
                         return { body: prepared.body, prepared };
                     }
                     // runPrepare may have mutated parsed before failing to forge.
@@ -3862,8 +3882,25 @@ async function handleRequest(
                 }
                 // A locally-served codex compaction forge never reaches an
                 // upstream: preflight would burn summarization rounds for a
-                // reply that is already forged (#3008 prompt form).
-                if (!countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane) {
+                // reply that is already forged (#3008 prompt form). However,
+                // when a prompt-form compaction skipped forging ONLY because
+                // uncovered turns exceed the window (`needsStaleCompactCatchup`),
+                // run catch-up preflight folding first so `runPrepare()` inside
+                // preflight folds the backlog into reversible blocks and
+                // automatically populates `codexForge` without hitting upstream
+                // native compaction.
+                const compactModeNow = codexCompactMode();
+                const needsStaleCompactCatchup =
+                    isCodexCompactPrompt &&
+                    !prepared.codexForge &&
+                    codexCompactIntercepts(compactModeNow) &&
+                    isCodexHost(req.headers);
+                const needsStrictCompactTakeover =
+                    compactModeNow === "takeover" &&
+                    !prepared.codexForge &&
+                    isCodexHost(req.headers) &&
+                    (isCodexCompactPrompt || responsesCompact);
+                if (!countTokens && (!responsesCompact || needsStrictCompactTakeover) && !prepared.codexForge && !prepared.threadsLane) {
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
                         runPrepare,
@@ -3886,7 +3923,8 @@ async function handleRequest(
                         log,
                         instanceId,
                         v1Meta,
-                        isOverflowRefold,
+                        isOverflowRefold || needsStaleCompactCatchup || needsStrictCompactTakeover,
+                        needsStrictCompactTakeover,
                     );
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and
@@ -3945,6 +3983,11 @@ async function handleRequest(
                         return null;
                     }
                     prepared = outcome;
+                    if (prepared.codexForge) {
+                        // Catch-up preflight folded the stale backlog and runPrepare()
+                        // forged the compaction locally — not a native passthrough compact.
+                        prepared.resetAfterSuccess = undefined;
+                    }
                 }
                 // #1266: capture the CLIENT's raw incoming wire AFTER session
                 // binding so the filename carries the session id — INCOMING↔REQ

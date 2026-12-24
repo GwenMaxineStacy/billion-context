@@ -43,7 +43,7 @@ import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
-import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
+import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import { estimateJsonBytes, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
@@ -618,7 +618,7 @@ export async function prepareResponses(
             compactionTrigger: isCompactionTrigger,
             nudgeHeldAfterReject,
             decide,
-            healthWindow: codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined,
+            healthWindow: codexLane && codexCompactIntercepts() ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined,
             messages: renderMsgs,
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
@@ -846,8 +846,10 @@ export async function prepareResponses(
     // instead of a foreign compaction blob (the prompt form alone otherwise
     // re-caches the full unfolded history, 720k tokens in the #3008 incident).
     let codexForge: Prepared["codexForge"] | undefined;
+    const compactMode = codexCompactMode();
+    const compactIntercepts = codexCompactIntercepts(compactMode);
     let uncoveredTextTokens = 0;
-    if (compactForm === "prompt" && config.modelContextLimit > 0 && originalMessages.length > 0) {
+    if (compactForm !== undefined && config.modelContextLimit > 0 && originalMessages.length > 0) {
         const coveredIds = new Set<string>();
         for (const b of session.state.blocks) {
             if (!b.active) continue;
@@ -862,15 +864,25 @@ export async function prepareResponses(
         compactForm === "prompt" &&
         config.modelContextLimit > 0 &&
         uncoveredTextTokens >= config.modelContextLimit;
-    if (promptForgeStaleBacklog && codexCompactMode() === "intercept" && isCodexHost(req.headers)) {
+    if (promptForgeStaleBacklog && compactIntercepts && isCodexHost(req.headers)) {
         log("warn", `[${sessionId}] codex compact (prompt form) NOT forged: unfolded history (~${uncoveredTextTokens} tok) exceeds window (${config.modelContextLimit}) — forging stale block summaries would discard unsummarized turns; forwarding through overflow-refold pipeline`);
     }
+    const promptCaughtUpWithBlocks =
+        compactForm === "prompt" &&
+        !promptForgeStaleBacklog &&
+        config.modelContextLimit > 0 &&
+        uncoveredTextTokens < config.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO &&
+        session.state.blocks.some((b) => b.active);
+    const strictTakeoverWithBlocks =
+        compactMode === "takeover" &&
+        !promptForgeStaleBacklog &&
+        session.state.blocks.some((b) => b.active);
     if (transformOk
         && compactForm !== undefined
         && !promptForgeStaleBacklog
-        && codexCompactMode() === "intercept"
+        && compactIntercepts
         && isCodexHost(req.headers) // #3686: host policy, not wire profile
-        && codexCompactGate(session, config.modelContextLimit, transformOk)) {
+        && (codexCompactGate(session, config.modelContextLimit, transformOk) || promptCaughtUpWithBlocks || strictTakeoverWithBlocks)) {
         const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
         const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
         const captured = mergeForgedSummaries(prevForged, session.state.blocks);
@@ -881,18 +893,24 @@ export async function prepareResponses(
         // Codex recomputes its ledger from the next real request, but the
         // usage we mint here must not read as an empty context — and must NEVER
         // estimate from the raw unfolded `parsed.input` (which on a 682 MiB
-        // media session reports ~179M tokens and causes Codex to immediately
-        // re-trigger auto-compact on every turn). Prefer the session's measured
-        // `lastInputTokens`; only fall back to the folded `processedMessages`
-        // estimate when `lastInputTokens` is stale/zero.
+        // media session reports ~179M tokens) or echo a stale pre-fold spike
+        // above the auto-compact threshold (which would make Codex immediately
+        // re-trigger auto-compact in an endless loop). Report the lean folded
+        // context estimate, bounded below 50% of the model window.
         const est = processedMessages.length > 0
             ? estimateCoreMessages(processedMessages)
             : typeof parsed.input === "string"
                 ? defaultCountTokens(parsed.input)
                 : Math.ceil(estimateJsonBytes(parsed.input ?? "") / 4);
-        const total = session.stats.lastInputTokens > 0
+        const rawTotal = session.stats.lastInputTokens > 0
             ? session.stats.lastInputTokens
             : Math.max(est, 1);
+        const forgeCeiling = config.modelContextLimit > 0
+            ? Math.max(1, Math.floor(config.modelContextLimit * 0.5))
+            : rawTotal;
+        const total = rawTotal > forgeCeiling
+            ? Math.min(Math.max(est, 1), forgeCeiling)
+            : rawTotal;
         codexForge = compactForm === "trigger"
             ? {
                 kind: "trigger",
@@ -1052,7 +1070,7 @@ export async function prepareResponses(
         prompts,
         surface,
         renderTags,
-        resetAfterSuccess: isCompactionTrigger,
+        resetAfterSuccess: isCompactionTrigger && codexForge === undefined,
         codexForge,
         dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId),
     };
@@ -1100,8 +1118,9 @@ export function prepareResponsesCompact(
     // request passes through verbatim without running processTurn (no state
     // mutation as a side effect of a compact that will not be intercepted).
     // #3686: host policy, not wire profile — declared plugin hosts are exempt.
-    if (codexCompactMode() !== "intercept" || !isCodexHost(req.headers) || !Array.isArray(parsed.input)
-        || !codexCompactGatePre(session, config.modelContextLimit)) {
+    const compactMode = codexCompactMode();
+    if (!codexCompactIntercepts(compactMode) || !isCodexHost(req.headers) || !Array.isArray(parsed.input)
+        || (compactMode !== "takeover" && !codexCompactGatePre(session, config.modelContextLimit))) {
         return base;
     }
     // The state commit below is all-or-nothing: every non-forge path restores
@@ -1126,7 +1145,17 @@ export function prepareResponsesCompact(
         session.state = turn.state;
         adoptContentStore(session, turn.contentStore);
         transformOk = true;
-        if (!codexCompactGate(session, config.modelContextLimit, transformOk)) {
+        if (compactMode === "takeover" && !session.state.blocks.some((b) => b.active)) {
+            // Expose the projected messages & minted refs to handle.ts's
+            // catch-up preflight fold so `bili` folds into reversible SQLite
+            // blocks first and re-enters prepareResponsesCompact to forge locally.
+            return {
+                ...base,
+                originalMessages: projection.msgs,
+                processedMessages: turn.messages,
+            };
+        }
+        if (compactMode !== "takeover" && !codexCompactGate(session, config.modelContextLimit, transformOk)) {
             session.state = prevState;
             session.contentStore = prevStore;
             session.contentStoreDirty = prevStoreDirty;
@@ -1145,7 +1174,7 @@ export function prepareResponsesCompact(
         snapshotMessages(session, projection.msgs);
         markDirty(session);
         log("info", `[${session.id}] codex compact intercepted (endpoint); forged history with ${output.length} item(s), upstream not contacted`);
-        return { ...base, codexForge: { kind: "endpoint", body: JSON.stringify({ output }), contentType: "application/json" } };
+        return { ...base, resetAfterSuccess: false, codexForge: { kind: "endpoint", body: JSON.stringify({ output }), contentType: "application/json" } };
     } catch (err) {
         session.state = prevState;
         session.contentStore = prevStore;
