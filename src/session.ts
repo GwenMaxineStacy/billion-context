@@ -1935,7 +1935,9 @@ export function resetSessionCompression(session: Session): void {
     consumeFallback(session.metadata);
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
-    session.metadata.nativeCompactionAt = Date.now();
+    const resetAt = Date.now();
+    session.metadata.nativeCompactionAt = resetAt;
+    session.metadata.orphanJournalClearedAt = resetAt;
     markDirty(session);
 }
 

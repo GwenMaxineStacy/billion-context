@@ -382,6 +382,14 @@ async function handleRequest(
     // downstream stage (admin gate, /bili/ tunnel admission, protocol detection)
     // sees the same origin-form request a direct connection would send. Must run
     // before handleAdminRoute so the admin gate judges the stripped path.
+    const forwardAfterLocalPrepare: typeof forward = (...args) => {
+        // #5794: DecodedRequestAdmission bounds concurrent local decode +
+        // prepare/ingest work, NOT multi-minute upstream LLM streaming wait.
+        // Release the slot as soon as local processing hands off to upstream
+        // egress (outer finally in handleRequestWrapper stays as backstop).
+        admission.release();
+        return forward(...args);
+    };
     const selfLocalPath = selfAddressedLocalPath(req.url ?? "", req.socket.localPort);
     if (selfLocalPath !== undefined) req.url = selfLocalPath;
 
@@ -591,16 +599,17 @@ async function handleRequest(
         if (!passthroughMark && protocol !== null && hasInboundBody()) {
             try {
                 if (wsPreParsed !== undefined) {
-                    admission.observe(inboundBytes);
+                    // Pre-parsed WebSocket `response.create` dispatches carry an
+                    // already-parsed JS object from `ResponsesWsSession` (zero
+                    // content-encoding decompression and zero second JSON.parse
+                    // in handle.ts); per-connection turn serialization and byte
+                    // caps are already enforced on the WS session. Charging a
+                    // decode slot here caused 503 WS error frames that tore down
+                    // Codex WebSockets (close_code=1006) and wiped delta state.
                 } else {
-                    const decoded = await decodeRequestBody(headerValue(req, "content-encoding"), bodyBuffer, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) });
-                    // #5794: identity (uncompressed) bodies never fire the onBytes
-                    // hook above — it only runs inside the decompression path — so
-                    // they were invisible to the large-body slot budget (a 51.2 MiB
-                    // plain-JSON body consumed no slot at all). Observe the decoded
-                    // size here; idempotent — a compressed body already observed
-                    // via onBytes is admitted and this no-ops.
-                    admission.observe(decoded.body.byteLength);
+                    await admission.waitAndObserve(bodyBuffer.byteLength, { signal: decodingSignal });
+                    const decoded = await decodeRequestBody(headerValue(req, "content-encoding"), bodyBuffer, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => { admission.tryObserve(bytes); } });
+                    await admission.waitAndObserve(decoded.body.byteLength, { signal: decodingSignal });
                     // #5794 item 2: the slot budget above caps CONCURRENCY of large
                     // decodes; a SINGLE oversized body still burns the event loop
                     // for seconds in the JSON.parse + normalization sweep (the
@@ -683,7 +692,12 @@ async function handleRequest(
         // a COPY: the relay still forwards the original bytes with content-
         // encoding intact.
         if (protocol !== null && req.method === "POST" && bodyBuffer.length > 0
-            && await detectPassthroughDshCompactionCall(protocol, bodyBuffer, headerValue(req, "content-encoding"), async (enc, buf) => (await decodeRequestBody(enc, buf, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) })).body)) {
+            && await detectPassthroughDshCompactionCall(protocol, bodyBuffer, headerValue(req, "content-encoding"), async (enc, buf) => {
+                await admission.waitAndObserve(buf.byteLength, { signal: decodingSignal });
+                const dec = await decodeRequestBody(enc, buf, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => { admission.tryObserve(bytes); } });
+                await admission.waitAndObserve(dec.body.byteLength, { signal: decodingSignal });
+                return dec.body;
+            })) {
             dshPassthroughGuardStats.refusals += 1;
             // #3013/#3022 (A3): first refusal warns; then every
             // DSH_REFUSAL_STORM_LOG_EVERY-th refusal logs an info so an
@@ -703,7 +717,7 @@ async function handleRequest(
             return;
         }
         log("debug", `passthrough: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — unattributed in-process caller (#1117), relaying verbatim`);
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forwardAfterLocalPrepare(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     // #5795: pre-ingest 429-hold fast path — while the egress governor holds
@@ -773,7 +787,7 @@ async function handleRequest(
     if (bypass) {
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forwardAfterLocalPrepare(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     const countTokens = isCountTokensRequest(req.method ?? "GET", urlPath, bodyBuffer.length > 0);
@@ -874,7 +888,7 @@ async function handleRequest(
         v1ConvId = extractConversationId(unwrapped.inner) ?? undefined;
         if (isV1BackgroundSideRequest(unwrapped.meta, unwrapped.inner)) {
             log("info", `v1internal background utility call (requestType=${typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro"}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
-            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
+            await forwardAfterLocalPrepare(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
             return;
         }
         log("debug", `v1internal envelope unwrapped (model=${v1Model ?? "?"} convId=${v1ConvId ?? "none"})`);
@@ -901,7 +915,7 @@ async function handleRequest(
                 }
                 log("warn", `[commandcode] declared endpoint body is not a convertible streaming CLI conversation — relaying verbatim to ${maskUrlsInText(upstreamOrigin)} (#1295) — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, scrubMsgIdFields(ensureBodyBuffer(), log), null, core, config, log, route, instanceId, undefined);
+            await forwardAfterLocalPrepare(req, res, opts, scrubMsgIdFields(ensureBodyBuffer(), log), null, core, config, log, route, instanceId, undefined);
             return;
         }
         parsed = unwrapped.body;
@@ -929,7 +943,7 @@ async function handleRequest(
                 }
                 log("warn", `[zed] /completions envelope body is not a convertible zed cloud request — relaying verbatim to ${maskUrlsInText(upstreamOrigin)} — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, ensureBodyBuffer(), null, core, config, log, route, instanceId, undefined);
+            await forwardAfterLocalPrepare(req, res, opts, ensureBodyBuffer(), null, core, config, log, route, instanceId, undefined);
             return;
         }
         parsed = unwrapped.innerBody;
@@ -1074,7 +1088,7 @@ async function handleRequest(
                     log("warn", `[${protocol}] body has no "messages" array — not a model conversation; relaying verbatim to ${maskUrlsInText(upstreamOrigin)} instead of rejecting (#1284) — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
                 }
             }
-            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+            await forwardAfterLocalPrepare(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, throttleModel);
             return;
         }
     }
@@ -1981,7 +1995,7 @@ async function handleRequest(
                 // the search backend keeps working instead of hard-400ing.
                 if (protocol === "responses" && isResponsesServerToolSingleShot(parsed)) {
                     log("info", `single-shot server-tool Responses call — no conversation identity possible; forwarding verbatim (#6548): ${maskUrlForLog(req.url ?? "")}`);
-                    await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+                    await forwardAfterLocalPrepare(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
                     return;
                 }
                 log("warn", `400: no stable conversation identity on ${protocol} request → ${maskUrlsInText(upstreamOrigin)}; refusing to create a content-fingerprint session (#286)`);
@@ -3008,7 +3022,7 @@ async function handleRequest(
                     autoModeForge: { variant, body: forgeBody, contentType },
                 };
                 logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
-                await forward(req, res, opts, scrubMsgIdFields(bodyBuffer, log), amPrepared, core, reqConfig, log, route, instanceId, affinity);
+                await forwardAfterLocalPrepare(req, res, opts, scrubMsgIdFields(bodyBuffer, log), amPrepared, core, reqConfig, log, route, instanceId, affinity);
                 return;
             }
         }
@@ -3141,7 +3155,7 @@ async function handleRequest(
                 sidePassthrough: true,
             };
             logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
-            await forward(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
+            await forwardAfterLocalPrepare(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
             return;
         }
         // #2170 measure 4 (runtime canary): every legitimately side-shaped
@@ -4095,7 +4109,7 @@ async function handleRequest(
                     // a stamped body on this lane rides as-is (bounded: the lane is an
                     // explicit user opt-in, and the kernel is bypassed on this lane,
                     // so no bili pin ever consumes the field).
-                    await forward(req, res, opts, ensureBodyBuffer(), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+                    await forwardAfterLocalPrepare(req, res, opts, ensureBodyBuffer(), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
                     return;
                 }
                 recordSignedRefusal(guardScheme, upstreamOrigin);
@@ -4162,13 +4176,14 @@ async function handleRequest(
                     // the input-only bindings even if forward's wrapper retains
                     // the callback; accepted outbound bodies still support
                     // retries.
+                    admission.release();
                     bodyBuffer = Buffer.alloc(0);
                     parsed = null;
                     affinityMessagesCache = null;
                     runPreparedPipeline = undefined;
                 };
                 try {
-                    await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
+                    await forwardAfterLocalPrepare(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
                         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound);
                     }, releaseRequestInput);
                 } finally {
@@ -4209,6 +4224,6 @@ async function handleRequest(
                 logUnrecognizedPath(log, req.url ?? "");
             }
         }
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+        await forwardAfterLocalPrepare(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, ensureBodyBuffer(), log), compatDropPaths, log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
     }
 }
