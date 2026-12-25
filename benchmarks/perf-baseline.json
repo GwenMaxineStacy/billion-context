@@ -1,0 +1,35 @@
+{
+  "timestamp": "2026-12-25T06:18:42.240Z",
+  "nodeVersion": "v26.13.0",
+  "w1_200msg": {
+    "bytes": 112792,
+    "json_parse_ms": 0.059,
+    "wire_in_ms": 0.347,
+    "kernel_process_turn_ms": 3.247,
+    "wire_out_ms": 0.068,
+    "invariant_judge_ms": 1.053,
+    "total_ms": 4.774
+  },
+  "w2_2000msg_30k_refs": {
+    "bytes": 1130892,
+    "json_parse_ms": 0.838,
+    "wire_in_ms": 5.216,
+    "kernel_process_turn_ms": 109.906,
+    "tokenize_cjk_ms": 3.82,
+    "wire_out_ms": 0.433,
+    "serialize_ms": 3.906,
+    "invariant_judge_ms": 9.081,
+    "egress_replay_ms": 1.769,
+    "sqlite_append_20ops_ms": 11.008,
+    "sqlite_read_2k_ms": 4.471,
+    "total_ms": 144.859
+  },
+  "w3_oversize_and_images": {
+    "json_bytes": 80066719,
+    "image_rescale_4x1080p_ms": 1550.891,
+    "large_json_parse_ms": 148.533,
+    "large_json_serialize_ms": 385.889,
+    "responses_wire_in_ms": 59.604,
+    "responses_wire_out_ms": 0.169
+  }
+}

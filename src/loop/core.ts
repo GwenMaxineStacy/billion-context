@@ -39,7 +39,7 @@ import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429Model
 import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
-import { dump4xxEnabled, dumpRejectedBody } from "../error-dump.js";
+import { dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled as knobBodyDumpEnabled, dump4xxEnabled, imageRescaleMaxDim } from "../knobs.js";
 import { decodeBodySafe, SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
