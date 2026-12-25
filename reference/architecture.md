@@ -27,6 +27,7 @@ billion-context/
 │   │   ├── http-io.ts            #   HTTP request body read, gzip decode, proxy header/timeout helpers (extracted from server.ts)
 │   │   ├── inject.ts             #   Per-wire tool-injection wrappers + FORCE_TEXT_PROTOCOL switch (#1440)
 │   │   ├── observability.ts      #   Body dumps (dumps/req-*.json, raw/*), unrecognized-path stats
+│   │   ├── preflight-admission.ts #   Pure preflight admission and abort-backoff state machine
 │   │   ├── preflight-orchestrator.ts #   Preflight compression hold/run orchestration decoupled from server.ts
 │   │   ├── prepare-anthropic.ts  #   Anthropic request preparation (fold → rebuild → system/nudge injection) (#1440)
 │   │   ├── prepare-google.ts     #   Gemini request preparation incl. :countTokens twin (#1440)
@@ -203,6 +204,7 @@ billion-context/
 │   ├── encrypt.ts                # At-rest encoding: AES-256-GCM (#708) + zstd (#1080), independent
 │   ├── export.ts                 # Session export (block summaries + originals)
 │   ├── preflight.ts              # Preflight compression gate (hold grace, dead-end cooldown)
+│   ├── preflight-coalesce.ts     # Pure preflight fragmented-range coalescer (multi-image/tiny-range batching)
 │   ├── external-summary.ts       # Isolated summary executor (ordered failover, deadlines, capacity)
 │   ├── external-summary-http.ts  # Internal single-attempt HTTP candidates using existing summary codecs
 │   ├── external-summary-settings.ts # Global external-summary target and budget validation

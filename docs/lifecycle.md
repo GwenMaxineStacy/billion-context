@@ -114,6 +114,7 @@
 | `BILI_INGEST_BODY_BYTES` | network.ingestBodyBytes，0（#7426 起默认对所有车道关闭；重发车道原始入站字节≠上下文）——解码后进入 JSON.parse+归一化清扫的成本带（#5794：51.2 MiB 体每轮吞 5.5–7.2s 事件循环 → 747s FATAL；超带的**文本为主**体即 413，因为任何可解析的 32 MiB+ 文本体 ≥ ~8M token、超过一切真实窗口；带图片的体豁免——像素按设计不进 token 计量，由槽位预算/收件上限治理（#496；过大帧现在直接面对上游字节判定，代理按真实尺寸报告诊断，#3909 / #3701）；0 关闭） |
 | `BILI_LARGE_DECODE_WAIT_MS` | 15000（env-only 运维调优）——超过 32 MiB 解码成本带的请求在 2 个槽位占满时最多等待多久；队列深度固定为 4，超时/超深度立即 503 `DecodedRequestBusyError` |
 | `BILI_WS_CHECKPOINT_BYTES` | 128 MiB（env-only 运维调优，受 receive 上限夹紧）——Responses WebSocket 完成轮次在内存中保留 checkpoint 的字节上限；超过后改用带 `tailSig` 的轻量 anchored checkpoint |
+| `BILI_WS_PING_INTERVAL_MS` | 15000（env-only 运维调优；设 0 关闭）——Responses WebSocket 活跃回合静默期间发送 RFC 6455 `ping()` 心跳的间隔毫秒数，防止预折叠或长思考期间触发客户端 300s 闲置断连 |
 | `BILI_MAX_MESSAGES` | network.maxMessages，默认 0（关闭）——单上游 messages[] 数组长度硬限（COUNT 维度，任何字节/token 估算都表达不了；#5000：26,903 条消息体清掉所有尺寸闸仍在上游死掉；超限 413 提示 restart/rewind，不做折叠；按上游各自设置） |
 | `BILI_CACHE_KEEPALIVE`（#3376） | unset（false；同 `cacheKeepalive.enabled` 层级 env 覆盖） |
 | `BILI_CACHE_KEEPALIVE_ASSUME_TTL` | unset（从 body cache_control 断点探测） |
@@ -192,6 +193,8 @@
 | `BILI_MITM` | MITM 功能总开关（env > 文件 mitm.enabled > 默认开；`=0` 整体关闭；与内部通道 `BILI_MITM_HOSTS`/`BILI_MITM_DOMAINS` 不同） |
 | `BILI_CLAUDE_UPSTREAM` | direct-URL 模式下绕过预置 relay 的上游 URL（OAuth 订阅流量需 MITM 模式） |
 | `BILI_REGISTRY_SNAPSHOT` | 内置模型快照文件路径覆盖（缺省 = 随包分发的 registry-snapshot.json，按入口深度解析 dist/ 与 dist/agent/ 两级；读不到降级为空快照，同 zod/jimp 纪律；#8131/KDD#26 起快照不再内联进入口 bundle） |
+| `BILI_DISABLE_NATIVE_CORE` | `=1` 强制禁用可选 Rust N-API 原生数据面（`bili-core.<platform>.node`），回退纯 TypeScript 实现（默认未设置 = 检测到匹配 ABI 产物时自动启用） |
+| `BILI_NATIVE_CORE_PATH` | 可选 Rust N-API 原生数据面 `.node` 文件的显式路径覆盖（优先于默认 `native/bili-core.<platform>.node` 搜索路径；缺失或加载失败时透明回退纯 TypeScript） |
 | `BILI_WORKBUDDY_PROXY` | workbuddy 车道（#7456）钉死的 proxy origin（缺省常驻 http://127.0.0.1:8787） |
 | `BILI_WORKBUDDY_UPSTREAM` | workbuddy 车道（#7456）钉死的上游 URL（缺省 https://www.workbuddy.ai；改包自建 relay 用） |
 | `BILI_PLUGIN_BYPASS` | x-bili-plugin-bypass 透传判定的运维覆盖（#6220，env-only）：三态 unset/auto=现状（入站头逐请求决定，legacy opencode-acp 会话透传）/ `1`·`on`·`true`=强制透传（所有请求原样转发，不进管线、不绑会话）/ `0`·`off`·`false`=永不透传（忽略入站头）；无法识别的取值按 auto（现状）处理；逐请求读取无需重启（src/server/handle.ts 单点判定） |

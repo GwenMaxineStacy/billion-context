@@ -476,6 +476,9 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `BILI_LARGE_DECODE_WAIT_MS` | integer | 15000 | — | Maximum wait (ms) for a large decoded request queued behind the two decode slots; the waiter queue is capped at four, after which requests fail immediately with DecodedRequestBusyError (503). Env-only operational tuning. |
 | `BILI_WS_CHECKPOINT_BYTES` | integer | 134217728 (128 MiB, clamped by receive limit) | — | In-memory byte cap for a completed Responses WebSocket checkpoint; turns above the cap keep only a lightweight tailSig-anchored checkpoint. Env-only operational tuning. |
 | `BILI_REGISTRY_SNAPSHOT` | string | shipped dist/registry-snapshot.json | — | Override the path of the bundled model registry snapshot (the models.dev snapshot read at runtime since #8131/KDD#26 — it is no longer inlined into every entry bundle). Unset: resolved relative to the importing entry at dist/registry-snapshot.json or dist/agent/../registry-snapshot.json. Missing/unreadable file degrades to an empty bundled snapshot (same discipline as lazy zod/jimp) — the live registry sources still apply. |
+| `BILI_WS_PING_INTERVAL_MS` | integer | 15000 | — | Interval (ms) for RFC 6455 WebSocket ping() keep-alive frames sent during silent active Responses WebSocket turns (preflight or long upstream thinking); set 0 to disable. Env-only operational tuning. |
+| `BILI_DISABLE_NATIVE_CORE` | 1 | unset (auto-enable when native binary matches ABI) | — | Set to 1 to disable the optional Rust N-API native core (bili-core.<platform>.node) and force the pure-TypeScript fallback. Env-only operational kill-switch. |
+| `BILI_NATIVE_CORE_PATH` | string | unset (auto-resolved from native/) | — | Explicit path override for the optional Rust N-API native core (.node addon), checked before default native/ search paths; falls back transparently to pure TypeScript if missing or incompatible. Env-only path relocation. |
 
 <!-- /bili:gen -->
 

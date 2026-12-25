@@ -476,6 +476,9 @@
 | `BILI_LARGE_DECODE_WAIT_MS` | integer | 15000 | — | 超过 32 MiB 解码成本带的请求在 2 个槽位占满时的最长等待毫秒数；等待队列上限 4，超过后立即以 DecodedRequestBusyError（503）拒绝。仅环境变量运维调优。 |
 | `BILI_WS_CHECKPOINT_BYTES` | integer | 134217728 (128 MiB, clamped by receive limit) | — | Responses WebSocket 完成轮次在内存中保留 checkpoint 的字节上限；超过上限时仅保留轻量的 tailSig 锚定 checkpoint。仅环境变量运维调优。 |
 | `BILI_REGISTRY_SNAPSHOT` | string | shipped dist/registry-snapshot.json | — | 内置模型快照文件的路径覆盖（#8131/KDD#26 起快照在运行时读盘、不再内联进每个入口 bundle）。缺省：按导入方入口深度解析 dist/registry-snapshot.json（dist/agent/* 入口取其上一级）。文件缺失/不可读时降级为空内置快照（同 zod/jimp 纪律），实时 registry 来源不受影响。 |
+| `BILI_WS_PING_INTERVAL_MS` | integer | 15000 | — | Responses WebSocket 活跃回合静默期间（如预折叠或上游长思考）发送 RFC 6455 ping() 心跳帧的间隔毫秒数；设 0 禁用。仅环境变量运维调优。 |
+| `BILI_DISABLE_NATIVE_CORE` | 1 | unset (auto-enable when native binary matches ABI) | — | 设为 1 以强制禁用可选的 Rust N-API 原生数据面（bili-core.<platform>.node），回退纯 TypeScript 实现。仅环境变量运维开关。 |
+| `BILI_NATIVE_CORE_PATH` | string | unset (auto-resolved from native/) | — | 可选 Rust N-API 原生数据面（.node 扩展）的显式路径覆盖，优先于默认 native/ 目录查找；文件缺失或 ABI 不兼容时透明回退纯 TypeScript。仅环境变量路径重定位。 |
 
 <!-- /bili:gen -->
 

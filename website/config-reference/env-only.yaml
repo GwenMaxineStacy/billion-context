@@ -696,3 +696,30 @@ entries:
     desc_en: "Override the path of the bundled model registry snapshot (the models.dev snapshot read at runtime since #8131/KDD#26 — it is no longer inlined into every entry bundle). Unset: resolved relative to the importing entry at dist/registry-snapshot.json or dist/agent/../registry-snapshot.json. Missing/unreadable file degrades to an empty bundled snapshot (same discipline as lazy zod/jimp) — the live registry sources still apply."
     desc_zh: "内置模型快照文件的路径覆盖（#8131/KDD#26 起快照在运行时读盘、不再内联进每个入口 bundle）。缺省：按导入方入口深度解析 dist/registry-snapshot.json（dist/agent/* 入口取其上一级）。文件缺失/不可读时降级为空内置快照（同 zod/jimp 纪律），实时 registry 来源不受影响。"
     desc_ja: "バンドル済みモデルレジストリスナップショットのファイルパスのオーバーライド（#8131/KDD#26 以降、スナップショットは起動時にディスクから読み込み、エントリー bundle へのインライン展開は廃止）。未設定時: 読み込む側のエントリーの深さに応じて dist/registry-snapshot.json（dist/agent/* エントリは 1 階層上）を解決。ファイル欠落/読み込み不能時は空のスナップショットにデグレード（zod/jimp と同じ規律）— ライブレジストリソースは引き続き有効。"
+  - key: BILI_WS_PING_INTERVAL_MS
+    type: integer
+    default: "15000"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Interval (ms) for RFC 6455 WebSocket ping() keep-alive frames sent during silent active Responses WebSocket turns (preflight or long upstream thinking); set 0 to disable. Env-only operational tuning."
+    desc_zh: "Responses WebSocket 活跃回合静默期间（如预折叠或上游长思考）发送 RFC 6455 ping() 心跳帧的间隔毫秒数；设 0 禁用。仅环境变量运维调优。"
+    desc_ja: "無音状態の Responses WebSocket アクティブターン（プリフライトや長い上流思考中）に送信する RFC 6455 ping() キープアライブフレームの間隔（ミリ秒）。0 で無効化。環境変数のみの運用チューニング。"
+  - key: BILI_DISABLE_NATIVE_CORE
+    type: "1"
+    default: "unset (auto-enable when native binary matches ABI)"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Set to 1 to disable the optional Rust N-API native core (bili-core.<platform>.node) and force the pure-TypeScript fallback. Env-only operational kill-switch."
+    desc_zh: "设为 1 以强制禁用可选的 Rust N-API 原生数据面（bili-core.<platform>.node），回退纯 TypeScript 实现。仅环境变量运维开关。"
+    desc_ja: "1 を設定すると、オプションの Rust N-API ネイティブコア（bili-core.<platform>.node）を無効化し、純粋な TypeScript フォールバックを強制します。環境変数のみの運用スイッチ。"
+  - key: BILI_NATIVE_CORE_PATH
+    type: string
+    default: "unset (auto-resolved from native/)"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Explicit path override for the optional Rust N-API native core (.node addon), checked before default native/ search paths; falls back transparently to pure TypeScript if missing or incompatible. Env-only path relocation."
+    desc_zh: "可选 Rust N-API 原生数据面（.node 扩展）的显式路径覆盖，优先于默认 native/ 目录查找；文件缺失或 ABI 不兼容时透明回退纯 TypeScript。仅环境变量路径重定位。"
+    desc_ja: "オプションの Rust N-API ネイティブコア（.node アドオン）の明示的なパスオーバーライド。既定の native/ 検索パスより優先され、欠落または非互換時は透過的に純粋な TypeScript にフォールバックします。環境変数のみのパス再配置。"

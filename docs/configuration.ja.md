@@ -473,6 +473,9 @@
 | `BILI_LARGE_DECODE_WAIT_MS` | integer | 15000 | — | 2 つのデコードスロットが埋まっている間に大きなデコード済みリクエストが待機できる最大時間（ミリ秒）。待機キューは 4 件までで、それを超えると即座に DecodedRequestBusyError（503）で拒否されます。環境変数のみの運用チューニング。 |
 | `BILI_WS_CHECKPOINT_BYTES` | integer | 134217728 (128 MiB, clamped by receive limit) | — | 完了した Responses WebSocket チェックポイントをメモリに保持するバイト上限。上限を超えるターンは軽量な tailSig アンカー付きチェックポイントのみを保持します。環境変数のみの運用チューニング。 |
 | `BILI_REGISTRY_SNAPSHOT` | string | shipped dist/registry-snapshot.json | — | バンドル済みモデルレジストリスナップショットのファイルパスのオーバーライド（#8131/KDD#26 以降、スナップショットは起動時にディスクから読み込み、エントリー bundle へのインライン展開は廃止）。未設定時: 読み込む側のエントリーの深さに応じて dist/registry-snapshot.json（dist/agent/* エントリは 1 階層上）を解決。ファイル欠落/読み込み不能時は空のスナップショットにデグレード（zod/jimp と同じ規律）— ライブレジストリソースは引き続き有効。 |
+| `BILI_WS_PING_INTERVAL_MS` | integer | 15000 | — | 無音状態の Responses WebSocket アクティブターン（プリフライトや長い上流思考中）に送信する RFC 6455 ping() キープアライブフレームの間隔（ミリ秒）。0 で無効化。環境変数のみの運用チューニング。 |
+| `BILI_DISABLE_NATIVE_CORE` | 1 | unset (auto-enable when native binary matches ABI) | — | 1 を設定すると、オプションの Rust N-API ネイティブコア（bili-core.<platform>.node）を無効化し、純粋な TypeScript フォールバックを強制します。環境変数のみの運用スイッチ。 |
+| `BILI_NATIVE_CORE_PATH` | string | unset (auto-resolved from native/) | — | オプションの Rust N-API ネイティブコア（.node アドオン）の明示的なパスオーバーライド。既定の native/ 検索パスより優先され、欠落または非互換時は透過的に純粋な TypeScript にフォールバックします。環境変数のみのパス再配置。 |
 
 <!-- /bili:gen -->
 
