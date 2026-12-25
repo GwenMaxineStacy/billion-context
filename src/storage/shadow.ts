@@ -872,10 +872,13 @@ export class UnifiedShadow {
                     loggerLog("error", `[storage] unified shadow DIGEST DRIFT for ${legacy.id}: unified replay != legacy load view${repeat ? " (repeat: consecutive sampled drift — the views are not converging)" : ""}${diagnosis} — dropped the ingest watermark, the next save re-ingests the full tail`);
                 } else {
                     this.stats.verifyOk++;
+                    this.driftedSessions.delete(legacy.id);
+                    if (this.driftedSessions.size === 0 && this.stats.lastError?.startsWith("digest drift for ")) {
+                        this.stats.lastError = null;
+                    }
                     // #3135 ④/#3818: a clean sample re-admits the session to
                     // index-first reads (the watermark re-verify path above
                     // proved the views converged again).
-                    this.driftedSessions.delete(legacy.id);
                     // #4323: convergence also ends the streak and unfreezes
                     // this process's envelope writes for the session.
                     this.driftStreaks.delete(legacy.id);
@@ -1725,6 +1728,9 @@ export class UnifiedShadow {
                     } else {
                         this.stats.verifyOk++;
                         this.driftedSessions.delete(legacy.id);
+                        if (this.driftedSessions.size === 0 && this.stats.lastError?.startsWith("digest drift for ")) {
+                            this.stats.lastError = null;
+                        }
                     }
                 }
                 this.consecutiveFailures = 0;
@@ -2063,6 +2069,7 @@ export class BatchedViewVerification {
     private readonly tail: { tailSeqs: number[] | null; pluginSnapshotSeqs: number[] | null; tailFolded?: boolean };
     private readonly remainingContents: LegacySessionLike["blockContents"];
     private readonly orphans: LegacySessionLike["blockContents"];
+    private readonly columnOnlyIds = new Set<string>();
     // #5677: the parsed row rides along with its signature so the FIRST
     // divergent slot can be field-diffed without re-reading the store; the
     // verifier is per-sample and short-lived, so the extra retention is bounded.
@@ -2078,6 +2085,16 @@ export class BatchedViewVerification {
     constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], ccrRows: readonly CcrLedgerRow[] = [], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false, private readonly preserveRawTail = false, private readonly preserveExistingCcr = false) {
         const header = loadLegacyView({ session, refs, deadRefs, messages: [], blocks: [] }, ccrRows, stateFieldsRows, orphanViews ?? undefined);
         this.orphans = header.blockContents;
+        if (typeof session.orphansJson === "string" && session.orphansJson !== "") {
+            try {
+                const parsed = JSON.parse(session.orphansJson) as unknown;
+                if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    for (const id of Object.keys(parsed)) this.columnOnlyIds.add(id);
+                }
+            } catch {
+                this.changed("blockContents");
+            }
+        }
         this.remainingContents = new Map(completeBlockContents(legacy.blockContents, legacy.state.blocks));
         this.tail = JSON.parse(session.tailJson);
         this.messageSeqs = [...new Set([...(this.tail.tailSeqs ?? []), ...(this.tail.pluginSnapshotSeqs ?? [])])];
@@ -2115,7 +2132,10 @@ export class BatchedViewVerification {
             this.blockCount++;
             this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
             // A current block wins over an identically named journal entry.
-            this.orphans.delete(row.blockId);
+            if (row.blockId !== undefined) {
+                this.orphans.delete(row.blockId);
+                this.columnOnlyIds.delete(row.blockId);
+            }
         }
     }
 
@@ -2216,7 +2236,11 @@ export class BatchedViewVerification {
             // Verify every orphan entry still present in live blockContents; entries
             // retained only in the journal are expected, while any live entry missing
             // from both blocks and orphan_blocks is caught by remainingContents.size > 0.
-            if (!this.remainingContents.has(id)) continue;
+            // Entries in the legacy orphans_json column (always NULL after ingest)
+            // are NOT expected journal survivors: a non-null column diverging from
+            // live contents is an external write / lost migration and must drift.
+            if (!this.remainingContents.has(id) && !this.columnOnlyIds.has(id)) continue;
+            this.columnOnlyIds.delete(id);
             this.compareContents(id, view);
         }
         if (this.remainingContents.size > 0) this.changed("blockContents");
@@ -2262,17 +2286,25 @@ function missingSlot(): DriftSlotFingerprint {
  *  `splitMediaContent(hydrate(x)) === x` was verified byte-identical on every
  *  media-bearing row sampled, so a real content edit still changes the digest.
  */
-/** Strip both volatile wire-item metadata and `m.ts` (which `serializeForStore`
- *  moves out of `messages.content` into the dedicated `messages.ts` column,
- *  defaulting absent timestamps to `batchTs` on insert). Stripping `ts`
- *  symmetrically on both legs prevents false `fields: ["ts"]` DIGEST DRIFT
- *  without injecting synthetic `batchTs` onto untimestamped rows. */
+/** Strip both volatile wire-item metadata and the position/timestamp stamps
+ *  that `identityInputOf` ignores (`m.ts` moves out of `messages.content` into
+ *  the dedicated `messages.ts` column; `wireIndex`/`ledgerSeq` are position
+ *  stamps). Stripping them symmetrically on both legs prevents false
+ *  `fields: ["ts"]` / `fields: ["wireIndex"]` DIGEST DRIFT when the delta
+ *  boundary accepts an identity match and leaves the stored row's old bytes
+ *  in place. */
 function normalizeMessageForDigest(value: unknown): unknown {
     const stripped = stripVolatileWireItemMetadata(value);
-    if (stripped && typeof stripped === "object" && !Array.isArray(stripped) && Object.hasOwn(stripped, "ts")) {
+    if (stripped && typeof stripped === "object" && !Array.isArray(stripped)) {
         const copy = { ...(stripped as Record<string, unknown>) };
-        delete copy.ts;
-        return copy;
+        let changed = false;
+        for (const key of ["ts", "wireIndex", "ledgerSeq"]) {
+            if (Object.hasOwn(copy, key)) {
+                delete copy[key];
+                changed = true;
+            }
+        }
+        if (changed) return copy;
     }
     return stripped;
 }

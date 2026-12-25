@@ -32,7 +32,6 @@ import {
     egressFlowWalkBack,
     egressStateRead,
     egressStateView,
-    egressFlowInputs,
     egressRowHighWater,
     egressFork,
     egressMaterializeState,
@@ -40,7 +39,6 @@ import {
     EgressStateCorruptError,
     type EgressOp,
     type EgressViewRow,
-    type EgressFlowInputRow,
 } from "./egress-state.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import {
@@ -3253,21 +3251,6 @@ export class UnifiedStore {
      *  throws EgressStateCorruptError. */
     egressStateView(sessionId: string): EgressViewRow[] {
         return egressStateRead(this.db, sessionId);
-    }
-
-    /** Raw accepted I rows for a session (append-only original bytes). */
-    egressFlowInputs(sessionId: string): EgressFlowInputRow[] {
-        return egressFlowInputs(this.db, sessionId);
-    }
-
-    /** Sessions that have any egress flow rows (identity-row-independent, so
-     *  restart hydration never misses a session whose identity row lags). */
-    listEgressSessionIds(): string[] {
-        return (
-            this.db
-                .prepare("SELECT DISTINCT session_id FROM egress_flow ORDER BY session_id")
-                .all() as { session_id: string }[]
-        ).map((r) => r.session_id);
     }
 
     /** Rollback reconstruction at any op_seq (full history from 0 — there

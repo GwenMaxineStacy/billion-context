@@ -1,10 +1,12 @@
 import { collectBlockContent } from "acp-kernel";
-import { blockContentSnapshot } from "./session.js";
-import { buildCompressSystemPrompt, COMPRESS_TOOL_NAME, parseCompressInput, type ParsedRange } from "./compress-tool.js";
+import { blockContentSnapshot, withSessionLock, type Session } from "./session.js";
+import { buildCompressSystemPrompt, COMPRESS_TOOL_NAME, parseCompressInput, READ_ORIGINAL_IMAGE_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
+import { resolveProxyToolFor } from "./absorb.js";
+import { executeReadOriginalImage } from "./image-rescale.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
 import { configuredSummaryPlan, type ConfiguredSummaryPlan } from "./external-summary-runtime.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
-import { applyRanges, executeAnthropicProxyTool, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, rewriteJsonSteps, runJsonRewriteAsync, supersededRefRejection, type RewriteCtx } from "./stream.js";
+import { appendInlineRetrievals, applyRanges, executeProxyTool, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, rewriteJsonSteps, runJsonRewriteAsync, supersededRefRejection, type RewriteCtx } from "./stream.js";
 import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import { imagePlaceholders } from "./image-note.js";
 import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryLengthBudgetClause, type ExternalSummaryBatchResult, type SummaryWork } from "./external-summary.js";
@@ -187,10 +189,87 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     return commitExternalSummaryBatch(prepared, batch, ctx, signal);
 }
 
+/** Authoritative async proxy-tool dispatcher: adds disk-reading
+ *  acp_read_original_image and external-summary-aware compress on top of the
+ *  shared synchronous dispatch in stream.ts (zero import cycle). */
+export async function executeProxyToolAsync(
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: RewriteCtx,
+    callId?: string,
+    rawArguments?: string,
+    signal?: AbortSignal,
+): Promise<ProxyToolResult> {
+    const kind = resolveProxyToolFor(toolName, ctx.session, ctx.config)?.kind;
+    // #3400: async because it reads the spilled original from disk. Loop lanes
+    // attach `result.image` as an ephemeral carrier message.
+    if (kind === "read_original_image") {
+        return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
+    }
+    if (kind === "compress") {
+        const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
+        return applyConfiguredCompression(input, ctx, callId, signal);
+    }
+    return executeProxyTool(toolName, args, ctx, callId, rawArguments);
+}
+
+/** Lock-aware async proxy-tool dispatcher: keeps disk/HTTP I/O outside the
+ *  per-session mutex while acquiring `withSessionLock` for in-memory state. */
+export async function executeProxyToolWithLock(
+    session: Session,
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: RewriteCtx,
+    callId?: string,
+    rawArguments?: string,
+    signal?: AbortSignal,
+): Promise<ProxyToolResult> {
+    if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) {
+        return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
+    }
+    if (toolName === COMPRESS_TOOL_NAME) {
+        const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
+        return applyConfiguredCompressionWithLock(input, ctx, (fn) => withSessionLock(session, fn), callId, signal);
+    }
+    return withSessionLock(session, () => executeProxyTool(toolName, args, ctx, callId, rawArguments));
+}
+
+export async function executeAnthropicProxyToolAsync(
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: RewriteCtx,
+    callId?: string,
+    signal?: AbortSignal,
+): Promise<ProxyToolResult> {
+    const resolution = resolveProxyToolFor(toolName, ctx.session, ctx.config);
+    const result = await executeProxyToolAsync(toolName, args, ctx, callId, undefined, signal);
+    return appendInlineRetrievals(result, resolution, ctx.session);
+}
+
+export async function executeAnthropicProxyToolWithLock(
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: RewriteCtx,
+    withLock: <T>(fn: () => T | Promise<T>) => Promise<T>,
+    callId?: string,
+    signal?: AbortSignal,
+): Promise<ProxyToolResult> {
+    if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) {
+        return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
+    }
+    if (toolName === COMPRESS_TOOL_NAME) {
+        return applyConfiguredCompressionWithLock(args, ctx, withLock, callId, signal);
+    }
+    return withLock(() => {
+        const resolution = resolveProxyToolFor(toolName, ctx.session, ctx.config);
+        const result = executeProxyTool(toolName, args, ctx, callId);
+        return appendInlineRetrievals(result, resolution, ctx.session);
+    });
+}
+
 export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
-        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) =>
+        (await executeAnthropicProxyToolAsync(call.name, call.args as Record<string, unknown>, ctx, call.id, signal)).text);
 }
 
 export async function rewriteJsonResponseWithLock(
@@ -199,7 +278,6 @@ export async function rewriteJsonResponseWithLock(
     withLock: <T>(fn: () => T | Promise<T>) => Promise<T>,
     signal?: AbortSignal,
 ): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
-        ? (await applyConfiguredCompressionWithLock(call.args, ctx, withLock, call.id, signal)).text
-        : (await withLock(() => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx))).text);
+    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) =>
+        (await executeAnthropicProxyToolWithLock(call.name, call.args as Record<string, unknown>, ctx, withLock, call.id, signal)).text);
 }

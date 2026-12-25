@@ -11,6 +11,28 @@ function isCodexSessionUuid(id: string): boolean {
     return UUID_RE.test(id);
 }
 
+/** The rollout UUID backing a Codex request session id. `codexTurnIdentity`
+ *  can partition subagent traffic into `${threadId}|subagent:...` or fall back
+ *  to a bare session id, whereas rollout filenames always carry the thread UUID. */
+export function codexRolloutSessionUuid(
+    headers: Record<string, string | string[] | undefined>,
+    sessionId: string,
+): string | undefined {
+    const first = (v: string | string[] | undefined): string | undefined => {
+        const raw = Array.isArray(v) ? v[0] : v;
+        return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
+    };
+    const candidates = [
+        first(headers["thread-id"]),
+        sessionId.split("|")[0],
+        first(headers["session-id"]) ?? first(headers["session_id"]),
+    ];
+    for (const candidate of candidates) {
+        if (candidate && isCodexSessionUuid(candidate)) return candidate;
+    }
+    return undefined;
+}
+
 function walkRollouts(root: string, sessionId: string, out: string[], budget: { files: number; dirs: number }): void {
     let entries: fs.Dirent[];
     try {
@@ -109,10 +131,11 @@ function codexRolloutParent(
 export function resolveCodexRolloutLineage(
     sessionId: string,
     isKnown: (id: string) => boolean,
-    opts?: { codexHome?: string; maxDepth?: number },
+    opts?: { codexHome?: string; maxDepth?: number; resolveKnownId?: (parentUuid: string) => string | undefined },
 ): { parentId: string; hops: number } | { parentId: undefined; reason: string } {
     const codexHome = opts?.codexHome ?? resolveCodexHome(process.env);
     const maxDepth = opts?.maxDepth ?? 8;
+    const resolveKnown = opts?.resolveKnownId ?? ((parentUuid: string) => (isKnown(parentUuid) ? parentUuid : undefined));
     const seen = new Set<string>([sessionId.toLowerCase()]);
     let current = sessionId;
     for (let hop = 1; hop <= maxDepth; hop++) {
@@ -121,7 +144,8 @@ export function resolveCodexRolloutLineage(
         const key = step.parentId.toLowerCase();
         if (seen.has(key)) return { parentId: undefined, reason: "cycle" };
         seen.add(key);
-        if (isKnown(step.parentId)) return { parentId: step.parentId, hops: hop };
+        const knownId = resolveKnown(step.parentId);
+        if (knownId !== undefined) return { parentId: knownId, hops: hop };
         current = step.parentId;
     }
     return { parentId: undefined, reason: "depth-cap" };

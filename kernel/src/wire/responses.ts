@@ -900,6 +900,10 @@ function patchOriginalItem(
   return original;
 }
 
+function pushAll<T>(target: T[], items: readonly T[]): void {
+  for (const item of items) target.push(item);
+}
+
 export function patchResponsesInput(
   projection: ResponsesProjection,
   messages: CoreMessage[],
@@ -932,25 +936,31 @@ export function patchResponsesInput(
   projection.layout.forEach((slot, index) => {
     if (slot.coreId) slotById.set(slot.coreId, index);
   });
+  const nextSlotTarget = new Array<number>(messages.length);
+  let followingSlot = projection.layout.length;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    nextSlotTarget[index] = followingSlot;
+    const slot = slotById.get(messages[index]!.id);
+    if (slot !== undefined) followingSlot = slot;
+  }
   const insertions = new Map<number, ResponseInputItem[]>();
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]!;
     if (sourceById.has(message.id)) continue;
-    let target = projection.layout.length;
-    for (let nextIndex = index + 1; nextIndex < messages.length; nextIndex++) {
-      const slot = slotById.get(messages[nextIndex]!.id);
-      if (slot !== undefined) {
-        target = slot;
-        break;
-      }
-    }
     const generated = coreToResponses([message], projection.customToolCallIds);
-    if (generated.length > 0)
-      insertions.set(target, [...(insertions.get(target) ?? []), ...generated]);
+    if (generated.length === 0) continue;
+    const target = nextSlotTarget[index]!;
+    let bucket = insertions.get(target);
+    if (!bucket) {
+      bucket = [];
+      insertions.set(target, bucket);
+    }
+    pushAll(bucket, generated);
   }
   const out: ResponseInputItem[] = [];
   projection.layout.forEach((slot, index) => {
-    out.push(...(insertions.get(index) ?? []));
+    const atSlot = insertions.get(index);
+    if (atSlot) pushAll(out, atSlot);
     if (slot.coreIds && slot.coreIds.length > 1) {
       // #3642 split item: drop only when ALL cores folded; partial survival
       // rebuilds a filtered view (never resurrecting folded parts).
@@ -1009,7 +1019,8 @@ export function patchResponsesInput(
     if (source && next)
       out.push(patchOriginalItem(slot.original, source, next));
   });
-  out.push(...(insertions.get(projection.layout.length) ?? []));
+  const atEnd = insertions.get(projection.layout.length);
+  if (atEnd) pushAll(out, atEnd);
   return out;
 }
 
@@ -1160,7 +1171,7 @@ export function coreToResponses(
       }
       flushPendingImgs();
       if (distinctItems.length > 1) {
-        out.push(...distinctItems);
+        pushAll(out, distinctItems);
         return;
       }
     }

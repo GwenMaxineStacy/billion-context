@@ -2,7 +2,6 @@ import {
     ABSORB_TOOL_NAME,
     applyAbsorb,
     appendAbsorbPrompts,
-    BLOCK_OP_TOOL_NAMES,
     defaultCountTokens,
     hideAbsorbedMessages,
     parseAbsorbInput,
@@ -13,7 +12,7 @@ import {
     type Config,
     type CoreMessage,
 } from "acp-kernel";
-import { PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL_NAME, RULE_TOOL_NAME } from "./compress-tool.js";
+import { READ_ORIGINAL_IMAGE_TOOL_NAME, RULE_TOOL_NAME } from "./compress-tool.js";
 import { effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import { effectiveRulesEnabled } from "./rules-feature.js";
 import { ccrEnabled, retrieveToolName } from "./store.js";
@@ -51,7 +50,56 @@ export function storeEffectiveAbsorb(session: Session, config: Config): void {
 
 interface ProxyToolIdentityOptions {
     absorbName?: string;
+    retrieveName?: string;
     isProxyTool?: (name: string) => boolean;
+}
+
+type ProxyToolKind =
+    | "compress"
+    | "decompress"
+    | "search_context"
+    | "acp_status"
+    | "acp_cache"
+    | "read_original_image"
+    | "acp_retire"
+    | "acp_restore"
+    | "acp_rewrite"
+    | "absorb"
+    | "rule"
+    | "retrieve";
+
+export interface ProxyToolResolution {
+    kind: ProxyToolKind;
+    /** Whether the feature gate allows execution. Unarmed opt-in tools still
+     *  carry a known identity (block ops answer a "not enabled" receipt;
+     *  disabled absorb/rule/retrieve answer Unknown for legacy parity). */
+    armed: boolean;
+}
+
+const CORE_PROXY_TOOL_KINDS = new Map<string, ProxyToolKind>([
+    ["compress", "compress"],
+    ["decompress", "decompress"],
+    ["search_context", "search_context"],
+    ["acp_status", "acp_status"],
+    ["acp_cache", "acp_cache"],
+]);
+
+const BLOCK_OP_KINDS = new Map<string, ProxyToolKind>([
+    ["acp_retire", "acp_retire"],
+    ["acp_restore", "acp_restore"],
+    ["acp_rewrite", "acp_rewrite"],
+]);
+
+function staticProxyToolKind(name: string, options: ProxyToolIdentityOptions = {}): ProxyToolKind | undefined {
+    const coreKind = CORE_PROXY_TOOL_KINDS.get(name);
+    if (coreKind !== undefined) return coreKind;
+    if (name === READ_ORIGINAL_IMAGE_TOOL_NAME) return "read_original_image";
+    const blockKind = BLOCK_OP_KINDS.get(name);
+    if (blockKind !== undefined) return blockKind;
+    if (name === RULE_TOOL_NAME) return "rule";
+    if (name === RETRIEVE_TOOL_NAME || (options.retrieveName !== undefined && name === options.retrieveName)) return "retrieve";
+    if (options.absorbName !== undefined && name === options.absorbName) return "absorb";
+    return undefined;
 }
 
 // Single source of truth for proxy-tool names on wire adapters. Unlike
@@ -59,32 +107,35 @@ interface ProxyToolIdentityOptions {
 // armed), adapters must recognize every proxy-capable name so a call can never
 // raw-replay to the client; core then returns the feature-disabled receipt.
 export function isProxyToolIdentity(name: string, options: ProxyToolIdentityOptions = {}): boolean {
-    if (
-        PROXY_TOOL_NAMES.has(name)
-        || name === READ_ORIGINAL_IMAGE_TOOL_NAME
-        || BLOCK_OP_TOOL_NAMES.has(name)
-        || name === RETRIEVE_TOOL_NAME
-        || name === RULE_TOOL_NAME
-    ) {
-        return true;
-    }
-    if (options.absorbName !== undefined && name === options.absorbName) return true;
-    return options.isProxyTool?.(name) === true;
+    return staticProxyToolKind(name, options) !== undefined || options.isProxyTool?.(name) === true;
 }
 
-export function isProxyToolFor(name: string, session: Session | undefined, config: Config): boolean {
-    if (PROXY_TOOL_NAMES.has(name)) return true;
+export function resolveProxyToolFor(name: string, session: Session | undefined, config: Config): ProxyToolResolution | undefined {
+    const coreKind = CORE_PROXY_TOOL_KINDS.get(name);
+    if (coreKind !== undefined) return { kind: coreKind, armed: true };
     // #3400: acp_read_original_image executes server-side on EVERY lane — even
     // where it is not registered in the manifest (codex) a hallucinated call
     // must never reach the client as an unsupported tool.
-    if (name === READ_ORIGINAL_IMAGE_TOOL_NAME) return true;
+    if (name === READ_ORIGINAL_IMAGE_TOOL_NAME) return { kind: "read_original_image", armed: true };
     const absorb = effectiveAbsorbConfig(session, config);
-    if (absorb?.enabled === true && name === (absorb.toolName ?? ABSORB_TOOL_NAME)) return true;
+    if (absorb?.enabled === true && name === (absorb.toolName ?? ABSORB_TOOL_NAME)) return { kind: "absorb", armed: true };
     // #5765: opt-in block ops (config.blockOps.enabled) — same adjudication
     // pattern as absorb above.
-    if (effectiveBlockOpsConfig(session, config)?.enabled === true && BLOCK_OP_TOOL_NAMES.has(name)) return true;
-    if (ccrEnabled(session) && name === retrieveToolName(session)) return true;
-    return effectiveRulesEnabled(session, config) && name === RULE_TOOL_NAME;
+    const blockKind = BLOCK_OP_KINDS.get(name);
+    if (blockKind !== undefined) {
+        return { kind: blockKind, armed: effectiveBlockOpsConfig(session, config)?.enabled === true };
+    }
+    if (name === RULE_TOOL_NAME) {
+        return { kind: "rule", armed: effectiveRulesEnabled(session, config) };
+    }
+    if (name === retrieveToolName(session)) {
+        return { kind: "retrieve", armed: ccrEnabled(session) };
+    }
+    return undefined;
+}
+
+export function isProxyToolFor(name: string, session: Session | undefined, config: Config): boolean {
+    return resolveProxyToolFor(name, session, config)?.armed === true;
 }
 
 // Per-turn view transform: drop absorbed tool-call/result pairs, then append

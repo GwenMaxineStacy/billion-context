@@ -131,15 +131,15 @@ test("#7432 openai adapter: a frame with reasoning alias AND content forwards on
 //    too: a proxy-only tool frame must still hand its reasoning to the client.
 test("#7432 openai adapter: proxy-only tool frame delivers its alias reasoning prose", async () => {
     const events = await collect(
-        sseChunk({ tool_calls: [{ index: 0, id: "call_p", type: "function", function: { name: "bili_compress", arguments: "{}" } }] }),
-        sseChunk({ reasoning: "sibling thought", tool_calls: [{ index: 1, id: "call_p2", type: "function", function: { name: "bili_compress", arguments: "{}" } }] }),
+        sseChunk({ tool_calls: [{ index: 0, id: "call_p", type: "function", function: { name: "compress", arguments: "{}" } }] }),
+        sseChunk({ reasoning: "sibling thought", tool_calls: [{ index: 1, id: "call_p2", type: "function", function: { name: "compress", arguments: "{}" } }] }),
         sseChunk({}, "tool_calls"),
         `data: [DONE]\n\n`,
     );
     const out = clientBytes(events);
     assert.ok(out.includes("sibling thought"), `the withheld reasoning reaches the client, got: ${out}`);
     assert.ok(out.includes('"reasoning_content":"sibling thought"'), `canonical field, got: ${out}`);
-    assert.ok(!out.includes("bili_compress"), "the proxy call still never rides along");
+    assert.ok(!out.includes("compress"), "the proxy call still never rides along");
 });
 
 // 7. The full alias table is pinned, not just `reasoning`: the third entry

@@ -4,10 +4,12 @@ import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
-import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
-import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
+import { COMPRESS_TOOL_NAME, parseCompressInput, type ParsedRange } from "./compress-tool.js";
+import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor, resolveProxyToolFor, type ProxyToolResolution } from "./absorb.js";
+import { executeAcpRestore, executeAcpRetire, executeAcpRewrite } from "./acp-block-ops.js";
+import { executeRule } from "./rules-feature.js";
 import { recordCompressCommit } from "./context-analysis.js";
-import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
+import { executeSearchContextTarget, resolveDecompress, type ProxyToolCtx } from "./decompress-shared.js";
 import { ONE_CALL_HINT } from "acp-kernel";
 import { adoptContentStore, contentStoreOf, ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
@@ -15,7 +17,7 @@ import { peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
-import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
+import { compressResult, toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
 import { METADATA_DRIFT_ESCALATED } from "./fold-reconcile.js";
 import {
@@ -47,16 +49,7 @@ import { jsonTextIfUnderLimit } from "./large-json.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 
-export type RewriteCtx = {
-    core: CompressionCore;
-    config: Config;
-    messages: CoreMessage[];
-    /** View handed to applyCompression. Defaults to `messages`; hosts whose
-     *  `messages` view has pruned/hidden content (so block anchors can't
-     *  resolve) pass the unpruned log here (billion-context-pi#195). */
-    compressMessages?: CoreMessage[];
-    session: Session;
-    log: (msg: string) => void;
+export type RewriteCtx = ProxyToolCtx & {
     debug?: boolean;
     /** #2404: this request's prepare-time nudge — the pre-fold offer the model
      *  acted on. postCompressTail bases "remaining ranges" on it (minus the
@@ -68,46 +61,82 @@ export type RewriteCtx = {
     lastNudge?: NudgeDecision;
 };
 
-// Dispatch all four ACP proxy tools to the same logic the OpenAI/Responses
-// path uses (loop/core.ts executeProxyTool). compress mutates context
-// (handled by applyRanges); the other three are read-only queries whose result
-// becomes a text block replacing the intercepted tool_use.
-export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx): ProxyToolResult {
-    if (toolName === COMPRESS_TOOL_NAME) {
-        return applyRanges(parseCompressInput(args), ctx);
-    }
-    if (toolName === "decompress") {
-        const ack = resolveDecompress(args, ctx);
-        // #1179 CCR v2: range-restore rides the same ephemeral channel as
-        // acp_retrieve; this non-stream rewrite has no separate re-request, so
-        // drained injections ride inline right after the ack. Whole-block
-        // decompress queues nothing — behavior unchanged.
-        const injections = drainPendingRetrievals(ctx.session);
-        if (injections.length === 0) return ack;
-        return { ...ack, text: injections.reduce((acc, inj) => `${acc}\n\n${inj.text}`, ack.text) };
-    }
-    if (toolName === "search_context") {
-        return executeSearchContextTarget(args, ctx.core, ctx.session.id, ctx.session.state, ctx);
-    }
-    if (toolName === "acp_status") {
-        return handleAcpStatus(args, ctx);
-    }
-    if (toolName === "acp_cache") {
-        return handleAcpCache(ctx.session, args);
-    }
-    const absorb = effectiveAbsorbConfig(ctx.session, ctx.config);
-    if (absorb?.enabled === true && toolName === (absorb.toolName ?? ABSORB_TOOL_NAME)) {
-        return executeAbsorb(args, undefined, absorb, ctx);
-    }
-    if (ccrEnabled(ctx.session) && toolName === retrieveToolName(ctx.session)) {
-        // Non-stream rewrite has no re-request to ride, so the full text rides
-        // inline right after the ack inside the converted text block.
-        const ack = executeRetrieve(args, ctx.session);
-        const injections = drainPendingRetrievals(ctx.session);
-        if (injections.length === 0) return ack;
-        return { ...ack, text: injections.reduce((acc, inj) => `${acc}\n\n${inj.text}`, ack.text) };
-    }
+function unknownProxyTool(toolName: string): ProxyToolResult {
     return toolFail(`[Unknown proxy tool: ${toolName}]`);
+}
+
+/** Authoritative synchronous proxy-tool dispatcher shared by the loop and
+ *  non-stream rewrite lanes. Tool identity/arming comes from resolveProxyToolFor
+ *  so admission (isProxyToolFor) and execution cannot drift. */
+export function executeProxyTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: RewriteCtx,
+    callId?: string,
+    rawArguments?: string,
+): ProxyToolResult {
+    const resolution = resolveProxyToolFor(toolName, ctx.session, ctx.config);
+    if (resolution === undefined) return unknownProxyTool(toolName);
+    switch (resolution.kind) {
+        case "compress": {
+            // #1502: on strict-JSON.parse failure the caller passes the raw argument
+            // string here — the kernel's lenient parser salvages fence/trailing-
+            // comma/single-quote/truncated inputs that the degraded {} would drop.
+            const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
+            return applyRanges(parseCompressInput(input, callId), ctx);
+        }
+        case "decompress":
+            return resolveDecompress(args, ctx);
+        case "search_context":
+            return executeSearchContextTarget(args, ctx.core, ctx.session.id, ctx.session.state, ctx);
+        case "acp_status":
+            return handleAcpStatus(args, ctx);
+        case "acp_cache":
+            return handleAcpCache(ctx.session, args);
+        case "acp_retire":
+            // #5765: a disabled opt-in block op gets the model-facing receipt, never
+            // a silent state mutation.
+            if (!resolution.armed) return toolOk("acp_retire is not enabled on this bili proxy (compress.blockOps.enabled is not true) — no blocks were retired.");
+            return executeAcpRetire(args, ctx.session);
+        case "acp_restore":
+            if (!resolution.armed) return toolOk("acp_restore is not enabled on this bili proxy (compress.blockOps.enabled is not true) — no blocks were restored.");
+            return executeAcpRestore(args, ctx.session);
+        case "acp_rewrite":
+            if (!resolution.armed) return toolOk("acp_rewrite is not enabled on this bili proxy (compress.blockOps.enabled is not true) — no summary was rewritten.");
+            return executeAcpRewrite(args, ctx.session, ctx.config);
+        case "absorb": {
+            if (!resolution.armed) return unknownProxyTool(toolName);
+            const absorb = effectiveAbsorbConfig(ctx.session, ctx.config);
+            if (absorb?.enabled !== true) return unknownProxyTool(toolName);
+            return executeAbsorb(args, callId, absorb, ctx);
+        }
+        case "rule":
+            if (!resolution.armed) return unknownProxyTool(toolName);
+            return executeRule(args, ctx);
+        case "retrieve":
+            if (!resolution.armed) return unknownProxyTool(toolName);
+            return executeRetrieve(args, ctx.session);
+        case "read_original_image":
+            // Sync callers cannot await the disk read; answer with an explicit
+            // capability receipt rather than pretending the tool is unknown.
+            return toolFail("acp_read_original_image runs on the async proxy-tool lane; retry on a lane that supports async proxy tools or inspect the local copy path from the image note.");
+    }
+}
+
+export function appendInlineRetrievals(result: ProxyToolResult, resolution: ProxyToolResolution | undefined, session: Session): ProxyToolResult {
+    if (resolution?.armed !== true || (resolution.kind !== "decompress" && resolution.kind !== "retrieve")) return result;
+    // #1179 CCR v2: non-stream rewrites replace the tool call with a single text
+    // block and have no separate re-request, so drained injections ride inline
+    // right after the ack. Loop lanes drain externally instead (see callers).
+    const injections = drainPendingRetrievals(session);
+    if (injections.length === 0) return result;
+    return { ...result, text: injections.reduce((acc, inj) => `${acc}\n\n${inj.text}`, result.text) };
+}
+
+export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx, callId?: string): ProxyToolResult {
+    const resolution = resolveProxyToolFor(toolName, ctx.session, ctx.config);
+    const result = executeProxyTool(toolName, args, ctx, callId);
+    return appendInlineRetrievals(result, resolution, ctx.session);
 }
 
 /** Numeric part of a ref ("m00042" → 42, "b3" → 3); 0 for non-numeric. Used to
@@ -2039,7 +2068,7 @@ export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown
 }
 
 export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx, call.id).text);
 }
 
 export function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {

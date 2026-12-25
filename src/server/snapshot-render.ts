@@ -175,7 +175,16 @@ function parseRow(content: string, seq: number, ts?: number | null): BiliMessage
 // everything in clientMsgs at indices >= tailStart rides the outbound verbatim,
 // everything below is server-rendered territory. Exposed so the egress judge can
 // exempt the rendered prefix and validate only the tail it promises byte-intact.
-type ViewResult = { ok: true; view: BiliMessage[]; tailStart: number } | { ok: false; reason: string };
+type ViewResult = {
+    ok: true;
+    view: BiliMessage[];
+    tailStart: number;
+    /** Fold-time ids and identitySig of the non-covered transcript rows the
+     *  render could have emitted. Shadow classification uses these to tell
+     *  host-side history rewrites apart from a server-side row loss. */
+    prefixIds: ReadonlySet<string>;
+    prefixSigs: ReadonlySet<string>;
+} | { ok: false; reason: string };
 
 interface TranscriptBase {
     rows: ViewRow[];
@@ -447,7 +456,16 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
     // the judge would validate nothing (vacuous clean — the regression that
     // blinded the #4241 teeth on the T1-consolidation train).
     const tailCount = clientMsgs.length - clientJoin;
-    return { ok: true, view: merged, tailStart: merged.length - tailCount };
+    const prefixIds = new Set<string>();
+    const prefixSigs = new Set<string>();
+    for (let i = 0; i < d; i++) {
+        if (coveredSeqUnion.has(rows[i].seq)) continue;
+        const m = rows[i].msg;
+        if (!m) continue;
+        prefixIds.add(m.id);
+        prefixSigs.add(identitySig(m));
+    }
+    return { ok: true, view: merged, tailStart: merged.length - tailCount, prefixIds, prefixSigs };
 }
 
 // ---------------------------------------------------------------------------
@@ -572,7 +590,7 @@ export function buildAnchoredView(session: Session, tailMsgs: BiliMessage[], pro
     const d = rows.length;
     const merged = assembleView(rows, blockSeeds, coveredSeqUnion, d, tailMsgs);
     if (merged === null) return { ok: false, reason: "row-unparsable" };
-    return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length };
+    return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length, prefixIds: new Set<string>(), prefixSigs: new Set<string>() };
 }
 
 export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {
@@ -613,6 +631,11 @@ interface ShadowClassifyInput {
     view: BiliMessage[];
     clientMsgs: BiliMessage[];
     coveredClientIds: ReadonlySet<string>;
+    /** Optional transcript context supplied by the live shadow lane. Without
+     *  it the classifier stays a pure mechanical view/client diff. */
+    coveredClientSigs?: ReadonlySet<string>;
+    prefixIds?: ReadonlySet<string>;
+    prefixSigs?: ReadonlySet<string>;
     prev?: { inputDigest?: string; viewDigest?: string };
 }
 
@@ -642,9 +665,24 @@ export function classifyShadowForTest(x: ShadowClassifyInput): ShadowClassify {
     let lostTail = 0;
     let suppressed = 0;
     for (const m of x.clientMsgs) {
-        const inView = viewIds.has(m.id) || (viewSigCount.get(identitySig(m)) ?? 0) > 0;
-        if (x.coveredClientIds.has(m.id)) {
+        const sig = identitySig(m);
+        const inView = viewIds.has(m.id) || (viewSigCount.get(sig) ?? 0) > 0;
+        const isCovered = x.coveredClientIds.has(m.id) || (x.coveredClientSigs?.has(sig) ?? false);
+        if (isCovered) {
             if (!inView) suppressed++; // expected fold suppression: info, never an error
+            continue;
+        }
+        // In transcript-aware mode a covered row can be absent from the
+        // renderable prefix (its bytes were not loaded) — the fold suppresses
+        // it, not a lost tail. Uncovered rows in the prefix are always
+        // rendered above the join or carried in the client tail.
+        if (x.prefixIds !== undefined && isCovered) continue;
+        // A client message that never existed in the server's renderable
+        // prefix was injected or rewritten by the host (compaction, checkpoint
+        // edit, re-key) — the snapshot prefix cannot be held responsible for
+        // a row it has never seen. When transcript context is absent the pure
+        // mechanical contract below still reports every missing message.
+        if (x.prefixIds !== undefined && x.prefixSigs !== undefined && !x.prefixIds.has(m.id) && !x.prefixSigs.has(sig)) {
             continue;
         }
         if (!inView) lostTail++; // a non-covered client message vanished from the would-be view
@@ -692,14 +730,24 @@ function noteShadow(session: Session, deps: SnapshotRenderDeps, result: ViewResu
         return;
     }
     const covered = new Set<string>();
+    const coveredSigs = new Set<string>();
+    const byId = new Map<string, BiliMessage>();
+    for (const m of clientMsgs) byId.set(m.id, m);
     for (const b of session.state.blocks) {
         if (!b.active) continue;
-        for (const id of b.effectiveMessageIds) covered.add(id);
+        for (const effectiveId of b.effectiveMessageIds) {
+            covered.add(effectiveId);
+            const client = byId.get(effectiveId);
+            if (client) coveredSigs.add(identitySig(client));
+        }
     }
     const c = classifyShadowForTest({
         view: result.view,
         clientMsgs,
         coveredClientIds: covered,
+        coveredClientSigs: coveredSigs,
+        prefixIds: result.prefixIds,
+        prefixSigs: result.prefixSigs,
         prev: { inputDigest: blob.inputDigest, viewDigest: blob.viewDigest },
     });
     blob.inputDigest = c.inputDigest;

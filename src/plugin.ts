@@ -5626,14 +5626,17 @@ export async function pipePluginJson(
             if (value && value.length > 0) chunks.push(Buffer.from(value));
         }
     } catch (e) {
-        // #411: a non-stream body cut mid-read has nothing parseable left, but
-        // the response must still end and a client cancel must not surface as
-        // a context-free error.
-        if (!res.writableEnded) res.end();
-        if (res.destroyed || res.writableEnded) return;
+        // #411: a client cancel mid-body has nothing parseable left and must
+        // end quietly; a client-alive upstream body failure must propagate so
+        // the relay destroys the response instead of ending a truncated 200.
+        if (res.destroyed) {
+            if (!res.writableEnded) res.end();
+            return;
+        }
         throw e;
+    } finally {
+        reader.releaseLock();
     }
-    reader.releaseLock();
     const text = Buffer.concat(chunks).toString("utf8");
     let json: Record<string, unknown> | undefined;
     let mutated = false;

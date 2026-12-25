@@ -221,8 +221,7 @@ export async function prepareResponses(
         const fastCompactMode = codexCompactMode();
         const fastGate =
             codexCompactIntercepts(fastCompactMode) &&
-            (codexCompactGatePre(session, config.modelContextLimit) ||
-                (codexTakeoverArmed && session.state.blocks.some((b) => b.active)));
+            codexCompactGatePre(session, config.modelContextLimit);
         if (fastGate) {
             const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
             const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
@@ -780,16 +779,15 @@ export async function prepareResponses(
                 config.modelContextLimit > 0 &&
                 uncoveredTextTokens < config.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO &&
                 session.state.blocks.some((b) => b.active);
-            const nativeTakeoverWithBlocks =
+            const nativeTakeoverCatchUp =
                 codexTakeoverArmed &&
-                !promptForgeStaleBacklog &&
                 session.state.blocks.some((b) => b.active);
             if (!promptForgeStaleBacklog
                 && compactIntercepts
                 && isCodexHost(req.headers)
                 && (codexCompactGate(session, config.modelContextLimit, true)
                     || promptCaughtUpWithBlocks
-                    || nativeTakeoverWithBlocks)) {
+                    || nativeTakeoverCatchUp)) {
                 const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
                 const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
                 const captured = mergeForgedSummaries(prevForged, session.state.blocks);

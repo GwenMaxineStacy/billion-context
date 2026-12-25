@@ -11,7 +11,7 @@ import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFil
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { estimateJsonBytes, SAFE_WHOLE_STRING_BYTES } from "../large-json.js";
-import { createSseFramer } from "../sse-util.js";
+import { readSseFrames } from "../sse-util.js";
 import { extractResponsesTextTriggers } from "../compress-tool.js";
 import { isProxyToolIdentity } from "../absorb.js";
 import type { BiliMessage } from "acp-kernel/wire";
@@ -57,26 +57,6 @@ function rebuildResponsesEvent(type: string, obj: Record<string, unknown>): Buff
 
 function rewriteEventIndex(type: string, obj: Record<string, unknown>, index: number): Buffer {
     return Buffer.from(`event: ${type}\ndata: ${JSON.stringify({ ...obj, output_index: index })}\n\n`, "utf8");
-}
-
-async function* iterSseEvents(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    const framer = createSseFramer();
-    try {
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            for (const raw of framer.push(decoder.decode(value, { stream: true }))) {
-                if (raw.trim().length > 0) yield raw;
-            }
-        }
-        for (const raw of framer.finish()) {
-            if (raw.trim().length > 0) yield raw;
-        }
-    } finally {
-        reader.releaseLock();
-    }
 }
 
 function extractEventType(rawEvent: string): string | null {
@@ -418,7 +398,7 @@ export function createResponsesAdapter(
                 }
                 return normalized;
             };
-            for await (const eventStr of iterSseEvents(upstream)) {
+            for await (const eventStr of readSseFrames(upstream)) {
                 const explicitType = extractEventType(eventStr);
                 const dataLine = extractDataLine(eventStr);
                 if (!dataLine) continue;

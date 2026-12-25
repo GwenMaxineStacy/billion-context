@@ -22,7 +22,7 @@ import { bodyMightCarryImages, buildIncomingImageIndex, parsedBodyMightCarryImag
 import { wsAnchoredPayload } from "./snapshot-render.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countNewBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
-import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
+import { acquireInFlight, getSessionAsync, hasProcessedState, listSessions, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { buildCompressSystemPrompt } from "../compress-tool.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
 import { externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
@@ -58,7 +58,7 @@ import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
-import { resolveCodexRolloutLineage } from "../codex-rollout-lineage.js";
+import { codexRolloutSessionUuid, resolveCodexRolloutLineage } from "../codex-rollout-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
 import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
@@ -2239,7 +2239,7 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined && !sideRequestLike && !isTransientCompactionRequest) {
+        } else if (clientProvided && zcodeMemory === undefined && !sideRequestLike && !isTransientCompactionRequest && !(session.metadata?.["egressAuthority"] === true && egressPlaneGateOn())) {
             // #1486: track identified clients' chains too, so a resume that
             // forks a NEW client id (cc --resume) can be matched back to its
             // parent across requests and proxy restarts (the #499 snapshot
@@ -2493,14 +2493,28 @@ async function handleRequest(
             // subagents whose head diverges from the parent's first cell.
             if (!resume && derivedParent === undefined && protocol === "responses" && isCodexHost(req.headers) && isLoopbackAddress(req.socket.remoteAddress)) {
                 try {
-                    const lineage = resolveCodexRolloutLineage(sessionId, (id) => id !== sessionId && loadParent(id) !== undefined);
-                    if (lineage.parentId !== undefined) {
-                        resume = { sessionId: lineage.parentId, sharedDepth: 0, via: `codex rollout forked_from_id (${lineage.hops} hop${lineage.hops === 1 ? "" : "s"})` };
-                    } else if (lineage.reason !== "no-rollout" && lineage.reason !== "no-fork-marker" && lineage.reason !== "invalid-id") {
-                        log("info", `[${sessionId}] [resume-inheritance] codex rollout lineage unusable (${lineage.reason}); falling back to prefix match`);
+                    const rolloutUuid = codexRolloutSessionUuid(req.headers, sessionId);
+                    if (rolloutUuid !== undefined) {
+                        const resolveKnownParent = (parentUuid: string): string | undefined => {
+                            if (parentUuid !== sessionId && loadParent(parentUuid) !== undefined) return parentUuid;
+                            for (const resident of listSessions()) {
+                                if (resident.id === sessionId) continue;
+                                if (resident.id !== parentUuid && !resident.id.startsWith(`${parentUuid}|`)) continue;
+                                if (loadParent(resident.id) !== undefined) return resident.id;
+                            }
+                            return undefined;
+                        };
+                        const lineage = resolveCodexRolloutLineage(rolloutUuid, (id) => resolveKnownParent(id) !== undefined, {
+                            resolveKnownId: resolveKnownParent,
+                        });
+                        if (lineage.parentId !== undefined) {
+                            resume = { sessionId: lineage.parentId, sharedDepth: 0, via: `codex rollout forked_from_id (${lineage.hops} hop${lineage.hops === 1 ? "" : "s"})` };
+                        } else if (lineage.reason !== "no-rollout" && lineage.reason !== "no-fork-marker" && lineage.reason !== "invalid-id") {
+                            loggerLog("info", `[${sessionId}] [resume-inheritance] codex rollout lineage unusable (${lineage.reason}); falling back to prefix match`);
+                        }
                     }
                 } catch (err) {
-                    log("warn", `[${sessionId}] [resume-inheritance] codex rollout lineage lookup failed (${String(err)}); falling back to prefix match`);
+                    loggerLog("warn", `[${sessionId}] [resume-inheritance] codex rollout lineage lookup failed (${String(err)}); falling back to prefix match`);
                 }
             }
             if (!resume) {
@@ -2559,8 +2573,7 @@ async function handleRequest(
                     // chain, divergence only in the recent tail (observed LCP floor
                     // ≈ 632/760 = 0.83; other readings 827/955 ≈ 0.87, 1395/1523 ≈ 0.92).
                     const b = miss.best;
-                    const declaredParentMiss = b !== undefined && derivedParent !== undefined && b.sessionId === derivedParent;
-                    if (b && (b.kind === "prefix-break" || declaredParentMiss)) {
+                    if (b && b.kind === "prefix-break") {
                         // Conservative verified common-prefix: per-item hashes cover the
                         // stored trailing window, so firstDivergence (absolute index of
                         // the first disagreeing cell) lower-bounds the true LCP, and a
@@ -2568,7 +2581,7 @@ async function handleRequest(
                         // that as the whole stored chain sharing.
                         const verifiedPrefix = b.firstDivergence === null ? b.chainDepth : b.firstDivergence;
                         const ratio = verifiedPrefix / Math.max(b.chainDepth, 1);
-                        if (!declaredParentMiss && ratio < WEAK_ADOPT_MIN_PREFIX_RATIO) {
+                        if (ratio < WEAK_ADOPT_MIN_PREFIX_RATIO) {
                                 // #5608-B: no honest-NULL arm on this fallback (see the
                             // decision note at armHonestNull removal above) — strangers
                             // and boilerplate-only overlap start brand-new: their ids
@@ -2587,9 +2600,7 @@ async function handleRequest(
                                         parsed,
                                         upstreamOrigin,
                                         blocksEnabled: true,
-                                        via: declaredParentMiss
-                                            ? `declared parent ${best} resumed across ${b.kind} fork shape (#5608)`
-                                            : "weakly resumed closest chain after byte-exact miss (#5608)",
+                                        via: "weakly resumed closest chain after byte-exact miss (#5608)",
                                         // #5608-B: the miss path is exactly the
                                         // re-rendered-drift shape — uncovered ids
                                         // may be OLD content, so the boundary
@@ -3766,9 +3777,10 @@ async function handleRequest(
                             reqConfig.modelContextLimit,
                             codexAutoCompactLimit(requestModel, resolveCodexHome(process.env)),
                         );
-                    if ((mode === "intercept" && gatePre) || mode === "takeover" || codexTakeoverArmed) {
+                    const takeoverWithoutBlocks = mode === "takeover" && !session.state.blocks.some((b) => b.active);
+                    if (codexCompactIntercepts(mode) && (gatePre || codexTakeoverArmed || takeoverWithoutBlocks)) {
                         prepared = await runPrepare();
-                        if ((mode === "takeover" || codexTakeoverArmed) && prepared && !prepared.codexForge) {
+                        if ((codexTakeoverArmed || takeoverWithoutBlocks) && prepared && !prepared.codexForge) {
                             const catchup = await preflightCompressIfNeeded(
                                 prepared,
                                 runPrepare,
@@ -3809,7 +3821,7 @@ async function handleRequest(
                     const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
                     const normalized = replaced + dropped > 0;
                     const forwardBody = normalized ? serializeJsonToBuffer({ ...original, input: items }) : rawCompactBuf;
-                    const why = mode !== "intercept" ? "BILI_CODEX_COMPACT=pass" : !gatePre ? "gate preconditions not met" : "transform/forge failed";
+                    const why = mode === "pass" ? "BILI_CODEX_COMPACT=pass" : !gatePre && !codexTakeoverArmed ? "gate preconditions not met" : "transform/forge failed";
                     log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why}) — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
                     // Schedule native compaction rebase on upstream 2xx so billion-context
                     // cleanly takes over the post-compaction conversation instead of staying
@@ -3990,7 +4002,7 @@ async function handleRequest(
                     codexCompactIntercepts(compactModeNow) &&
                     isCodexHost(req.headers);
                 const needsStrictCompactTakeover =
-                    (compactModeNow === "takeover" || codexTakeoverArmed) &&
+                    (codexTakeoverArmed || (compactModeNow === "takeover" && !session.state.blocks.some((b) => b.active))) &&
                     !prepared.codexForge &&
                     isCodexHost(req.headers) &&
                     (isCodexCompactPrompt || responsesCompact);

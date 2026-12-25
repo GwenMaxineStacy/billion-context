@@ -2,7 +2,7 @@ import type { CompressionCore, Config, CoreMessage } from "acp-kernel";
 import type { Session } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput } from "./compress-tool.js";
 import { applyRanges, executeAnthropicProxyTool, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
-import { applyConfiguredCompression, applyConfiguredCompressionWithLock } from "./external-summary-compress.js";
+import { applyConfiguredCompression, applyConfiguredCompressionWithLock, executeAnthropicProxyToolAsync, executeAnthropicProxyToolWithLock } from "./external-summary-compress.js";
 import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { jsonTextIfUnderLimit } from "./large-json.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripResponsesText } from "./loop/tag-echo-filter.js";
@@ -17,13 +17,13 @@ import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText
 export function rewriteResponsesJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
     return runJsonRewrite(rewriteResponsesJsonSteps(body, ctx), (call) => call.name === COMPRESS_TOOL_NAME
         ? applyRanges(parseCompressInput(call.args, call.id), ctx).text
-        : executeAnthropicProxyTool(call.name, proxyArgs(call.args), ctx).text);
+        : executeAnthropicProxyTool(call.name, proxyArgs(call.args), ctx, call.id).text);
 }
 
 export async function rewriteResponsesJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
     return runJsonRewriteAsync(rewriteResponsesJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
         ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, proxyArgs(call.args), ctx).text);
+        : (await executeAnthropicProxyToolAsync(call.name, proxyArgs(call.args), ctx, call.id, signal)).text);
 }
 
 export async function rewriteResponsesJsonResponseWithLock(
@@ -34,7 +34,7 @@ export async function rewriteResponsesJsonResponseWithLock(
 ): Promise<unknown> {
     return runJsonRewriteAsync(rewriteResponsesJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
         ? (await applyConfiguredCompressionWithLock(call.args, ctx, withLock, call.id, signal)).text
-        : (await withLock(() => executeAnthropicProxyTool(call.name, proxyArgs(call.args), ctx))).text);
+        : (await executeAnthropicProxyToolWithLock(call.name, proxyArgs(call.args), ctx, withLock, call.id, signal)).text);
 }
 
 function proxyArgs(raw: unknown): Record<string, unknown> {

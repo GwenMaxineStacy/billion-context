@@ -153,15 +153,21 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
     return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-/** Normalize volatile client-internal telemetry inside `rawResponsesItem`
- *  that Codex (`codex-rs`) mutates between in-memory turns and `.jsonl`-reloaded
- *  turns without changing wire or logical message semantics:
+/** Normalize volatile/wire-shape fields inside `rawResponsesItem` that Codex
+ *  (`codex-rs`) mutates between upstream response output, in-memory turns and
+ *  `.jsonl`-reloaded turns without changing logical message semantics:
  *   - `internal_chat_message_metadata_passthrough` (`content_token_count` vs
  *     `content_item_kinds: ["unknown"]` across `.jsonl` reload)
  *   - `metadata.turn_id` (present in memory as `{ turn_id }`, omitted after
  *     `.jsonl` reload; any non-`turn_id` custom metadata keys stay preserved)
+ *   - reasoning `status: "completed"` (upstream response output) vs its
+ *     absence on client replay, and `content: null` / `encrypted_content: null`
+ *     (client replay) vs their absence on response output. Non-completed
+ *     statuses and non-null content remain part of identity.
  *
- *  Non-mutating and O(1) fast-exit when no volatile field is present. */
+ *  Shared by stored-content identity and `shadow.ts` digest normalization so
+ *  the two seams agree by construction. Non-mutating, O(1) fast-exit when no
+ *  volatile field is present. */
 export function stripVolatileWireItemMetadata<T>(value: T): T {
     if (!isPlainObject(value)) return value;
     const rawItem = value.rawResponsesItem;
@@ -171,7 +177,11 @@ export function stripVolatileWireItemMetadata<T>(value: T): T {
     const hasMetaObj = isPlainObject(meta);
     const hasVolatileTurnId = hasMetaObj && Object.hasOwn(meta, "turn_id");
     const hasEmptyMeta = hasMetaObj && Object.keys(meta).length === 0;
-    if (!hasPassthrough && !hasVolatileTurnId && !hasEmptyMeta) return value;
+    const isReasoning = rawItem.type === "reasoning";
+    const isCompletedStatus = isReasoning && rawItem.status === "completed";
+    const hasNullContent = isReasoning && Object.hasOwn(rawItem, "content") && rawItem.content === null;
+    const hasNullEncrypted = isReasoning && Object.hasOwn(rawItem, "encrypted_content") && rawItem.encrypted_content === null;
+    if (!hasPassthrough && !hasVolatileTurnId && !hasEmptyMeta && !isCompletedStatus && !hasNullContent && !hasNullEncrypted) return value;
 
     const nextRaw: Record<string, unknown> = { ...rawItem };
     if (hasPassthrough) delete nextRaw.internal_chat_message_metadata_passthrough;
@@ -185,6 +195,9 @@ export function stripVolatileWireItemMetadata<T>(value: T): T {
             delete nextRaw.metadata;
         }
     }
+    if (isCompletedStatus) delete nextRaw.status;
+    if (hasNullContent) delete nextRaw.content;
+    if (hasNullEncrypted) delete nextRaw.encrypted_content;
     return { ...value, rawResponsesItem: nextRaw } as T;
 }
 
@@ -207,18 +220,44 @@ function stripVolatileWireItemMetadataInPlace(record: Record<string, unknown>): 
             changed = true;
         }
     }
+    if (rawItem.type === "reasoning") {
+        if (Object.hasOwn(rawItem, "status") && rawItem.status === "completed") {
+            delete rawItem.status;
+            changed = true;
+        }
+        if (Object.hasOwn(rawItem, "content") && rawItem.content === null) {
+            delete rawItem.content;
+            changed = true;
+        }
+        if (Object.hasOwn(rawItem, "encrypted_content") && rawItem.encrypted_content === null) {
+            delete rawItem.encrypted_content;
+            changed = true;
+        }
+    }
     return changed;
 }
 
+/** Deep key sort for wire-identity hashing — never masks UUIDs or timestamps.
+ *  `rawResponsesItem` is a verbatim wire sidecar whose key insertion order
+ *  flips between response output and client replay; identity must not. */
+function sortKeysDeep(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(sortKeysDeep);
+    if (!isPlainObject(value)) return value;
+    const sorted: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    for (const key of Object.keys(value).sort()) sorted[key] = sortKeysDeep(value[key]);
+    return sorted;
+}
+
 /** Strip the position/identity metadata from a serialized CoreMessage.
- *  JSON.parse preserves key insertion order, so the stripped serialization
- *  is deterministic for the same object shape. ledgerSeq is stripped for
- *  the same reason as wireIndex: it is a POSITION stamp the server adds
- *  late (#4316 PR2/3 stamps the in-memory canonical during the wrap-up),
- *  not logical content — keeping it would re-mint the row identity on
- *  every turn and re-append the whole view as fresh rows. Volatile
- *  client-internal `rawResponsesItem` telemetry is stripped here too so
- *  Codex `.jsonl` reloads preserve row identity and seq stability. */
+ *  Keys are sorted recursively (without masking UUIDs or timestamps) so
+ *  verbatim `rawResponsesItem` sidecars with flipped insertion order share
+ *  one identity. ledgerSeq is stripped for the same reason as wireIndex:
+ *  it is a POSITION stamp the server adds late (#4316 PR2/3 stamps the
+ *  in-memory canonical during the wrap-up), not logical content — keeping
+ *  it would re-mint the row identity on every turn and re-append the whole
+ *  view as fresh rows. Volatile client-internal `rawResponsesItem`
+ *  telemetry is stripped here too so Codex `.jsonl` reloads preserve row
+ *  identity and seq stability. */
 function identityInputOf(raw: string): string {
     let parsed: Record<string, unknown> | null;
     try {
@@ -227,14 +266,11 @@ function identityInputOf(raw: string): string {
         return raw;
     }
     if (!isPlainObject(parsed)) return raw;
-    const volatileStripped = stripVolatileWireItemMetadataInPlace(parsed);
-    if (!volatileStripped && parsed.id === undefined && parsed.wireIndex === undefined && parsed.ledgerSeq === undefined) {
-        return raw;
-    }
+    stripVolatileWireItemMetadataInPlace(parsed);
     delete parsed.id;
     delete parsed.wireIndex;
     delete parsed.ledgerSeq;
-    return JSON.stringify(parsed);
+    return JSON.stringify(sortKeysDeep(parsed));
 }
 
 /** Identity from a STORED content column (already media-split; may still

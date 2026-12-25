@@ -7,41 +7,32 @@ import {
 import type { HandoffReply } from "../server/handoff-response.js";
 import { estimateCoreMessages } from "../core-estimate.js";
 import { estimateWireOverhead } from "../server/budget.js";
-import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
-import { clearCalibrationPair, credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, settleUsageReport } from "../cache-ledger.js";
+import { clearCalibrationPair, credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, settleUsageReport } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { maybeJudgeContinuity } from "../invariant-judge.js";
 import type { SeparatorSlot } from "../server/responses-ordering.js";
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInParsedBody, imageTokensInRawBody } from "../image-tokens.js";
-import { diagnoseSuccessWithoutUsage, lastCompressSuffix, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
+import { diagnoseSuccessWithoutUsage, lastCompressSuffix, releaseNudgeHold, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { coreToAnthropic } from "acp-kernel/wire";
-import {
-    parseCompressInput,
-    ABSORB_TOOL_NAME,
-    COMPRESS_TOOL_NAME,
-    READ_ORIGINAL_IMAGE_TOOL_NAME,
-    RULE_TOOL_NAME,
-} from "../compress-tool.js";
-import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
-import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
-import { ccrEnabled, drainPendingRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
-import { applyImageRescalePass, applyImageRescaleItems, executeReadOriginalImage } from "../image-rescale.js";
+import { ABSORB_TOOL_NAME, COMPRESS_TOOL_NAME } from "../compress-tool.js";
+import { effectiveAbsorbConfig, isProxyToolFor } from "../absorb.js";
+import { drainPendingRetrievals, imageRescaleToolArmed } from "../store.js";
+import { applyImageRescalePass, applyImageRescaleItems } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
-import { applyRanges } from "../stream.js";
-import { applyConfiguredCompression, applyConfiguredCompressionWithLock } from "../external-summary-compress.js";
-import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
-import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
-import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
+import { type RewriteCtx } from "../stream.js";
+import { executeProxyToolWithLock } from "../external-summary-compress.js";
+export { executeProxyTool } from "../stream.js";
+export { executeProxyToolAsync, executeProxyToolWithLock } from "../external-summary-compress.js";
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429ModelScope } from "../upstream-throttle.js";
 import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
-import { dumpRejectedBody } from "../error-dump.js";
+import { dump4xxEnabled, dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { bodyDumpEnabled as knobBodyDumpEnabled, dump4xxEnabled, imageRescaleMaxDim } from "../knobs.js";
+import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
 import { decodeBodySafe, SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
 import { dumpsDir } from "../paths.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
@@ -234,15 +225,8 @@ function activeAbsorbToolName(session: Session, config: Config): string | undefi
 // detection and the log above.
 const MALFORMED_PROXY_TOOL_ARGS_REPLAY = '{"_bili":"model produced non-JSON tool-call arguments; replaced with this valid placeholder so the continuation request stays parseable — see the tool result"}';
 
-export interface LoopCtx {
-    core: CompressionCore;
-    config: Config;
-    messages: CoreMessage[];
-    /** View handed to applyCompression (see RewriteCtx.compressMessages). */
-    compressMessages?: CoreMessage[];
-    session: Session;
+export interface LoopCtx extends RewriteCtx {
     reply?: HandoffReply;
-    log: (msg: string) => void;
     proxyUrl?: string;
     /** #2809: diagnostic-only — the proxy the auto chain would have picked
      *  while default-direct mode ran this session's upstream directly. Names
@@ -254,7 +238,6 @@ export interface LoopCtx {
      *  is the routing CONNECT-proxy, not the target. */
     upstreamOrigin?: string;
     textProtocol?: boolean;
-    debug?: boolean;
     /** #422: host hook that re-runs the kernel fold (processTurn) on the
      *  original messages with the CURRENT session state, re-attaching this
      *  loop's round records. Called after a successful compress so the
@@ -443,93 +426,6 @@ export interface CompressLoopAdapter {
     // inbound continue targeting an id the proxy itself consumed can be
     // rewritten to the current tail.
     threadResponseIds?(): string[];
-}
-
-export async function executeProxyToolWithLock(
-    session: Session,
-    toolName: string,
-    args: Record<string, unknown>,
-    ctx: LoopCtx,
-    callId?: string,
-    rawArguments?: string,
-    signal?: AbortSignal,
-): Promise<ProxyToolResult> {
-    if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) {
-        return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
-    }
-    if (toolName === "compress") {
-        const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
-        return applyConfiguredCompressionWithLock(input, ctx, (fn) => withSessionLock(session, fn), callId, signal);
-    }
-    return withSessionLock(session, () => executeProxyTool(toolName, args, ctx, callId, rawArguments));
-}
-
-export async function executeProxyToolAsync(
-    toolName: string, args: Record<string, unknown>, ctx: LoopCtx,
-    callId?: string, rawArguments?: string, signal?: AbortSignal,
-): Promise<ProxyToolResult> {
-    // #3400: async because it reads the spilled original from disk. The result
-    // carries the image bytes; the loop attaches them as an ephemeral carrier
-    // message (see proxyResults below).
-    if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
-    if (toolName !== "compress") return executeProxyTool(toolName, args, ctx, callId, rawArguments);
-    const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
-    return applyConfiguredCompression(input, ctx, callId, signal);
-}
-
-export function executeProxyTool(
-    toolName: string,
-    args: Record<string, unknown>,
-    ctx: LoopCtx,
-    callId?: string,
-    rawArguments?: string,
-): ProxyToolResult {
-    if (toolName === "compress") {
-        // #1502: on strict-JSON.parse failure the caller passes the raw argument
-        // string here — the kernel's lenient parser salvages fence/trailing-
-        // comma/single-quote/truncated inputs that the degraded {} would drop.
-        const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
-        return applyRanges(parseCompressInput(input, callId), ctx);
-    }
-    if (toolName === "decompress") {
-        return resolveDecompress(args, ctx);
-    }
-    if (toolName === "search_context") {
-        return executeSearchContextTarget(args, ctx.core, ctx.session.id, ctx.session.state, ctx);
-    }
-    if (toolName === "acp_status") {
-        return handleAcpStatus(args, ctx);
-    }
-    if (toolName === "acp_cache") {
-        return handleAcpCache(ctx.session, args);
-    }
-    // #5765: block ops are opt-in (config.blockOps.enabled, default off) — a
-    // stray call (stale prompt / hallucinated tool) gets the model-facing
-    // "not enabled" receipt, never a silent state mutation.
-    const blockOpsOn = effectiveBlockOpsConfig(ctx.session, ctx.config)?.enabled === true;
-    if (toolName === "acp_retire") {
-        if (!blockOpsOn) return toolOk("acp_retire is not enabled on this bili proxy (compress.blockOps.enabled is not true) — no blocks were retired.");
-        return executeAcpRetire(args, ctx.session);
-    }
-    if (toolName === "acp_restore") {
-        if (!blockOpsOn) return toolOk("acp_restore is not enabled on this bili proxy (compress.blockOps.enabled is not true) — no blocks were restored.");
-        return executeAcpRestore(args, ctx.session);
-    }
-    if (toolName === "acp_rewrite") {
-        if (!blockOpsOn) return toolOk("acp_rewrite is not enabled on this bili proxy (compress.blockOps.enabled is not true) — no summary was rewritten.");
-        return executeAcpRewrite(args, ctx.session, ctx.config);
-    }
-    const absorb = effectiveAbsorbConfig(ctx.session, ctx.config);
-    if (absorb?.enabled === true && toolName === (absorb.toolName ?? ABSORB_TOOL_NAME)) {
-        return executeAbsorb(args, callId, absorb, ctx);
-    }
-    if (effectiveRulesEnabled(ctx.session, ctx.config) && toolName === RULE_TOOL_NAME) {
-        return executeRule(args, ctx);
-    }
-    if (ccrEnabled(ctx.session) && toolName === retrieveToolName(ctx.session)) {
-        return executeRetrieve(args, ctx.session);
-    }
-    return toolFail(`[Unknown proxy tool: ${toolName}]`);
 }
 
 function recordUsage(
