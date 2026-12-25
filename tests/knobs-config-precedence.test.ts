@@ -272,8 +272,12 @@ test("garbage file values fall back to defaults, never throw", () => {
 
 test("historical parsing quirks survive migration", () => {
     clearConfig();
-    // BILI_NO_CACHE_CONTROL is a TRUTHY string check: even "0" disables caching
+    // BILI_NO_CACHE_CONTROL honors explicit falsy tokens ("0"/"false") while
+    // truthy tokens ("1"/"true") disable cache_control stamping.
     withEnv({ BILI_NO_CACHE_CONTROL: "0" }, () => {
+        assert.equal(knobs.noCacheControl(), false);
+    });
+    withEnv({ BILI_NO_CACHE_CONTROL: "1" }, () => {
         assert.equal(knobs.noCacheControl(), true);
     });
     // ACP_KEEP_RESPONSE_ID only "1" preserves

@@ -31,6 +31,7 @@ import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, SPAWN_BUDGET_MS } from "../l
 import { piPackageStrings } from "../plugin-install.js";
 import { createBiliPlugin, createPiDirectSendGuard, piDeclaredWindowForDirect } from "./pi.js";
 import { isLegacyBcpEntry, markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, setNativeOriginWaiter, singleFlight } from "./native-bootstrap.js";
+import { planNativeHostPosture } from "./runtime.js";
 import { loadConfigFile } from "../config.js";
 import { getInlineEngine } from "./inline-engine-ref.js";
 import { INLINE_ORIGIN } from "./inline-origin.js";
@@ -71,29 +72,11 @@ export function shouldBootstrapNative(env: NodeJS.ProcessEnv): boolean {
  *  `bili pi` keeps its launcher proxy; only explicit inline outranks attach.
  *  `bili pi-inline` presets BILI_PI_INLINE=1 for the one-command lane. */
 export function planNativePi(env: NodeJS.ProcessEnv, fileInline: boolean | undefined = undefined): { mode: "off" | "attach" | "spawn" | "inline"; attachOrigin?: string } {
-    if (env.BILLION_CONTEXT_PLUGIN === "0" || env.BILI_NATIVE_PI === "0") return { mode: "off" };
-    if (env.BILI_PROVIDER_REWRITES !== undefined) return { mode: "off" };
-    const inlineEnv = env.BILI_PI_INLINE?.trim().toLowerCase();
-    // Truthy set deliberately wide: "on"/"yes" are common shells' habit and a
-    // miss here silently fell through to spawn mode — the user saw a proxy
-    // server start, concluded inline "didn't work", and never learned why.
-    const inlineEnvOff = inlineEnv === "0" || inlineEnv === "false" || inlineEnv === "no" || inlineEnv === "off";
-    const inlineEnvOn = inlineEnv !== undefined && inlineEnv !== "" && !inlineEnvOff;
-    // Explicit choices keep the historical precedence — an explicit env OFF
-    // still suppresses a file-true value (env > file, #3278 contract):
-    if (!inlineEnvOff && (inlineEnvOn || fileInline === true)) return { mode: "inline" };
-    const attachOrigin = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
-    // An ANNOUNCED attach target beats the #5428 inline default: `bili pi`
-    // sets BILLION_CONTEXT_PROXY before the child starts, and its launcher
-    // proxy must keep serving that child.
-    if (attachOrigin !== undefined) return { mode: "attach", attachOrigin };
-    // #5428 default flip (supersedes #4687): with NO explicit choice anywhere
-    // (env unset/blank AND file unset) the lane runs INLINE in-process. Reach
-    // spawn only via explicit opt-out — BILI_PI_INLINE=0/false/no/off or
-    // "pi": {"inline": false} — which restores the pre-#5428 posture above
-    // (attach when announced, else a spawned proxy).
-    if ((inlineEnv === undefined || inlineEnv === "") && fileInline === undefined) return { mode: "inline" };
-    return { mode: "spawn" };
+    return planNativeHostPosture(
+        { disableEnvVar: "BILI_NATIVE_PI", inlineEnvVar: "BILI_PI_INLINE", defaultInline: true },
+        env,
+        fileInline,
+    );
 }
 
 export { isLegacyBcpEntry };

@@ -24,6 +24,7 @@
 import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST } from "../launcher.js";
 import { createBiliPlugin, createOmpDirectSendGuard } from "./pi.js";
 import { applyOmpFirstEventTimeout, applyOmpMessageThreadsOff, markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, setNativeOriginWaiter, singleFlight } from "./native-bootstrap.js";
+import { planNativeHostPosture } from "./runtime.js";
 import { installNativeFetchIntercept, noteRoutedOrigin, observeRoutedOrigin, readyOrigin, setDeclaredModelEndpoints, type NativeInterceptState } from "./native-intercept.js";
 import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { clearIncrementalProbe, hostMsgIdHintFor, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
@@ -48,11 +49,7 @@ export function shouldBootstrapNativeOmp(env: NodeJS.ProcessEnv): boolean {
  *  /bili/ launch (BILI_PROVIDER_REWRITES) still stands us down — its URLs are
  *  already proxy-shaped. */
 export function planNativeOmp(env: NodeJS.ProcessEnv): { mode: "off" | "attach" | "spawn"; attachOrigin?: string } {
-    if (env.BILLION_CONTEXT_PLUGIN === "0" || env.BILI_NATIVE_OMP === "0") return { mode: "off" };
-    if (env.BILI_PROVIDER_REWRITES !== undefined) return { mode: "off" };
-    const attachOrigin = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
-    if (attachOrigin !== undefined) return { mode: "attach", attachOrigin };
-    return { mode: "spawn" };
+    return planNativeHostPosture({ disableEnvVar: "BILI_NATIVE_OMP" }, env) as { mode: "off" | "attach" | "spawn"; attachOrigin?: string };
 }
 
 /** #1774: true when this OMP process routes model traffic through a bili proxy —

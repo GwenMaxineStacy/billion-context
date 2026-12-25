@@ -1,139 +1,20 @@
 import { MESSAGES } from "./i18n.js";
 import { makeMdRender } from "./mdrender.js";
+import {
+    adminRelayActiveInDraft,
+    blogCacheStale,
+    parseConfigDraft,
+    stripJsoncComments,
+    stripJsoncTrailingCommas,
+} from "./ui/draft-config.js";
 
-// #3572 (client half): the server accepts JSONC config files (comments +
-// trailing commas) since the parseBiliConfig fix, but the web editor still
-// strict-parses the draft text in five places — so a user with a JSONC config
-// sees the quick-config panel vanish (#3488) and cannot save. These three pure
-// helpers implement the same tolerance client-side; they live in the TS module
-// (importable by tests) and are inlined into the browser IIFE below via
-// toString(), so there is exactly one implementation.
-export function stripJsoncComments(text: string): string {
-    let out = "";
-    let i = 0;
-    let inString = false;
-    while (i < text.length) {
-        const c = text.charAt(i);
-        const d = i + 1 < text.length ? text.charAt(i + 1) : "";
-        if (inString) {
-            out += c;
-            if (c === "\\") {
-                if (d !== "") {
-                    out += d;
-                    i += 2;
-                    continue;
-                }
-            } else if (c === '"') inString = false;
-            i += 1;
-            continue;
-        }
-        if (c === '"') {
-            inString = true;
-            out += c;
-            i += 1;
-            continue;
-        }
-        // Comments become spaces (not deleted) so JSON.parse error offsets stay honest.
-        if (c === "/" && d === "/") {
-            while (i < text.length && text.charAt(i) !== "\n") {
-                out += " ";
-                i += 1;
-            }
-            continue;
-        }
-        if (c === "/" && d === "*") {
-            while (i < text.length && !(text.charAt(i) === "*" && text.charAt(i + 1) === "/")) {
-                out += text.charAt(i) === "\n" ? "\n" : " ";
-                i += 1;
-            }
-            out += "  "; // the closing */ — kept as spaces so offsets stay honest
-            i += 2;
-            continue;
-        }
-        out += c;
-        i += 1;
-    }
-    return out;
-}
-
-// Second pass, string-aware: drop a comma only when the next meaningful char
-// closes the current object/array. Run AFTER stripJsoncComments so commas and
-// closers inside string literals are the only ones left to protect.
-export function stripJsoncTrailingCommas(text: string): string {
-    let out = "";
-    let i = 0;
-    let inString = false;
-    while (i < text.length) {
-        const c = text.charAt(i);
-        if (inString) {
-            out += c;
-            if (c === "\\") {
-                const d = i + 1 < text.length ? text.charAt(i + 1) : "";
-                if (d !== "") {
-                    out += d;
-                    i += 2;
-                    continue;
-                }
-            } else if (c === '"') inString = false;
-            i += 1;
-            continue;
-        }
-        if (c === '"') {
-            inString = true;
-            out += c;
-            i += 1;
-            continue;
-        }
-        if (c === ",") {
-            let j = i + 1;
-            while (j < text.length && " \t\r\n".includes(text.charAt(j))) j += 1;
-            if (j < text.length && (text.charAt(j) === "}" || text.charAt(j) === "]")) {
-                i += 1;
-                continue;
-            }
-        }
-        out += c;
-        i += 1;
-    }
-    return out;
-}
-
-// Strict JSON first so a valid file takes the exact same path as before;
-// fall back to the JSONC tolerance above; a genuinely malformed draft still
-// throws, and the server's parseBiliConfig remains the authoritative check on save.
-export function parseConfigDraft(text: string): unknown {
-    try {
-        return JSON.parse(text);
-    } catch {
-        // fall through to the tolerant path
-    }
-    return JSON.parse(stripJsoncTrailingCommas(stripJsoncComments(text)));
-}
-
-// #3816: does this config draft carry an ENABLED admin relay? Strict on the
-// value (=== true): "true", 1 and other truthy typos do not count. Malformed
-// drafts report false — the parse-error banner owns that state, not this one.
-export function adminRelayActiveInDraft(text: string): boolean {
-    let draft: unknown;
-    try {
-        draft = parseConfigDraft(text);
-    } catch {
-        return false;
-    }
-    if (draft === null || typeof draft !== "object" || Array.isArray(draft)) return false;
-    const sec = (draft as Record<string, unknown>).security;
-    if (sec === null || sec === undefined || typeof sec !== "object" || Array.isArray(sec)) return false;
-    return (sec as Record<string, unknown>).adminRelay === true;
-}
-
-// #4906 P3: i18n bl.sub promises the feed turns over "约 1 小时一次", but the
-// panel kept its ONE fetch for the whole tab lifetime — pure staleness gate
-// for loadBlog's cache, inlined into the browser IIFE below via toString()
-// (same single-implementation discipline as the JSONC helpers above). The 1h
-// matches the server's hourly pull cadence (web/blog-refresh.ts ROUND_TTL_MS).
-export function blogCacheStale(cachedAt: number, now: number): boolean {
-    return now - cachedAt >= 60 * 60 * 1000;
-}
+export {
+    adminRelayActiveInDraft,
+    blogCacheStale,
+    parseConfigDraft,
+    stripJsoncComments,
+    stripJsoncTrailingCommas,
+};
 
 export const WEB_CLIENT = `(function () {
     "use strict";

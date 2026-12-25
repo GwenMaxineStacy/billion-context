@@ -36,7 +36,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import { pathToFileURL } from "node:url";
-import { execFile, execFileSync, spawn, spawnSync, type StdioOptions } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type StdioOptions } from "node:child_process";
 import { DEFAULT_MITM_DOMAINS } from "./mitm.js";
 import { isPrivateUpstreamHost } from "./private-host.js";
 import { redactProxyUrl } from "./upstream-fail.js";
@@ -169,11 +169,41 @@ export {
 import { KIRO_DEFAULT_MODEL_HOSTS } from "./kiro.js";
 import { conflictRemediation } from "./conflict-watch.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins } from "./thirdparty-scan.js";
+import {
+    baseClientName,
+    caEnvForHost,
+    getHostDriver,
+    isLaunchClient,
+    LAUNCH_CLIENTS,
+    listHostDrivers,
+    type BaseClientName,
+    type ClientName,
+} from "./hosts/registry.js";
+import {
+    acquireSpawnLease,
+    processBirthStamp,
+    stepWedgedLedger,
+    WEDGED_MIN_OBSERVATIONS,
+    WEDGED_OBSERVATION_STALE_MS,
+    WEDGED_TAKEOVER_WINDOW_MS,
+    type WedgedLedgerEntry,
+} from "./supervisor/proxy-lease.js";
 
 export const LAUNCHER_DEFAULT_HOST = "127.0.0.1";
-export const LAUNCH_CLIENTS = ["pi", "codex", "claude", "omp", "opencode", "hermes", "dsh", "codebuddy", "qoder", "trae", "jcode", "kimi", "gemini", "iflow", "qwen", "mcode", "aider", "copilot", "amp", "crush", "zed", "goose", "antigravity", "kiro", "pi-test", "pi-inline", "opencode-inline"] as const;
-export type ClientName = (typeof LAUNCH_CLIENTS)[number];
-type BaseClientName = "claude" | "codex" | "pi" | "omp" | "opencode" | "hermes" | "dsh" | "codebuddy" | "qoder" | "trae" | "jcode" | "kimi" | "gemini" | "iflow" | "qwen" | "mcode" | "aider" | "copilot" | "amp" | "crush" | "zed" | "goose" | "antigravity" | "kiro";
+export {
+    baseClientName,
+    caEnvForHost,
+    getHostDriver,
+    isLaunchClient,
+    LAUNCH_CLIENTS,
+    listHostDrivers,
+    processBirthStamp,
+    stepWedgedLedger,
+    WEDGED_MIN_OBSERVATIONS,
+    WEDGED_OBSERVATION_STALE_MS,
+    WEDGED_TAKEOVER_WINDOW_MS,
+    type ClientName,
+};
 
 const HEALTH_PATH = "/__bili/health";
 const HEALTH_POLL_INTERVAL_MS = 200;
@@ -388,14 +418,6 @@ export interface LauncherDeps {
     /** #5955: process birth-stamp lookup for PID-reuse detection in the ledger
      *  key (default: processBirthStamp — /proc on linux, ps/powershell elsewhere). */
     processBirthStamp?: (pid: number) => Promise<string | undefined>;
-}
-
-export function isLaunchClient(value: string): value is ClientName {
-    return (LAUNCH_CLIENTS as readonly string[]).includes(value);
-}
-
-export function baseClientName(client: ClientName): BaseClientName {
-    return client === "pi-test" || client === "pi-inline" ? "pi" : client === "opencode-inline" ? "opencode" : client;
 }
 
 /** `pi-test` injects `--no-extensions` so the billion-context-pi client extension doesn't double-compress alongside the proxy. */
@@ -5066,28 +5088,12 @@ async function rotateStalePredecessor(
 // per-turn); the window bounds worst-case unavailability from ∞ to
 // WEDGED_TAKEOVER_WINDOW_MS instead of risking an immediate kill of a
 // slow-but-alive fold.
-export const WEDGED_TAKEOVER_WINDOW_MS = 600_000; // 10 min = 2× WATCHDOG_HARD_TIMEOUT_MS (event-loop-watchdog.ts)
-export const WEDGED_MIN_OBSERVATIONS = 3;         // distinct bring-up cycles, not milliseconds — retry cadence varies per host
-export const WEDGED_OBSERVATION_STALE_MS = 300_000; // gap > this ⇒ the consecutive run was interrupted ⇒ the window restarts
-// Escalation-stage budgets, field-tuned (#5955 acceptance run on Windows: the
-// original 3+5+2+5s ladder spent ~12.4s of PURE SPIN against a structurally
-// unresponsive holder before the hard kill released the port in ~250ms). A
-// holder silent on health for 10 minutes will not complete an HTTP round-trip
-// in 3s — if it can answer at all it answers promptly, so every stage is a
-// tight multiple of the 200ms poll interval. Worst case is now ~6s to the
-// release verdict (+settle), not ~15s (+settle).
+// Escalation-stage budgets (thresholds live in src/supervisor/proxy-lease.ts).
 const WEDGED_SHUTDOWN_BUDGET_MS = 1_000;          // request timeout for the graceful-shutdown POST
 const WEDGED_POST_SHUTDOWN_WAIT_MS = 2_000;       // budget to observe the listener close after the graceful request
 const WEDGED_TERM_GRACE_MS = 1_000;               // SIGTERM drain budget before the hard kill (POSIX only)
 const WEDGED_POST_KILL_WAIT_MS = 2_000;           // budget to observe the listener close after a hard kill (measured release ≤252ms)
 const WEDGED_POST_KILL_SETTLE_MS = 2_000;         // grace for kernel socket release after an ABRUPT kill before we bind (#5955)
-
-interface WedgedLedgerEntry {
-    pid: number;
-    firstBusyAt: number;
-    lastObservedAt: number;
-    observations: number;
-}
 
 /** #5955: the observation ledger is PERSISTED in the state dir — during a
  *  wedge the client process restarts on every bring-up attempt, so an
@@ -5153,52 +5159,6 @@ function writeWedgedLedger(file: string, entries: Record<string, WedgedLedgerEnt
     }
 }
 
-function runCommandCapture(command: string, args: readonly string[], timeoutMs: number): Promise<string> {
-    return new Promise((resolve, reject) => {
-        execFile(command, [...args], { timeout: timeoutMs, windowsHide: true }, (error, stdout) => {
-            if (error !== null) reject(error instanceof Error ? error : new Error(String(error)));
-            else resolve(String(stdout));
-        });
-    });
-}
-
-/** #5955: process birth stamp for the ledger key — PID REUSE guard. Windows
- *  recycles pids quickly after dense kill/restart; without a birth stamp a
- *  reused pid would inherit the dead occupant's observation history and get
- *  force-taken-over on first sight. Sources (all best-effort, zero new deps):
- *   linux: /proc/<pid>/stat field 22 (starttime, ticks since boot)
- *   win32: powershell Get-Process StartTime (1-3s warm; 30s budget — a loaded
- *          CI runner's cold start can exceed 10s, #6785)
- *   other POSIX: `ps -o lstart=`
- *  Failure → undefined → the key degrades to origin#pid (previous behavior); a
- *  stamp that appears or disappears across observations restarts the window
- *  once — conservative (longer patience, never a premature kill). */
-export async function processBirthStamp(pid: number): Promise<string | undefined> {
-    if (!Number.isInteger(pid) || pid <= 0) return undefined;
-    try {
-        if (process.platform === "linux") {
-            const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-            const closeParen = raw.lastIndexOf(")");
-            if (closeParen < 0) return undefined;
-            // Fields after comm start at field 3 (state); starttime is field 22 → index 19.
-            const fields = raw.slice(closeParen + 1).trim().split(/\s+/);
-            const starttime = fields[19];
-            if (starttime !== undefined && /^\d+$/.test(starttime)) return `boot-${starttime}`;
-            return undefined;
-        }
-        if (process.platform === "win32") {
-            const out = await runCommandCapture("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToString('o')`], 30_000);
-            const trimmed = out.trim();
-            return trimmed === "" ? undefined : `ps-${trimmed}`;
-        }
-        const out = await runCommandCapture("ps", ["-o", "lstart=", "-p", String(pid)], 2_000);
-        const trimmed = out.trim();
-        return trimmed === "" ? undefined : `ps-${trimmed}`;
-    } catch {
-        return undefined;
-    }
-}
-
 /** #5955: pure cell check — is this probed candidate exactly the unresolved
  *  deadlock cell? Same declared lane, our target port, foreign bytes
  *  (fingerprint mismatch BEFORE any shape verdict), and BUSY (health silent,
@@ -5218,24 +5178,6 @@ export function isWedgedSameLaneCandidate(
     if (isUserZoneInstance(c.inst)) return false;
     if (c.health !== undefined) return false;
     return instanceCompatible(c.inst, opts, codeFingerprint, foreignLanes) === "code-fingerprint-mismatch";
-}
-
-/** #5955: pure ledger step — record one observation of a wedged candidate and
- *  decide whether the patience window elapsed. A gap longer than the stale
- *  threshold means the consecutive run was interrupted (the holder answered or
- *  left between bring-ups) and the window restarts; short gaps bridge, so the
- *  window measures cumulative wedging within one continuous episode. */
-export function stepWedgedLedger(
-    existing: WedgedLedgerEntry | undefined,
-    pid: number,
-    nowMs: number,
-): { entry: WedgedLedgerEntry; escalate: boolean; fresh: boolean } {
-    const fresh = existing === undefined || nowMs - existing.lastObservedAt > WEDGED_OBSERVATION_STALE_MS;
-    const entry = fresh
-        ? { pid, firstBusyAt: nowMs, lastObservedAt: nowMs, observations: 1 }
-        : { pid, firstBusyAt: existing.firstBusyAt, lastObservedAt: nowMs, observations: existing.observations + 1 };
-    const escalate = nowMs - entry.firstBusyAt >= WEDGED_TAKEOVER_WINDOW_MS && entry.observations >= WEDGED_MIN_OBSERVATIONS;
-    return { entry, escalate, fresh };
 }
 
 async function waitForListenerClose(
@@ -6036,6 +5978,7 @@ export async function ensureProxyRunning(
         // Still unclaimed (unwritable state dir, or lost the retry race):
         // degrade to pre-#707 behavior — spawn without coordinating.
     }
+    const spawnLease = deps.spawnImpl === undefined ? acquireSpawnLease(stateDir(), opts.lane ?? "default") : null;
     try {
         let child: SpawnChild;
         // #3383: resolve once per attempt and name it in every failure below —
@@ -6516,6 +6459,7 @@ export async function ensureProxyRunning(
         );
         throw new Error(`bili: proxy did not become healthy within ${SPAWN_BUDGET_MS}ms — ${diagnosis.text} (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
     } finally {
+        spawnLease?.release();
         if (claimed) clearStartingMarker(launchToken);
     }
 }

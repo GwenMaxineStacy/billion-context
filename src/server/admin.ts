@@ -200,6 +200,20 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
     }
 }
 
+async function dispatchJsonPostBody(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    handler: (bodyText: string) => void | Promise<void>,
+): Promise<void> {
+    try {
+        const body = await readBody(req);
+        await handler(body.toString("utf8"));
+    } catch (err) {
+        res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: String(err) }));
+    }
+}
+
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
     const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
@@ -948,14 +962,18 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
-    if (req.method === "POST" && req.url === "/__bili/plugin/register") {
-        try {
-            const body = await readBody(req);
-            handlePluginRegister(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
+    // Declarative POST /__bili/plugin/* route table (replaces repetitive readBody/try/catch blocks)
+    if (req.method === "POST" && req.url !== undefined) {
+        const pluginPostTable: Record<string, (bodyText: string) => void | Promise<void>> = {
+            "/__bili/plugin/register": (body) => handlePluginRegister(body, res),
+            "/__bili/plugin/runtime-info": (body) => handlePluginRuntimeInfo(body, res),
+            "/__bili/plugin/attribution": (body) => handlePluginAttribution(body, res),
+            "/__bili/plugin/compact": (body) => handlePluginCompact(body, res),
+            "/__bili/plugin/session-name": (body) => handlePluginSessionName(body, res),
+        };
+        const pluginHandler = pluginPostTable[req.url];
+        if (pluginHandler !== undefined) {
+            await dispatchJsonPostBody(req, res, pluginHandler);
             return;
         }
     }
@@ -980,54 +998,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             log("warn", `[agent-providers] report rejected: ${sanitizeAgentProviderField(msg, 200)} (#2585)`);
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: msg }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/runtime-info") {
-        try {
-            const body = await readBody(req);
-            handlePluginRuntimeInfo(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/attribution") {
-        // #3581: event-driven takeover-health report from a host plugin (refusal
-        // transitions only — healthy lanes never hit this route).
-        try {
-            const body = await readBody(req);
-            handlePluginAttribution(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/compact") {
-        try {
-            const body = await readBody(req);
-            handlePluginCompact(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/session-name") {
-        // #2322: host-provided conversation name (pi /name) — becomes the
-        // session's display title in the web UI (clear = empty string).
-        try {
-            const body = await readBody(req);
-            handlePluginSessionName(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
             return;
         }
     }

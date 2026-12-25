@@ -23,6 +23,7 @@
 import path from "node:path";
 import { stateDir } from "./paths.js";
 import { loadConfigFile } from "./config.js";
+import { parseEnvBool, resolveBoolKnob, resolveIntKnob } from "./config/env-parse.js";
 import { log } from "./logger.js";
 import { parseDurationField } from "./duration.js";
 import { registerAllowPrivateHttpReader } from "./external-summary-settings.js";
@@ -498,8 +499,7 @@ export function maxSessions(): number {
  *  session pays one on-demand load (file read or unified lookup) on first touch
  *  instead. Set 8 to restore the #2803 eager warm set.) */
 export function sessionWarmMax(): number {
-    const v = tInt("BILI_SESSION_WARM_MAX", loadConfigFile().sessions?.warmMax);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+    return resolveIntKnob(process.env.BILI_SESSION_WARM_MAX, loadConfigFile().sessions?.warmMax, 0, { min: 0 });
 }
 
 /** BILI_SESSION_WARM_MAX_BYTES > sessions.warmMaxBytes > 64 MiB (#2803 decoded-byte
@@ -967,12 +967,15 @@ export function keepResponseId(): boolean {
     return loadConfigFile().compat?.keepResponseId === true;
 }
 
-/** BILI_NO_CACHE_CONTROL > compat.noCacheControl > false. Historical quirk preserved in the env
- *  tier: ANY non-empty value (even "0") disables stamping; the file tier is a strict boolean. */
+/** BILI_NO_CACHE_CONTROL > compat.noCacheControl > false. Strict env boolean
+ *  parsing via `resolveBoolKnob` (`"0"/"false"/"no"/"off"` explicitly re-enables
+ *  cache_control even when the config file sets `true`). */
 export function noCacheControl(): boolean {
     const envRaw = process.env.BILI_NO_CACHE_CONTROL;
-    if (envRaw !== undefined) return envRaw.length > 0;
-    return loadConfigFile().compat?.noCacheControl === true;
+    if (envRaw !== undefined && envRaw.trim() !== "" && parseEnvBool(envRaw) === undefined) {
+        return true;
+    }
+    return resolveBoolKnob(envRaw, loadConfigFile().compat?.noCacheControl, false);
 }
 
 // --- fake-completion fallback (was BILI_FAKE_COMPLETION_* env-only) ---

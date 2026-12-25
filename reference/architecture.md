@@ -59,6 +59,12 @@ billion-context/
 │   │   └── stream-io.ts          #   Small response-body reader for non-2xx inspection
 │   ├── knobs.ts                  # Single knob resolver: env > config file > default (#2030)
 │   ├── config.ts                 # Config file (billion-context.json) + providers table + loadOptions
+│   ├── config/                   # Declarative config parsing primitives
+│   │   └── env-parse.ts          #   Canonical env boolean/integer parsers and tiered knob resolvers (fixes BILI_NO_CACHE_CONTROL="0")
+│   ├── hosts/                    # Declarative 29-client HostDriver registry
+│   │   └── registry.ts           #   Single source of truth for all 29 clients (launch list, base client, transport, CA env vars, default MITM hosts)
+│   ├── supervisor/               # Proxy process supervisor and atomic lease coordination
+│   │   └── proxy-lease.ts        #   Atomic O_EXCL spawn leases, cached fast processBirthStamp (zero 30s Windows PowerShell hang), and wedged-holder escalation
 │   ├── model-endpoints.ts         # Declarable custom-wire model endpoints: pattern parse + longest-prefix match, one source feeds proxy classifier + client claim (#1295)
 │   ├── responses-system-sections.ts #   Single source of truth for the Responses-wire developer-section join: steady prepare + proxy-loop round-2 rebuild share one separator (#6922/#6944)
 │   ├── instance.ts               # Live-instance registry record in the proxy-origin file (#394/#403/#417)
@@ -252,6 +258,7 @@ billion-context/
 │   │   └── tag-echo-filter.ts    #   Streaming-safe stripper for model-echoed render tags (#206); tool args byte-exact
 │   ├── agent/                    # Thin agent-side plugins (per-host, each with a -native variant)
 │   │   ├── shared.ts             #   Host plan/bootstrap shared helpers (BILLION_CONTEXT_PLUGIN gate)
+│   │   ├── runtime.ts            #   Unified native host posture planner shared by pi-native and omp-native
 │   │   ├── media-bytes.ts        #   Shared inline-media byte accounting for native direct-send refusal gates
 │   │   ├── native-bootstrap.ts   #   dist/agent/<entry>.js → dist/index.js resolution
 │   │   ├── native-intercept.ts   #   Model-API fetch routing, attribution and proxy recovery
@@ -394,6 +401,8 @@ billion-context/
 │       ├── mdrender.ts           #   Shared escape-first Markdown + hand-rolled syntax-highlight core (server render + browser IIFE via .toString() inline, zero deps)
 │       ├── page.ts               #   Server-rendered HTML page shell (CA cert hint, i18n)
 │       ├── client.ts             #   Web UI client JS bundle
+│       ├── ui/                   #   Typed modular Web UI helpers shared with the browser bundle
+│       │   └── draft-config.ts   #     Type-checked JSONC parser, admin-relay detector, and blog-cache staleness helpers
 │       ├── styles.ts             #   Web UI CSS
 │       ├── i18n.ts               #   Locale message tables (zh-CN/en)
 │       ├── blog-refresh.ts       #   GitHub-master blog overlay refresh, fail-soft (#4906)
