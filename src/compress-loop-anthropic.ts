@@ -51,7 +51,7 @@ import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
-import { executeAnthropicProxyTool, type RewriteCtx } from "./stream.js";
+import { executeAnthropicProxyToolAsync, type RewriteCtx } from "./stream.js";
 import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
 import { clearCalibrationPair, noteCalibrationPair } from "./cache-ledger.js";
 import { estimateCoreMessages } from "./preflight.js";
@@ -127,18 +127,19 @@ export async function compressLoopAnthropicJson(
         const original = structuredClone(content);
         // Same executors the one-shot rewriter uses (rewriteJsonResponseAsync):
         // compress routes through applyConfiguredCompression, everything else
-        // through executeAnthropicProxyTool. Raw result text rides the
-        // tool_result below — the model-facing carrier matches the stream lane.
+        // through executeAnthropicProxyToolAsync (the shared async dispatcher +
+        // inline retrieval carrier). Raw result text rides the tool_result
+        // below — the model-facing carrier matches the stream lane.
         const results: string[] = [];
         for (const call of proxyCalls) {
             const res = await withSessionLock(session, () => call.name === COMPRESS_TOOL_NAME
                 ? applyConfiguredCompression(call.input, ctx, call.id, options.signal)
-                : Promise.resolve(executeAnthropicProxyTool(call.name, call.input, ctx)));
+                : executeAnthropicProxyToolAsync(call.name, call.input, ctx, call.id, options.signal));
             results.push(res.text);
         }
         // #1097: retrieval injections ride the re-request after their ack
         // (same channel as the streaming loop, core.ts:1467). Decompress/retrieve
-        // results already carry theirs inline (executeAnthropicProxyTool), so
+        // results already carry theirs inline (executeAnthropicProxyToolAsync), so
         // this sweep only picks up what the executor did not drain.
         const injections = drainPendingRetrievals(session);
         const userTurn: Array<Record<string, unknown>> = proxyCalls.map((call, i) => ({ type: "tool_result", tool_use_id: call.id ?? "", content: results[i] }));
