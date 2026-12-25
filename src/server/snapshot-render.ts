@@ -179,9 +179,12 @@ type ViewResult = {
     ok: true;
     view: BiliMessage[];
     tailStart: number;
-    /** Fold-time ids and identitySig of the non-covered transcript rows the
-     *  render could have emitted. Shadow classification uses these to tell
-     *  host-side history rewrites apart from a server-side row loss. */
+    /** Index in `clientMsgs` where the live client tail begins (everything at
+     *  or above `clientJoin` must appear in `view` verbatim; never exempted). */
+    clientJoin: number;
+    /** Fold-time ids and identitySig of ALL uncovered transcript rows across the
+     *  stored transcript (not just rows[0..d)), so a premature seam that cuts
+     *  off stored uncovered rows is still detected as `lostTail > 0`. */
     prefixIds: ReadonlySet<string>;
     prefixSigs: ReadonlySet<string>;
 } | { ok: false; reason: string };
@@ -393,7 +396,20 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
         let started = false;
         let run = 0; // #3812: consecutive matched messages since the chain started
         let gapped = false; // #3812: one tolerated unmatched message (the reply lag)
+        // Prefer an exact `byId` seam head over a premature `bySig` match on a
+        // brand-new tail message whose text happens to repeat an older row
+        // (e.g. a new "继续" or identical reply): if `bySig` grabbed an older row
+        // before the walk reached the exact `byId` tail row, the seam would skip
+        // every stored row between them and drop them from `view`.
+        let exactSeamStart = -1;
         for (let k = clientMsgs.length - 1; k >= 0 && clientMsgs.length - 1 - k < MAX_CHAIN_WALK; k--) {
+            if (byId.has(clientMsgs[k].id)) {
+                exactSeamStart = k;
+                break;
+            }
+        }
+        const walkStart = exactSeamStart >= 0 ? exactSeamStart : clientMsgs.length - 1;
+        for (let k = walkStart; k >= 0 && clientMsgs.length - 1 - k < MAX_CHAIN_WALK; k--) {
             const m = clientMsgs[k];
             let hit = -1;
             const byIdHit = byId.get(m.id);
@@ -458,14 +474,14 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
     const tailCount = clientMsgs.length - clientJoin;
     const prefixIds = new Set<string>();
     const prefixSigs = new Set<string>();
-    for (let i = 0; i < d; i++) {
+    for (let i = 0; i < rows.length; i++) {
         if (coveredSeqUnion.has(rows[i].seq)) continue;
         const m = rows[i].msg;
         if (!m) continue;
         prefixIds.add(m.id);
         prefixSigs.add(identitySig(m));
     }
-    return { ok: true, view: merged, tailStart: merged.length - tailCount, prefixIds, prefixSigs };
+    return { ok: true, view: merged, tailStart: merged.length - tailCount, clientJoin, prefixIds, prefixSigs };
 }
 
 // ---------------------------------------------------------------------------
@@ -590,7 +606,7 @@ export function buildAnchoredView(session: Session, tailMsgs: BiliMessage[], pro
     const d = rows.length;
     const merged = assembleView(rows, blockSeeds, coveredSeqUnion, d, tailMsgs);
     if (merged === null) return { ok: false, reason: "row-unparsable" };
-    return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length, prefixIds: new Set<string>(), prefixSigs: new Set<string>() };
+    return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length, clientJoin: 0, prefixIds: new Set<string>(), prefixSigs: new Set<string>() };
 }
 
 export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {
@@ -634,6 +650,14 @@ interface ShadowClassifyInput {
     /** Optional transcript context supplied by the live shadow lane. Without
      *  it the classifier stays a pure mechanical view/client diff. */
     coveredClientSigs?: ReadonlySet<string>;
+    /** Optional per-signature multiplicity budget for covered rows below the
+     *  seam so a single covered short message ("ok"/"继续") cannot mask
+     *  multiple uncovered occurrences. */
+    coveredClientSigCounts?: ReadonlyMap<string, number>;
+    /** Index in `clientMsgs` where the live client tail begins. Messages at or
+     *  above `clientJoin` are never exempted as host-rewritten prefix rows —
+     *  if any uncovered tail message vanishes from `view`, `lostTail` fires. */
+    clientJoin?: number;
     prefixIds?: ReadonlySet<string>;
     prefixSigs?: ReadonlySet<string>;
     prev?: { inputDigest?: string; viewDigest?: string };
@@ -664,25 +688,36 @@ export function classifyShadowForTest(x: ShadowClassifyInput): ShadowClassify {
     }
     let lostTail = 0;
     let suppressed = 0;
-    for (const m of x.clientMsgs) {
+    const joinBoundary = x.clientJoin ?? x.clientMsgs.length;
+    const coveredSigBudget = x.coveredClientSigCounts ? new Map(x.coveredClientSigCounts) : null;
+    for (let i = 0; i < x.clientMsgs.length; i++) {
+        const m = x.clientMsgs[i]!;
         const sig = identitySig(m);
         const inView = viewIds.has(m.id) || (viewSigCount.get(sig) ?? 0) > 0;
-        const isCovered = x.coveredClientIds.has(m.id) || (x.coveredClientSigs?.has(sig) ?? false);
+        const belowSeam = i < joinBoundary;
+        let isCovered = x.coveredClientIds.has(m.id);
+        if (!isCovered && belowSeam) {
+            if (coveredSigBudget !== null) {
+                const rem = coveredSigBudget.get(sig) ?? 0;
+                if (rem > 0) {
+                    coveredSigBudget.set(sig, rem - 1);
+                    isCovered = true;
+                }
+            } else if (x.coveredClientSigs?.has(sig)) {
+                isCovered = true;
+            }
+        }
         if (isCovered) {
             if (!inView) suppressed++; // expected fold suppression: info, never an error
             continue;
         }
-        // In transcript-aware mode a covered row can be absent from the
-        // renderable prefix (its bytes were not loaded) — the fold suppresses
-        // it, not a lost tail. Uncovered rows in the prefix are always
-        // rendered above the join or carried in the client tail.
-        if (x.prefixIds !== undefined && isCovered) continue;
-        // A client message that never existed in the server's renderable
-        // prefix was injected or rewritten by the host (compaction, checkpoint
-        // edit, re-key) — the snapshot prefix cannot be held responsible for
-        // a row it has never seen. When transcript context is absent the pure
-        // mechanical contract below still reports every missing message.
-        if (x.prefixIds !== undefined && x.prefixSigs !== undefined && !x.prefixIds.has(m.id) && !x.prefixSigs.has(sig)) {
+        // Below the seam, a client message that never existed in the server's
+        // uncovered transcript rows was rewritten or injected by the host
+        // (compaction, checkpoint edit, re-key) — the snapshot prefix cannot be
+        // held responsible for a row it never stored. At or above `clientJoin`
+        // (the live client tail), every uncovered message MUST appear in `view`
+        // verbatim, so missing tail messages always count as `lostTail`.
+        if (belowSeam && x.prefixIds !== undefined && x.prefixSigs !== undefined && !x.prefixIds.has(m.id) && !x.prefixSigs.has(sig)) {
             continue;
         }
         if (!inView) lostTail++; // a non-covered client message vanished from the would-be view
@@ -730,22 +765,27 @@ function noteShadow(session: Session, deps: SnapshotRenderDeps, result: ViewResu
         return;
     }
     const covered = new Set<string>();
-    const coveredSigs = new Set<string>();
+    const coveredSigCounts = new Map<string, number>();
     const byId = new Map<string, BiliMessage>();
     for (const m of clientMsgs) byId.set(m.id, m);
     for (const b of session.state.blocks) {
         if (!b.active) continue;
         for (const effectiveId of b.effectiveMessageIds) {
+            if (covered.has(effectiveId)) continue;
             covered.add(effectiveId);
             const client = byId.get(effectiveId);
-            if (client) coveredSigs.add(identitySig(client));
+            if (client) {
+                const sig = identitySig(client);
+                coveredSigCounts.set(sig, (coveredSigCounts.get(sig) ?? 0) + 1);
+            }
         }
     }
     const c = classifyShadowForTest({
         view: result.view,
         clientMsgs,
         coveredClientIds: covered,
-        coveredClientSigs: coveredSigs,
+        coveredClientSigCounts: coveredSigCounts,
+        clientJoin: result.clientJoin,
         prefixIds: result.prefixIds,
         prefixSigs: result.prefixSigs,
         prev: { inputDigest: blob.inputDigest, viewDigest: blob.viewDigest },

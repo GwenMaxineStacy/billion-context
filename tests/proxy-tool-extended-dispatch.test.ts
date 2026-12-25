@@ -321,3 +321,51 @@ test("identity gate and dispatcher never drift on armed or opt-out tools", () =>
         assert.match(executeProxyTool(op, { blockId: "b1" }, offCtx).text, /not enabled on this bili proxy/);
     }
 });
+
+test("compressLoopAnthropicJson preserves image bytes on acp_read_original_image tool_result", async () => {
+    const session = createSession("ext-loop-image");
+    const { ref, file } = spillOriginalImage();
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    writeFileSync(file, png);
+    session.incomingImageIndex = new Map([[ref, [{ mediaType: "image/png", bytes: png.byteLength, width: 10, height: 10, path: file }]]]);
+    const ctx = makeCtx(session, makeConfig());
+    const bodies: Record<string, unknown>[] = [];
+    const prev = globalThis.fetch;
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        if (typeof init?.body === "string") bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+        return new Response(JSON.stringify({
+            id: "msg_after_img",
+            type: "message",
+            role: "assistant",
+            model: "claude-test",
+            content: [{ type: "text", text: "SAW-ORIGINAL-IMAGE" }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 10, output_tokens: 5 },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    try {
+        const out = await compressLoopAnthropicJson(
+            anthropicToolUse("call_img_1", "acp_read_original_image", { ref }),
+            ctx,
+            {},
+            { messages: [{ role: "user", content: "zoom in on that image" }] },
+            { url: UNUSED_URL, headers: JSON_HEADERS },
+        );
+        assert.equal(bodies.length, 1, "one re-request");
+        const msgs = bodies[0]!.messages as Array<Record<string, unknown>>;
+        const userTurn = msgs[msgs.length - 1]!;
+        const resultBlock = (userTurn.content as Array<{ type?: string; content?: unknown }>)[0]!;
+        assert.equal(resultBlock.type, "tool_result");
+        assert.ok(Array.isArray(resultBlock.content), "tool_result carries content blocks with image");
+        const blocks = resultBlock.content as Array<{ type?: string; text?: string; source?: { type?: string; media_type?: string; data?: string } }>;
+        assert.equal(blocks[0]?.type, "text");
+        assert.match(blocks[0]?.text ?? "", /Original image for m00123 restored/);
+        assert.equal(blocks[1]?.type, "image");
+        assert.equal(blocks[1]?.source?.type, "base64");
+        assert.equal(blocks[1]?.source?.media_type, "image/png");
+        assert.deepEqual(Buffer.from(blocks[1]?.source?.data ?? "", "base64"), png);
+        assert.equal(firstAnthropicText(out), "SAW-ORIGINAL-IMAGE");
+    } finally {
+        globalThis.fetch = prev;
+    }
+});

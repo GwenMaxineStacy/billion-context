@@ -448,7 +448,7 @@ function isCompressCarrierToolName(name: string | undefined): boolean {
 function buildCarrierIndex(messages: BiliMessage[]): {
     callIds: Set<string>;
     compressCalls: BiliMessage[];
-    ensurePluginIndex: () => { rangePairs: Map<string, Set<string>>; retiredBlockIds: Set<string> };
+    ensurePluginIndex: () => { rangeCallIds: Map<string, Set<string>>; retiredBlockIds: Set<string> };
 } {
     const callIds = new Set<string>();
     const compressCalls: BiliMessage[] = [];
@@ -459,17 +459,20 @@ function buildCarrierIndex(messages: BiliMessage[]): {
             compressCalls.push(m);
         }
     }
-    let pluginIndex: { rangePairs: Map<string, Set<string>>; retiredBlockIds: Set<string> } | null = null;
-    const ensurePluginIndex = (): { rangePairs: Map<string, Set<string>>; retiredBlockIds: Set<string> } => {
+    let pluginIndex: { rangeCallIds: Map<string, Set<string>>; retiredBlockIds: Set<string> } | null = null;
+    const ensurePluginIndex = (): { rangeCallIds: Map<string, Set<string>>; retiredBlockIds: Set<string> } => {
         if (!pluginIndex) {
-            const rangePairs = new Map<string, Set<string>>();
+            const rangeCallIds = new Map<string, Set<string>>();
             const retiredBlockIds = new Set<string>();
-            const addRange = (startId: string, endId: string): void => {
-                let ends = rangePairs.get(startId);
-                if (!ends) { ends = new Set<string>(); rangePairs.set(startId, ends); }
-                ends.add(endId);
+            const addRange = (startId: string, endId: string, claimantId: string): void => {
+                const key = `${startId}\u0000${endId}`;
+                let claimants = rangeCallIds.get(key);
+                if (!claimants) { claimants = new Set<string>(); rangeCallIds.set(key, claimants); }
+                claimants.add(claimantId);
             };
-            for (const c of compressCalls) {
+            for (let ci = 0; ci < compressCalls.length; ci++) {
+                const c = compressCalls[ci]!;
+                const claimantId = c.toolCallId || c.id || `#${ci}`;
                 const raw = c.text ?? "";
                 const staleMatch = STALE_POINTER_BLOCKS_RE.exec(raw);
                 if (staleMatch) {
@@ -495,7 +498,7 @@ function buildCarrierIndex(messages: BiliMessage[]): {
                         LINE_CARRIER_PAIR_RE.lastIndex = 0;
                         let lm: RegExpExecArray | null;
                         while ((lm = LINE_CARRIER_PAIR_RE.exec(content)) !== null) {
-                            addRange(lm[1]!, lm[2]!);
+                            addRange(lm[1]!, lm[2]!, claimantId);
                         }
                     }
                 }
@@ -506,10 +509,10 @@ function buildCarrierIndex(messages: BiliMessage[]): {
                     const s = typeof r?.startId === "string" ? r.startId : typeof r?.messageId === "string" ? r.messageId : "";
                     const e = typeof r?.endId === "string" ? r.endId : typeof r?.messageId === "string" ? r.messageId : "";
                     if (!s || !e) continue;
-                    addRange(s, e);
+                    addRange(s, e, claimantId);
                 }
             }
-            pluginIndex = { rangePairs, retiredBlockIds };
+            pluginIndex = { rangeCallIds, retiredBlockIds };
         }
         return pluginIndex;
     };
@@ -518,6 +521,12 @@ function buildCarrierIndex(messages: BiliMessage[]): {
 
 export function stripKernelSummaries(messages: BiliMessage[], state: CompressionState): BiliMessage[] {
     const { callIds, compressCalls, ensurePluginIndex } = buildCarrierIndex(messages);
+    const activeBlocksByRange = new Map<string, number>();
+    for (const b of state.blocks) {
+        if (!b.active || !b.startRef || !b.endRef) continue;
+        const rk = `${b.startRef}\u0000${b.endRef}`;
+        activeBlocksByRange.set(rk, (activeBlocksByRange.get(rk) ?? 0) + 1);
+    }
     const carried = new Set<string>();
     for (const b of state.blocks) {
         if (!b.active || !b.compressCallId) continue;
@@ -526,8 +535,14 @@ export function stripKernelSummaries(messages: BiliMessage[], state: Compression
             if (!b.startRef || !b.endRef) {
                 present = compressCalls.length > 0;
             } else {
+                // #8082: claim-uniqueness invariant — when multiple resent calls
+                // quote the same range (or multiple active blocks share it), nothing
+                // is guessed and the kernel anchor stays intact.
                 const idx = ensurePluginIndex();
-                present = (idx.rangePairs.get(b.startRef)?.has(b.endRef) ?? false) || idx.retiredBlockIds.has(b.blockId);
+                const rk = `${b.startRef}\u0000${b.endRef}`;
+                const claimants = idx.rangeCallIds.get(rk);
+                const uniqueRangeCarrier = claimants !== undefined && claimants.size === 1 && (activeBlocksByRange.get(rk) ?? 0) === 1;
+                present = uniqueRangeCarrier || idx.retiredBlockIds.has(b.blockId);
             }
         } else {
             present = callIds.has(b.compressCallId);

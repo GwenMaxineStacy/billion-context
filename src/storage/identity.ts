@@ -241,10 +241,40 @@ function stripVolatileWireItemMetadataInPlace(record: Record<string, unknown>): 
  *  `rawResponsesItem` is a verbatim wire sidecar whose key insertion order
  *  flips between response output and client replay; identity must not. */
 function sortKeysDeep(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(sortKeysDeep);
+    if (Array.isArray(value)) {
+        let changed = false;
+        const out = new Array<unknown>(value.length);
+        for (let i = 0; i < value.length; i++) {
+            const next = sortKeysDeep(value[i]);
+            out[i] = next;
+            if (next !== value[i]) changed = true;
+        }
+        return changed ? out : value;
+    }
     if (!isPlainObject(value)) return value;
+    const keys = Object.keys(value);
+    let alreadySorted = true;
+    for (let i = 1; i < keys.length; i++) {
+        if (keys[i - 1]! > keys[i]!) {
+            alreadySorted = false;
+            break;
+        }
+    }
+    if (alreadySorted) {
+        let childChanged = false;
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i]!;
+            const next = sortKeysDeep(value[k]);
+            if (next !== value[k]) {
+                childChanged = true;
+                break;
+            }
+        }
+        if (!childChanged) return value;
+    }
+    const sortedKeys = alreadySorted ? keys : [...keys].sort();
     const sorted: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const key of Object.keys(value).sort()) sorted[key] = sortKeysDeep(value[key]);
+    for (const key of sortedKeys) sorted[key] = sortKeysDeep(value[key]);
     return sorted;
 }
 

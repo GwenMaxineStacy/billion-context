@@ -122,3 +122,37 @@ test("snapshot-shadow: covered messages re-keyed or dropped by the host count as
     assert.equal(blob.lastClass, "watch");
     assert.equal(blob.errors, 0);
 });
+
+test("snapshot-shadow: dropped live tail messages at/above clientJoin are NEVER masked as host rewrites", () => {
+    const client = [msg("h_0", "ok"), msg("h_1", "body 1"), msg("h_2", "body 2"), msg("h_tail_new", "ok")];
+    const covered = new Set(["h_0"]);
+    const c = classifyShadowForTest({
+        view: [msg("h_1", "body 1"), msg("h_2", "body 2")],
+        clientMsgs: client,
+        coveredClientIds: covered,
+        coveredClientSigCounts: new Map([["user|text||ok", 1]]),
+        clientJoin: 3,
+        prefixIds: new Set(["h_1", "h_2"]),
+        prefixSigs: new Set(["user|text||body 1", "user|text||body 2"]),
+    });
+    assert.equal(c.lostTail, 1, "uncovered tail message above clientJoin must report lostTail even if its text matches a covered message");
+    assert.equal(c.suppressed, 1, "covered h_0 still counts as suppressed");
+});
+
+test("snapshot-shadow: a brand-new tail message repeating earlier text does not hijack the seam and drop stored rows", () => {
+    const rows: BiliMessage[] = [
+        msg("h_0", "u0"),
+        msg("h_1", "a0", "assistant"),
+        msg("h_2", "u1"),
+        msg("h_3", "same reply", "assistant"),
+        msg("h_4", "u2"),
+        msg("h_5", "same reply", "assistant"),
+        msg("h_6", "u3"),
+    ];
+    // Brand-new assistant reply h_7 repeats "same reply" and h_8 is new user turn.
+    const client: BiliMessage[] = [...rows, msg("h_7", "same reply", "assistant"), msg("h_8", "u4")];
+    const session = render([{ blockId: "b1", active: true, effectiveMessageIds: ["h_0", "h_1"] }], client, rows);
+    const blob = session.metadata["snapshotShadow"] as { errors: number; lastClass: string; lastErrors?: string[] };
+    assert.equal(blob.lastClass, "watch", `seam must anchor on exact h_6, not hijack onto h_5: ${JSON.stringify(blob)}`);
+    assert.equal(blob.errors, 0);
+});

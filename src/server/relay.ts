@@ -2440,6 +2440,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 } catch (e) {
                     if (res.destroyed || res.writableEnded) return;
                     loggerLog("error", `[${prepared.session.id}] [plugin-json] upstream body read failed: ${(e as Error)?.message ?? String(e)}`);
+                    res.off("close", onClientClose);
                     res.destroy(e instanceof Error ? e : new Error(String(e)));
                     return;
                 }
@@ -2700,6 +2701,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             } catch (e) {
                 if (res.destroyed || res.writableEnded) return;
                 loggerLog("error", `[${prepared?.session.id ?? "passthrough"}] [proxy-json] upstream body read failed: ${(e as Error)?.message ?? String(e)}`);
+                res.off("close", onClientClose);
                 res.destroy(e instanceof Error ? e : new Error(String(e)));
                 return;
             }
@@ -2865,6 +2867,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             }
             res.end();
         } catch (e) {
+            if (clientAbort.signal.aborted || res.destroyed || res.writableEnded) return;
             emitStreamError(res, pRewrite.commandcode ? "commandcode" : pRewrite.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${pRewrite.session.id}] ${m}`), opts.streamErrorShape);
         } finally {
             clearUpstreamTimer();

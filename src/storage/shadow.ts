@@ -768,6 +768,9 @@ export class UnifiedShadow {
             // delta fast path latched forever for that session.
             if (legacy.metadata?.egressAuthority === true && egressPlaneGateOn() && this.driftedSessions.delete(legacy.id)) {
                 this.driftStreaks.delete(legacy.id);
+                if (this.driftedSessions.size === 0 && this.stats.lastError?.startsWith("view digest drift")) {
+                    this.stats.lastError = null;
+                }
                 if (this.frozenEnvelopeIds.delete(legacy.id)) {
                     this.frozenEnvelopeSince.delete(legacy.id);
                     loggerLog("info", `[storage] egress-active ${legacy.id}: stale drift latch cleared — flow table is the single byte generation, delta fast path restored (#7439 R-C)`);
@@ -2330,13 +2333,13 @@ function messageSignature(value: unknown): { digest: string; slot: DriftSlotFing
  *  two slot copies. NAMES ONLY — values never leave this function (the log
  *  line goes to disk and mirrors publicly). undefined when either side is not
  *  a plain object; for two plain objects a digest mismatch always names ≥1
- *  field, so an empty result is impossible there. */
+ *  field, so an empty result is impossible there.
+ *  Compares raw slot objects (without stripping wireIndex/ts/ledgerSeq) so
+ *  the diagnostic names every differing top-level field accurately. */
 function diffFieldNames(a: unknown, b: unknown): string[] | undefined {
-    const an = normalizeMessageForDigest(a);
-    const bn = normalizeMessageForDigest(b);
-    if (!an || typeof an !== "object" || Array.isArray(an) || !bn || typeof bn !== "object" || Array.isArray(bn)) return undefined;
-    const ao = an as Record<string, unknown>;
-    const bo = bn as Record<string, unknown>;
+    if (!a || typeof a !== "object" || Array.isArray(a) || !b || typeof b !== "object" || Array.isArray(b)) return undefined;
+    const ao = a as Record<string, unknown>;
+    const bo = b as Record<string, unknown>;
     const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
     const out: string[] = [];
     for (const k of [...new Set([...Object.keys(ao), ...Object.keys(bo)])].sort()) {
@@ -2354,19 +2357,13 @@ export function describeViewDivergence(expectView: unknown, gotView: unknown): D
     const e = (expectView ?? {}) as Record<string, unknown>;
     const g = (gotView ?? {}) as Record<string, unknown>;
     const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
-    const serTopField = (k: string, v: unknown): string | null => {
-        if ((k === "lastMessages" || k === "pluginSnapshot") && Array.isArray(v)) {
-            return ser(v.map((item) => normalizeMessageForDigest(item)));
-        }
-        return ser(v);
-    };
     const keys: string[] = [];
     for (const k of [...new Set([...Object.keys(e), ...Object.keys(g)])].sort()) {
         // tailGaps is read-time diagnostic metadata, not parity surface (#4390) —
         // the live legacy leg structurally lacks the key, so it must never be
         // named as a diverged dimension (a real gap diverges lastMessages itself).
         if (k === "tailGaps") continue;
-        if (serTopField(k, e[k]) !== serTopField(k, g[k])) keys.push(k);
+        if (ser(e[k]) !== ser(g[k])) keys.push(k);
     }
     const diagnostics: DriftDiagnostics = { keys };
     if (keys.includes("state")) {
@@ -2390,15 +2387,14 @@ export function describeViewDivergence(expectView: unknown, gotView: unknown): D
         const gt = g["lastMessages"] as unknown[];
         let index = -1;
         for (let i = 0; i < Math.min(et.length, gt.length); i++) {
-            if (ser(normalizeMessageForDigest(et[i])) !== ser(normalizeMessageForDigest(gt[i]))) { index = i; break; }
+            if (ser(et[i]) !== ser(gt[i])) { index = i; break; }
         }
         if (index === -1 && et.length !== gt.length) index = Math.min(et.length, gt.length);
         if (index !== -1) {
             const fp = (m: unknown): DriftSlotFingerprint => {
-                const mn = normalizeMessageForDigest(m);
-                if (!mn || typeof mn !== "object") return { id: "-", role: "-", length: 0, sha8: "-" };
-                const s = mn as { id?: unknown; role?: unknown };
-                const s2 = ser(mn) ?? "";
+                if (!m || typeof m !== "object") return { id: "-", role: "-", length: 0, sha8: "-" };
+                const s = m as { id?: unknown; role?: unknown };
+                const s2 = ser(m) ?? "";
                 return { id: typeof s.id === "string" ? s.id : "-", role: typeof s.role === "string" ? s.role : "-", length: s2.length, sha8: sha256(s2).slice(0, 8) };
             };
             const ea = index < et.length ? et[index] : null;

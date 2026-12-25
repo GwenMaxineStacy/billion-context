@@ -1903,6 +1903,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // the absent SET is the correct test: if it changed, something moved and
     // the ladder decides.
     if (mode === "repair" && expectedSize === 0 && oldOrder.length > 0
+            && ((session.metadata[METADATA_DRIFT_STREAK] as number | undefined) ?? 0) === 0
             && positions !== undefined && positions.ids.length === positions.canon.length
             && positions.ids.length === oldOrder.length
             && msgs.length >= oldOrder.length) {
@@ -2527,8 +2528,12 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             if (absent.length > 0) session.metadata[METADATA_ABSENT_COVERED] = absent;
             else delete session.metadata[METADATA_ABSENT_COVERED];
         }
-        if (plan.claims.size === 0 && reapedCount === 0) session.metadata[METADATA_CLEAN_PASS] = true;
-        else delete session.metadata[METADATA_CLEAN_PASS];
+        const anyZombieStreak = Object.values(nextCov).some((rec) => (rec.z ?? 0) > 0);
+        if (plan.claims.size === 0 && reapedCount === 0 && realUnmatched.length === 0 && !totalDrift && !anyZombieStreak) {
+            session.metadata[METADATA_CLEAN_PASS] = true;
+        } else {
+            delete session.metadata[METADATA_CLEAN_PASS];
+        }
     }
 
     if (plan.claims.size > 0 && mode === "repair") {

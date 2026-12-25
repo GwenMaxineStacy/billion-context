@@ -3821,7 +3821,7 @@ async function handleRequest(
                     const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
                     const normalized = replaced + dropped > 0;
                     const forwardBody = normalized ? serializeJsonToBuffer({ ...original, input: items }) : rawCompactBuf;
-                    const why = mode === "pass" ? "BILI_CODEX_COMPACT=pass" : !gatePre && !codexTakeoverArmed ? "gate preconditions not met" : "transform/forge failed";
+                    const why = mode === "pass" ? "BILI_CODEX_COMPACT=pass" : !gatePre && !codexTakeoverArmed && !takeoverWithoutBlocks ? "gate preconditions not met" : "transform/forge failed";
                     log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why}) — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
                     // Schedule native compaction rebase on upstream 2xx so billion-context
                     // cleanly takes over the post-compaction conversation instead of staying

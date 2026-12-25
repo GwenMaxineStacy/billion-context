@@ -47,8 +47,22 @@ function sseLine(obj: unknown): string {
 function parseRefIds(body: string): string[] {
     const ids: string[] = [];
     const re = /<(?:acp|dcp-message-id)[^>]*>\s*(m\d+)\s*<\/(?:acp|dcp-message-id)>/g;
+    // Skip system/developer prompts: the injected compress prompt documents the
+    // tag format with an example ref (e.g. m00175) that is not a history message.
+    try {
+        const parsed = JSON.parse(body) as { messages?: Array<{ role?: string; content?: unknown }> };
+        if (Array.isArray(parsed.messages)) {
+            for (const msg of parsed.messages) {
+                if (msg.role === "system" || msg.role === "developer") continue;
+                const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content ?? "");
+                let m: RegExpExecArray | null = null;
+                while ((m = re.exec(text)) !== null) ids.push(m[1]!);
+            }
+            return ids;
+        }
+    } catch { /* fall back to raw body scan */ }
     let m: RegExpExecArray | null = null;
-    while ((m = re.exec(body)) !== null) ids.push(m[1]);
+    while ((m = re.exec(body)) !== null) ids.push(m[1]!);
     return ids;
 }
 
@@ -65,7 +79,11 @@ function relayReply(body: string, n: number): string {
         const msgs = parsed.messages ?? [];
         for (let i = msgs.length - 1; i >= 0; i--) {
             if (msgs[i]!.role === "user") {
-                lastUser = msgs[i]!.content;
+                // Strip the leading <acp ...>mNNNNN</acp> render tag before slicing:
+                // with messageTimestamps on, the tag exceeds 48 chars so slicing
+                // the raw string leaves an unclosed <acp fragment that tag-echo-filter
+                // legitimately swallows.
+                lastUser = msgs[i]!.content.replace(/^<acp\b[^>]*>m\d+<\/acp>\s*/, "");
                 break;
             }
         }

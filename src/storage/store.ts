@@ -655,6 +655,7 @@ export class UnifiedStore {
     /** #3250: ingest counter driving the cadence-tick WAL checkpoint. */
     private ingestCount = 0;
     private walCheckpointScheduled: ReturnType<typeof setImmediate> | null = null;
+    private pendingWalTickIngest = 0;
     private lastWalCheckpointAt = 0;
     private closed = false;
     /** #5744: last periodic checkpoint result (plus its wall time) for the
@@ -1106,6 +1107,11 @@ export class UnifiedStore {
     }
 
     close(): void {
+        this.closed = true;
+        if (this.walCheckpointScheduled !== null) {
+            clearImmediate(this.walCheckpointScheduled);
+            this.walCheckpointScheduled = null;
+        }
         // #3250: converge the WAL before releasing the handle so a clean exit
         // leaves nothing for the next boot's recovery to replay. Same isolation
         // as open(): a checkpoint hiccup logs and never throws — callers treat
@@ -1770,19 +1776,35 @@ export class UnifiedStore {
                 const maxRow = this.db.prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ?").get(s.sessionId) as { m: number | null };
                 let nextSeq = maxRow.m === null ? 0 : maxRow.m;
                 const resolve = this.db.prepare(
-                    "SELECT seq, content_hash, retired_at, ref FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
+                    "SELECT seq, content_hash, retired_at, ref, identity FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
+                );
+                const resolveByHash = this.db.prepare(
+                    "SELECT seq, content_hash, retired_at, ref, identity FROM messages WHERE session_id = ? AND msg_id = ? AND content_hash = ?",
                 );
                 const mapped: { m: MessageRow; abs: number }[] = [];
                 existingLiveSeqs = new Set<number>();
                 let anchored = 0;
                 for (const m of input.messages) {
                     if (!m.contentHash) return false;
-                    const row = resolve.get(s.sessionId, m.msgId, m.identity ?? identityOfStoredContent(m.content)) as
-                        | { seq: number; content_hash: string; retired_at: number | null; ref: string | null }
+                    const expectedIdentity = m.identity ?? identityOfStoredContent(m.content);
+                    let row = resolve.get(s.sessionId, m.msgId, expectedIdentity) as
+                        | { seq: number; content_hash: string; retired_at: number | null; ref: string | null; identity: string }
                         | undefined;
+                    if (!row) {
+                        // Pre-upgrade fallback: rows stored before canonical key sorting
+                        // still carry the exact (msg_id, content_hash) under the old identity.
+                        row = resolveByHash.get(s.sessionId, m.msgId, m.contentHash) as
+                            | { seq: number; content_hash: string; retired_at: number | null; ref: string | null; identity: string }
+                            | undefined;
+                    }
                     if (row) {
                         if (row.retired_at !== null) return false;
                         if (row.content_hash !== m.contentHash) return false;
+                        if (row.identity !== expectedIdentity) {
+                            this.db
+                                .prepare("UPDATE messages SET identity = ? WHERE session_id = ? AND seq = ?")
+                                .run(expectedIdentity, s.sessionId, row.seq);
+                        }
                         if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && row.ref === null) {
                             this.db
                                 .prepare("UPDATE messages SET ref = ?, ref_num = ? WHERE session_id = ? AND seq = ? AND ref IS NULL")
@@ -3478,6 +3500,23 @@ export class UnifiedStore {
     }
 
 
+    private runPassiveWalCheckpoint(tickIngest: number): void {
+        if (this.closed) return;
+        this.lastWalCheckpointAt = Date.now();
+        try {
+            const t0 = performance.now();
+            const row = this.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as { busy: number; log: number; checkpointed: number };
+            const ms = Math.round(performance.now() - t0);
+            this.lastWalTick = { busy: row.busy, log: row.log, checkpointed: row.checkpointed, ms };
+            loggerLog(
+                ms >= 100 || row.busy > 0 ? "info" : "debug",
+                `[storage] periodic WAL checkpoint at ingest ${tickIngest}: busy=${row.busy} log=${row.log} checkpointed=${row.checkpointed} took=${ms}ms`,
+            );
+        } catch (err) {
+            loggerLog("debug", `[storage] periodic WAL checkpoint failed at ingest ${tickIngest}: ${String(err)}`);
+        }
+    }
+
     /** #3250: cadence-tick WAL reclamation (see WAL_CHECKPOINT_EVERY_INGESTS).
      *  Coalesced via setImmediate (rate-limited) so a periodic PASSIVE checkpoint
      *  never adds latency to the synchronous ingestSession return path. Strictly
@@ -3489,22 +3528,10 @@ export class UnifiedStore {
         const now = Date.now();
         if (now - this.lastWalCheckpointAt < 5_000) return;
         const tickIngest = this.ingestCount;
+        this.pendingWalTickIngest = tickIngest;
         this.walCheckpointScheduled = setImmediate(() => {
             this.walCheckpointScheduled = null;
-            if (this.closed) return;
-            this.lastWalCheckpointAt = Date.now();
-            try {
-                const t0 = performance.now();
-                const row = this.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as { busy: number; log: number; checkpointed: number };
-                const ms = Math.round(performance.now() - t0);
-                this.lastWalTick = { busy: row.busy, log: row.log, checkpointed: row.checkpointed, ms };
-                loggerLog(
-                    ms >= 100 || row.busy > 0 ? "info" : "debug",
-                    `[storage] periodic WAL checkpoint at ingest ${tickIngest}: busy=${row.busy} log=${row.log} checkpointed=${row.checkpointed} took=${ms}ms`,
-                );
-            } catch (err) {
-                loggerLog("debug", `[storage] periodic WAL checkpoint failed at ingest ${tickIngest}: ${String(err)}`);
-            }
+            this.runPassiveWalCheckpoint(tickIngest);
         });
     }
 
@@ -3515,6 +3542,11 @@ export class UnifiedStore {
      * told apart from the log alone. Returns null when there is nothing to
      * report (no WAL file). Never throws into the caller. */
     walDiagnosticsSuffix(): string | null {
+        if (this.walCheckpointScheduled !== null) {
+            clearImmediate(this.walCheckpointScheduled);
+            this.walCheckpointScheduled = null;
+            this.runPassiveWalCheckpoint(this.pendingWalTickIngest);
+        }
         let walBytes: number;
         try {
             walBytes = statSync(`${this.dbPath}-wal`).size;
@@ -3538,6 +3570,7 @@ export class UnifiedStore {
         const seqByIdentity = new Map<string, number>();
         const seqByMsgHash = new Map<string, number>();
         const liveSeqByMsgId = new Map<string, number[]>();
+        const retiredSeqByMsgId = new Map<string, number[]>();
         const hashBySeq = new Map<number, string>();
         const identityBySeq = new Map<number, string>();
         const storedRefBySeq = new Map<number, string | null>();
@@ -3548,6 +3581,9 @@ export class UnifiedStore {
             if (row.retired_at !== null) {
                 retiredSeqs.push(row.seq);
                 retiredSeqSet.add(row.seq);
+                const list = retiredSeqByMsgId.get(row.msg_id);
+                if (list) list.push(row.seq);
+                else retiredSeqByMsgId.set(row.msg_id, [row.seq]);
             } else {
                 const list = liveSeqByMsgId.get(row.msg_id);
                 if (list) list.push(row.seq);
@@ -3592,9 +3628,10 @@ export class UnifiedStore {
             }
             // Zero-re-mint upgrade seam: if an image core transitions from legacy
             // 3x sidecars to 1x sidecar, OR a pre-upgrade row's `messages.identity`
-            // column predates volatile wire-item metadata stripping while its
-            // tamper-evident CAS content blob yields the exact same normalized
-            // `ident`, reuse the unclaimed live seq in place as a repair
+            // column predates volatile wire-item metadata stripping / canonical
+            // key sorting while its tamper-evident CAS content blob yields the
+            // exact same normalized `ident`, reuse the unclaimed live (or retired
+            // for rewind-redo reactivation) seq in place as a repair
             // (preserving #4390 D4-1 seq stability and avoiding duplicate rows).
             if (abs === undefined) {
                 const candidates = liveSeqByMsgId.get(m.msgId);
@@ -3613,6 +3650,20 @@ export class UnifiedStore {
                 }
             }
             if (abs === undefined) {
+                const retiredCandidates = retiredSeqByMsgId.get(m.msgId);
+                if (retiredCandidates) {
+                    const hit = retiredCandidates.find((cand) => {
+                        if (claimedSeqs.has(cand)) return false;
+                        const storedHash = hashBySeq.get(cand);
+                        return storedHash !== undefined && this.verifyBoundaryContentIdentity(storedHash, ident);
+                    });
+                    if (hit !== undefined) {
+                        abs = hit;
+                        seqByIdentity.set(key, abs);
+                    }
+                }
+            }
+            if (abs === undefined) {
                 abs = nextSeq++;
                 seqByIdentity.set(key, abs);
                 seqByMsgHash.set(mhKey, abs);
@@ -3620,11 +3671,14 @@ export class UnifiedStore {
                 claimedSeqs.add(abs);
                 const stored = hashBySeq.get(abs);
                 if (stored !== undefined && stored !== fresh) {
-                    // Guard against another row already holding (msg_id, fresh)
+                    // #4793: keep the identity-matched seq and enter `repairs` so
+                    // colliding byte-identical siblings (live or retired, e.g.
+                    // pre-#4390 empty-identity rows) are retired/deleted and their
+                    // CAS + message_media refcounts are reclaimed cleanly. Only
+                    // reuse an already-claimed sibling from the SAME batch.
                     const existingOwner = seqByMsgHash.get(mhKey);
-                    if (existingOwner !== undefined && existingOwner !== abs) {
+                    if (existingOwner !== undefined && existingOwner !== abs && claimedSeqs.has(existingOwner)) {
                         abs = existingOwner;
-                        claimedSeqs.add(abs);
                         seqByIdentity.set(key, abs);
                         if (identityBySeq.get(abs) !== ident) {
                             identityBySeq.set(abs, ident);

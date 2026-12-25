@@ -18,8 +18,10 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 // Some tests inspect raw on-disk session files directly (bypassing the store
-// codec), so pin the plain-JSON format: #1080 made BILIZSTD1 the default.
+// codec), so pin the plain-JSON format: #1080 made BILIZSTD1 the default, and
+// pure-SQLite mode turns the JSON envelope writer off by default.
 process.env.BILI_PERSIST_ZSTD = "0";
+process.env.BILI_STORAGE_UNIFIED = "legacy";
 
 function makeSession(id: string): Session {
     return {
@@ -91,7 +93,7 @@ async function withTempStore(name: string, fn: (dir: string, store: SessionStore
     try {
         await fn(dir, store);
     } finally {
-        store.cancelAll();
+        store.closeQuietly();
         rmrf(dir);
     }
 }
@@ -331,7 +333,7 @@ test("#408: persist — negative lastInputTokens/contextTokens clamp to 0 on loa
         const env = JSON.parse(readFileSync(files[0], "utf8")) as { payload: { stats?: { lastInputTokens?: number; contextTokens?: number } } };
         assert.equal(env.payload.stats?.lastInputTokens, 0);
         assert.equal(env.payload.stats?.contextTokens, 0);
-        store2.cancelAll();
+        store2.closeQuietly();
     });
 });
 
@@ -349,7 +351,7 @@ test("#408: persist — flat v1 negative lastInputTokens clamps to 0 on load", a
         const got = loaded.get("neg2");
         assert.ok(got);
         assert.equal(got.stats.lastInputTokens, 0);
-        store2.cancelAll();
+        store2.closeQuietly();
     });
 });
 

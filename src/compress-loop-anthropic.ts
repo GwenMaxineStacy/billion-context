@@ -129,17 +129,29 @@ export async function compressLoopAnthropicJson(
         // through executeAnthropicProxyToolAsync (the shared async dispatcher +
         // inline retrieval carrier). Raw result text rides the tool_result
         // below — the model-facing carrier matches the stream lane.
-        const results: string[] = [];
+        const results: Array<{ text: string; image?: { base64: string; mediaType: string } }> = [];
         for (const call of proxyCalls) {
             const res = await executeAnthropicProxyToolWithLock(call.name, call.input, ctx, (fn) => withSessionLock(session, fn), call.id, options.signal);
-            results.push(res.text);
+            results.push({ text: res.text, ...(res.image ? { image: res.image } : {}) });
         }
         // #1097: retrieval injections ride the re-request after their ack
         // (same channel as the streaming loop, core.ts:1467). Decompress/retrieve
         // results already carry theirs inline (executeAnthropicProxyToolAsync), so
         // this sweep only picks up what the executor did not drain.
         const injections = drainPendingRetrievals(session);
-        const userTurn: Array<Record<string, unknown>> = proxyCalls.map((call, i) => ({ type: "tool_result", tool_use_id: call.id ?? "", content: results[i] }));
+        const userTurn: Array<Record<string, unknown>> = proxyCalls.map((call, i) => {
+            const r = results[i]!;
+            return {
+                type: "tool_result",
+                tool_use_id: call.id ?? "",
+                content: r.image
+                    ? [
+                        { type: "text", text: r.text },
+                        { type: "image", source: { type: "base64", media_type: r.image.mediaType, data: r.image.base64 } },
+                    ]
+                    : r.text,
+            };
+        });
         for (const inj of injections) userTurn.push({ type: "text", text: inj.text });
         const messages = Array.isArray(requestBody.messages) ? [...(requestBody.messages as unknown[])] : [];
         requestBody.messages = [

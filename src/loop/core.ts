@@ -879,6 +879,7 @@ export async function* runCompressLoop(
                 // sign thinking, so it can keep round-2 thinking off the wire until
                 // the signature makes it valid (see ParseStreamOpts).
                 const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn };
+                try {
                 for await (const ev of adapter.parseStream(currentUpstream, round, parseOpts)) {
                     if (signal?.aborted) break;
                     if (ev.kind === "text") {
@@ -977,6 +978,15 @@ export async function* runCompressLoop(
                         }
                     }
                 }
+                } catch (err) {
+                    if (signal?.aborted) break;
+                    const errMsg = err instanceof Error ? err.message : String(err);
+                    ctx.log(`[acp-loop] round ${round}: upstream stream read failed: ${errMsg}`);
+                    if (!sawDone) {
+                        streamError = streamError ?? errMsg;
+                    }
+                }
+                if (signal?.aborted) break;
 
                 // Parsing may stop on an in-band error before HTTP EOF. Release
                 // this attempt before a retry replaces currentUpstream. A dump
@@ -1288,6 +1298,7 @@ export async function* runCompressLoop(
                 }
                 break;
             }
+            if (signal?.aborted) break;
 
             // #732 follow-up (observability only): the one-shot PER-REQUEST retry budget
             // (degenerateRetried — shared with the #2303 draft-tail path, never reset per
