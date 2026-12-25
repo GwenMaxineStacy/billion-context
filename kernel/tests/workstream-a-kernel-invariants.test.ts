@@ -13,7 +13,12 @@ import {
   type CoreMessage,
 } from "../src/index.js";
 import { computeIntegrityWithdrawals } from "../src/turn-integrity.js";
-import { responsesToCore } from "../src/wire/responses.js";
+import {
+  extractResponsesPreservedPrefix,
+  injectResponsesDeveloperMessage,
+  responsesToCore,
+  type ResponseInputItem,
+} from "../src/wire/responses.js";
 
 function makeBlock(overrides: Partial<CompressionBlock> & { blockId: string }): CompressionBlock {
   return {
@@ -33,14 +38,14 @@ function makeBlock(overrides: Partial<CompressionBlock> & { blockId: string }): 
 }
 
 // ---------------------------------------------------------------------------
-// P0-1: Summary carrier invariant — never lose summary when hide-consumed
-// retires an aged line-form call or compacts an array-form call
+// P0-1: Presence-based summary carrier invariant (#336/#4311/#5866/#8153)
 // ---------------------------------------------------------------------------
 
-test("P0-1a: aged line-form compress call retired by #8153 keeps acp_summary anchor so summary is never erased", () => {
+test("P0-1a: aged line-form compress call retired by #8153 stays sole wire carrier (prefix-stable) while zero-carrier block emits acp_summary", () => {
   const core = createCore();
   const s1Summary = "CRITICAL_B1_SUMMARY_CONTENT: yacht hull geometry, keel ballast 42t, deck layout locked.";
   const s2Summary = "CRITICAL_B2_SUMMARY_CONTENT: engine room layout and diesel generator specs.";
+  const s3Summary = "CRITICAL_B3_SUMMARY_CONTENT: zero-carrier preflight block whose compress call is not on wire.";
   const b1 = makeBlock({
     blockId: "b1",
     summary: s1Summary,
@@ -59,14 +64,22 @@ test("P0-1a: aged line-form compress call retired by #8153 keeps acp_summary anc
     startRef: "m00003",
     endRef: "m00004",
   });
+  const b3 = makeBlock({
+    blockId: "b3",
+    summary: s3Summary,
+    directMessageIds: ["u_pre", "a_pre"],
+    effectiveMessageIds: ["u_pre", "a_pre"],
+    startRef: "m00005",
+    endRef: "m00006",
+  });
   const state: CompressionState = {
     ...createInitialState(),
-    blocks: [b1, b2],
+    blocks: [b1, b2, b3],
     messageRefs: {
-      byRaw: { u1: "m00001", a1: "m00002", u2: "m00003", a2: "m00004" },
-      byRef: { m00001: "u1", m00002: "a1", m00003: "u2", m00004: "a2" },
+      byRaw: { u1: "m00001", a1: "m00002", u2: "m00003", a2: "m00004", u_pre: "m00005", a_pre: "m00006" },
+      byRef: { m00001: "u1", m00002: "a1", m00003: "u2", m00004: "a2", m00005: "u_pre", m00006: "a_pre" },
     },
-    nextBlockId: 3,
+    nextBlockId: 4,
   };
   const messages: CoreMessage[] = [
     { id: "u0", role: "user", contentType: "text", text: "Start project" },
@@ -106,6 +119,8 @@ test("P0-1a: aged line-form compress call retired by #8153 keeps acp_summary anc
       toolCallId: "call_2",
       text: "[Compressed m00003–m00004 → 1 block(s), ~1000 tokens saved.]",
     },
+    { id: "u_pre", role: "user", contentType: "text", text: "Preflight folded turn" },
+    { id: "a_pre", role: "assistant", contentType: "text", text: "Preflight folded reply" },
     { id: "u3", role: "user", contentType: "text", text: "What is next?" },
   ];
 
@@ -117,20 +132,28 @@ test("P0-1a: aged line-form compress call retired by #8153 keeps acp_summary anc
     renderTags: "none",
   });
 
-  const combined = turn.messages.map((m) => m.text ?? "").join("\n");
-  assert.ok(
-    combined.includes(s1Summary),
-    `b1 summary was completely erased from output! messages=${JSON.stringify(turn.messages.map((m) => ({ id: m.id, text: (m.text ?? "").slice(0, 100) })))}`,
-  );
-  assert.ok(combined.includes(s2Summary), "b2 summary must remain visible");
-  // #8153 contract: call_1 is still retired to stub, and acp_summary_b1 carries the summary
+  // #8153: call_1 is retired to a recall pointer without inserting acp_summary_b1 at outbound[1],
+  // while full canonical summary remains intact in state.blocks for decompress/search_context.
   const tc1Out = turn.messages.find((m) => m.id === "tc1");
-  assert.ok(tc1Out?.text?.includes("[stale compress"), "call_1 should stay retired per #8153");
-  const anchorB1 = turn.messages.find((m) => m.id === "acp_summary_b1");
-  assert.ok(anchorB1?.text?.includes(s1Summary), "acp_summary_b1 must be emitted when call_1 is retired");
+  assert.ok(tc1Out?.text?.includes("[stale compress"), "call_1 retires to #8153 recall pointer");
+  assert.equal(
+    turn.messages.find((m) => m.id === "acp_summary_b1"),
+    undefined,
+    "retired visible carrier call_1 must NOT retroactively insert acp_summary_b1 at prefix",
+  );
+  assert.equal(
+    turn.state.blocks.find((b) => b.blockId === "b1")?.summary,
+    s1Summary,
+    "canonical summary in state.blocks stays completely untruncated for recall",
+  );
+  const combined = turn.messages.map((m) => m.text ?? "").join("\n");
+  assert.ok(combined.includes(s2Summary), "newest call_2 keeps full summary visible");
+  // #4311 zero-carrier fail-safe: b3 has no visible compress call, so acp_summary_b3 MUST ride!
+  const anchorB3 = turn.messages.find((m) => m.id === "acp_summary_b3");
+  assert.ok(anchorB3?.text?.includes(s3Summary), "zero-carrier block b3 emits full acp_summary_b3");
 });
 
-test("P0-1b: array-form compress call compacted to 200-char stub must NOT cause total summary loss", () => {
+test("P0-1b: array-form compress call compacted to 200-char stub avoids duplicate acp_summary while canonical state retains tail, and emits acp_summary if call is absent", () => {
   const core = createCore();
   const tailMarker = "TAIL_FACT_BEYOND_200_CHARS_Z99";
   const longSummary = `${"A".repeat(240)} ${tailMarker}`;
@@ -152,7 +175,7 @@ test("P0-1b: array-form compress call compacted to 200-char stub must NOT cause 
     },
     nextBlockId: 2,
   };
-  const messages: CoreMessage[] = [
+  const withCarrier: CoreMessage[] = [
     { id: "u0", role: "user", contentType: "text", text: "Start" },
     { id: "u1", role: "user", contentType: "text", text: "Details" },
     { id: "a1", role: "assistant", contentType: "text", text: "Reply" },
@@ -177,19 +200,194 @@ test("P0-1b: array-form compress call compacted to 200-char stub must NOT cause 
     { id: "u2", role: "user", contentType: "text", text: "Continue" },
   ];
 
-  const turn = core.processTurn({
-    messages,
+  const turnWithCarrier = core.processTurn({
+    messages: withCarrier,
     state,
     config: defaultConfig(),
     tokenCount: 5000,
     renderTags: "none",
   });
-
-  const combined = turn.messages.map((m) => m.text ?? "").join("\n");
-  assert.ok(
-    combined.includes(tailMarker),
-    "array-form summary tail past 200 chars was lost because prune skipped acp_summary_b1 and hide-consumed compacted the call args!",
+  assert.equal(
+    turnWithCarrier.messages.find((m) => m.id === "acp_summary_b1"),
+    undefined,
+    "visible 200-char stub carrier suppresses duplicate acp_summary_b1 (#336/#5866)",
   );
+  assert.ok(
+    turnWithCarrier.state.blocks[0]?.summary.includes(tailMarker),
+    "canonical state.blocks retains full >200-char summary tail",
+  );
+
+  // Proxy/zero-carrier history (no tc1/tr1): acp_summary_b1 MUST carry the full summary tail!
+  const turnZeroCarrier = core.processTurn({
+    messages: [
+      { id: "u0", role: "user", contentType: "text", text: "Start" },
+      { id: "u1", role: "user", contentType: "text", text: "Details" },
+      { id: "a1", role: "assistant", contentType: "text", text: "Reply" },
+      { id: "u2", role: "user", contentType: "text", text: "Continue" },
+    ],
+    state: { ...state, blocks: [{ ...b1, compressCallId: undefined }] },
+    config: defaultConfig(),
+    tokenCount: 5000,
+    renderTags: "none",
+  });
+  const anchor = turnZeroCarrier.messages.find((m) => m.id === "acp_summary_b1");
+  assert.ok(anchor?.text?.includes(tailMarker), "zero-carrier turn emits full acp_summary_b1 including tail past 200 chars");
+});
+
+test("P0-1d: repeated toolCallId across turns (#3046) never places acp_summary between later turn's tool-call and tool-result", () => {
+  const b1 = makeBlock({
+    blockId: "b1",
+    directMessageIds: ["c_old", "r_old"],
+    effectiveMessageIds: ["c_old", "r_old"],
+  });
+  const state: CompressionState = { ...createInitialState(), blocks: [b1], nextBlockId: 2 };
+  const messages: CoreMessage[] = [
+    { id: "u0", role: "user", contentType: "text", text: "Turn 1" },
+    { id: "c_old", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "call_0", text: "{}" },
+    { id: "r_old", role: "tool", contentType: "tool-result", toolName: "bash", toolCallId: "call_0", text: "old out" },
+    // Later turn reuses toolCallId "call_0", with first pair covered and second pair live right at anchor boundary
+    { id: "c_new", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "call_0", text: "{}" },
+    { id: "r_new", role: "tool", contentType: "tool-result", toolName: "bash", toolCallId: "call_0", text: "new out" },
+    { id: "u1", role: "user", contentType: "text", text: "Turn 2" },
+  ];
+  // Also test when anchor lands INSIDE a repeated toolCallId pair (e.g. b2 covers a message between c_new and r_new)
+  const b2 = makeBlock({
+    blockId: "b2",
+    directMessageIds: ["mid_folded"],
+    effectiveMessageIds: ["mid_folded"],
+  });
+  const messagesMid: CoreMessage[] = [
+    { id: "u0", role: "user", contentType: "text", text: "Turn 1" },
+    { id: "c_old", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "call_0", text: "{}" },
+    { id: "r_old", role: "tool", contentType: "tool-result", toolName: "bash", toolCallId: "call_0", text: "old out" },
+    { id: "c_new", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "call_0", text: "{}" },
+    { id: "mid_folded", role: "assistant", contentType: "text", text: "folded commentary" },
+    { id: "r_new", role: "tool", contentType: "tool-result", toolName: "bash", toolCallId: "call_0", text: "new out" },
+  ];
+  const pruned = prune(messagesMid, { ...state, blocks: [b1, b2], nextBlockId: 3 });
+  const idxCall = pruned.findIndex((m) => m.id === "c_new");
+  const idxRes = pruned.findIndex((m) => m.id === "r_new");
+  const idxAnchor2 = pruned.findIndex((m) => m.id === "acp_summary_b2");
+  assert.ok(idxCall >= 0 && idxRes >= 0 && idxAnchor2 >= 0);
+  assert.ok(
+    !(idxAnchor2 > idxCall && idxAnchor2 <= idxRes),
+    `acp_summary_b2 split repeated toolCallId pair! order=${JSON.stringify(pruned.map((m) => m.id))}`,
+  );
+  // Sanity check first list too
+  const pruned1 = prune(messages, state);
+  const cIdx1 = pruned1.findIndex((m) => m.id === "c_new");
+  const rIdx1 = pruned1.findIndex((m) => m.id === "r_new");
+  assert.equal(rIdx1, cIdx1 + 1, "live tool-call and tool-result stay adjacent");
+});
+
+test("P0-1e: recommend never bridges a single range across a BLOCKED unrecoverable-media message", () => {
+  const core = createCore();
+  const longText = "Compressible prose segment with detailed technical specifications. ".repeat(60);
+  const messages: CoreMessage[] = [
+    { id: "u0", role: "user", contentType: "text", text: "Pin opening" },
+    { id: "u1", role: "user", contentType: "text", text: longText },
+    { id: "a1", role: "assistant", contentType: "text", text: longText },
+    {
+      id: "u_ephem",
+      role: "user",
+      contentType: "text",
+      text: "[image]",
+      rawResponsesItem: {
+        type: "message",
+        role: "user",
+        content: [
+          {
+            type: "input_image",
+            image_url: "https://bucket.s3.amazonaws.com/s.png?X-Amz-Signature=abc&X-Amz-Expires=60",
+          },
+        ],
+      },
+    } as CoreMessage,
+    { id: "u2", role: "user", contentType: "text", text: longText },
+    { id: "a2", role: "assistant", contentType: "text", text: longText },
+    { id: "u3", role: "user", contentType: "text", text: "Recent tail 1" },
+    { id: "a3", role: "assistant", contentType: "text", text: "Recent tail 2" },
+    { id: "u4", role: "user", contentType: "text", text: "Recent tail 3" },
+    { id: "a4", role: "assistant", contentType: "text", text: "Recent tail 4" },
+  ];
+
+  // Simulate u_ephem having been tagged BLOCKED in messageRefs
+  const baseCfg = defaultConfig(10_000);
+  const cfg = {
+    ...baseCfg,
+    preserveRecentMessages: 2,
+    preserveRecentTokens: 0,
+    compress: { ...baseCfg.compress, minCompressRange: 200 },
+    nudge: { ...baseCfg.nudge, growthRatio: 0, minPressureBenefitTokens: 0 },
+  };
+  const t1 = core.processTurn({
+    messages,
+    state: {
+      ...createInitialState(),
+      messageRefs: {
+        byRaw: { u_ephem: "BLOCKED" },
+        byRef: {},
+      },
+    },
+    config: cfg,
+    tokenCount: 9500,
+    renderTags: "none",
+  });
+
+  const refU1 = t1.state.messageRefs.byRaw["u1"];
+  const refA1 = t1.state.messageRefs.byRaw["a1"];
+  const refU2 = t1.state.messageRefs.byRaw["u2"];
+  assert.ok(refU1 && refA1 && refU2);
+  const ranges = t1.nudge?.compressibleRanges ?? [];
+  assert.ok(ranges.length >= 2, `expected separate ranges around BLOCKED unrecoverable media, got ${JSON.stringify(ranges)}`);
+  for (const r of ranges) {
+    assert.ok(
+      !(r.startRef <= refA1 && r.endRef >= refU2),
+      `range ${r.startRef}..${r.endRef} bridged across BLOCKED unrecoverable media between ${refA1} and ${refU2}!`,
+    );
+  }
+});
+
+test("P0-1f: extractResponsesPreservedPrefix enforces strict head allowlist and injectResponsesDeveloperMessage skips mcp_list_tools", () => {
+  const input: ResponseInputItem[] = [
+    { type: "additional_tools", tools: [{ name: "exec" }] } as ResponseInputItem,
+    { type: "mcp_list_tools", server_label: "blender", tools: [] } as ResponseInputItem,
+    { type: "mcp_list_tools", server_label: "godot", tools: [] } as ResponseInputItem,
+    { type: "message", role: "developer", content: "System instructions" },
+    { type: "message", role: "user", content: "Hello" },
+    { type: "compaction", encrypted_content: "OLD_COMPACT" } as ResponseInputItem,
+    { type: "unknown_mid_turn_blob", payload: "DO_NOT_HOIST" } as unknown as ResponseInputItem,
+    { type: "mcp_list_tools", server_label: "blender", tools: [{ name: "render" }] } as ResponseInputItem,
+    { type: "compaction", encrypted_content: "LATEST_COMPACT" } as ResponseInputItem,
+    { type: "message", role: "developer", content: "Mid-turn permissions update" },
+  ];
+
+  const preserved = extractResponsesPreservedPrefix(input);
+  assert.deepEqual(
+    preserved.map((i) => `${i.type}:${(i as { server_label?: string; encrypted_content?: string; content?: string }).server_label ?? (i as { encrypted_content?: string }).encrypted_content ?? (i as { content?: string }).content ?? ""}`),
+    [
+      "additional_tools:",
+      "mcp_list_tools:blender",
+      "mcp_list_tools:godot",
+      "message:System instructions",
+      "compaction:LATEST_COMPACT",
+    ],
+    "only allowlisted head directives (deduped per server_label), leading sys/dev, and latest non-bili compaction survive",
+  );
+  // Latest blender tools replaced the earlier blender slot in-place
+  assert.equal(
+    ((preserved[1] as unknown as { tools?: unknown[] }).tools ?? []).length,
+    1,
+    "later mcp_list_tools for same server_label updates slot in-place",
+  );
+
+  const proj = responsesToCore({ input });
+  assert.equal(proj.headInsertAfterDirectives, 3, "3 leading tool-definition directives precede first hoisted developer msg");
+  const injected = injectResponsesDeveloperMessage([...preserved], "Injected developer prompt", "developer", proj.headInsertAfterDirectives);
+  assert.equal(injected[0]?.type, "additional_tools");
+  assert.equal(injected[1]?.type, "mcp_list_tools");
+  assert.equal(injected[2]?.type, "mcp_list_tools");
+  assert.equal((injected[3] as { role?: string })?.role, "developer");
 });
 
 // ---------------------------------------------------------------------------

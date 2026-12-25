@@ -189,7 +189,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       ? (shared?.blockSpans ?? buildBlockIndexSpans(input.state, clampIndexById!))
       : undefined;
   const adjustedIds = clampAdjustmentAtCoverage(
-    applyPairBoundaryAdjustments(resolved, input.messages, shared),
+    applyPairBoundaryAdjustments(resolved, input.messages, shared, input.config),
     resolved,
     input.messages,
     // Fresh folds pass the active coverage; hand-built inputs without it
@@ -1039,10 +1039,28 @@ function applyPairBoundaryAdjustments(
   },
   messages: CoreMessage[],
   shared?: ProjectionShared,
+  config?: Config,
 ): string[] {
   if (resolved.boundaryKind === "block") {
     return resolved.messageIds;
   }
+  const foldableCompressCallIds = new Set<string>();
+  if (config) {
+    const failed =
+      shared?.failedCompressCallIds ??
+      collectFailedCompressCallIds(messages, config);
+    const aged =
+      shared?.agedCompressCallIds ??
+      collectAgedCompressCallIds(messages, config);
+    for (const id of failed) foldableCompressCallIds.add(id);
+    for (const id of aged) foldableCompressCallIds.add(id);
+  }
+  const pairOptions = config
+    ? {
+        isCompressTool: config.isCompressTool,
+        foldableCompressCallIds,
+      }
+    : undefined;
   // Compose tool-pair and reasoning-pair boundary adjustments to a fixpoint
   // (≤2 passes). Reasoning may pull in a tool-call whose result tool-pairs
   // then extends for; tool-pairs may pull in a tool-call whose preceding
@@ -1060,6 +1078,7 @@ function applyPairBoundaryAdjustments(
       reasoningAdjusted.endIndex,
       messages,
       shared?.toolPairExtremes,
+      pairOptions,
     );
     const changed =
       toolAdjusted.startIndex !== startIndex ||

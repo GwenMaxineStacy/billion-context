@@ -1115,13 +1115,34 @@ function formatMiB(bytes: number | undefined): string {
 export function visibleSummaryStubs(messages: CoreMessage[], state: CompressionState): Set<string> {
     let hidden: { messages: CoreMessage[] };
     try {
-        hidden = hideConsumedCompressCalls(state, messages);
+        hidden = hideConsumedCompressCalls(
+            state,
+            messages,
+            (name) => name === COMPRESS_TOOL_NAME || name === "mcp__bili__compress",
+        );
     } catch {
         return new Set();
     }
     const stubs = new Set<string>();
     for (const m of hidden.messages) {
-        if (m.contentType !== "tool-call" || m.toolName !== COMPRESS_TOOL_NAME || typeof m.text !== "string") continue;
+        if (
+            m.contentType !== "tool-call" ||
+            (m.toolName !== COMPRESS_TOOL_NAME && m.toolName !== "mcp__bili__compress") ||
+            typeof m.text !== "string"
+        ) {
+            continue;
+        }
+        if (m.text.includes("[stale compress")) {
+            const start = m.text.indexOf("{");
+            if (start >= 0) {
+                try {
+                    const obj = JSON.parse(m.text.slice(start)) as { content?: unknown };
+                    if (typeof obj?.content === "string" && obj.content.trim().startsWith("[stale compress")) {
+                        stubs.add(obj.content.trim());
+                    }
+                } catch { /* ignore malformed */ }
+            }
+        }
         let parsed: ReturnType<typeof parseCompressInput>;
         try {
             // #5161: quiet — this scan re-parses past calls on every fold; in
@@ -1146,10 +1167,13 @@ export function visibleSummaryStubs(messages: CoreMessage[], state: CompressionS
 
 export function findVisibleStubResubmissions(ctx: RewriteCtx, ranges: ParsedRange[]): Array<{ startRef: string; endRef: string }> {
     const stubs = visibleSummaryStubs(ctx.compressMessages ?? ctx.messages, ctx.session.state);
-    if (stubs.size === 0) return [];
     const hits: Array<{ startRef: string; endRef: string }> = [];
     for (const r of ranges) {
-        if (typeof r.summary === "string" && stubs.has(r.summary)) hits.push({ startRef: r.startRef, endRef: r.endRef });
+        if (typeof r.summary !== "string") continue;
+        const trimmed = r.summary.trim();
+        if (stubs.has(r.summary) || stubs.has(trimmed) || trimmed.startsWith("[stale compress")) {
+            hits.push({ startRef: r.startRef, endRef: r.endRef });
+        }
     }
     return hits;
 }

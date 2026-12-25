@@ -97,6 +97,11 @@ export type ResponsesProjection = {
    *  (DeepSeek answers HTTP 422 unknown variant `developer`). Undefined means
    *  the body carried no head message — keep the historical `developer`. */
   headRole?: "system" | "developer";
+  /** Number of leading host-directive items (`additional_tools` / `mcp_list_tools`)
+   *  that appeared BEFORE the first hoisted leading `system`/`developer` message.
+   *  Preserves `[developer, additional_tools]` vs `[additional_tools, developer]`
+   *  ordering across `injectResponsesDeveloperMessage`. */
+  headInsertAfterDirectives?: number;
   /** Reasoning items dropped because ACP_REASONING_KEEP=none. 0 by default —
    *  reasoning is normally routed through the compression pipeline so it is
    *  hidden automatically once its turn is summarized. */
@@ -120,24 +125,6 @@ function isOpaqueItem(item: ResponseInputItem): boolean {
   return OPAQUE_ITEM_TYPES.has(item.type);
 }
 
-/** Conversation-tracked item types handled by `responsesToCore` (mapped to
- *  `BiliMessage` rows in SQLite rather than `projection.preamble`). */
-const TRACKED_CONVERSATION_ITEM_TYPES = new Set([
-  "reasoning",
-  "message",
-  "function_call",
-  "function_call_output",
-  "computer_call",
-  "computer_call_output",
-  "file_search_call",
-  "web_search_call",
-  "image_generation_call",
-  "code_interpreter_call",
-  "mcp_call",
-  "custom_tool_call",
-  "custom_tool_call_output",
-]);
-
 function isBiliForgedCompactionBlob(item: Record<string, unknown>): boolean {
   if (typeof item.id === "string" && item.id.startsWith("fc_bili_")) return true;
   if (
@@ -149,26 +136,35 @@ function isBiliForgedCompactionBlob(item: Record<string, unknown>): boolean {
   return false;
 }
 
-/** Extract all non-conversational prefix/directive items from a Responses
- *  `input[]` array that `responsesToCore()` routes to `projection.preamble` or
- *  `projection.systemParts` rather than `msgs[]` (so SQLite `messages` never
- *  stores them and anchored WS delta / `anchorOnly` turns MUST re-attach them):
- *   1. Host directives (`additional_tools`, `mcp_list_tools`) anywhere in `input[]`
- *      — Codex places its entire local & MCP tool catalog in `input[0]`.
- *   2. Leading `system` / `developer` messages (`sysDevHead === true`) — Codex
- *      places its ~19 KB system prompt in `input[1]`.
- *   3. Non-bili opaque preamble items (e.g. native encrypted `compaction` /
- *      `compaction_summary` blobs), excluding one-shot `compaction_trigger`
- *      items and bili's own `fc_bili_` / `bili:acp:` forged compaction echoes.
- *
- *  Shares the exact `OPAQUE_ITEM_TYPES`, `normalizeEasyInputItem`, and
- *  `sysDevHead` semantics of `responsesToCore()` so the WS bridge and codec
- *  cannot drift apart. */
+function preservedDirectiveSlotKey(
+  item: ResponseInputItem,
+): string | undefined {
+  if (item.type === "additional_tools") return "additional_tools";
+  if (item.type === "mcp_list_tools") {
+    const label = (item as { server_label?: unknown }).server_label;
+    return typeof label === "string"
+      ? `mcp_list_tools:${label}`
+      : "mcp_list_tools:";
+  }
+  return undefined;
+}
+
+/** Extract strictly bounded non-conversational prefix/directive items from a
+ *  Responses `input[]` array that `responsesToCore()` routes to
+ *  `projection.preamble` or `projection.systemParts` rather than `msgs[]`:
+ *   1. Host directives (`additional_tools`, `mcp_list_tools` deduped per
+ *      `server_label` keeping the latest definition at its original slot).
+ *   2. Leading `system` / `developer` messages (`sysDevHead === true`).
+ *   3. At most the single latest non-bili native `compaction` /
+ *      `compaction_summary` item (never hoisting mid-history tool/shell items
+ *      to `input[0]` and never accumulating unbounded historical blobs). */
 export function extractResponsesPreservedPrefix(
   input: unknown,
 ): ResponseInputItem[] {
   if (!Array.isArray(input) || input.length === 0) return [];
   const out: ResponseInputItem[] = [];
+  const directiveSlotByKey = new Map<string, number>();
+  let latestCompactionSlot = -1;
   let sysDevHead = true;
   for (const raw of input) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -182,8 +178,15 @@ export function extractResponsesPreservedPrefix(
       (type === "" || type === "message") &&
       (role === "system" || role === "developer");
 
-    if (isOpaqueItem(item)) {
-      out.push(raw as ResponseInputItem);
+    const directiveKey = preservedDirectiveSlotKey(item);
+    if (directiveKey !== undefined) {
+      const existingSlot = directiveSlotByKey.get(directiveKey);
+      if (existingSlot !== undefined) {
+        out[existingSlot] = raw as ResponseInputItem;
+      } else {
+        directiveSlotByKey.set(directiveKey, out.length);
+        out.push(raw as ResponseInputItem);
+      }
       // Matches responsesToCore: additional_tools / mcp_list_tools do NOT break sysDevHead.
       continue;
     }
@@ -192,10 +195,15 @@ export function extractResponsesPreservedPrefix(
       continue;
     }
     sysDevHead = false;
-    if (TRACKED_CONVERSATION_ITEM_TYPES.has(type)) continue;
-    if (type === "compaction_trigger") continue;
-    if (isBiliForgedCompactionBlob(raw as Record<string, unknown>)) continue;
-    out.push(raw as ResponseInputItem);
+    if (type === "compaction" || type === "compaction_summary") {
+      if (isBiliForgedCompactionBlob(raw as Record<string, unknown>)) continue;
+      if (latestCompactionSlot >= 0) {
+        out[latestCompactionSlot] = raw as ResponseInputItem;
+      } else {
+        latestCompactionSlot = out.length;
+        out.push(raw as ResponseInputItem);
+      }
+    }
   }
   return out;
 }
@@ -347,11 +355,18 @@ export function responsesToCore(
   }
   let sysDevHead = true;
   let headRole: "system" | "developer" | undefined;
+  let headDirectivesBeforeSysDev = 0;
+  let headInsertAfterDirectives: number | undefined;
   for (const [wireIndex, raw] of body.input.entries()) {
     const item = normalizeEasyInputItem(raw);
     let coreId: string | undefined;
     const before = msgs.length;
-    if (isOpaqueItem(item)) preamble.push(item);
+    if (isOpaqueItem(item)) {
+      preamble.push(item);
+      if (sysDevHead && headInsertAfterDirectives === undefined) {
+        headDirectivesBeforeSysDev++;
+      }
+    }
     switch (item.type) {
       case "reasoning": {
         if (shouldDropAllReasoning()) {
@@ -388,6 +403,9 @@ export function responsesToCore(
         if (message.role === "system" || message.role === "developer") {
           if (sysDevHead) {
             headRole ??= message.role;
+            if (headInsertAfterDirectives === undefined) {
+              headInsertAfterDirectives = headDirectivesBeforeSysDev;
+            }
             systemParts.push(text);
             idx++;
             continue;
@@ -782,6 +800,9 @@ export function responsesToCore(
     layout,
     droppedReasoning,
     ...(headRole ? { headRole } : {}),
+    ...(headInsertAfterDirectives !== undefined
+      ? { headInsertAfterDirectives }
+      : {}),
   };
 }
 
@@ -1049,16 +1070,62 @@ export function coreToResponses(
     // FIRST carrier and silently dropped every image (or whole item) from
     // later items. Emit each distinct raw item verbatim in run order: the
     // Responses wire is a list, so nothing is lost and nothing is invented.
-    if (run.every((m) => (m as BiliMessage).rawResponsesItem !== undefined)) {
+    // 1x-media generalization: split image cores carry `rawResponseImagePart`
+    // (with `rawResponsesItem` omitted to avoid O(K^2) media bloat), whereas
+    // split text cores carry neither (so text-before-multipart runs like #4150
+    // continue to merge into one canonical multi-part user item).
+    if (
+      run.every(
+        (m) =>
+          (m as BiliMessage).rawResponsesItem !== undefined ||
+          (m as BiliMessage).rawResponseImagePart !== undefined,
+      )
+    ) {
       const seen = new Set<object>();
       const distinctItems: ResponseInputMessage[] = [];
+      let pendingImgParts: ResponseContentPart[] = [];
+      let pendingImgWireIdx: number | undefined;
+      let pendingImgEnv:
+        | { id?: string; status?: string; phase?: string }
+        | undefined;
+      const flushPendingImgs = () => {
+        if (pendingImgParts.length === 0) return;
+        distinctItems.push({
+          ...(pendingImgEnv ?? {}),
+          type: "message",
+          role: "user",
+          content: pendingImgParts,
+        });
+        pendingImgParts = [];
+        pendingImgWireIdx = undefined;
+        pendingImgEnv = undefined;
+      };
       for (const m of run) {
-        const it = (m as BiliMessage).rawResponsesItem as ResponseInputItem;
+        const bm = m as BiliMessage;
+        if (bm.rawResponseImagePart !== undefined && bm.rawResponsesItem === undefined) {
+          if (
+            pendingImgParts.length > 0 &&
+            (pendingImgWireIdx === undefined ||
+              bm.wireIndex === undefined ||
+              bm.wireIndex !== pendingImgWireIdx)
+          ) {
+            flushPendingImgs();
+          }
+          if (pendingImgParts.length === 0) {
+            pendingImgWireIdx = bm.wireIndex;
+            pendingImgEnv = bm.rawResponsesEnvelope;
+          }
+          pendingImgParts.push(bm.rawResponseImagePart);
+          continue;
+        }
+        flushPendingImgs();
+        const it = bm.rawResponsesItem as ResponseInputItem;
         if (it.type === "message" && !seen.has(it)) {
           seen.add(it);
           distinctItems.push(it as ResponseInputMessage);
         }
       }
+      flushPendingImgs();
       if (distinctItems.length > 1) {
         out.push(...distinctItems);
         return;
@@ -1124,20 +1191,6 @@ export function coreToResponses(
   let userRun: CoreMessage[] = [];
   for (const message of messages) {
     if (message.role === "user") {
-      // #7824: separate user wire items (distinct defined wireIndex) must NOT
-      // coalesce into one wire message; cores without wireIndex (kernel-
-      // rendered / hand-built) stay grouped cleanly in the active run.
-      const prev = userRun[userRun.length - 1] as BiliMessage | undefined;
-      const cur = message as BiliMessage;
-      if (
-        prev &&
-        prev.wireIndex !== undefined &&
-        cur.wireIndex !== undefined &&
-        prev.wireIndex !== cur.wireIndex
-      ) {
-        flushUserRun(userRun);
-        userRun = [];
-      }
       userRun.push(message);
       continue;
     }
@@ -1196,9 +1249,16 @@ export function coreToResponses(
           continue;
         }
         const callId = message.toolCallId ?? `call_${message.id}`;
-        if (customToolCallIds.has(callId) || raw?.type === "custom_tool_call") {
+        if (raw?.type === "custom_tool_call") {
           out.push({
-            ...(raw?.type === "custom_tool_call" ? raw : {}),
+            ...raw,
+            type: "custom_tool_call",
+            call_id: callId,
+            name: message.toolName ?? "unknown",
+            input: message.text ?? "",
+          } as ResponseInputItem);
+        } else if (customToolCallIds.has(callId)) {
+          out.push({
             type: "custom_tool_call",
             call_id: callId,
             name: message.toolName ?? "unknown",
@@ -1260,15 +1320,102 @@ export function injectResponsesDeveloperMessage(
   input: string | ResponseInputItem[],
   content: string,
   role: "system" | "developer" = "developer",
+  insertAfterDirectives?: number,
 ): ResponseInputItem[] {
   const items: ResponseInputItem[] =
     typeof input === "string"
       ? [{ type: "message", role: "user", content: input }]
       : [...input];
   let index = 0;
-  while (items[index]?.type === "additional_tools") index++;
+  if (insertAfterDirectives !== undefined) {
+    let skipped = 0;
+    while (
+      index < items.length &&
+      skipped < insertAfterDirectives &&
+      isOpaqueItem(items[index]!)
+    ) {
+      index++;
+      skipped++;
+    }
+  } else {
+    while (index < items.length && isOpaqueItem(items[index]!)) index++;
+  }
   items.splice(index, 0, { type: "message", role, content });
   return items;
+}
+
+const SAFE_IDENTITY_STRINGIFY_CHARS = 16 * 1024 * 1024;
+
+function boundedSliceSample(s: string): string {
+  if (s.length <= 256) return s;
+  return `${s.length}:${s.slice(0, 128)}:${s.slice(s.length - 128)}`;
+}
+
+function fingerprintResponsesInputSafe(
+  input: string | ResponseInputItem[] | undefined,
+): string {
+  if (input === undefined) return "[]";
+  if (typeof input === "string") {
+    return input.length <= SAFE_IDENTITY_STRINGIFY_CHARS
+      ? JSON.stringify(input)
+      : `oversize-str:${boundedSliceSample(input)}`;
+  }
+  if (!Array.isArray(input)) return "[]";
+  let approxChars = 2;
+  for (const item of input) {
+    if (!item || typeof item !== "object") {
+      approxChars += 16;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    approxChars += 64;
+    for (const field of [
+      rec.content,
+      rec.output,
+      rec.arguments,
+      rec.input,
+      rec.encrypted_content,
+    ]) {
+      if (typeof field === "string") {
+        approxChars += field.length;
+      } else if (Array.isArray(field)) {
+        for (const p of field) {
+          if (p && typeof p === "object") {
+            const pr = p as Record<string, unknown>;
+            if (typeof pr.text === "string") approxChars += pr.text.length;
+            if (typeof pr.image_url === "string") approxChars += pr.image_url.length;
+            if (typeof pr.file_data === "string") approxChars += pr.file_data.length;
+          }
+        }
+      }
+      if (approxChars > SAFE_IDENTITY_STRINGIFY_CHARS) break;
+    }
+    if (approxChars > SAFE_IDENTITY_STRINGIFY_CHARS) break;
+  }
+  if (approxChars <= SAFE_IDENTITY_STRINGIFY_CHARS) {
+    return JSON.stringify(input);
+  }
+  const parts: string[] = [`oversize-arr:${input.length}`];
+  for (let i = 0; i < input.length; i++) {
+    const item = input[i];
+    if (!item || typeof item !== "object") {
+      parts.push(`${i}:non-obj`);
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const t = typeof rec.type === "string" ? rec.type : "";
+    const id = typeof rec.id === "string" ? rec.id : "";
+    const cid = typeof rec.call_id === "string" ? rec.call_id : "";
+    const role = typeof rec.role === "string" ? rec.role : "";
+    let sample = "";
+    if (typeof rec.content === "string") sample = boundedSliceSample(rec.content);
+    else if (Array.isArray(rec.content)) sample = `parts:${rec.content.length}`;
+    else if (typeof rec.output === "string") sample = boundedSliceSample(rec.output);
+    else if (typeof rec.arguments === "string") sample = boundedSliceSample(rec.arguments);
+    else if (typeof rec.input === "string") sample = boundedSliceSample(rec.input);
+    parts.push(`${i}:${t}:${role}:${id}:${cid}:${sample}`);
+  }
+  return parts.join("|");
 }
 
 export function conversationIdentityResponses(
@@ -1307,7 +1454,7 @@ export function conversationIdentityResponses(
     };
   }
   return {
-    value: hashId(JSON.stringify(body.input ?? [])),
+    value: hashId(fingerprintResponsesInputSafe(body.input)),
     source: "content-fingerprint",
     clientProvided: false,
   };

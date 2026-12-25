@@ -200,25 +200,52 @@ export function patchResponsesInputWithToolImages(projection: ResponsesProjectio
 
 // #1999: same pre-codec re-voicing as patchResponsesInputWithToolImages above.
 // #4166: carriers only — client-origin mid system/developer stays verbatim.
+// Batch contiguous non-bound, non-tool-image, non-summary-carrier cores into
+// one `coreToResponses(batch)` call so SQLite-rehydrated multipart user turns
+// (which lack the in-memory `responsesPartBinding` symbol) still coalesce back
+// into a single multi-part user wire item instead of shattering per core, while
+// re-voiced `acp_summary_*` carriers flush individually (#4767).
 export function coreToResponsesWithToolImages(messages: CoreMessage[], customToolCallIds: Set<string> = new Set()): ResponseInputItem[] {
     const out: ResponseInputItem[] = [];
     let pending: PartBoundMessage[] = [];
-    const flush = (): void => {
+    let batch: CoreMessage[] = [];
+    const summaryOriginalIds = new Set(
+        messages.filter((m) => isRenderedSummaryMessage(m)).map((m) => m.id),
+    );
+    const flushPending = (): void => {
         if (pending.length === 0) return;
         out.push(boundCarrier(pending));
         pending = [];
     };
+    const flushBatch = (): void => {
+        if (batch.length === 0) return;
+        out.push(...coreToResponses(batch, customToolCallIds));
+        batch = [];
+    };
     for (const message of systemToUser(messages, (m) => isRenderedSummaryMessage(m))) {
         const bound = message as PartBoundMessage;
-        if (bound[responsesPartBinding] && message.role === "user" && !isRenderedSummaryMessage(message)) {
-            if (pending.length && pending[0]![responsesPartBinding]!.source !== bound[responsesPartBinding].source) flush();
+        const isRevoicedSummary = summaryOriginalIds.has(message.id);
+        if (bound[responsesPartBinding] && message.role === "user" && !isRevoicedSummary) {
+            flushBatch();
+            if (pending.length && pending[0]![responsesPartBinding]!.source !== bound[responsesPartBinding].source) flushPending();
             pending.push(bound);
             continue;
         }
-        flush();
+        flushPending();
         const rebuilt = rebuildToolImages(message);
-        out.push(...(rebuilt ? [rebuilt] : coreToResponses([message], customToolCallIds)));
+        if (rebuilt) {
+            flushBatch();
+            out.push(rebuilt);
+            continue;
+        }
+        if (isRevoicedSummary) {
+            flushBatch();
+            out.push(...coreToResponses([message], customToolCallIds));
+            continue;
+        }
+        batch.push(message);
     }
-    flush();
-    return out;
+    flushPending();
+    flushBatch();
+    return mergeAdjacentConfigurationUpdates(out);
 }

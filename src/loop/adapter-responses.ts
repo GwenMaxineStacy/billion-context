@@ -333,7 +333,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             const devParts = projection && projection.systemParts.length > 0
                 ? [...projection.systemParts, systemPrompt]
                 : [systemPrompt];
-            const withDev = injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(devParts), projection?.headRole ?? "developer");
+            const withDev = injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(devParts), projection?.headRole ?? "developer", projection?.headInsertAfterDirectives);
             const finalInput = notes && notes.length > 0
                 ? [...withDev, ...notes.map((text) => ({ type: "message" as const, role: "user" as const, content: text }))]
                 : withDev;

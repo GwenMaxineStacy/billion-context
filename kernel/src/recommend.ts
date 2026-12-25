@@ -351,9 +351,15 @@ export function buildCompressibleRanges(
     msgIndex++;
     const ref = state.messageRefs.byRaw[msg.id];
     if (!ref || ref === "BLOCKED") {
-      // No ref = no slot in the ref map: mergeRangesToThreshold sees an index
-      // hole here even though no skip flag fires. Record it as a hard gap so
-      // bridging never spans an unrefed message (its foldability is untested).
+      // Unrecoverable media without a numeric ref must open a real group gap
+      // as well as a hard merge gap so no range ever spans across it.
+      // Protected tools / BLOCKED compress pairs keep array-adjacency bridging
+      // (aligning with report.ts #7536 and filterProtectedToolMessages carving)
+      // while recording hardGapSinceCompressible for unrefed items.
+      if (hasUnrecoverableMediaPayload(msg)) {
+        skipSinceCompressible = true;
+        skipSinceProtected = true;
+      }
       hardGapSinceCompressible = true;
       continue;
     }

@@ -1,4 +1,4 @@
-import { planVisibleFullSummaryCarriers } from "./hide-consumed.js";
+import { planVisibleSummaryCarrierCallIds } from "./hide-consumed.js";
 import { activeBlocks, coveredMessageIds } from "./state.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
@@ -181,14 +181,13 @@ export function prune(
       summaryIndexById.set(message.id, index);
   });
 
-  // #4311 + #8153 + #336: a wire-visible compress call suppresses the block's
-  // acp_summary anchor ONLY when the unified carrier plan confirms that call
-  // will survive hideConsumedCompressCalls with its full, un-retired,
-  // un-compacted summary text intact. Retired line-form pairs (#8153) and
-  // compacted array-form calls (#336) drop out of this set so prune emits
-  // acp_summary_<blockId> and no active block ever suffers summary amnesia.
+  // #4311 + #1567 + #8153 + #336: presence-based summary carrier suppression.
+  // Any non-hidden visible compress call matching block.compressCallId IS that
+  // block's wire carrier (whether full, #336 200-char stub, or #8153 recall
+  // pointer), keeping prefix-cache positions monotonic across #8153 retirement
+  // while emitting acp_summary_<blockId> if the call ever drops off the wire.
   const visibleCompressCallIds = inject
-    ? planVisibleFullSummaryCarriers(state, messages, isCompressTool)
+    ? planVisibleSummaryCarrierCallIds(state, messages, isCompressTool)
     : new Set<string>();
   const anchors = inject
     ? collectSummaryAnchors(
@@ -358,16 +357,30 @@ interface AnchorPairingIndex {
 function buildAnchorPairingIndex(messages: CoreMessage[]): AnchorPairingIndex {
   const n = messages.length;
 
-  // A duplicate call id can appear on multiple results; the earliest position
-  // is the pairing boundary.
-  const resultIndexByCallId = new Map<string, number>();
-  messages.forEach((message, at) => {
-    if (message.contentType !== "tool-result") return;
-    if (typeof message.toolCallId !== "string") return;
-    if (!resultIndexByCallId.has(message.toolCallId)) {
-      resultIndexByCallId.set(message.toolCallId, at);
+  // Walk backward and always overwrite nearestResultByCallId on each tool-result:
+  // each assistant tool-call at i then pairs with the EARLIEST tool-result at > i
+  // carrying its toolCallId, simultaneously honoring multiple results per call
+  // AND #3046 cross-turn toolCallId reuse (e.g. "read:0").
+  const callEnd = new Int32Array(n);
+  const nearestResultByCallId = new Map<string, number>();
+  for (let i = n - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (
+      message.contentType === "tool-result" &&
+      typeof message.toolCallId === "string"
+    ) {
+      nearestResultByCallId.set(message.toolCallId, i);
+    } else if (
+      message.role === "assistant" &&
+      message.contentType === "tool-call" &&
+      typeof message.toolCallId === "string"
+    ) {
+      const resultIndex = nearestResultByCallId.get(message.toolCallId);
+      if (resultIndex !== undefined) {
+        callEnd[i] = resultIndex + 1;
+      }
     }
-  });
+  }
 
   const runStart = new Int32Array(n).fill(-1);
   for (let i = 0; i < n;) {
@@ -383,17 +396,7 @@ function buildAnchorPairingIndex(messages: CoreMessage[]): AnchorPairingIndex {
 
   const prefixEnd = new Int32Array(n + 1);
   for (let i = 0; i < n; i++) {
-    const message = messages[i]!;
-    let end = 0;
-    if (
-      message.role === "assistant" &&
-      message.contentType === "tool-call" &&
-      typeof message.toolCallId === "string"
-    ) {
-      const resultIndex = resultIndexByCallId.get(message.toolCallId);
-      if (resultIndex !== undefined) end = resultIndex + 1;
-    }
-    prefixEnd[i + 1] = Math.max(prefixEnd[i]!, end);
+    prefixEnd[i + 1] = Math.max(prefixEnd[i]!, callEnd[i]!);
   }
 
   return { runStart, prefixEnd };

@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createCore, isCompactedOrRetiredCompressCall, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
+import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
@@ -2932,76 +2932,107 @@ export function warnResponsesReasoningPairs(
  *  block with recorded refs needs exact matching) and each call's args are
  *  parsed at most ONCE, whereas the old per-block scan reparsed them for
  *  every block. */
-function isCompactedEntrySummary(summary: unknown, blockSummary?: string): boolean {
-    if (typeof summary !== "string") return false;
-    return summary.endsWith("…") && summary.length <= 200 && (blockSummary === undefined || blockSummary.length > summary.length);
+const LINE_CARRIER_PAIR_RE = /(?:^|\s)(m\d+)(?:[\s\u2013\u2014-]+|\.\.)(m\d+)(?=\s|:|$)/gm;
+const STALE_POINTER_BLOCKS_RE = /\[stale compress\b[^\]]*?\bin block\(s\)\s+(b\d+(?:,\s*b\d+)*)/;
+
+function isCompressCarrierToolName(name: string | undefined): boolean {
+    return name === COMPRESS_TOOL_NAME || name === "mcp__bili__compress";
 }
 
-function buildCarrierIndex(messages: BiliMessage[]): { callById: Map<string, BiliMessage>; compressCalls: BiliMessage[]; ensureRangePairs: () => Map<string, Map<string, { msg: BiliMessage; summary?: unknown }>> } {
-    const callById = new Map<string, BiliMessage>();
+function buildCarrierIndex(messages: BiliMessage[]): {
+    callIds: Set<string>;
+    compressCalls: BiliMessage[];
+    ensurePluginIndex: () => { rangePairs: Map<string, Set<string>>; retiredBlockIds: Set<string> };
+} {
+    const callIds = new Set<string>();
     const compressCalls: BiliMessage[] = [];
     for (const m of messages) {
         if (m.contentType !== "tool-call") continue;
-        if (m.toolCallId) callById.set(m.toolCallId, m);
-        // Cheap string check only here — defer JSON.parse to ensureRangePairs
+        if (m.toolCallId) callIds.add(m.toolCallId);
+        // Cheap string check only here — defer JSON.parse to ensurePluginIndex
         // so each compress call's args are parsed at most ONCE (#2042).
-        if (m.toolName === COMPRESS_TOOL_NAME && !(m.text ?? "").includes("[stale compress")) {
+        if (isCompressCarrierToolName(m.toolName)) {
             compressCalls.push(m);
         }
     }
-    let rangePairs: Map<string, Map<string, { msg: BiliMessage; summary?: unknown }>> | null = null;
-    const ensureRangePairs = (): Map<string, Map<string, { msg: BiliMessage; summary?: unknown }>> => {
-        if (!rangePairs) {
-            rangePairs = new Map<string, Map<string, { msg: BiliMessage; summary?: unknown }>>();
+    let pluginIndex: { rangePairs: Map<string, Set<string>>; retiredBlockIds: Set<string> } | null = null;
+    const ensurePluginIndex = (): { rangePairs: Map<string, Set<string>>; retiredBlockIds: Set<string> } => {
+        if (!pluginIndex) {
+            const rangePairs = new Map<string, Set<string>>();
+            const retiredBlockIds = new Set<string>();
+            const addRange = (startId: string, endId: string): void => {
+                let ends = rangePairs.get(startId);
+                if (!ends) { ends = new Set<string>(); rangePairs.set(startId, ends); }
+                ends.add(endId);
+            };
             for (const c of compressCalls) {
+                const raw = c.text ?? "";
+                const staleMatch = STALE_POINTER_BLOCKS_RE.exec(raw);
+                if (staleMatch) {
+                    for (const bid of staleMatch[1]!.split(",")) retiredBlockIds.add(bid.trim());
+                    continue;
+                }
+                const braceIdx = raw.indexOf("{");
+                if (braceIdx < 0) continue;
                 let parsed: unknown;
                 try {
-                    parsed = JSON.parse(c.text ?? "");
+                    parsed = JSON.parse(braceIdx === 0 ? raw : raw.slice(braceIdx));
                 } catch {
                     continue;
                 }
-                const obj = parsed as { startId?: string; endId?: string; summary?: unknown; content?: unknown };
-                const ranges: Array<{ startId?: string; endId?: string; summary?: unknown }> = Array.isArray(obj?.content)
-                    ? (obj.content as Array<{ startId?: string; endId?: string; summary?: unknown }>)
+                if (!parsed || typeof parsed !== "object") continue;
+                const obj = parsed as { startId?: unknown; endId?: unknown; messageId?: unknown; content?: unknown };
+                let content = obj.content;
+                if (typeof content === "string") {
+                    const trimmed = content.trimStart();
+                    if (trimmed.startsWith("[")) {
+                        try { content = JSON.parse(trimmed); } catch { /* non-JSON string */ }
+                    } else {
+                        LINE_CARRIER_PAIR_RE.lastIndex = 0;
+                        let lm: RegExpExecArray | null;
+                        while ((lm = LINE_CARRIER_PAIR_RE.exec(content)) !== null) {
+                            addRange(lm[1]!, lm[2]!);
+                        }
+                    }
+                }
+                const ranges: Array<{ startId?: unknown; endId?: unknown; messageId?: unknown }> = Array.isArray(content)
+                    ? (content as Array<{ startId?: unknown; endId?: unknown; messageId?: unknown }>)
                     : [obj];
                 for (const r of ranges) {
-                    if (typeof r?.startId !== "string" || !r.startId || typeof r?.endId !== "string" || !r.endId) continue;
-                    let ends = rangePairs.get(r.startId);
-                    if (!ends) { ends = new Map<string, { msg: BiliMessage; summary?: unknown }>(); rangePairs.set(r.startId, ends); }
-                    ends.set(r.endId, { msg: c, summary: r.summary });
+                    const s = typeof r?.startId === "string" ? r.startId : typeof r?.messageId === "string" ? r.messageId : "";
+                    const e = typeof r?.endId === "string" ? r.endId : typeof r?.messageId === "string" ? r.messageId : "";
+                    if (!s || !e) continue;
+                    addRange(s, e);
                 }
             }
+            pluginIndex = { rangePairs, retiredBlockIds };
         }
-        return rangePairs;
+        return pluginIndex;
     };
-    return { callById, compressCalls, ensureRangePairs };
+    return { callIds, compressCalls, ensurePluginIndex };
 }
 
 export function stripKernelSummaries(messages: BiliMessage[], state: CompressionState): BiliMessage[] {
-    const { callById, compressCalls, ensureRangePairs } = buildCarrierIndex(messages);
+    const { callIds, compressCalls, ensurePluginIndex } = buildCarrierIndex(messages);
     const carried = new Set<string>();
     for (const b of state.blocks) {
         if (!b.active || !b.compressCallId) continue;
-        // #1567: plugin tool API folds are minted a synthetic plugin_<ts> callId
-        // the client can never echo, so the plain id match is unsatisfiable for
-        // them — yet the client's own re-sent compress pair IS their carrier by
-        // contract, making the in-place anchor redundant. Strip it ONLY when a
-        // full, non-retired, non-compacted compress call actually rides the
-        // (post-prepare) history: a retired #8153 stub or #336 200-char stub
-        // cannot stand in for acp_summary_<blockId>.
-        // Preflight blocks (no compressCallId) keep skipping above: no tool
-        // call exists for them, so their anchor is the only carrier.
+        // #1567 + #8153 + #336: presence-based summary-carrier invariant (KDD #7).
+        // Any visible compress call associated with the block — full args, #336
+        // 200-char stub, or #8153 recall pointer — IS the wire carrier, so the
+        // in-place acp_summary_<blockId> anchor is stripped. Only when the pair
+        // is genuinely absent from history does acp_summary_<blockId> survive
+        // as the zero-carrier fail-safe.
         let present = false;
         if (isPluginFoldCallId(b.compressCallId)) {
             if (!b.startRef || !b.endRef) {
-                present = compressCalls.some((c) => !isCompactedOrRetiredCompressCall(c.text, b.summary));
+                present = compressCalls.length > 0;
             } else {
-                const match = ensureRangePairs().get(b.startRef)?.get(b.endRef);
-                present = match !== undefined && !isCompactedEntrySummary(match.summary, b.summary);
+                const idx = ensurePluginIndex();
+                present = (idx.rangePairs.get(b.startRef)?.has(b.endRef) ?? false) || idx.retiredBlockIds.has(b.blockId);
             }
         } else {
-            const match = callById.get(b.compressCallId);
-            present = match !== undefined && !isCompactedOrRetiredCompressCall(match.text, b.summary);
+            present = callIds.has(b.compressCallId);
         }
         if (present) {
             carried.add(`acp_summary_${b.blockId}`);

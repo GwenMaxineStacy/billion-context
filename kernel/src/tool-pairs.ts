@@ -51,13 +51,23 @@ export function buildToolPairExtremes(
  *
  * @returns Adjusted { startIndex, endIndex } — may be wider than input.
  */
+export interface AdjustToolPairOptions {
+  isCompressTool?: (toolName: string) => boolean;
+  foldableCompressCallIds?: ReadonlySet<string>;
+}
+
 export function adjustBoundariesForToolPairs(
   startIndex: number,
   endIndex: number,
   messages: CoreMessage[],
   extremes?: Map<string, [number, number]>,
+  options?: AdjustToolPairOptions,
 ): { startIndex: number; endIndex: number } {
   const pairExtremes = extremes ?? buildToolPairExtremes(messages);
+  const isCompress =
+    options?.isCompressTool ??
+    ((name: string) => name === "compress" || name === "mcp__bili__compress");
+  const foldableCompress = options?.foldableCompressCallIds;
 
   // Widen to a fixed point: pulling a mate in can expose callIds whose own
   // mates sit further out (chains of interleaved pairs). Iterations are
@@ -73,7 +83,13 @@ export function adjustBoundariesForToolPairs(
       const msg = messages[i];
       if (!msg || !msg.toolCallId) continue;
       if (settled.has(msg.toolCallId)) continue;
-      if (msg.toolName === "compress") continue;
+      if (
+        typeof msg.toolName === "string" &&
+        isCompress(msg.toolName) &&
+        !foldableCompress?.has(msg.toolCallId)
+      ) {
+        continue;
+      }
       settled.add(msg.toolCallId);
       const ext = pairExtremes.get(msg.toolCallId)!;
       if (ext[0] < newStartIndex) {

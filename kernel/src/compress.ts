@@ -572,6 +572,23 @@ export function createCore(ports: Ports = {}): CompressionCore {
       let totalRangeChars = 0;
       let hasBlockBoundaryRange = false;
       let countedRanges = 0;
+      const byIdForRange = new Map<string, CoreMessage>();
+      const pairMaxEndByCallId = new Map<string, number>();
+      const pairMinStartByCallId = new Map<string, number>();
+      for (let idx = 0; idx < input.messages.length; idx++) {
+        const m = input.messages[idx]!;
+        byIdForRange.set(m.id, m);
+        if (typeof m.toolCallId === "string" && m.toolCallId.length > 0) {
+          const prevMin = pairMinStartByCallId.get(m.toolCallId);
+          if (prevMin === undefined || idx < prevMin) {
+            pairMinStartByCallId.set(m.toolCallId, idx);
+          }
+          const prevMax = pairMaxEndByCallId.get(m.toolCallId);
+          if (prevMax === undefined || idx > prevMax) {
+            pairMaxEndByCallId.set(m.toolCallId, idx);
+          }
+        }
+      }
       for (const [spec, resolution] of classifications) {
         if (resolution.status !== "ok" || skipSpecs.has(spec)) continue;
         if (resolution.resolved.boundaryKind === "block") {
@@ -579,9 +596,29 @@ export function createCore(ports: Ports = {}): CompressionCore {
           continue;
         }
         countedRanges++;
-        for (const id of resolution.resolved.messageIds) {
-          const msg = input.messages.find((m) => m.id === id);
-          totalRangeChars += msg ? effectiveMessageChars(msg) : 0;
+        let lo = resolution.resolved.startIndex;
+        let hi = resolution.resolved.endIndex;
+        for (let idx = lo; idx <= hi && idx < input.messages.length; idx++) {
+          const m = input.messages[idx];
+          if (!m || !m.toolCallId) continue;
+          if (m.toolName === "compress" || m.toolName === "mcp__bili__compress") {
+            continue;
+          }
+          const pLo = pairMinStartByCallId.get(m.toolCallId);
+          const pHi = pairMaxEndByCallId.get(m.toolCallId);
+          if (pLo !== undefined && pLo < lo) lo = pLo;
+          if (pHi !== undefined && pHi > hi) hi = pHi;
+        }
+        if (lo >= 0 && hi >= lo && hi < input.messages.length) {
+          for (let idx = lo; idx <= hi; idx++) {
+            const msg = input.messages[idx];
+            totalRangeChars += msg ? effectiveMessageChars(msg) : 0;
+          }
+        } else {
+          for (const id of resolution.resolved.messageIds) {
+            const msg = byIdForRange.get(id);
+            totalRangeChars += msg ? effectiveMessageChars(msg) : 0;
+          }
         }
       }
       if (

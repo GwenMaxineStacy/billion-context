@@ -44,8 +44,7 @@ export {
 export { syncBlocks, type SyncBlocksOptions } from "./sync.js";
 export {
   STALE_COMPRESS_CALL_PREFIX,
-  isCompactedOrRetiredCompressCall,
-  planVisibleFullSummaryCarriers,
+  planVisibleSummaryCarrierCallIds,
 } from "./hide-consumed.js";
 export {
   resolveBoundaries,
