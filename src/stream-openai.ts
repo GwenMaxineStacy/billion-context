@@ -1,7 +1,7 @@
 import type { CompressionCore, Config, CoreMessage } from "acp-kernel";
 import type { Session } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput } from "./compress-tool.js";
-import { applyRanges, executeAnthropicProxyTool, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
+import { applyRanges, executeAnthropicProxyTool, executeAnthropicProxyToolAsync, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { jsonTextIfUnderLimit } from "./large-json.js";
@@ -16,7 +16,7 @@ export function rewriteOpenaiJsonResponse(body: unknown, ctx: RewriteCtx): unkno
 export async function rewriteOpenaiJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
     return runJsonRewriteAsync(rewriteOpenaiJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
         ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, proxyArgs(call.args), ctx).text);
+        : (await executeAnthropicProxyToolAsync(call.name, proxyArgs(call.args), ctx, call.id, signal)).text);
 }
 
 function proxyArgs(raw: unknown): Record<string, unknown> {
