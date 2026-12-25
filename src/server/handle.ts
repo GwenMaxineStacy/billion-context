@@ -536,6 +536,7 @@ async function handleRequest(
         const declaredTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${urlPath}`)
             .replace(/^mitm:\/\//, "https://");
         const declared = matchModelEndpoint(opts.modelEndpoints, declaredTarget);
+        let isZedCompletionsPath = false;
         if (req.method !== "POST" || !hasInboundBody()) {
             protocol = null;
         } else if (route?.explicitProtocol !== undefined) {
@@ -571,12 +572,12 @@ async function handleRequest(
             // to /completions. The ENVELOPE is the classifier (commandcode
             // precedent) — but it must be PROBED BEFORE the suffix chain claims
             // the path, because urlPath.endsWith("/completions") lands "/completions"
-            // on "anthropic". The probe is classification ONLY on the raw
-            // pre-decode bytes; the strict codec re-validates after the decode
-            // below and anything it rejects relays verbatim. The marker header
-            // lets the prepare* layers suppress the model-side compress surface
-            // (the response is NDJSON byte-passthrough — an in-stream acp loop is
-            // structurally unreachable, #3177 reasoning).
+            // on "anthropic". The probe runs on the decoded body below so gzip/br/zstd
+            // compressed Zed requests decode cleanly; anything the strict codec
+            // rejects relays verbatim. The marker header lets the prepare* layers
+            // suppress the model-side compress surface (the response is NDJSON
+            // byte-passthrough — an in-stream acp loop is structurally unreachable,
+            // #3177 reasoning).
             // The probe keys off the DESTINATION path: /bili/ tunnel URLs keep
             // req.url wrapper-shaped, so urlPath is the embedded path only via
             // route.rewrittenUrl.
@@ -588,7 +589,7 @@ async function handleRequest(
                     zedPath = "";
                 }
             }
-            const isZedCompletionsPath =
+            isZedCompletionsPath =
                 (zedPath === "/completions" || (route?.rewrittenUrl !== undefined && urlPath === "/completions")) &&
                 zedPath !== "/completions/compact";
             protocol = zedPath.endsWith("/chat/completions") || zedPath.endsWith("/llm_raw_chat")
@@ -600,70 +601,69 @@ async function handleRequest(
                         : googlePathKind(zedPath) !== null
                           ? "google"
                           : null;
-            // Decode BEFORE probing Zed /completions envelopes so gzip/br/zstd
-            // compressed Zed requests decode cleanly instead of failing JSON
-            // parse on raw compressed bytes.
-            if (!passthroughMark && (protocol !== null || isZedCompletionsPath) && hasInboundBody()) {
-                try {
-                    if (wsPreParsed !== undefined) {
-                        // Pre-parsed WebSocket `response.create` dispatches carry an
-                        // already-parsed JS object from `ResponsesWsSession` (zero
-                        // content-encoding decompression and zero second JSON.parse
-                        // in handle.ts); per-connection turn serialization and byte
-                        // caps are already enforced on the WS session. Charging a
-                        // decode slot here caused 503 WS error frames that tore down
-                        // Codex WebSockets (close_code=1006) and wiped delta state.
-                    } else {
-                        const decoded = await decodeRequestBodyWithAdmission(
-                            admission,
-                            headerValue(req, "content-encoding"),
-                            bodyBuffer,
-                            knobLimitsDecodedBytes(),
-                            decodingSignal,
-                        );
-                        let matchedZedProtocol: WireProtocol | null = null;
-                        if (protocol === null && isZedCompletionsPath) {
-                            let probe: Record<string, unknown> | undefined;
-                            try {
-                                const raw: unknown = parseJsonBuffer(decoded.body);
-                                if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
-                                    const r = raw as Record<string, unknown>;
-                                    if (typeof r.provider === "string" && (ZED_PROVIDERS as readonly string[]).includes(r.provider)
-                                        && r.provider_request !== null && typeof r.provider_request === "object" && !Array.isArray(r.provider_request)) {
-                                        probe = r;
-                                    }
+        }
+        // Issue #99: decode body for EVERY recognized protocol branch (explicit
+        // /bili/<protocol>/ pin, providers.*.protocol, modelEndpointPatterns,
+        // path heuristics, and Zed /completions envelopes BEFORE probing).
+        // Passthrough requests (e.g. GET /models) forward raw bytes untouched.
+        if (!passthroughMark && (protocol !== null || isZedCompletionsPath) && hasInboundBody()) {
+            try {
+                if (wsPreParsed !== undefined) {
+                    // Pre-parsed WebSocket `response.create` dispatches carry an
+                    // already-parsed JS object from `ResponsesWsSession` (zero
+                    // content-encoding decompression and zero second JSON.parse
+                    // in handle.ts); per-connection turn serialization and byte
+                    // caps are already enforced on the WS session. Charging a
+                    // decode slot here caused 503 WS error frames that tore down
+                    // Codex WebSockets (close_code=1006) and wiped delta state.
+                } else {
+                    const decoded = await decodeRequestBodyWithAdmission(
+                        admission,
+                        headerValue(req, "content-encoding"),
+                        bodyBuffer,
+                        knobLimitsDecodedBytes(),
+                        decodingSignal,
+                    );
+                    if (protocol === null && isZedCompletionsPath) {
+                        let probe: Record<string, unknown> | undefined;
+                        try {
+                            const raw: unknown = parseJsonBuffer(decoded.body);
+                            if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+                                const r = raw as Record<string, unknown>;
+                                if (typeof r.provider === "string" && (ZED_PROVIDERS as readonly string[]).includes(r.provider)
+                                    && r.provider_request !== null && typeof r.provider_request === "object" && !Array.isArray(r.provider_request)) {
+                                    probe = r;
                                 }
-                            } catch {
-                                probe = undefined;
                             }
-                            if (probe !== undefined) {
-                                wireFamily = "zed";
-                                matchedZedProtocol = ZED_PROVIDER_PROTOCOL[probe.provider as ZedProvider];
-                                protocol = matchedZedProtocol;
-                                req.headers["x-bili-zed-lane"] = "1";
-                            }
+                        } catch {
+                            probe = undefined;
                         }
-                        if (protocol !== null) {
-                            // #5794 item 2: optional ingest cost band check.
-                            const ingestCap = protocol === "responses" ? 0 : knobLimitsIngestBytes();
-                            if (ingestCap > 0 && decoded.body.byteLength > ingestCap
-                                && countImagesInRawBody(protocol, decoded.body) === 0) {
-                                throw new IngestBodyTooLargeError(ingestCap, decoded.body.byteLength);
-                            }
-                            bodyBuffer = decoded.body;
-                            if (decoded.decoded) delete req.headers["content-encoding"];
+                        if (probe !== undefined) {
+                            wireFamily = "zed";
+                            protocol = ZED_PROVIDER_PROTOCOL[probe.provider as ZedProvider];
+                            req.headers["x-bili-zed-lane"] = "1";
                         }
                     }
-                } catch (decErr) {
-                    if (decErr instanceof DecompressedTooLargeError || decErr instanceof IngestBodyTooLargeError || decErr instanceof DecodedRequestBusyError || decodingSignal.aborted) throw decErr;
-                    // #619: bili can't decode this content-encoding -> don't 400. Drop
-                    // protocol so the request falls to the verbatim passthrough below,
-                    // relaying the ORIGINAL still-encoded bytes (the reassignment never
-                    // ran and the content-encoding header stays intact) so the upstream
-                    // applies its own decode - mirroring the JSON.parse path.
-                    protocol = null;
-                    log("warn", `decode body failed (${String(decErr)}) - forwarding raw body verbatim to ${maskUrlsInText(upstreamOrigin)}`);
+                    if (protocol !== null) {
+                        // #5794 item 2: optional ingest cost band check.
+                        const ingestCap = protocol === "responses" ? 0 : knobLimitsIngestBytes();
+                        if (ingestCap > 0 && decoded.body.byteLength > ingestCap
+                            && countImagesInRawBody(protocol, decoded.body) === 0) {
+                            throw new IngestBodyTooLargeError(ingestCap, decoded.body.byteLength);
+                        }
+                        bodyBuffer = decoded.body;
+                        if (decoded.decoded) delete req.headers["content-encoding"];
+                    }
                 }
+            } catch (decErr) {
+                if (decErr instanceof DecompressedTooLargeError || decErr instanceof IngestBodyTooLargeError || decErr instanceof DecodedRequestBusyError || decodingSignal.aborted) throw decErr;
+                // #619: bili can't decode this content-encoding -> don't 400. Drop
+                // protocol so the request falls to the verbatim passthrough below,
+                // relaying the ORIGINAL still-encoded bytes (the reassignment never
+                // ran and the content-encoding header stays intact) so the upstream
+                // applies its own decode - mirroring the JSON.parse path.
+                protocol = null;
+                log("warn", `decode body failed (${String(decErr)}) - forwarding raw body verbatim to ${maskUrlsInText(upstreamOrigin)}`);
             }
         }
         // Gemini carries the model in the PATH, not the body — resolve it here so

@@ -342,7 +342,10 @@ test("#4401/#5866 live path: >200-char plugin-fold summary is stubbed outbound a
     assert.equal(resp.status, 200, respText.slice(0, 300));
 
     // The asymmetry really exists on the wire: the forwarded call half is the
-    // kernel's stub, not the client's verbatim args.
+    // kernel's 200-char stub, not the client's verbatim args, while the kept
+    // acp_summary anchor preserves the full >200-char summary text so the fold
+    // never suffers summary truncation (unified carrier plan: stubbed compress
+    // calls do not strip acp_summary).
     interface OutToolCall { function?: { name?: string; arguments?: string } }
     interface OutMsg { tool_calls?: OutToolCall[] }
     const outBody = [...h.captured].reverse().find((b) => b.includes("judge_pair_b"));
@@ -353,14 +356,18 @@ test("#4401/#5866 live path: >200-char plugin-fold summary is stubbed outbound a
     const sentArgs = JSON.stringify(foldArgs);
     assert.notEqual(outCall!.function!.arguments, sentArgs, "outbound call half must differ from the client's verbatim args");
     assert.ok(outCall!.function!.arguments!.includes("\u2026"), "kernel stub ellipsis present on the wire");
+    assert.ok(outBody!.includes(foldSummary!.trim()), "full summary text survives in the kept acp_summary anchor when the call is stubbed");
 
     const last = seen.at(-1);
     assert.ok(last, "post-fold request must be judged");
     assert.equal(last!.ok, true, JSON.stringify(last!.violations));
     assert.equal(last!.folded, true);
-    // 5, not 6: the fold covers turns 0-5, but the kernel's first-user-message
-    // pin keeps the session's opening user message on the wire as a MATCHED twin.
-    assert.equal(last!.covered, 5, JSON.stringify(last));
+    // Because the >200-char call is compacted to a 200-char stub, the in-place
+    // acp_summary anchor stays at outbound[1] (right after the pinned opening
+    // user message at outbound[0]), so the judge lands at foldStart=1 with
+    // matched=1 instead of dropping the anchor.
+    assert.equal(last!.foldStart, 1, JSON.stringify(last));
+    assert.equal(last!.matched, 1, JSON.stringify(last));
   } finally {
     _setInvariantJudgeForTest(false);
     await h.close();
