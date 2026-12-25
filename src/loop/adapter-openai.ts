@@ -8,6 +8,7 @@ import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
 import { hardenOpenaiAssistantContent, systemToUser } from "../util.js";
 import { jsonTextIfUnderLimit } from "../large-json.js";
+import { isProxyToolIdentity } from "../absorb.js";
 
 import type {
     CompressLoopAdapter,
@@ -15,15 +16,6 @@ import type {
     ParsedStreamEvent,
     ToolCallEmit,
 } from "./core.js";
-
-const PROXY_TOOL_SET = new Set([
-    "compress", "decompress", "search_context", "acp_status",
-    // #5765: function-only tools added after the original four must be listed
-    // here or their chunks raw-replay to the client as "real" calls. acp_cache
-    // had the same gap before this change.
-    "acp_retire", "acp_restore", "acp_rewrite", "acp_cache",
-    "bili_compress", "bili_decompress", "bili_search_context", "bili_status",
-]);
 
 // Given a raw SSE chunk that carries tool_call fragments, decide how to
 // replay it for a real-tool round: "keep" = every fragment belongs to a real
@@ -195,7 +187,7 @@ function openaiCachedTokens(u: Record<string, unknown>): number | null {
 }
 
 export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, notes?: string[], errorShape: "protocol" | "completion" = "protocol", isProxyTool?: (name: string) => boolean): CompressLoopAdapter {
-    const isProxyToolName = (name: string): boolean => PROXY_TOOL_SET.has(name) || name === absorbName || isProxyTool?.(name) === true;
+    const isProxyToolName = (name: string): boolean => isProxyToolIdentity(name, { absorbName, isProxyTool });
     const model = (requestBody.model as string) ?? "unknown";
     // OpenAI clients opt into the trailing usage frame with
     // stream_options.include_usage. bili forces the upstream option on for its
@@ -431,7 +423,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                 if (pending.size === 0) return;
                 const realIndexes = new Set<number>();
                 for (const [idx, tc] of pending) {
-                    // absorb joins PROXY_TOOL_SET dynamically: its name is configurable per session,
+                    // absorb joins isProxyToolIdentity dynamically: its name is configurable per session,
                     // and misclassifying it as real would raw-replay its chunks to the client.
                     if (tc.name.length > 0 && !isProxyToolName(tc.name)) realIndexes.add(idx);
                 }

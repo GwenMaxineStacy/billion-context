@@ -11,7 +11,8 @@ import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFil
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer } from "../sse-util.js";
-import { extractResponsesTextTriggers, PROXY_TOOL_NAMES } from "../compress-tool.js";
+import { extractResponsesTextTriggers } from "../compress-tool.js";
+import { isProxyToolIdentity } from "../absorb.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type {
     CompressLoopAdapter,
@@ -304,8 +305,7 @@ export function createResponsesAdapter(
     // kernel prompt section excluded) — buildRequest runs before parseStream,
     // so the filters below can echo-check an emission-shaped span against it.
     let shippedRequestText: string | undefined;
-    const isProxyToolName = (name: string): boolean =>
-        PROXY_TOOL_NAMES.has(name) || name === absorbName || isProxyTool?.(name) === true;
+    const isProxyToolName = (name: string): boolean => isProxyToolIdentity(name, { absorbName, isProxyTool });
     const ensureCreated = (): Buffer | null => {
         if (createdForwarded) return null;
         createdForwarded = true;

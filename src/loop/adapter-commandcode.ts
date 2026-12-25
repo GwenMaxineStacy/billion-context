@@ -9,6 +9,7 @@ import { buildVisibilityMarker } from "./core.js";
 import { composeStreamFilters, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
+import { isProxyToolIdentity } from "../absorb.js";
 
 import type {
     CompressLoopAdapter,
@@ -16,13 +17,6 @@ import type {
     ParsedStreamEvent,
     ToolCallEmit,
 } from "./core.js";
-
-const PROXY_TOOL_SET = new Set([
-    "compress", "decompress", "search_context", "acp_status",
-    // Keep function-only proxy calls inside the loop, as on the OpenAI wire.
-    "acp_retire", "acp_restore", "acp_rewrite", "acp_cache",
-    "bili_compress", "bili_decompress", "bili_search_context", "bili_status",
-]);
 
 interface ToolBuffer {
     id: string;
@@ -76,7 +70,7 @@ export function createCommandcodeAdapter(
     notes?: string[],
     isProxyTool?: (name: string) => boolean,
 ): CompressLoopAdapter {
-    const isProxyToolName = (name: string): boolean => PROXY_TOOL_SET.has(name) || name === absorbName || isProxyTool?.(name) === true;
+    const isProxyToolName = (name: string): boolean => isProxyToolIdentity(name, { absorbName, isProxyTool });
     const base = createOpenaiAdapter(requestBody, clientSystem, absorbName, notes, "protocol", isProxyTool);
     return {
         ...base,

@@ -6,6 +6,7 @@ import {
     defaultCountTokens,
     hideAbsorbedMessages,
     parseAbsorbInput,
+    RETRIEVE_TOOL_NAME,
     type AbsorbConfig,
     type AbsorbOutcome,
     type CompressionState,
@@ -46,6 +47,29 @@ export function effectiveAbsorbConfig(session: Session | undefined, fallback: Co
 
 export function storeEffectiveAbsorb(session: Session, config: Config): void {
     session.metadata[EFFECTIVE_ABSORB_KEY] = config.absorb ?? null;
+}
+
+export interface ProxyToolIdentityOptions {
+    absorbName?: string;
+    isProxyTool?: (name: string) => boolean;
+}
+
+// Single source of truth for proxy-tool names on wire adapters. Unlike
+// isProxyToolFor below (which adjudicates whether an opt-in feature is
+// armed), adapters must recognize every proxy-capable name so a call can never
+// raw-replay to the client; core then returns the feature-disabled receipt.
+export function isProxyToolIdentity(name: string, options: ProxyToolIdentityOptions = {}): boolean {
+    if (
+        PROXY_TOOL_NAMES.has(name)
+        || name === READ_ORIGINAL_IMAGE_TOOL_NAME
+        || BLOCK_OP_TOOL_NAMES.has(name)
+        || name === RETRIEVE_TOOL_NAME
+        || name === RULE_TOOL_NAME
+    ) {
+        return true;
+    }
+    if (options.absorbName !== undefined && name === options.absorbName) return true;
+    return options.isProxyTool?.(name) === true;
 }
 
 export function isProxyToolFor(name: string, session: Session | undefined, config: Config): boolean {

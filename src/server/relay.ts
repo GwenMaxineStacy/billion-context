@@ -2528,7 +2528,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // never the raw client body: upstream may have rejected those raw
             // bytes earlier in this session, and a 400'd hint would present the
             // fake completion instead of a corrected turn.
-            const resolved = await resolveFakeCompletion(upstream.body, {
+            const resolved = await resolveFakeCompletion(responseBody, {
                 protocol: prepared.protocol,
                 wireBody,
                 wrapBody: v1Active ? v1Wrap : undefined,

@@ -7,6 +7,7 @@ import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
 import { jsonTextIfUnderLimit } from "../large-json.js";
+import { isProxyToolIdentity } from "../absorb.js";
 
 import type {
     CompressLoopAdapter,
@@ -14,16 +15,6 @@ import type {
     ParsedStreamEvent,
     ToolCallEmit,
 } from "./core.js";
-
-const PROXY_TOOL_SET = new Set([
-    "compress", "decompress", "search_context", "acp_status",
-    // #5765: function-only tools added after the original four must be listed
-    // here or their chunks raw-replay to the client as "real" calls. acp_cache
-    // had the same gap before this change.
-    "acp_retire", "acp_restore", "acp_rewrite", "acp_cache",
-    "acp_retrieve", "acp_rule", "acp_read_original_image",
-    "bili_compress", "bili_decompress", "bili_search_context", "bili_status",
-]);
 
 // Gemini's own finish vocabulary. The loop hands emitCompletion whatever the
 // round's `done` event carried, which may be another wire's word ("length"
@@ -471,7 +462,7 @@ export function createGoogleAdapter(
     notes?: string[],
     isProxyTool?: (name: string) => boolean,
 ): CompressLoopAdapter {
-    const isProxyToolName = (name: string): boolean => PROXY_TOOL_SET.has(name) || name === absorbName || isProxyTool?.(name) === true;
+    const isProxyToolName = (name: string): boolean => isProxyToolIdentity(name, { absorbName, isProxyTool });
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
     const modelVersion = model ?? (typeof requestBody.model === "string" ? requestBody.model : undefined);
@@ -662,7 +653,7 @@ export function createGoogleAdapter(
             const settleToolCalls = function* (): Generator<ParsedStreamEvent> {
                 const realIndexes = new Set<number>();
                 for (const [idx, tc] of pending) {
-                    // absorb joins PROXY_TOOL_SET dynamically: its name is
+                    // absorb joins isProxyToolIdentity dynamically: its name is
                     // configurable per session, and misclassifying it as real
                     // would raw-replay its part to the client.
                     if (tc.name.length > 0 && !isProxyToolName(tc.name)) realIndexes.add(idx);

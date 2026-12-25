@@ -367,6 +367,21 @@ test("e2e #1900: hinted retry derives from wire bytes — configured compat role
     }
 });
 
+test("e2e regression: responses fake-completion retry keeps the wrapped body unlocked", async () => {
+    assert.equal(process.env.BILI_FAKE_COMPLETION_RETRIES, "2", "fake-completion retries enabled");
+    const h = await startHarness([responsesFakeScript(), responsesRealScript()]);
+    try {
+        const raw = await callResponses(h, "fc-wrapped-body", [
+            { type: "message", role: "user", content: [{ type: "input_text", text: "read the file" }] },
+        ]);
+        assert.equal(h.captured.length, 2, `expected original + 1 retry, got ${h.captured.length}`);
+        assert.ok(h.captured[1]!.body.includes(HINT_MARK), "hint present in the retry");
+        assert.ok(raw.includes("real_tool_ok"), "client received the recovered function_call");
+    } finally {
+        await h.close();
+    }
+});
+
 test("e2e #1900: role learned mid-request (400 → hop) — hinted retry carries the accepted role, not the rejected one", async () => {
     const captured: string[] = [];
     const upstream = http.createServer((req, res) => {
