@@ -127,6 +127,8 @@ billion-context/
 │   ├── affinity-neutral.ts       # Wire-neutral affinity turn projection across protocol switches (#2791)
 │   ├── affinity-simhash.ts       # 64-bit simhash + Hamming chain alignment for rewritten histories (#2265)
 │   ├── cache-warn.ts             # Upstream prompt-cache collapse warning (#499)
+│   ├── accounting/               # Calibration and accounting sub-modules
+│   │   └── calibration.ts        #   Text k̂ calibration, adjacent-turn delta calibration, and vision EMA cost learning
 │   ├── cache-ledger.ts           # Per-round cache usage ledger (wire-protocol aware, #1536)
 │   ├── billing.ts                # Per-model USD prices (#4899): billing.prices overrides > models.dev; stamps per request, bills session.stats.costUsd; panel $ faces derive live from the current price table incl. a compression payback view
 │   ├── acp-status.ts             # acp_status payload (ranges/nudge recomputed live)

@@ -72,40 +72,49 @@ type SelfHealAction = "degrade-to-proxy" | "suppress-nudge";
 
 type SelfHealStateView = { detected: string; action: string; since: number };
 
-type SelfHealCounters = {
-    /** last observed reduction fingerprint (nextBlockId:lastCompress.at) */
-    lastReductionKey: string | undefined;
-    zombieStreak: number;
-    idleStreak: number;
-    /** Set of bili tool-use identities already credited as self-heal evidence
-     *  for this session so static historical calls remaining in processedMessages
-     *  do not permanently reset D1/D2 streaks on every subsequent turn. */
-    seenBiliToolUseKeys?: Set<string>;
-};
-
-const counters = new WeakMap<Session, SelfHealCounters>();
+/** Runtime-only bounded dedup set for already-credited bili tool calls. All
+ *  durable takeover/self-heal streaks (`idleStreak`, `zombieStreak`,
+ *  `lastReductionKey`, `selfHeal`, `generation`) live solely in
+ *  `session.metadata.epoch` so restarts never wipe streak progress. */
+const seenBiliToolUseKeys = new WeakMap<Session, Set<string>>();
 
 function selfHealOf(session: Session): SelfHealStateView | undefined {
     const raw = session.metadata["selfHeal"];
-    if (raw === null || typeof raw !== "object") return undefined;
-    const rec = raw as Record<string, unknown>;
-    if (typeof rec["detected"] !== "string" || typeof rec["action"] !== "string" || typeof rec["since"] !== "number") return undefined;
-    return { detected: rec["detected"], action: rec["action"], since: rec["since"] };
+    if (raw !== null && typeof raw === "object") {
+        const rec = raw as Record<string, unknown>;
+        if (typeof rec["detected"] === "string" && typeof rec["action"] === "string" && typeof rec["since"] === "number") {
+            return { detected: rec["detected"], action: rec["action"], since: rec["since"] };
+        }
+    }
+    const epochRaw = session.metadata["epoch"];
+    if (epochRaw !== null && typeof epochRaw === "object") {
+        const sh = (epochRaw as Record<string, unknown>)["selfHeal"];
+        if (sh !== null && typeof sh === "object") {
+            const rec = sh as Record<string, unknown>;
+            if (typeof rec["detected"] === "string" && typeof rec["action"] === "string" && typeof rec["since"] === "number") {
+                return { detected: rec["detected"], action: rec["action"], since: rec["since"] };
+            }
+        }
+    }
+    return undefined;
 }
 
-function readTakeoverEpoch(session: Session, st: SelfHealCounters): TakeoverEpoch {
+function readTakeoverEpoch(session: Session): TakeoverEpoch {
     const active = selfHealOf(session);
     const raw = session.metadata["epoch"];
     const base =
         raw !== null && typeof raw === "object" && typeof (raw as Record<string, unknown>)["generation"] === "number"
             ? (raw as TakeoverEpoch)
             : createTakeoverEpoch(Date.now(), 0);
+    const lastReductionKey = typeof base.lastReductionKey === "string" ? base.lastReductionKey : undefined;
+    const idleStreak = typeof base.idleStreak === "number" && Number.isFinite(base.idleStreak) ? base.idleStreak : 0;
+    const zombieStreak = typeof base.zombieStreak === "number" && Number.isFinite(base.zombieStreak) ? base.zombieStreak : 0;
     return {
         generation: base.generation,
         startedAt: base.startedAt,
-        ...(st.lastReductionKey !== undefined ? { lastReductionKey: st.lastReductionKey } : {}),
-        idleStreak: st.idleStreak,
-        zombieStreak: st.zombieStreak,
+        ...(lastReductionKey !== undefined ? { lastReductionKey } : {}),
+        idleStreak,
+        zombieStreak,
         ...(active !== undefined &&
         (active.detected === "plugin-lane-gone" || active.detected === "nudge-idle") &&
         (active.action === "degrade-to-proxy" || active.action === "suppress-nudge")
@@ -114,14 +123,17 @@ function readTakeoverEpoch(session: Session, st: SelfHealCounters): TakeoverEpoc
     };
 }
 
-function syncTakeoverEpoch(session: Session, st: SelfHealCounters, epoch: TakeoverEpoch): void {
-    st.lastReductionKey = epoch.lastReductionKey;
-    st.idleStreak = epoch.idleStreak;
-    st.zombieStreak = epoch.zombieStreak;
-    // Keep persisted metadata byte-identical to upstream goldens on default
-    // generation-0 healthy sessions; materialize `metadata.epoch` once a
-    // compaction rebase increments `generation` or self-heal arms.
-    if (epoch.generation > 0 || epoch.selfHeal !== undefined) {
+function syncTakeoverEpoch(session: Session, epoch: TakeoverEpoch): void {
+    // Persist `metadata.epoch` whenever any takeover state is non-default
+    // (generation > 0, active selfHeal, non-zero streaks, or recorded reduction
+    // fingerprint), keeping untouched generation-0 default sessions clean.
+    if (
+        epoch.generation > 0 ||
+        epoch.selfHeal !== undefined ||
+        epoch.idleStreak > 0 ||
+        epoch.zombieStreak > 0 ||
+        epoch.lastReductionKey !== undefined
+    ) {
         session.metadata["epoch"] = epoch;
     } else {
         delete session.metadata["epoch"];
@@ -164,16 +176,20 @@ export function pluginLaneDegraded(session: Session): boolean {
  * the round's evaluation hook runs). */
 export function pluginLaneRestore(session: Session, headerPresent: boolean, log: LogFn): boolean {
     if (!headerPresent || selfHealOf(session)?.action !== "degrade-to-proxy") return false;
-    const st = counters.get(session) ?? { lastReductionKey: undefined, zombieStreak: 0, idleStreak: 0 };
-    counters.set(session, st);
-    const res = stepTakeover(readTakeoverEpoch(session, st), { type: "PluginHeaderSeen", now: Date.now() }, SELF_HEAL_POLICY);
-    syncTakeoverEpoch(session, st, res.epoch);
+    const res = stepTakeover(readTakeoverEpoch(session), { type: "PluginHeaderSeen", now: Date.now() }, SELF_HEAL_POLICY);
+    syncTakeoverEpoch(session, res.epoch);
     log("info", `[${session.id}] [self-heal] plugin lane is back (plugin header) — session restored to plugin mode`);
     return true;
 }
 
 function clearSelfHeal(session: Session): void {
-    delete session.metadata["selfHeal"];
+    const prev = readTakeoverEpoch(session);
+    syncTakeoverEpoch(session, {
+        generation: prev.generation,
+        startedAt: prev.startedAt,
+        idleStreak: 0,
+        zombieStreak: 0,
+    });
 }
 
 /** Fingerprint of "a reduction landed": a committed fold advances
@@ -216,15 +232,10 @@ const MAX_SEEN_BILI_TOOL_USE_KEYS = 4096;
  *   - a genuinely new compress call is still detected even if an older call
  *     was folded away in the same turn (total count stayed flat or dropped). */
 export function countNewBiliToolUses(session: Session, messages: CoreMessage[]): number {
-    let st = counters.get(session);
-    if (!st) {
-        st = { lastReductionKey: undefined, zombieStreak: 0, idleStreak: 0 };
-        counters.set(session, st);
-    }
-    let seen = st.seenBiliToolUseKeys;
+    let seen = seenBiliToolUseKeys.get(session);
     if (!seen) {
         seen = new Set<string>();
-        st.seenBiliToolUseKeys = seen;
+        seenBiliToolUseKeys.set(session, seen);
     }
     let fresh = 0;
     let fallbackOrdinal = 0;
@@ -274,24 +285,22 @@ type SelfHealRoundInputs = {
 
 type LogFn = (level: "info" | "warn", message: string) => void;
 
-/** Reset both the persisted self-heal latch and in-memory streak counters
+/** Reset both the persisted self-heal/epoch latch and runtime tool-use dedup set
  *  (e.g. on native compaction rebase when the session starts a fresh lifecycle). */
 export function resetSelfHeal(session: Session): void {
     clearSelfHeal(session);
-    counters.delete(session);
+    seenBiliToolUseKeys.delete(session);
 }
 
 /** Evaluate one prepared round through the pure `stepTakeover` state machine. */
 export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInputs, log: LogFn): void {
-    const st = counters.get(session) ?? { lastReductionKey: undefined, zombieStreak: 0, idleStreak: 0 };
-    counters.set(session, st);
     const now = Date.now();
     const pluginBound = typeof session.metadata["pluginAgent"] === "string";
     const nudgeDelivered = inputs.nudgeDelivered ?? inputs.nudgeActive;
     const nudgeGated = inputs.nudgeGated ?? false;
 
     const res = stepTakeover(
-        readTakeoverEpoch(session, st),
+        readTakeoverEpoch(session),
         {
             type: "RoundEvaluated",
             now,
@@ -306,7 +315,7 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
         },
         SELF_HEAL_POLICY,
     );
-    syncTakeoverEpoch(session, st, res.epoch);
+    syncTakeoverEpoch(session, res.epoch);
 
     switch (res.transition) {
         case "suppress-expired":

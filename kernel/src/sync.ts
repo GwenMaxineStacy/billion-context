@@ -148,7 +148,14 @@ export function syncBlocks(
   const prevSnapshot = state.tokenSnapshot ?? {};
   let nextSnapshot: Record<string, number>;
   const snapKeys = Object.keys(prevSnapshot);
-  if (snapKeys.length !== liveRefs.size) {
+  let hasStaleSnapshotKey = false;
+  for (const ref of snapKeys) {
+    if (!liveRefs.has(ref)) {
+      hasStaleSnapshotKey = true;
+      break;
+    }
+  }
+  if (hasStaleSnapshotKey) {
     const pruned: Record<string, number> = {};
     for (const ref of snapKeys) {
       if (liveRefs.has(ref)) pruned[ref] = prevSnapshot[ref]!;

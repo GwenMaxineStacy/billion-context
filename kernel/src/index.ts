@@ -320,6 +320,7 @@ export {
 export {
   extractImageMedia,
   firstInlineImage,
+  parseImageDims,
   estimateHighDetailTileTokens,
   estimateMessageMediaMass,
   FALLBACK_IMAGE_TOKENS,
@@ -329,6 +330,7 @@ export {
   isInlineDataUrl,
   parseInlineDataUrl,
   decodedBase64Bytes,
+  type ImageDims,
   type ImageMediaItem,
   type ImageMediaSource,
   type MessageMediaMass,

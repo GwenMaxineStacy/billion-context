@@ -26,7 +26,7 @@
 //            serving a true byte-billing relay set imageBilling:"bytes" on that
 //            route (or BILI_IMAGE_BILLING=bytes).
 
-import { estimateHighDetailTileTokens } from "acp-kernel";
+import { estimateHighDetailTileTokens, parseImageDims, type ImageDims } from "acp-kernel";
 import { responsesToolImageParts } from "./responses-tool-output.js";
 import { parseJsonBuffer, SAFE_WHOLE_STRING_BYTES } from "./large-json.js";
 
@@ -69,103 +69,11 @@ function applyCap(cost: number, configuredCap?: number): number {
     return cap > 0 ? Math.min(cost, cap) : cost;
 }
 
-type Dims = { w: number; h: number };
-
-const PNG_SIG = [0x89, 0x50, 0x4e, 0x47];
-
-function pngDims(b: Buffer): Dims | undefined {
-    if (b.length < 24 || !PNG_SIG.every((v, i) => b[i] === v)) return undefined;
-    const w = b.readUInt32BE(16), h = b.readUInt32BE(20);
-    return w > 0 && h > 0 ? { w, h } : undefined;
-}
-
-function gifDims(b: Buffer): Dims | undefined {
-    if (b.length < 10 || b[0] !== 0x47 || b[1] !== 0x49 || b[2] !== 0x46) return undefined; // GIF87a/GIF89a
-    const w = b.readUInt16LE(6), h = b.readUInt16LE(8);
-    return w > 0 && h > 0 ? { w, h } : undefined;
-}
-
-function bmpDims(b: Buffer): Dims | undefined {
-    if (b.length < 26 || b[0] !== 0x42 || b[1] !== 0x4d) return undefined; // "BM"
-    // DIB size is a DWORD @14 in every variant (MS-Win32 BITMAPCOREHEADER /
-    // BITMAPINFOHEADER): CORE (=12) keeps dims as WORDs @18/20; INFO/V2-V5
-    // (>=40) use LONGs @18/22. Offsets pinned to encoder output, #6179.
-    const headerSize = b.readUInt32LE(14);
-    if (headerSize === 12) {
-        const w = b.readUInt16LE(18), h = b.readUInt16LE(20);
-        return w > 0 && h > 0 ? { w, h } : undefined;
-    }
-    if (headerSize < 40) return undefined;
-    const w = b.readInt32LE(18), h = Math.abs(b.readInt32LE(22));
-    return w > 0 && h > 0 ? { w, h } : undefined;
-}
-
-function webpDims(b: Buffer): Dims | undefined {
-    if (b.length < 30 || b.toString("ascii", 0, 4) !== "RIFF" || b.toString("ascii", 8, 12) !== "WEBP") return undefined;
-    const fourcc = b.toString("ascii", 12, 16);
-    // RIFF(12) + FourCC(4) + ChunkSize(4) → chunk data starts at offset 20.
-    if (fourcc === "VP8 ") {
-        // RFC 6386 §9.1: frame tag(3) + sync code 9D 01 2A, then 14-bit dims.
-        if (b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) return undefined;
-        const w = b.readUInt16LE(26) & 0x3fff, h = b.readUInt16LE(28) & 0x3fff;
-        return w > 0 && h > 0 ? { w, h } : undefined;
-    }
-    if (fourcc === "VP8L") {
-        if (b[20] !== 0x2f) return undefined; // lossless signature byte
-        // 32-bit little-endian pack after the signature: width-1 (14 bits) |
-        // height-1 (14 bits) | version (4 bits) — width and height share byte 22.
-        const w = ((b[22] & 0x3f) << 8 | b[21]) + 1, h = (((b[24] & 0x0f) << 10) | (b[23] << 2) | ((b[22] & 0xc0) >> 6)) + 1;
-        return w > 0 && h > 0 ? { w, h } : undefined;
-    }
-    if (fourcc === "VP8X") {
-        const w = (b[24] | (b[25] << 8) | (b[26] << 16)) + 1, h = (b[27] | (b[28] << 8) | (b[29] << 16)) + 1;
-        return w > 0 && h > 0 ? { w, h } : undefined;
-    }
-    return undefined;
-}
-
-function jpegDims(b: Buffer): Dims | undefined {
-    if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return undefined;
-    let off = 2;
-    while (off + 4 <= b.length) {
-        if (b[off] !== 0xff) { off += 1; continue; }
-        const marker = b[off + 1];
-        if (marker === 0xff) { off += 1; continue; } // T.81 B.1.1.2: marker fill, not a length-bearing segment
-        if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) { off += 2; continue; }
-        if (marker === 0xda) break; // SOS with no SOF before it — malformed
-        const segLen = b.readUInt16BE(off + 2);
-        if (segLen < 2) break;
-        // SOFn (C0-C3, C5-C7, C9-CB, CD-CF): precision(1) height(2) width(2)…
-        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-            if (off + 9 > b.length) break;
-            const h = b.readUInt16BE(off + 5), w = b.readUInt16BE(off + 7);
-            if (w > 0 && h > 0) return { w, h };
-            break;
-        }
-        off += 2 + segLen;
-    }
-    return undefined;
-}
-
-// Decode budgets: everything except JPEG keeps its dimensions within the first
-// 32 bytes; JPEG SOF can sit behind large EXIF APP segments, so scan deeper —
-// capping the decode at ~260KB keeps the worst case sub-millisecond.
-const HEADER_SCAN_CHARS = 64;
-const JPEG_SCAN_CHARS = 350_000;
-
 /** Parse image dimensions from a base64 payload WITHOUT decoding the whole
- *  image (only the leading decode budget). Returns undefined for unknown or
- *  truncated containers — callers fall back to the flat pixels-mode cost. */
-export function decodeImageDims(b64: string): Dims | undefined {
-    const head = Buffer.from(b64.slice(0, HEADER_SCAN_CHARS), "base64");
-    for (const parse of [pngDims, gifDims, bmpDims, webpDims]) {
-        const d = parse(head);
-        if (d) return d;
-    }
-    if (head.length >= 2 && head[0] === 0xff && head[1] === 0xd8) {
-        return jpegDims(Buffer.from(b64.slice(0, JPEG_SCAN_CHARS), "base64"));
-    }
-    return undefined;
+ *  image. Delegates to acp-kernel's unified PNG/GIF/BMP/WebP/JPEG header
+ *  parser (single source of truth across kernel and proxy). */
+export function decodeImageDims(b64: string): ImageDims | undefined {
+    return parseImageDims(b64);
 }
 
 /** OpenAI high-detail tile model (canonical formula delegated to acp-kernel):
@@ -489,6 +397,94 @@ export function countImagesInRawBody(protocol: "anthropic" | "openai" | "respons
     if (!bodyHasImagesProbe(protocol, s)) return 0;
     try {
         return countImagesInParsedBody(protocol, JSON.parse(s));
+    } catch {
+        return 0;
+    }
+}
+
+/** Count ONLY genuine visual image parts (excluding `redacted_thinking` and
+ *  non-image opaque JSON parts) so vision per-image EMA learning is never
+ *  contaminated by opaque thinking blocks or custom metadata attachments. */
+export function countVisualImagesInParsedBody(protocol: "anthropic" | "openai" | "responses" | "google", body: unknown): number {
+    if (!isObj(body)) return 0;
+    let n = 0;
+    if (protocol === "google") {
+        const contents = body.contents;
+        if (!Array.isArray(contents)) return 0;
+        for (const c of contents) {
+            if (!isObj(c) || !Array.isArray(c.parts)) continue;
+            for (const part of googleMediaParts(c.parts)) {
+                const inline = part.inlineData;
+                if (isObj(inline) && typeof inline.data === "string") {
+                    const mime = typeof inline.mimeType === "string" ? inline.mimeType : "";
+                    if (mime === "" || mime.startsWith("image/")) n += 1;
+                    continue;
+                }
+                const file = part.fileData;
+                if (isObj(file) && typeof file.fileUri === "string") {
+                    const mime = typeof file.mimeType === "string" ? file.mimeType : "";
+                    if (mime === "" || mime.startsWith("image/")) n += 1;
+                    continue;
+                }
+            }
+        }
+        return n;
+    }
+    if (protocol === "responses") {
+        const input = body.input;
+        if (!Array.isArray(input)) return 0;
+        for (const item of input) {
+            if (!isObj(item)) continue;
+            const parts = Array.isArray(item.content) ? item.content : responsesToolImageParts(item);
+            if (!parts) continue;
+            for (const part of parts) {
+                if (!isObj(part)) continue;
+                if (part.type === "input_image") {
+                    if (urlOf(part.image_url) || (typeof part.file_id === "string" && part.file_id.length > 0)) n += 1;
+                }
+            }
+        }
+        return n;
+    }
+    const messages = body.messages;
+    if (!Array.isArray(messages)) return 0;
+    for (const m of messages) {
+        if (!isObj(m) || !Array.isArray(m.content)) continue;
+        for (const part of m.content) {
+            if (!isObj(part)) continue;
+            if (protocol === "openai") {
+                if (part.type === "image_url" && urlOf(part.image_url)) n += 1;
+                continue;
+            }
+            if (part.type === "image") {
+                const src = part.source;
+                if (isObj(src) && ((src.type === "base64" && typeof src.data === "string") || (src.type === "url" && typeof src.url === "string"))) n += 1;
+                continue;
+            }
+            if (part.type === "tool_result" && Array.isArray(part.content)) {
+                for (const c of part.content) {
+                    if (!isObj(c) || c.type !== "image") continue;
+                    const src = c.source;
+                    if (isObj(src) && ((src.type === "base64" && typeof src.data === "string") || (src.type === "url" && typeof src.url === "string"))) n += 1;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+export function countVisualImagesInRawBody(protocol: "anthropic" | "openai" | "responses" | "google", raw: string | Buffer): number {
+    if (Buffer.isBuffer(raw) && raw.length > SAFE_WHOLE_STRING_BYTES) {
+        try {
+            return countVisualImagesInParsedBody(protocol, parseJsonBuffer(raw));
+        } catch {
+            return 0;
+        }
+    }
+    const s = typeof raw === "string" ? raw : raw.toString("utf8");
+    if (!bodyHasImagesProbe(protocol, s)) return 0;
+    try {
+        return countVisualImagesInParsedBody(protocol, JSON.parse(s));
     } catch {
         return 0;
     }

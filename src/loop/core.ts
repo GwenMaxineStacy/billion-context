@@ -12,7 +12,7 @@ import { clearCalibrationPair, credentialFingerprint, generationParamFp, lastFor
 import { billOutputUsage } from "../billing.js";
 import { maybeJudgeContinuity } from "../invariant-judge.js";
 import type { SeparatorSlot } from "../server/responses-ordering.js";
-import { countImagesInParsedBody, countImagesInRawBody, imageTokensInParsedBody, imageTokensInRawBody } from "../image-tokens.js";
+import { countVisualImagesInParsedBody, countVisualImagesInRawBody, imageTokensInParsedBody, imageTokensInRawBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, releaseNudgeHold, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { coreToAnthropic } from "acp-kernel/wire";
@@ -564,8 +564,8 @@ export async function* runCompressLoop(
             // were rewritten after that serialization (user egress-transform), in
             // which case the pre-rewrite object no longer describes what was sent.
             const nImages = wireShedRewrote
-                ? countImagesInRawBody(ctx.protocol, wireBodyStr)
-                : countImagesInParsedBody(ctx.protocol, wireObj);
+                ? countVisualImagesInRawBody(ctx.protocol, wireBodyStr)
+                : countVisualImagesInParsedBody(ctx.protocol, wireObj);
             if (nImages > 0) {
                 noteForwardedImageFacts(ctx.session, {
                     nImages,

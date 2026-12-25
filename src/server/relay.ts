@@ -36,7 +36,7 @@ import { fakeBufCap, injectFakeCompletionHint, isFakeCompletion, maxFakeCompleti
 import { clearTimerOnStreamEnd, fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
 import { applyEgressTransforms, type EgressTransformBase } from "../egress-transforms.js";
 import { currentFetchTransport } from "../fetch-transport.js";
-import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
+import { countVisualImagesInParsedBody, countVisualImagesInRawBody, upstreamHost } from "../image-tokens.js";
 import { log as loggerLog } from "../logger.js";
 import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
@@ -1097,8 +1097,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         let nImages = 0;
         try {
             nImages = outboundCopyRewritten
-                ? countImagesInRawBody(prepared.protocol, wireBody)
-                : countImagesInParsedBody(prepared.protocol, prepared.parsedBody ?? parseJsonBodySafe(wireBody));
+                ? countVisualImagesInRawBody(prepared.protocol, wireBody)
+                : countVisualImagesInParsedBody(prepared.protocol, prepared.parsedBody ?? parseJsonBodySafe(wireBody));
         } catch { /* unparseable — no image facts */ }
         if (nImages > 0) {
             const learnUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
@@ -1409,8 +1409,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         try {
             if (prepared.protocol) {
                 nImages = acceptedParsed !== null
-                    ? countImagesInParsedBody(prepared.protocol, acceptedParsed)
-                    : countImagesInRawBody(prepared.protocol, acceptedBody);
+                    ? countVisualImagesInParsedBody(prepared.protocol, acceptedParsed)
+                    : countVisualImagesInRawBody(prepared.protocol, acceptedBody);
             }
         } catch { /* unparseable — no image facts */ }
         if (nImages > 0) {

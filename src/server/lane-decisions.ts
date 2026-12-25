@@ -26,6 +26,9 @@ import { extractBillingAttributionBlock } from "../preflight.js";
 import { ANONYMOUS, hostProfileFor, type HostProfile } from "../host-profiles.js";
 import { CODE_MODE_OMNIBUS_TOOL_NAMES, mcpBiliToolName } from "../compress-tool.js";
 import { observeWireTools } from "./tool-surface.js";
+import { nudgeOn, type NudgeGateInputs } from "./takeover-machine.js";
+
+export { nudgeOn, type NudgeGateInputs };
 
 type LaneProtocol = "anthropic" | "openai" | "google" | "responses";
 
@@ -232,73 +235,9 @@ interface LaneDecisionInput {
      * probe alive or degrade-to-proxy can never fire. */
     readonly pluginHeaderPresent?: boolean;
 }
-// ④ nudgeOn — the ONE nudge-injection gate (#3482 Step 2.5). The four
-// prepares used to carry four hand-copied conjunctions that drifted (#3293:
-// anthropic lost the injectTool conjunct entirely). The deliberate
-// per-lane differences are EXPLICIT inputs, pinned by equivalence tests:
-//   - `compactionTrigger` — responses only (#2155/#2432 family): a
-//     compaction-trigger request never carries the nudge; the other three
-//     wires have no trigger concept and pass `false`.
-//   - `growthFoldingArmed` — callers arm it with the codex-intercept health
-//     window (`modelContextLimit × CODEX_COMPACT_HEALTH_RATIO`) when that
-//     mode is live on the responses lane; all other callers pass the
-//     windowless variant.
-//   - `compressSurfaceOn` — the lane-decisions surface (this is where the
-//     old `shouldInject` conjunct lives for every lane; the standalone
-//     copies in openai/google were redundant — compressSurfaceOn already
-//     implies injectTool).
-// Truth-table pinned across all four wires × lanes × tool shapes by
-// tests/lane-decisions-matrix.test.ts: adding or dropping a conjunct must
-// land WITH the matrix rows asserting BOTH directions (fires when it should,
-// stays silent when it should not — #3617 negative-assertion discipline).
-export interface NudgeGateInputs {
-    /** opts.compress.injectNudge — the config-level master switch. */
-    readonly injectNudge: boolean;
-    /** !!turn.nudge — the kernel produced a nudge plan this turn. */
-    readonly hasNudgePlan: boolean;
-    /** laneDecisions.compressSurfaceOn. */
-    readonly compressSurfaceOn: boolean;
-    /** responses: hasCompactionTrigger(parsed.input); others: false. */
-    readonly compactionTrigger: boolean;
-    /** !nudgeSuppressed(session) || decideFallbackOverride — the decide
-     * ladder's fallback is the ONE exception that punches through the
-     * suppression latch (#3004 dead-lock guard). */
-    readonly suppressionBypassed: boolean;
-    /** compressBreakerArmed(session). */
-    readonly breakerArmed: boolean;
-    /** #8193/#8205: one-shot rescue permission — an armed breaker may still
-     * inject ONE nudge when the nudge channel has something to say: a
-     * kernel-driven decision (modelWantsIt via shouldInject — the
-     * escalation-band / OVER-LIMIT max-pending picks) or a host emergency
-     * arm, AND the one-shot permission is unspent (breakerRescueGrant).
-     * Absent / false keeps the pre-#8193 behavior: never inject while armed. */
-    readonly breakerRescue?: boolean;
-    /** autoFoldEngaged(loopConfig, session). */
-    readonly autoFoldEngaged: boolean;
-    /** growthFoldingArmed(loopConfig, healthWindow?) — precomputed with the
-     * lane's health window. */
-    readonly growthFoldingArmed: boolean;
-    /** turn.nudge.shouldInject || emergencyNudge(turn.nudge, …) — the model
-     * actually wants compression (or is past the emergency bar). */
-    readonly modelWantsIt: boolean;
-}
-
-export function nudgeOn(i: NudgeGateInputs): boolean {
-    // #8193: the armed breaker no longer blanket-suppresses EVERY nudge — it
-    // seals the one-shot rescue (breakerRescue) instead. Pre-#4812 the gate
-    // existed to stop an injection-driven compress loop, but that loop is now
-    // hard-refused at the call level; blanket suppression was left sealing
-    // the cross-tier emergency nudge (the only channel naming foldable mass)
-    // — incident: 132 emergency arms suppressed at 70→100% usage while the
-    // context bled to overflow. #8205: the grant covers kernel-driven
-    // decisions (modelWantsIt via shouldInject) too, not only host emergency
-    // arms — the incident's kernel-named T2 distill pick (escalation band /
-    // OVER-LIMIT) was still sealed under the host-arm-only wiring.
-    return i.injectNudge && i.hasNudgePlan && i.compressSurfaceOn && !i.compactionTrigger
-        && i.suppressionBypassed && (!i.breakerArmed || i.breakerRescue === true)
-        && !(i.autoFoldEngaged && i.growthFoldingArmed)
-        && i.modelWantsIt;
-}
+// ④ nudgeOn — re-exported from ./takeover-machine.js (zero-import pure leaf)
+// to prevent circular imports while keeping the single canonical gate formula
+// (#3482 Step 2.5 / #8193 / #8205).
 
 /** Lane-decision resolver — truth-table pinned across all four wires × lanes
  * × tool shapes by tests/lane-decisions-matrix.test.ts; a new tool shape or

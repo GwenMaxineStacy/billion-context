@@ -26,7 +26,6 @@ import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed } from "../stream.js";
 import { autoFoldEngaged, autoFoldFloor, growthFoldingArmed } from "../external-summary-surface.js";
 import { emergencyNudgeForConfig, isEmergencyNudgeEligible, stampEmergencyNudgeGate } from "./budget.js";
-import { nudgeOn } from "./lane-decisions.js";
 import {
     DEFAULT_TAKEOVER_POLICY,
     evaluateTakeoverGate,
@@ -192,8 +191,7 @@ export function evaluateNudgePolicy(input: EvaluateNudgePolicyInput): NudgePolic
 
     const breakerRescue = breakerRescueGrant(session, modelWantsIt);
 
-    // Route through the pure priority-lattice gate AND keep lane-decisions.nudgeOn
-    // aligned so matrix invariants hold across all four protocols.
+    // Single pure priority-lattice gate evaluation (no redundant nudgeOn double pass).
     const gate = evaluateTakeoverGate({
         injectNudge,
         hasNudgePlan: !!nudge,
@@ -213,21 +211,7 @@ export function evaluateNudgePolicy(input: EvaluateNudgePolicyInput): NudgePolic
         policy,
     });
 
-    const willInjectNudge =
-        gate.willInjectNudge &&
-        !nudgeHeldAfterReject &&
-        nudgeOn({
-            injectNudge,
-            hasNudgePlan: !!nudge,
-            compressSurfaceOn,
-            compactionTrigger,
-            suppressionBypassed: !suppressed || decideFallbackOverride || emergencyOverrideActive,
-            breakerArmed,
-            breakerRescue,
-            autoFoldEngaged: autoFoldEngaged(loopConfig, session),
-            growthFoldingArmed: growthFoldingArmed(loopConfig, healthWindow, autoFoldFloor(session)),
-            modelWantsIt,
-        });
+    const willInjectNudge = gate.willInjectNudge;
 
     if (willInjectNudge && nudgeEmergency) {
         stampEmergencyNudgeGate(session, tokenCount);

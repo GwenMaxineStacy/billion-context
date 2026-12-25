@@ -430,7 +430,7 @@ export function firstInlineImage(
 // (self-contained in kernel, mirroring src/image-tokens.ts pixelTileEstimate).
 // ---------------------------------------------------------------------------
 
-type ImageDims = { w: number; h: number };
+export type ImageDims = { w: number; h: number };
 
 function decodeBase64Prefix(b64: string, maxChars: number): Uint8Array {
   const slice = b64.slice(0, maxChars).replace(/\s+/g, "");
@@ -458,7 +458,10 @@ function u32le(b: Uint8Array, o: number): number {
   return (b[o]! | (b[o + 1]! << 8) | (b[o + 2]! << 16) | (b[o + 3]! << 24)) >>> 0;
 }
 
-function parseImageDims(b64: string): ImageDims | undefined {
+/** Fast header-only dimension decoder (PNG, GIF, BMP, WebP, JPEG) from a
+ *  base64 payload without decoding the full image. Single source of truth
+ *  shared between kernel/src/media.ts and src/image-tokens.ts. */
+export function parseImageDims(b64: string, jpegScanChars = 350_000): ImageDims | undefined {
   const head = decodeBase64Prefix(b64, 64);
   if (head.length < 10) return undefined;
   // PNG
@@ -520,7 +523,7 @@ function parseImageDims(b64: string): ImageDims | undefined {
   }
   // JPEG
   if (head[0] === 0xff && head[1] === 0xd8) {
-    const buf = decodeBase64Prefix(b64, 65_536);
+    const buf = decodeBase64Prefix(b64, jpegScanChars);
     let off = 2;
     while (off + 4 <= buf.length) {
       if (buf[off] !== 0xff) { off++; continue; }

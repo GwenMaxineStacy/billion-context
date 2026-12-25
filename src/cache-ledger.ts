@@ -22,9 +22,33 @@ import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
 import { recordUsageMeter } from "./server/session-meter.js";
 import { loadNativeCore } from "./native/loader.js";
-import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCalibrationFactor, normalizeUpstreamOrigin } from "./util.js";
+import { normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
+import {
+    CALIBRATION_CLAMP_MAX,
+    CALIBRATION_CLAMP_MIN,
+    CALIBRATION_SAMPLE_MAX,
+    CALIBRATION_SAMPLE_MIN,
+    CALIBRATION_SAMPLE_WINDOW,
+    ingestCalibrationPair as ingestCalibrationPairCore,
+    learnedImageReserve,
+    noteOutboundContextEstimates,
+    settleImageLearningFromFacts,
+    type CalibrationPair,
+    type ForwardedImageFacts,
+    type LearnedImageCostEntry,
+} from "./accounting/calibration.js";
+export {
+    CALIBRATION_CLAMP_MAX,
+    CALIBRATION_CLAMP_MIN,
+    CALIBRATION_SAMPLE_MAX,
+    CALIBRATION_SAMPLE_MIN,
+    CALIBRATION_SAMPLE_WINDOW,
+    learnedImageReserve,
+    noteOutboundContextEstimates,
+    type LearnedImageCostEntry,
+};
 
 // Render window for handleAcpCache's detail:"full" text view (#1489). The
 // ledger itself is unbounded — this only bounds how many lines the text
@@ -847,50 +871,6 @@ export function noteForwardedBody(session: Session, body: string, msgs?: number 
     else delete session.metadata?.publicContextObservation;
 }
 
-// #1843 L1: learned per-route image cost. The prior (pixel tile model or bytes)
-// can be off by up to 15x per image on non-OpenAI vision encoders; the upstream
-// usage report is the ground truth, so derive the observed image mass as
-// (billed input - text-side estimate of the SAME forwarded payload) and learn
-// an EMA per image count, keyed by upstream host (the encoder is a property of
-// the route). Persisted in session.metadata like #626's learnedCompatRoles so a
-// restart keeps the converged value; invalidated by TTL or by a billing/cap
-// fingerprint change (a reconfigured route may bill differently).
-export interface LearnedImageCostEntry {
-    /** EMA of observed billed tokens per image for this host. */
-    cost: number;
-    /** Samples absorbed into the EMA. */
-    seen: number;
-    /** Last sample wall-clock ms — entries older than the TTL are ignored. */
-    ts: number;
-    /** `${billing}:${cap}` fingerprint captured with the sample. */
-    fp: string;
-}
-interface ForwardedImageFacts {
-    nImages: number;
-    /** Text-side estimate of the forwarded payload (messages + wire overhead) —
-     *  whatever the usage total bills besides the images. */
-    textSide: number;
-    host: string;
-    fp: string;
-}
-const LEARNED_IMAGE_COST_TTL_MS = 24 * 60 * 60 * 1000;
-const LEARNED_IMAGE_COST_ALPHA = 0.5;
-// Absolute backstop on a single learned per-image sample. Reduced from 1e6 (#4153): that
-// ceiling sat three orders of magnitude above any plausible vision bill, so a
-// residual-attribution blow-up (a route whose usage input outruns bili's text estimate by
-// reasoning/system/tool mass or relay accounting) sailed through and converged via EMA to a
-// nonsense fixed point (448k/image observed on a 2k-prior screenshot). 100k still admits
-// every realistic single-image bill — including genuinely large byte-billing payloads —
-// while rejecting only the degenerate samples that poison the store.
-const LEARNED_PER_IMAGE_MAX = 100_000;
-// #4153: how far a learned per-image cost may exceed the payload's OWN prior per-image cost
-// before it is treated as residual-attribution error rather than encoder variance. Anchored
-// to the #1843 documented encoder-variance band ("the prior can be off by up to 15x per
-// image"): within the band the learned value is trusted (it corrects the prior in either
-// direction); beyond it the residual has picked up non-image mass and the value is clamped
-// back to the band edge. Downward corrections (learned < prior — the #1843 rescue for
-// over-counting bytes priors) are untouched because the clamp only bounds the high side.
-const LEARNED_VARIANCE_BAND = 15;
 const imageFactsLastSent = new WeakMap<Session, ForwardedImageFacts>();
 
 /** Capture side of L1: called at the same send chokepoints as noteForwardedBody
@@ -902,18 +882,9 @@ export function noteForwardedImageFacts(session: Session, facts: ForwardedImageF
     imageFactsLastSent.set(session, facts);
 }
 
-/** #5952: the per-request calibration pair for THIS send — the final wire
- *  text estimate (textOverhead, no image reserve) + the image reserve of
- *  the same body, noted at the relay main-lane send chokepoint next to
- *  noteOutboundContextEstimates. The next settleUsageReport /
- *  settleOverflowCalibration consumes exactly this entry (same pairing
- *  guarantee as the seam forensics): a concurrent request's prepare can no
- *  longer overwrite the estimate a settle reads, and an image-bearing
- *  sample can no longer train the text multiplier. Outside a capture there
- *  is no per-request owner for the pair, so it is dropped, never parked on
- *  the session where a later settle could misread it as this request's —
- *  lanes outside the capture (loop/plugin) keep the legacy shared slot. */
-export function noteCalibrationPair(session: Session, pair: { estimate: number; imageTokens: number; origin?: string; model?: string }): void {
+/** #5952: the per-request calibration pair for THIS send — noted at the relay
+ *  main-lane send chokepoint next to noteOutboundContextEstimates. */
+export function noteCalibrationPair(session: Session, pair: CalibrationPair): void {
     const capture = captures.getStore();
     if (capture?.session === session) { capture.calibration = pair; delete capture.calibrationSuppressed; return; }
 }
@@ -929,68 +900,7 @@ function settleImageLearning(session: Session, billedTotal: number, upstreamOrig
     if (!facts) return;
     if (capture?.session === session) delete capture.imageFacts;
     else imageFactsLastSent.delete(session);
-    if (facts.nImages <= 0 || billedTotal <= 0) return;
-    // Calibrate textSide with the session's learned k̂ for this route before
-    // subtracting from billedTotal: on CJK or divergent-tokenizer routes
-    // (k̂ = 2.5–4.0×), subtracting raw uncalibrated chars/4 attributes the
-    // entire text-calibration residual to images, inflating learnedImageCosts
-    // up to 15× prior (live incident: ~606K fake image tokens!).
-    const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
-    const calibratedTextSide = applyEstimateCalibration(
-        facts.textSide,
-        kFactor,
-        session.stats.calibratedEstimateOrigin,
-        normalizeUpstreamOrigin(upstreamOrigin),
-    );
-    const observed = billedTotal - calibratedTextSide;
-    if (observed <= 0) return; // text estimate overshot the bill — no signal
-    const per = observed / facts.nImages;
-    if (!(per >= 1 && per <= LEARNED_PER_IMAGE_MAX)) return; // out-of-band sample
-    const store = (session.metadata.learnedImageCosts ?? {}) as Record<string, LearnedImageCostEntry>;
-    const prev = store[facts.host];
-    // #4153 Detail-1: the read side already ignores an entry whose fingerprint no longer
-    // matches (falls back to the prior), but the write side used to EMA straight off the
-    // stale base anyway — so a poisoned value captured under the old fingerprint kept being
-    // blended in forever, and setting a cap to mitigate only changed the read behavior and
-    // never diluted the stored value. A reconfigured route (billing/cap fp changed) starts
-    // fresh instead of inheriting the old base.
-    const fresh = !prev || typeof prev.cost !== "number" || prev.fp !== facts.fp;
-    const cost = fresh ? per : prev.cost * (1 - LEARNED_IMAGE_COST_ALPHA) + per * LEARNED_IMAGE_COST_ALPHA;
-    store[facts.host] = { cost, seen: fresh ? 1 : (prev.seen ?? 0) + 1, ts: Date.now(), fp: facts.fp };
-    session.metadata.learnedImageCosts = store;
-    markDirty(session);
-}
-
-/** Consume side of L1: the learned reserve for THIS payload — learned per-image
- *  cost x current image count, or undefined when no fresh matching evidence
- *  exists (caller then falls back to the prior-based estimate).
- *
- *  `prior` is the caller's PRIOR-based estimate for this same payload (pixels/bytes).
- *  When present it becomes the trust anchor (#4153): the learned per-image cost is
- *  additionally clamped to LEARNED_VARIANCE_BAND × (prior/nImages) so a poisoned sample
- *  can never push the reserve past a sane multiple of bili's own independent estimate. */
-export function learnedImageReserve(
-    session: Session,
-    host: string,
-    nImages: number,
-    fp: string,
-    cap: number,
-    prior?: number,
-): number | undefined {
-    if (nImages <= 0) return undefined;
-    const entry = (session.metadata.learnedImageCosts as Record<string, LearnedImageCostEntry> | undefined)?.[host];
-    if (!entry || typeof entry.cost !== "number" || entry.seen < 1) return undefined;
-    if (Date.now() - entry.ts > LEARNED_IMAGE_COST_TTL_MS) return undefined;
-    if (entry.fp !== fp) return undefined; // billing/cap reconfigured since learning
-    let per = cap > 0 ? Math.min(entry.cost, cap) : entry.cost;
-    if (typeof prior === "number" && prior > 0) {
-        // Trust the learned value only within the encoder-variance band around the payload's
-        // own prior; beyond it the residual has absorbed non-image mass (#4153) → clamp.
-        per = Math.min(per, (LEARNED_VARIANCE_BAND * prior) / nImages);
-    } else {
-        per = Math.min(per, LEARNED_PER_IMAGE_MAX);
-    }
-    return per * nImages;
+    settleImageLearningFromFacts(session, facts, billedTotal, upstreamOrigin);
 }
 
 // #2868: compares UTF-8 BYTES — lcpBytes feeds byte thresholds and displays,
@@ -1931,73 +1841,13 @@ export function recordCacheSample(
  *  caller keeps its own settle-decision gate, log line, collapse watch and
  *  outputTokens update; `reportedCached === null` means the provider reported
  *  no cache tokens (recordCacheSample quarantines that sample). */
-// #1933 F1: estimator calibration constants. The local chars/4 estimate is a
-// proxy whose ratio to real billing varies per upstream (observed 1.3–2.5× on
-// one relay vs ~1.0× on another in the same session; CJK-heavy content on
-// llama-family tokenizers runs 2.4–4.0× ABOVE it, #2366), so k̂ is learned per
-// route and only applied on that route. Samples below MIN are noise (tiny
-// requests), clamps bound a single pathological sample from wrecking the mean.
-const CALIBRATION_MIN_ESTIMATE = 2000;
-// Plausibility band for admitting a sample: outside it, the report and the
-// payload it bills demonstrably don't correspond (placeholder billing, relay
-// echo, mock upstreams) — a ratio there must never teach a factor.
-export const CALIBRATION_SAMPLE_MIN = 0.2;
-export const CALIBRATION_SAMPLE_MAX = 5;
-// Final clamp on the published factor: bounds how far calibration can move
-// any decision away from the raw estimate, in BOTH directions since #2366.
-// It was one-way (max 1, "deflate only") by PR #1940's design: inflated
-// estimates were deemed safe because they just fire early, with the overflow
-// arm as backstop. That premise failed empirically on CJK routes — the
-// estimator runs 2.4–4.0× BELOW real billing there (#2366 evidence: 53K
-// estimated vs 152,903 billed), so under-estimating routes published k̂=1
-// forever: the >1 samples were collected into the ring and discarded at
-// publish, and every decision (preflight trigger, output budget, the
-// agent-visible status) stayed in the wrong caliber until the window filled
-// past recoverable compression. The max now bounds symmetric inflation at 4×:
-// it covers the measured CJK band and stays BELOW CALIBRATION_SAMPLE_MAX (5),
-// so non-corresponding reports are still rejected before the clamp sees them.
-// Wild values remain bounded by the evidence gates: ≥2 recent samples agreeing
-// within ×2, keyed by route AND model, MIN_ESTIMATE floor.
-export const CALIBRATION_CLAMP_MIN = 0.25;
-export const CALIBRATION_CLAMP_MAX = 4;
-// Evidence requirements: ≥2 recent same-route samples agreeing within ×2.
-// One lucky/degenerate pair must not flip every estimate on the route.
-export const CALIBRATION_SAMPLE_WINDOW = 3;
-const CALIBRATION_CONSISTENCY_RATIO = 2;
-
-/** #2867/#2973: the canonical incoming system fp is a responses-LANE-ONLY
- *  classification input — its sole writer is prepare-responses'
- *  noteCanonicalSystemFingerprint. Session metadata persists across turns AND
- *  lanes, so a session that switched responses→anthropic/openai/google still
- *  carries the last responses request's fp in the slot. Gating on the CURRENT
- *  request's wire keeps every non-responses sample free of that stale value
- *  (feeding it would mis-bucket the #2867 host-rewrite-vs-proxy-projection
- *  attribution). Split out as a pure helper so the lane gate is unit-testable
- *  off-Windows. */
 export function canonicalSysFpForSettle(session: Session, protocol?: string): string | undefined {
     if (protocol !== "responses") return undefined;
     const noted = session.metadata?.[METADATA_CANONICAL_SYS_FP] as { fp?: unknown } | undefined;
     return typeof noted?.fp === "string" && noted.fp !== "" ? noted.fp : undefined;
 }
 
-/** #1933 F1 + #3900/#4079: ingest one billed-total-vs-pending-local-estimate
- *  pair into the per-origin+model calibration ring and publish/clear k̂ per
- *  the ring discipline. Extracted VERBATIM from settleUsageReport so usage
- *  settles and overflow settles (settleOverflowCalibration) cannot drift
- *  apart — every guard, band, clamp and provenance rule below is shared. */
 function ingestCalibrationPair(session: Session, billed: number, upstream: string | undefined): void {
-    // #3211: per-route calibration policy (providers[<key>].calibration),
-    // paired by handle.ts with the SAME latest-wins/origin-gated discipline
-    // as the pending estimate — applied below at PUBLICATION time only, so
-    // the learned ring stays raw and auditable. Origin mismatch (slot set
-    // by a request on another route) voids it for this settle.
-    const settleOrigin = normalizeUpstreamOrigin(upstream);
-    const pendingCalibOrigin = session.stats.lastCalibrationPolicyOrigin !== undefined ? normalizeUpstreamOrigin(session.stats.lastCalibrationPolicyOrigin) : undefined;
-    const calibPolicy = pendingCalibOrigin === settleOrigin ? session.stats.lastCalibrationPolicy : undefined;
-    // #5952: the per-request capture pair wins over the shared prepare slot —
-    // it is the final wire estimate of the request THIS report bills, noted
-    // at the send chokepoint. Consumed once: the settle that reads it owns
-    // it, so a concurrent settle can never re-read it as its own.
     const capture = captures.getStore();
     const capturePair = capture?.session === session ? capture.calibration : undefined;
     const captureSuppressed = capture?.session === session && capture.calibrationSuppressed === true;
@@ -2005,102 +1855,10 @@ function ingestCalibrationPair(session: Session, billed: number, upstream: strin
         delete capture.calibration;
         delete capture.calibrationSuppressed;
     }
-    // A suppressed pair means the wire body no longer matches ANY local
-    // estimate (modified loop re-request): skip the shared fallback slot too.
-    if (captureSuppressed) return;
-    // An image-bearing sample carries no text-only signal: it must not train
-    // the text multiplier at all — not even through the legacy slot, which a
-    // concurrent prepare may have left holding another request's estimate.
-    if (capturePair !== undefined && capturePair.imageTokens > 0) return;
-    const pendingEst = capturePair !== undefined ? capturePair.estimate : session.stats.lastLocalTextEstimate;
-    const pendingOrigin = capturePair !== undefined ? normalizeUpstreamOrigin(capturePair.origin) : normalizeUpstreamOrigin(session.stats.lastLocalTextEstimateOrigin);
-    if (pendingEst !== undefined && pendingEst >= CALIBRATION_MIN_ESTIMATE && settleOrigin !== undefined && pendingOrigin === settleOrigin) {
-        const rawSample = billed / pendingEst;
-        // #5952: provenance of THIS sample — text-only only when it arrived
-        // on a capture pair. A legacy shared-slot sample carries none, so a
-        // ring holding one stays mixed until the window flushes it out.
-        const sampleProvenance = capturePair !== undefined ? CALIBRATION_PROVENANCE_TEXT_ONLY : undefined;
-        // #2117 B: the ring is keyed by route AND model — tokenizers bill
-        // differently across models, so a mid-session model switch starts a
-        // FRESH ring instead of blending two models' billing scales into one
-        // factor. Missing model info NEVER invalidates (same discipline as
-        // currentCalibrationFactor): a ring without a model key — legacy
-        // pre-upgrade files included, and records restored after a restart
-        // whose load whitelist drops the model fields (#2141) — continues
-        // and ADOPTS the first known model. Discarding it would clear a
-        // provenance-matched published k̂ on the first post-restart settle
-        // (the #2129 regression class). The capture pair's model, when
-        // known, is this request's own — it outranks the session's
-        // last-known model (#5952).
-        const settleModel = capturePair?.model !== undefined ? capturePair.model : (typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== "" ? session.metadata.lastModel : undefined);
-        let ring = session.stats.calibrationRing;
-        if (!ring || ring.origin !== settleOrigin || (ring.model !== undefined && settleModel !== undefined && ring.model !== settleModel)) {
-            ring = { origin: settleOrigin, model: settleModel, values: [] };
-        } else if (ring.model === undefined && settleModel !== undefined) {
-            ring.model = settleModel;
-        }
-        if (rawSample >= CALIBRATION_SAMPLE_MIN && rawSample <= CALIBRATION_SAMPLE_MAX) {
-            ring.values.push(rawSample);
-            // #5952: provenances ride in lockstep with values — a legacy
-            // ring restored without the array pads with undefined, so the
-            // publish verdict below stays aligned with the window.
-            if (ring.provenances === undefined) ring.provenances = [];
-            while (ring.provenances.length < ring.values.length - 1) ring.provenances.push(undefined);
-            ring.provenances.push(sampleProvenance);
-            if (ring.values.length > CALIBRATION_SAMPLE_WINDOW) {
-                ring.values.shift();
-                ring.provenances.shift();
-            }
-            const spread = Math.max(...ring.values) / Math.min(...ring.values);
-            if (ring.values.length >= 2 && spread <= CALIBRATION_CONSISTENCY_RATIO) {
-                const mean = ring.values.reduce((a, b) => a + b, 0) / ring.values.length;
-                if (calibPolicy?.disabled === true) {
-                    // #3211: route-level opt-out — the learned value stays in
-                    // the ring (auditable) but is never applied on this route.
-                    delete session.stats.calibratedEstimate;
-                    delete session.stats.calibratedEstimateOrigin;
-                    delete session.stats.calibratedEstimateModel;
-                    delete session.stats.calibratedEstimateProvenance;
-                } else {
-                    const clamped = Math.min(CALIBRATION_CLAMP_MAX, Math.max(CALIBRATION_CLAMP_MIN, mean));
-                    session.stats.calibratedEstimate = calibPolicy?.max !== undefined ? Math.min(clamped, calibPolicy.max) : clamped;
-                    session.stats.calibratedEstimateOrigin = settleOrigin;
-                    // Provenance is the ring's model key, not this sample's stamp —
-                    // an unknown-model settle continues a model-keyed ring without
-                    // blanking the established provenance. Stays inside the publish
-                    // branch: the disabled path above clears all four fields and
-                    // must not re-stamp one of them (#3211 review).
-                    session.stats.calibratedEstimateModel = ring.model;
-                    // #5952: the published factor's provenance is the ring's —
-                    // "text-only-v1" only when every value in the window
-                    // carries it. A single legacy sample in the window keeps
-                    // the factor inert until the window flushes it out.
-                    const ringProvenance = ring.provenances !== undefined && ring.provenances.length === ring.values.length && ring.provenances.every((p) => p === CALIBRATION_PROVENANCE_TEXT_ONLY) ? CALIBRATION_PROVENANCE_TEXT_ONLY : undefined;
-                    if (ringProvenance !== undefined) session.stats.calibratedEstimateProvenance = ringProvenance;
-                    else delete session.stats.calibratedEstimateProvenance;
-                }
-            } else {
-                delete session.stats.calibratedEstimate;
-                delete session.stats.calibratedEstimateOrigin;
-                delete session.stats.calibratedEstimateModel;
-                delete session.stats.calibratedEstimateProvenance;
-            }
-        }
-        session.stats.calibrationRing = ring;
-    }
+    ingestCalibrationPairCore(session, billed, upstream, capturePair, captureSuppressed);
 }
 
-/** #3900/#4079: teach the estimator from an upstream overflow rejection.
- *  parseOverflowCounts (#3450) extracts the REJECTED PAYLOAD'S OWN billed
- *  message-token count from the 400 body — a usage-grade measurement of the
- *  exact body whose local text estimate prepare recorded as the pending k̂
- *  pair. A route that only ever overflows never settles a usage report, so
- *  the local calibre never self-corrects: preflight keeps judging "fits"
- *  on the low estimate, re-forwards the same doomed body, and the 400 loops
- *  forever (#3900). Ingest the measurement through the shared ring
- *  discipline (same plausibility band, same ≥2-agreeing-samples rule, same
- *  publish clamps — never a shortcut) so k̂ converges and the next preflight
- *  judges the payload at its true size. */
+/** #3900/#4079: teach the estimator from an upstream overflow rejection. */
 export function settleOverflowCalibration(
     session: Session,
     measured: number,
@@ -2108,31 +1866,8 @@ export function settleOverflowCalibration(
 ): void {
     if (!(measured > 0)) return;
     ingestCalibrationPair(session, measured, upstream);
-    // The rejected request will never produce a usage report — retire its
-    // pending pair NOW so no later report can mispair against a consumed
-    // estimate (#1933 F1). A same-request refold (#1195) re-runs prepare and
-    // re-notes a fresh pair for the folded body before its send.
     session.stats.lastLocalTextEstimate = undefined;
     session.stats.lastLocalTextEstimateOrigin = undefined;
-}
-
-/** #4383: the relay main-lane send stamp for per-send context evidence,
- *  extracted from the forward chokepoint so the write contract is nameable
- *  and testable: localInputEstimate/contextTokens carry the char-count upper
- *  bound (fail-closed caliber, #553/#728/#1493), contextEstimateTokens the
- *  k̂-scaled billing-caliber reading (#2117), and contextTokensSource=
- *  "estimate" is the cycle-freshness mark that only a real usage settle
- *  flips back to "usage" (settleUsageReport) — usageAnchorCycleStale
- *  (session.ts) reads exactly that flip. */
-export function noteOutboundContextEstimates(
-    session: Session,
-    est: { upperBound: number; scaledText: number; imageTokens: number; calibrated: boolean },
-): void {
-    session.stats.localInputEstimate = est.upperBound;
-    session.stats.contextEstimateTokens = Math.round(est.scaledText + est.imageTokens);
-    session.stats.contextEstimateCalibrated = est.calibrated;
-    session.stats.contextTokens = est.upperBound;
-    session.stats.contextTokensSource = "estimate";
 }
 
 export function settleUsageReport(

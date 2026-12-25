@@ -30,6 +30,40 @@
 export const MEDIA_BYTE_RAMP_BYTES = 32 * 1024 * 1024;
 export const MEDIA_BYTE_CRITICAL_BYTES = 64 * 1024 * 1024;
 
+export interface NudgeGateInputs {
+    /** opts.compress.injectNudge — the config-level master switch. */
+    readonly injectNudge: boolean;
+    /** !!turn.nudge — the kernel produced a nudge plan this turn. */
+    readonly hasNudgePlan: boolean;
+    /** laneDecisions.compressSurfaceOn. */
+    readonly compressSurfaceOn: boolean;
+    /** responses: hasCompactionTrigger(parsed.input); others: false. */
+    readonly compactionTrigger: boolean;
+    /** !nudgeSuppressed(session) || decideFallbackOverride — the decide
+     * ladder's fallback is the ONE exception that punches through the
+     * suppression latch (#3004 dead-lock guard). */
+    readonly suppressionBypassed: boolean;
+    /** compressBreakerArmed(session). */
+    readonly breakerArmed: boolean;
+    /** #8193/#8205: one-shot rescue permission — an armed breaker may still
+     * inject ONE nudge when the nudge channel has something to say. */
+    readonly breakerRescue?: boolean;
+    /** autoFoldEngaged(loopConfig, session). */
+    readonly autoFoldEngaged: boolean;
+    /** growthFoldingArmed(loopConfig, healthWindow?) — precomputed with the
+     * lane's health window. */
+    readonly growthFoldingArmed: boolean;
+    /** turn.nudge.shouldInject || emergencyNudge(turn.nudge, …). */
+    readonly modelWantsIt: boolean;
+}
+
+export function nudgeOn(i: NudgeGateInputs): boolean {
+    return i.injectNudge && i.hasNudgePlan && i.compressSurfaceOn && !i.compactionTrigger
+        && i.suppressionBypassed && (!i.breakerArmed || i.breakerRescue === true)
+        && !(i.autoFoldEngaged && i.growthFoldingArmed)
+        && i.modelWantsIt;
+}
+
 interface TakeoverSelfHealState {
     readonly detected: "plugin-lane-gone" | "nudge-idle";
     readonly action: "degrade-to-proxy" | "suppress-nudge";
@@ -307,20 +341,23 @@ export function evaluateTakeoverGate(input: TakeoverGateInput): TakeoverGateVerd
         !input.breakerArmed &&
         !input.autoFoldActive;
 
-    const breakerAllows = !input.breakerArmed || input.breakerRescue;
     const modelWantsIt =
         input.kernelWantsIt || input.hostEmergencyArmed || mediaBytePressureActive || mediaCriticalOverride;
 
     const willInjectNudge =
         !input.nudgeHeldAfterReject &&
-        input.injectNudge &&
-        input.hasNudgePlan &&
-        input.compressSurfaceOn &&
-        !input.compactionTrigger &&
-        suppressionBypassed &&
-        breakerAllows &&
-        !input.autoFoldActive &&
-        modelWantsIt;
+        nudgeOn({
+            injectNudge: input.injectNudge,
+            hasNudgePlan: input.hasNudgePlan,
+            compressSurfaceOn: input.compressSurfaceOn,
+            compactionTrigger: input.compactionTrigger,
+            suppressionBypassed,
+            breakerArmed: input.breakerArmed,
+            breakerRescue: input.breakerRescue,
+            autoFoldEngaged: input.autoFoldActive,
+            growthFoldingArmed: input.autoFoldActive,
+            modelWantsIt,
+        });
 
     return {
         willInjectNudge,

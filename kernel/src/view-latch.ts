@@ -105,7 +105,10 @@ export function applyViewLatch(io: NodeIO, ctx?: PipelineContext): NodeIO {
         continue;
       }
       if (prevEntry.text === null) {
-        if (transformed) out.push(m);
+        // Passthrough latch: keep the originally-visible message verbatim on
+        // quiet turns even if a newly-triggered transform tried to hide it —
+        // hiding is deferred until the next fold boundary (#3939 ⑤).
+        out.push(m);
         latches[ref] = prevEntry;
         continue;
       }
