@@ -37,6 +37,7 @@ import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import type { Session } from "./session.js";
 import { log, type Logger } from "./logger.js";
+import { loadNativeCore } from "./native/loader.js";
 
 /** Trigger gate: longest edge above maxDim OR decoded bytes above this. */
 const RESCALE_TRIGGER_BYTES = 100 * 1024;
@@ -160,9 +161,29 @@ function hasNonOpaqueAlpha(data: Uint8Array | Buffer): boolean {
 
 async function doRescale(mime: RescaledMime, b64: string, origBytes: number, maxDim: number): Promise<RescaledImage | null> {
     try {
+        const rawBytes = Buffer.from(b64, "base64");
+        // Prefer Rust SIMD rescaler (fast_image_resize + image on worker thread
+        // pool — 30-60x faster than JS jimp and keeps event loop free).
+        const native = loadNativeCore();
+        if (native !== null) {
+            const batch = await native.rescaleImagesBatchAsync([{ mime, data: rawBytes, maxDim }]);
+            const r = batch[0];
+            if (!r) return null;
+            return {
+                base64: r.data.toString("base64"),
+                width: r.width,
+                height: r.height,
+                origWidth: r.origWidth,
+                origHeight: r.origHeight,
+                origBytes: r.origBytes,
+                newBytes: r.newBytes,
+                mime: r.mime,
+                fresh: true,
+            };
+        }
         const mod = await loadJimp();
         if (mod === null) return null;
-        const img = await mod.Jimp.read(Buffer.from(b64, "base64"));
+        const img = await mod.Jimp.read(rawBytes);
         const ow = img.width;
         const oh = img.height;
         // Re-check the gate against the AUTHORITATIVE dims (the header parse
@@ -551,26 +572,25 @@ async function rescaleBareSidecar(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
  *  No-op (same array) when the feature is disabled or nothing qualifies. */
 export async function applyImageRescalePass(messages: BiliMessage[], ctx: RescaleCtx): Promise<BiliMessage[]> {
     if (!imageRescaleEnabled()) return messages;
+    const mapped = await Promise.all(
+        messages.map(async (m): Promise<BiliMessage[]> => {
+            // STRUCTURAL LOOP GUARD: a acp_read_original_image result carries the
+            // original bytes by design — re-shrinking it would recreate the #3266
+            // read→resend→re-shrink cycle. Zero state: the marker is the tool
+            // name on the message itself.
+            if (m.toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return [m];
+            let handled: BiliMessage[] | undefined;
+            if (m.rawAnthropicBlock !== undefined) handled = await rescaleAnthropic(m, ctx);
+            else if (Array.isArray(m.rawGoogleParts)) handled = await rescaleGoogle(m, ctx);
+            else if (m.rawResponseImagePart !== undefined) handled = await rescaleResponseImagePart(m, ctx);
+            else if (m.rawResponsesItem !== undefined) handled = await rescaleResponsesItem(m, ctx);
+            else if (m.rawOpenaiContentParts !== undefined || m.rawOpenaiContent !== undefined) handled = await rescaleOpenaiParts(m, ctx);
+            else if (m.imageBase64 !== undefined) handled = await rescaleBareSidecar(m, ctx);
+            return handled ?? [m];
+        }),
+    );
     const out: BiliMessage[] = [];
-    for (const m of messages) {
-        // STRUCTURAL LOOP GUARD: a acp_read_original_image result carries the
-        // original bytes by design — re-shrinking it would recreate the #3266
-        // read→resend→re-shrink cycle. Zero state: the marker is the tool
-        // name on the message itself.
-        if (m.toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) {
-            out.push(m);
-            continue;
-        }
-        let handled: BiliMessage[] | undefined;
-        if (m.rawAnthropicBlock !== undefined) handled = await rescaleAnthropic(m, ctx);
-        else if (Array.isArray(m.rawGoogleParts)) handled = await rescaleGoogle(m, ctx);
-        else if (m.rawResponseImagePart !== undefined) handled = await rescaleResponseImagePart(m, ctx);
-        else if (m.rawResponsesItem !== undefined) handled = await rescaleResponsesItem(m, ctx);
-        else if (m.rawOpenaiContentParts !== undefined || m.rawOpenaiContent !== undefined) handled = await rescaleOpenaiParts(m, ctx);
-        else if (m.imageBase64 !== undefined) handled = await rescaleBareSidecar(m, ctx);
-        if (handled) out.push(...handled);
-        else out.push(m);
-    }
+    for (const group of mapped) out.push(...group);
     return out;
 }
 

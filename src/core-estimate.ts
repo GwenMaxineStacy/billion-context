@@ -1,4 +1,5 @@
-import { countMessageTokens, defaultCountTokens, type CoreMessage } from "acp-kernel";
+import { countMessageTokens, type CoreMessage } from "acp-kernel";
+import { fastCountTokensCjk } from "./native/session-arena.js";
 
 // CJK-aware: the fast chars/4 estimator undercounts CJK ~4x (CJK is ~1
 // token/char), which made the fit check believe an oversized CJK payload
@@ -30,13 +31,13 @@ export function estimateCoreMessages(messages: CoreMessage[]): number {
                 tokens += cached.tokens;
                 continue;
             }
-            const counted = countMessageTokens(m, defaultCountTokens);
+            const counted = countMessageTokens(m, fastCountTokensCjk);
             if (messageTokenMemo.size >= MESSAGE_TOKEN_MEMO_CAP) messageTokenMemo.clear();
             const entry = { text: m.text, tokens: counted };
             messageTokenMemo.set(key, new WeakRef(entry));
             tokens += counted;
         } else {
-            tokens += countMessageTokens(m, defaultCountTokens);
+            tokens += countMessageTokens(m, fastCountTokensCjk);
         }
     }
     return tokens;
@@ -94,7 +95,7 @@ export function estimateRawBodyTokens(parsed: unknown): number {
     while (pending.length > 0) {
         const [value, key] = pending.pop()!;
         if (typeof value === "string") {
-            if (!key || !NON_TEXT_BODY_KEYS.has(key)) tokens += defaultCountTokens(value);
+            if (!key || !NON_TEXT_BODY_KEYS.has(key)) tokens += fastCountTokensCjk(value);
             continue;
         }
         if (Array.isArray(value)) {
@@ -131,7 +132,7 @@ export function estimateRawBodyBreakdown(parsed: unknown): RawBodyBreakdown {
     while (pending.length > 0) {
         const [value, key, bucket] = pending.pop()!;
         if (typeof value === "string") {
-            if (!key || !NON_TEXT_BODY_KEYS.has(key)) buckets[bucket] += defaultCountTokens(value);
+            if (!key || !NON_TEXT_BODY_KEYS.has(key)) buckets[bucket] += fastCountTokensCjk(value);
             continue;
         }
         if (Array.isArray(value)) {

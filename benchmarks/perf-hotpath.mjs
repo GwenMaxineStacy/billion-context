@@ -31,6 +31,8 @@ import { maybeRunInvariantJudge, _setInvariantJudgeForTest } from "../src/invari
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema, STORAGE_PRAGMAS } from "../src/storage/schema.ts";
 import { egressReplay, egressStateAppend, egressStateRead } from "../src/storage/egress-state.ts";
+import { loadNativeCore, nativeCoreStatus } from "../src/native/loader.ts";
+import { NativeSessionEngine, fastCountTokensCjk } from "../src/native/session-arena.ts";
 
 const args = new Set(process.argv.slice(2));
 const saveIdx = process.argv.indexOf("--save");
@@ -206,7 +208,7 @@ async function run() {
     const w2ParseMs = benchSync(7, () => JSON.parse(w2Str));
     const w2WireInMs = benchSync(7, () => openaiToCore(w2Obj));
     const w2KernelMs = benchSync(7, () => core.processTurn({ messages: w2Core, state: w2State, config, tokenCount: 110_000 }));
-    const w2TokenizeCjkMs = benchSync(15, () => defaultCountTokens(w2CjkBlob));
+    const w2TokenizeCjkMs = benchSync(15, () => fastCountTokensCjk(w2CjkBlob));
     const w2Out = core.processTurn({ messages: w2Core, state: w2State, config, tokenCount: 110_000 });
     const w2WireOutMs = benchSync(7, () => coreToOpenai(w2Out.messages));
     const w2SerializeMs = benchSync(7, () => serializeBodySafe(w2Obj));
@@ -219,6 +221,33 @@ async function run() {
             sessionId: "bench-w2",
         }),
     );
+
+    // Rust single-crossing Buffer -> Buffer W1 & W2 + W3 benchmarks (when native addon loaded)
+    const native = loadNativeCore();
+    let rustMetrics = null;
+    if (native) {
+        const w1Buf = Buffer.from(w1Str, "utf8");
+        const w1Arena = NativeSessionEngine.create();
+        w1Arena.processOpenaiTurnBuffer(w1Buf); // warm ref table
+        const rustW1FullTurnMs = benchSync(15, () => w1Arena.processOpenaiTurnBuffer(w1Buf));
+
+        const w2Buf = Buffer.from(w2Str, "utf8");
+        const w2Arena = NativeSessionEngine.create();
+        const seedByRaw = {};
+        for (let i = 1; i <= 30_000; i++) seedByRaw[`hist_${i}`] = indexToRef(i);
+        w2Arena.seedFromJson(JSON.stringify({ byRaw: seedByRaw, blocks: w2State.blocks }));
+        w2Arena.processOpenaiTurnBuffer(w2Buf); // warm refs for steady-state turn
+        const rustW2FullTurnMs = benchSync(11, () => w2Arena.processOpenaiTurnBuffer(w2Buf));
+        const w2CjkBuf = Buffer.from(w2CjkBlob, "utf8");
+        const rustTokenizeCjkMs = benchSync(25, () => native.countTokensCjkBuffer(w2CjkBuf));
+
+        rustMetrics = {
+            nativeLoaded: nativeCoreStatus().loaded,
+            w1_full_turn_buf_ms: rustW1FullTurnMs,
+            w2_full_turn_buf_ms: rustW2FullTurnMs,
+            w2_tokenize_cjk_buf_ms: rustTokenizeCjkMs,
+        };
+    }
 
     // W2 Egress replay + SQLite turn
     const baseView = [];
@@ -303,9 +332,15 @@ async function run() {
     const w3RespCores = responsesToCore(bigObj).msgs;
     const w3ResponsesOutMs = benchSync(3, () => coreToResponses(w3RespCores));
 
+    if (native && rustMetrics) {
+        rustMetrics.w3_responses_project_buf_ms = benchSync(5, () => native.projectResponsesBuffer(bigBuf));
+        rustMetrics.w3_compact_json_buf_ms = benchSync(3, () => native.compactJsonBuffer(bigBuf));
+    }
+
     const report = {
         timestamp: new Date().toISOString(),
         nodeVersion: process.version,
+        nativeCore: nativeCoreStatus(),
         w1_200msg: {
             bytes: Buffer.byteLength(w1Str),
             json_parse_ms: w1ParseMs,
@@ -337,6 +372,7 @@ async function run() {
             responses_wire_in_ms: w3ResponsesInMs,
             responses_wire_out_ms: w3ResponsesOutMs,
         },
+        rust_native_dataplane: rustMetrics,
     };
 
     rmSync(cfgDir, { recursive: true, force: true });

@@ -14,3 +14,8 @@ plugin-lanes/
 # local tool scratch (esbuild temp redirection, see persona-fork tests)
 .esbuild-tmp/
 
+# Rust workspace build artifacts & local platform native binaries
+target/
+native/*.node
+
+

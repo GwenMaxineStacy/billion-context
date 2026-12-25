@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { loadNativeCore } from "./native/loader.js";
 
 /**
  * Chunked UTF-8 Buffer JSON parser & serializer for payloads that exceed V8's
@@ -166,6 +167,10 @@ export function parseJsonBuffer(buf: Buffer, thresholdBytes = SAFE_WHOLE_STRING_
  *  `\r`, `\t`, and `\u00xx` control characters). Prevents underestimating
  *  heavily-escaped ~240 MiB strings that blow past V8's 512 MiB string limit. */
 function jsonEscapedStringBytes(s: string): number {
+    if (s.length >= 4096) {
+        const native = loadNativeCore();
+        if (native !== null) return native.jsonEscapedUtf8Len(Buffer.from(s, "utf8"));
+    }
     let bytes = Buffer.byteLength(s, "utf8") + 2;
     for (let i = 0; i < s.length; i++) {
         const c = s.charCodeAt(i);

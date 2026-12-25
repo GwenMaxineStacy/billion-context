@@ -1,0 +1,48 @@
+{
+  "timestamp": "2026-12-25T07:49:53.597Z",
+  "nodeVersion": "v26.13.0",
+  "nativeCore": {
+    "loaded": true,
+    "path": "C:\\Users\\MCCG\\Projects\\billion-context-wt-arch\\native\\bili-core.win32-x64-msvc.node",
+    "error": null
+  },
+  "w1_200msg": {
+    "bytes": 112792,
+    "json_parse_ms": 0.09,
+    "wire_in_ms": 0.549,
+    "kernel_process_turn_ms": 1.918,
+    "wire_out_ms": 0.086,
+    "invariant_judge_ms": 1.148,
+    "total_ms": 3.791
+  },
+  "w2_2000msg_30k_refs": {
+    "bytes": 1130892,
+    "json_parse_ms": 0.876,
+    "wire_in_ms": 5.844,
+    "kernel_process_turn_ms": 55.715,
+    "tokenize_cjk_ms": 1.568,
+    "wire_out_ms": 0.42,
+    "serialize_ms": 4.005,
+    "invariant_judge_ms": 9.419,
+    "egress_replay_ms": 0.427,
+    "sqlite_append_20ops_ms": 9.167,
+    "sqlite_read_2k_ms": 4.412,
+    "total_ms": 89.858
+  },
+  "w3_oversize_and_images": {
+    "json_bytes": 80066719,
+    "image_rescale_4x1080p_ms": 117.223,
+    "large_json_parse_ms": 155.345,
+    "large_json_serialize_ms": 249.071,
+    "responses_wire_in_ms": 58.618,
+    "responses_wire_out_ms": 0.155
+  },
+  "rust_native_dataplane": {
+    "nativeLoaded": true,
+    "w1_full_turn_buf_ms": 0.522,
+    "w2_full_turn_buf_ms": 7.067,
+    "w2_tokenize_cjk_buf_ms": 1.293,
+    "w3_responses_project_buf_ms": 102.189,
+    "w3_compact_json_buf_ms": 149.779
+  }
+}

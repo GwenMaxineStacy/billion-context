@@ -1,0 +1,18 @@
+[package]
+name = "bili-napi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "N-API v8 native addon bindings for bili-core"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bili-core = { path = "../bili-core" }
+napi = { version = "2", default-features = false, features = ["napi8", "async"] }
+napi-derive = "2"
+serde_json = "1"
+
+[build-dependencies]
+napi-build = "2"
