@@ -20,6 +20,7 @@ import { METADATA_CANONICAL_SYS_FP, METADATA_FOLD_COVERAGE, METADATA_LAST_RESPON
 import { clearPostRebuildAnchor, markDirty, type Session } from "./session.js";
 import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
+import { recordUsageMeter } from "./server/session-meter.js";
 import { loadNativeCore } from "./native/loader.js";
 import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCalibrationFactor, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -2166,37 +2167,17 @@ export function settleUsageReport(
         // context the NEXT request will actually carry (see stream.ts applyRanges).
         // An advisor reply bills several model calls; the context is what its last one read.
         const contextTotal = s.context !== undefined && s.context > 0 ? s.context : s.total;
-        session.stats.lastInputTokens = Math.max(0, contextTotal - (session.stats.compressCreditTokens ?? 0));
-        // #1569: calibration anchor for estimate-grade turns — written ONLY by
-        // real upstream usage reports (all three response shapes funnel here),
-        // never by estimate-grade samples or arming paths; dropped at native-
-        // compaction boundaries via resetSessionCompression (session.ts).
-        session.stats.lastUsageGradeTokens = session.stats.lastInputTokens;
-        session.stats.lastUsagePayloadUpper = session.stats.localInputEstimate ?? 0;
-        session.stats.lastInputTokensSource = "usage";
-        // #3148: a real usage report supersedes the failed-round arm — drop the
-        // visibility marker so acp_status stops advertising a stale emergency state.
-        delete session.stats.emergencyShrinkAt;
-        delete session.stats.emergencyShrinkEstimate;
-        session.stats.contextTokens = session.stats.lastInputTokens;
-        session.stats.contextTokensSource = "usage";
-        if (session.metadata) session.metadata.contextTokensAt = Date.now();
-        recordContextObservation(session, session.stats.lastInputTokens, (session.stats.compressCreditTokens ?? 0) > 0 ? "estimate" : "usage");
-        // #1933 F2: record which route measured this baseline — the gate uses
-        // it to demote the baseline when the current request routes elsewhere.
+        const netInputTokens = Math.max(0, contextTotal - (session.stats.compressCreditTokens ?? 0));
         const settleOrigin = normalizeUpstreamOrigin(s.upstream);
-        if (settleOrigin !== undefined) session.stats.lastInputTokensOrigin = settleOrigin;
-        // Identity-fast-path: stamp which MODEL measured this baseline — the
-        // gate refuses to trust acceptance evidence across a model switch.
-        // Lanes that settle without an explicit model (streamed plugin pipes)
-        // fall back to metadata.lastModel: prepare re-covers it with the
-        // CURRENT request's model on every request, so in the normal case it
-        // is exactly this request's model (a concurrent interleaving can only
-        // produce one conservative demotion — the safe direction).
         const stampedModel = typeof s.model === "string" && s.model !== "" ? s.model
             : typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== "" ? session.metadata.lastModel
             : undefined;
-        if (stampedModel !== undefined) session.stats.lastInputTokensModel = stampedModel;
+        recordUsageMeter(session, {
+            netInputTokens,
+            origin: settleOrigin,
+            model: stampedModel,
+        });
+        recordContextObservation(session, session.stats.lastInputTokens, (session.stats.compressCreditTokens ?? 0) > 0 ? "estimate" : "usage");
         // C4 (PR #7684): window ratchet — this session judged `stampedModel` on
         // the anonymous DEFAULT window (recorded per request in
         // metadata.windowFallbackModels, C4 site in src/server/handle.ts). A

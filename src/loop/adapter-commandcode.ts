@@ -6,7 +6,7 @@
 
 import { createOpenaiAdapter } from "./adapter-openai.js";
 import { buildVisibilityMarker } from "./core.js";
-import { composeStreamFilters, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { createCanonicalEchoFilter } from "./echo-pipeline.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { isProxyToolIdentity } from "../absorb.js";
@@ -71,10 +71,9 @@ export function createCommandcodeAdapter(
 
         async *parseStream(upstream: ReadableStream<Uint8Array>, round: number): AsyncGenerator<ParsedStreamEvent> {
             void round;
-            const tagFilter = composeStreamFilters(createTagEchoFilter((snippet, duringDrain) => {
-                const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag (commandcode proxy mode)";
-                loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-            }), createMarkerLineFilter());
+            const tagFilter = createCanonicalEchoFilter({
+                contextLabel: "commandcode proxy mode",
+            });
             let sawReasoning = false;
             let sawRealToolCall = false;
             let sawTerminal = false;

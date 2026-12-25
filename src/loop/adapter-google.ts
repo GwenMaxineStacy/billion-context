@@ -2,7 +2,8 @@ import type { CoreMessage } from "acp-kernel";
 import { coreToGoogle } from "acp-kernel/wire";
 import type { GooglePart } from "acp-kernel/wire";
 import { buildVisibilityMarker } from "./core.js";
-import { ACP_NAME_ALT, composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { ACP_NAME_ALT } from "./tag-echo-filter.js";
+import { createCanonicalEchoFilter } from "./echo-pipeline.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
@@ -523,23 +524,10 @@ export function createGoogleAdapter(
             // m00885: the shipped request text lets the filter keep an
             // emission-shaped span the user asked to be output verbatim.
             const requestText = jsonTextIfUnderLimit(requestBody);
-            const makeFilter = () => composeStreamFilters(
-                composeStreamFilters(
-                    createTagEchoFilter((snippet, duringDrain) => {
-                        const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag";
-                        loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                    }, (snippet) => {
-                        // #2190: residue audit — log-only, see plugin.ts twins.
-                        loggerLog("warn", `[tag-echo] filter released echo-residue-shaped bytes (#2190): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                    }, absorbArmedLocal, requestText),
-                    createMarkerLineFilter((snippet) => {
-                        loggerLog("warn", `[marker-echo] stripped model-emitted ACP confirmation marker: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                    }),
-                ),
-                createBiliArtifactFilter((snippet) => {
-                    loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                }),
-            );
+            const makeFilter = () => createCanonicalEchoFilter({
+                absorbInstructed: absorbArmedLocal,
+                requestText,
+            });
             const tagFilter = makeFilter();
             const flushFilter = function* (): Generator<ParsedStreamEvent> {
                 const tail = tagFilter.flush();

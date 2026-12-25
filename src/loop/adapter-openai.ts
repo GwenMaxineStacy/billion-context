@@ -2,7 +2,8 @@ import type { CoreMessage } from "acp-kernel";
 import { isRenderedSummaryMessage } from "acp-kernel";
 import { coreToOpenai, injectOpenaiSystem } from "acp-kernel/wire";
 import { buildVisibilityMarker } from "./core.js";
-import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { createIdentityStreamFilter } from "./tag-echo-filter.js";
+import { createCanonicalEchoFilter } from "./echo-pipeline.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { readSseFrames, sseEventData, replaceSseEventData } from "../sse-util.js";
@@ -286,23 +287,10 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             // m00885: the shipped request text lets the filter keep an
             // emission-shaped span the user asked to be output verbatim.
             const requestText = jsonTextIfUnderLimit(requestBody);
-            const makeFieldFilter = () => composeStreamFilters(
-                composeStreamFilters(
-                    createTagEchoFilter((snippet, duringDrain) => {
-                        const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag";
-                        loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                    }, (snippet) => {
-                        // #2190: residue audit — log-only, see plugin.ts twins.
-                        loggerLog("warn", `[tag-echo] filter released echo-residue-shaped bytes (#2190): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                    }, absorbArmedLocal, requestText),
-                    createMarkerLineFilter((snippet) => {
-                        loggerLog("warn", `[marker-echo] stripped model-emitted ACP confirmation marker: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                    }),
-                ),
-                createBiliArtifactFilter((snippet) => {
-                    loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                }),
-            );
+            const makeFieldFilter = () => createCanonicalEchoFilter({
+                absorbInstructed: absorbArmedLocal,
+                requestText,
+            });
             // Both instances exist up front: the degenerate gate below reads
             // the CONTENT filter's stats only (visible prose), and a reasoning-
             // only turn must still report an empty text channel, not a missing

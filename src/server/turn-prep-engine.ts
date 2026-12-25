@@ -1,0 +1,232 @@
+import http from "node:http";
+import type { Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
+import { renderNudgeText } from "acp-kernel";
+import type { ProxyOptions } from "../config.js";
+import {
+    buildAcpTagsOnlyPrompt,
+    buildCompressHybridSystemPrompt,
+    buildCompressSystemPrompt,
+    withFirstSightDrain,
+    withMarkerIntegrityNote,
+    withMcpDialectNote,
+    withProjectAttribution,
+    withSummaryBudgetNote,
+} from "../compress-tool.js";
+import { withBreakerRescueSuffix } from "../compress-breaker.js";
+import { estimateCoreMessages, estimateCoreMessagesUpper } from "../core-estimate.js";
+import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
+import { buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, type DecideConfig } from "../nudge-decide.js";
+import { emitNudgeInjected, type nudgeDebugMeta } from "../nudge-debug.js";
+
+type NudgeDebugMeta = ReturnType<typeof nudgeDebugMeta>;
+import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
+import type { Session } from "../session.js";
+import { countSystemAndToolsTokens } from "./budget.js";
+import { runNudgeDecision } from "./upstream-target.js";
+
+interface StandingPromptOptions {
+    prompts: Prompts;
+    surface?: PackSurface;
+    config: Config;
+    visibilityMarkers: boolean;
+    mcpDialectNote: boolean;
+    blockOpsActive: boolean;
+    /** `"hybrid"` for Responses text-protocol hosts; `"function"` everywhere else. */
+    protocolKind?: "function" | "hybrid";
+}
+
+/** Single canonical builder for the standing ACP system prompt shared across
+ *  all 4 prepare lanes (`inject.ts`, `prepare-openai.ts`, `prepare-google.ts`,
+ *  `prepare-responses.ts`) and the round-2 compress-loop rebuild (`relay.ts`).
+ *
+ *  Keeping one wrapping order (`buildCompress*Prompt` → `withSummaryBudgetNote`
+ *  → `withMarkerIntegrityNote` → `withMcpDialectNote` → `withProjectAttribution`)
+ *  guarantees byte-identical prefix anchors across steady turns and round-2
+ *  re-requests (#3298, #4344, #6922). */
+export function buildStandingCompressPrompt(opts: StandingPromptOptions): string {
+    const externalOn = externalSummaryEnabled(opts.config);
+    const kind = opts.protocolKind ?? "function";
+    const convSections = conversationPromptSections(opts.surface?.promptSections, externalOn);
+    const base = kind === "hybrid"
+        ? buildCompressHybridSystemPrompt(opts.prompts, messageTimestampSections(convSections, "hybrid"))
+        : buildCompressSystemPrompt(opts.prompts, messageTimestampSections(convSections));
+    return withProjectAttribution(
+        withMcpDialectNote(
+            withMarkerIntegrityNote(
+                withSummaryBudgetNote(base, externalOn),
+                opts.visibilityMarkers,
+            ),
+            opts.mcpDialectNote,
+            opts.blockOpsActive,
+        ),
+    );
+}
+
+/** Single canonical builder for the #1881 tags-only NEVER-echo prompt used
+ *  when render tags are visible but the compress surface is off. */
+export function buildTagsOnlyStandingPrompt(
+    prompts: Prompts,
+    surface: PackSurface | undefined,
+    protocolKind: "function" | "hybrid" = "function",
+): string {
+    return buildAcpTagsOnlyPrompt(
+        protocolKind,
+        prompts,
+        messageTimestampSections(surface?.promptSections, protocolKind === "hybrid" ? "hybrid" : undefined),
+    );
+}
+
+type TurnNudgeOutcome = "injected" | "vetoed" | "skipped" | "gated" | undefined;
+
+interface ResolveTurnNudgeOptions {
+    protocol: "anthropic" | "openai" | "google" | "responses";
+    req: http.IncomingMessage;
+    opts: ProxyOptions;
+    session: Session;
+    config: Config;
+    prompts: Prompts;
+    surface?: PackSurface;
+    visibilityMarkers: boolean;
+    nudge: NudgeDecision | undefined;
+    willInjectNudge: boolean;
+    emergencyPressureHeld: boolean;
+    decide?: DecideConfig;
+    /** Optional pre-nudge metadata for `emitNudgeInjected` debug telemetry. */
+    nudgeMeta?: NudgeDebugMeta;
+    /** Whether to append `withSummaryBudgetNote` on the nudge payload (default true;
+     *  Google wire previously omitted it — set `includeSummaryBudgetNote: false`
+     *  only when byte parity with legacy Google fixtures requires it). */
+    includeSummaryBudgetNote?: boolean;
+    log: (level: string, msg: string) => void;
+    /** Build the protocol-specific side-call request body for the T1 decide arm. */
+    buildSideBody: (ranges: NonNullable<NudgeDecision["compressibleRanges"]>) => Record<string, unknown>;
+    /** Append the finalized ephemeral nudge wire text onto the protocol's rebuilt payload. */
+    appendNudge: (wireText: string, kind: "fallback" | "directive" | "advisory", rawLength: number) => void;
+}
+
+function decorateNudgeText(
+    raw: string,
+    session: Session,
+    reason: NudgeDecision["reason"],
+    externalOn: boolean,
+    visibilityMarkers: boolean,
+    includeSummaryBudgetNote: boolean,
+): string {
+    const drained = withFirstSightDrain(raw, reason, externalOn);
+    const budgeted = includeSummaryBudgetNote ? withSummaryBudgetNote(drained, externalOn) : drained;
+    return withBreakerRescueSuffix(session, withMarkerIntegrityNote(budgeted, visibilityMarkers));
+}
+
+/** Single canonical 3-branch nudge resolver (`fallback` / `decide` side-call /
+ *  `advisory` + `emergencyPressureHeld -> "gated"`) shared by all four protocol
+ *  prepare lanes (#2228, #3004). */
+export async function resolveTurnNudge(params: ResolveTurnNudgeOptions): Promise<TurnNudgeOutcome> {
+    const {
+        protocol,
+        req,
+        opts,
+        session,
+        config,
+        prompts,
+        surface,
+        visibilityMarkers,
+        nudge,
+        willInjectNudge,
+        emergencyPressureHeld,
+        decide,
+        nudgeMeta,
+        includeSummaryBudgetNote = true,
+        log,
+        buildSideBody,
+        appendNudge,
+    } = params;
+
+    if (!willInjectNudge || !nudge) {
+        return emergencyPressureHeld ? "gated" : undefined;
+    }
+
+    const sessionId = session.id;
+    const externalOn = externalSummaryEnabled(config);
+    const useDecide = decide !== undefined && nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1;
+
+    if (useDecide && ladderMode(session.metadata) === "fallback") {
+        consumeFallback(session.metadata);
+        try {
+            const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, protocol);
+            if (!rendered.text) return "skipped";
+            const wireText = decorateNudgeText(rendered.text, session, nudge.reason, externalOn, visibilityMarkers, includeSummaryBudgetNote);
+            appendNudge(wireText, "fallback", rendered.text.length);
+            if (nudgeMeta) emitNudgeInjected({ sessionId, protocol, kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
+            return "injected";
+        } catch {
+            return "skipped";
+        }
+    }
+
+    if (useDecide) {
+        const ranges = nudge.compressibleRanges ?? [];
+        const sideBody = buildSideBody(ranges);
+        const outcome = await runNudgeDecision({ req, opts, protocol, sideBody, session, log });
+        if (outcome.kind === "yes") {
+            const span = resolveDecisionRange(outcome, ranges);
+            if (!span) {
+                log("info", `[${sessionId}] [acp-decide] yes but no live range left to target — skipping injection`);
+                return "skipped";
+            }
+            const directive = buildDirectiveText(span.startRef, span.endRef, outcome.topic);
+            const wireText = decorateNudgeText(directive, session, nudge.reason, externalOn, visibilityMarkers, includeSummaryBudgetNote);
+            appendNudge(wireText, "directive", directive.length);
+            if (nudgeMeta) emitNudgeInjected({ sessionId, protocol, kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
+            return "injected";
+        }
+        log("info", `[${sessionId}] [acp-decide] tier-1 nudge arm not injected (${outcome.kind === "failed" ? `decision failed: ${outcome.detail}` : "model declined"}) — nothing sent this round`);
+        return "vetoed";
+    }
+
+    try {
+        const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, protocol);
+        if (!rendered.text) return "skipped";
+        const wireText = decorateNudgeText(rendered.text, session, nudge.reason, externalOn, visibilityMarkers, includeSummaryBudgetNote);
+        appendNudge(wireText, "advisory", rendered.text.length);
+        if (nudgeMeta) emitNudgeInjected({ sessionId, protocol, kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
+        return "injected";
+    } catch {
+        return "skipped";
+    }
+}
+
+interface OutboundTurnMetricsOptions {
+    session: Session;
+    processedMessages: CoreMessage[];
+    originalMessages: CoreMessage[];
+    systemText: string;
+    tools: unknown;
+    imageReserve: number;
+    /** Extra pre-counted tool tokens (e.g. Responses loaded tools). */
+    extraOverheadTokens?: number;
+    pairOrigin?: string;
+    /** Envelope/header message IDs for #4805 request-membership probing. */
+    incomingMsgIds?: unknown;
+    /** Message array fed to `collectRequestIds` (defaults to `processedMessages` or `originalMessages`). */
+    membershipMessages?: CoreMessage[];
+    /** Whether to run `probeRequestMembership` (default true). */
+    probeMembership?: boolean;
+}
+
+/** Shared post-prepare metering helper (#728, #1933 F1, #4805, #5952) so all
+ *  four protocol lanes record identical text/upper/membership metrics. */
+export function recordOutboundTurnMetrics(params: OutboundTurnMetricsOptions): void {
+    const msgs = params.processedMessages.length > 0 ? params.processedMessages : params.originalMessages;
+    const overhead = countSystemAndToolsTokens(params.systemText, params.tools) + (params.extraOverheadTokens ?? 0);
+    params.session.stats.localInputEstimate = estimateCoreMessagesUpper(msgs) + overhead + params.imageReserve;
+    params.session.stats.lastLocalTextEstimate = estimateCoreMessages(msgs) + overhead;
+    if (params.pairOrigin) params.session.stats.lastLocalTextEstimateOrigin = params.pairOrigin;
+    if (params.probeMembership !== false) {
+        const probeMsgs = params.membershipMessages ?? msgs;
+        probeRequestMembership(
+            params.session,
+            collectRequestIds(params.incomingMsgIds, probeMsgs),
+            params.session.stats.localInputEstimate ?? 0,
+        );
+    }
+}

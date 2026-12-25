@@ -1,7 +1,7 @@
 import { FUNCTION_ACP_TAGS_TIMESTAMPED, LEAN_HOW_TO_COMPRESS, LEAN_HOW_TO_COMPRESS_TIMESTAMPED, type CompressPromptSections } from "acp-kernel";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { AUTO_FOLD_TARGET_MIN } from "./external-summary-settings.js";
-import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
+import { resolveMessageTimestampsFromEnvOrFile } from "./config.js";
 
 export const EXTERNAL_SUMMARY_NOTE = "\n\n[External summary mode: the conversation model selects consumed ranges; the configured independent summary service generates the authoritative summary. Pass ONE 'content' string JSON-encoding an array of {startId, endId, topic?} objects (the string parameter accepts a JSON-encoded array; do not send a raw JSON array argument). summary is optional and, if supplied, only a non-authoritative hint, not the committed summary. Selected source text and read-only context are sent to the configured service using its separate credentials. All candidates failing leaves originals unchanged. This mode overrides instructions above requiring you to write the final summary.]";
 
@@ -41,7 +41,7 @@ export function messageTimestampSections(
     sections: CompressPromptSections | undefined,
     kind: "function" | "hybrid" = "function",
 ): CompressPromptSections | undefined {
-    if (!resolveMessageTimestamps(loadConfigFile().compress)) return sections;
+    if (!resolveMessageTimestampsFromEnvOrFile()) return sections;
     const out: CompressPromptSections = { ...sections };
     if (kind === "function" && out.acpTags === undefined) out.acpTags = FUNCTION_ACP_TAGS_TIMESTAMPED;
     if (out.howToCompress === LEAN_HOW_TO_COMPRESS) out.howToCompress = LEAN_HOW_TO_COMPRESS_TIMESTAMPED;

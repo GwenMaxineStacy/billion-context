@@ -73,6 +73,7 @@ export { describeExternalSummaryFailure };
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { newExternalCallId } from "./external-summary-marker.js";
 import { wrapV1Internal } from "./v1internal.js";
+import { addSummaryReentryTokens } from "./server/session-meter.js";
 
 // #247: proactive pre-forward compression. When the session's real context
 // (previous turn's upstream input_tokens) exceeds the current model's window
@@ -328,6 +329,12 @@ export interface PreflightDeps {
     v1Meta?: Record<string, unknown>;
     /** #5974: tokens by which this pass's blind view (processTurn on the client re-send) understates the ACTUAL outbound body, measured by the caller against a fresh full-pipeline rebuild (#4543-① — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about). When > 0, every fit judgment in this pass runs on the corrected scale (exit bar, futility deficit, relax triggers, tier-distillation funnel, final fitsWindow), so the walk keeps folding until the reconstruction is predicted to fit too. Absent/0 → byte-identical legacy behavior; only the bounded corrective second pass sets it. */
     viewDeltaCorrection?: number;
+    /** Optional per-session state lock acquired only around brief synchronous
+     *  state mutations (`processTurn`, `applyRanges`, tier-distill commit),
+     *  keeping the session lock released across slow remote summarization HTTP I/O. */
+    withStateLock?: <T>(fn: () => T | Promise<T>) => Promise<T>;
+    /** Pre-resolved message-timestamp flag for `applyRanges` receipts. */
+    messageTimestamps?: boolean;
 }
 
 type PreflightFailureKind = "upstream" | "exhausted" | "aborted";
@@ -1504,6 +1511,8 @@ export function deterministicDigest(entries: DigestEntry[], startRef: string, en
 }
 
 export async function preflightCompress(deps: PreflightDeps, messages: CoreMessage[]): Promise<PreflightResult> {
+    const runWithStateLock = <T>(fn: () => T | Promise<T>): Promise<T> =>
+        deps.withStateLock ? deps.withStateLock(fn) : Promise.resolve(fn());
     const limit = deps.config.modelContextLimit;
     // #1843 dual-channel accounting: fold decisions run on the TEXT channel —
     // text estimate vs `target − imageReserve`. Algebraically the same firing
@@ -1975,20 +1984,25 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 stopReason = "unavailable";
                 break;
             }
-            if (previewFoldTargetKey(deps.core, messages, deps.session.state, activeConfig, first.blockId, last.blockId) !== targetKey) {
-                deps.log("warn", `[preflight] discarded tier-distillation summary: fold targets changed while awaiting the summary`);
+            const distillCommitted = await runWithStateLock(() => {
+                if (previewFoldTargetKey(deps.core, messages, deps.session.state, activeConfig, first.blockId, last.blockId) !== targetKey) {
+                    deps.log("warn", `[preflight] discarded tier-distillation summary: fold targets changed while awaiting the summary`);
+                    return { ok: false as const };
+                }
+                const ctx: RewriteCtx = { core: deps.core, config: activeConfig, messages, session: deps.session, lastNudge: measuredNudge, messageTimestamps: deps.messageTimestamps, log: (m) => deps.log("info", m) };
+                const fold = parseCompressInput({ content: [{ startId: first.blockId, endId: last.blockId, summary: outcome.summary, topic: `preflight tier-${sourceTier + 1} distill (#2952)` }] });
+                const applied = applyRanges(fold, ctx, { loopTracking: false });
+                if (applied.outcome === "refused") {
+                    deps.log("warn", `[preflight] tier distillation apply refused: ${safePrefix(applied.text, 200)}; stopping recovery (#2952)`);
+                    return { ok: false as const };
+                }
+                addSummaryReentryTokens(deps.session, defaultCountTokens(outcome.summary));
+                return { ok: true as const };
+            });
+            if (!distillCommitted.ok) {
                 stopReason = "unavailable";
                 break;
             }
-            const ctx: RewriteCtx = { core: deps.core, config: activeConfig, messages, session: deps.session, lastNudge: measuredNudge, log: (m) => deps.log("info", m) };
-            const fold = parseCompressInput({ content: [{ startId: first.blockId, endId: last.blockId, summary: outcome.summary, topic: `preflight tier-${sourceTier + 1} distill (#2952)` }] });
-            const applied = applyRanges(fold, ctx, { loopTracking: false });
-            if (applied.outcome === "refused") {
-                deps.log("warn", `[preflight] tier distillation apply refused: ${safePrefix(applied.text, 200)}; stopping recovery (#2952)`);
-                stopReason = "unavailable";
-                break;
-            }
-            deps.session.stats.lastInputTokens += defaultCountTokens(outcome.summary);
             const after = measureEst();
             const gained = est - after;
             callsUsed += 1;
@@ -2042,29 +2056,32 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // range behind a new block, changing the visible view; refs stay
         // stable per-session snapshots (#387), but which ranges are
         // compressible under them does not.
-        const preflightNudgeBefore = deps.session.state.nudge;
-        const preflightSuppressMintBefore = deps.session.state.suppressMintingOnce;
-        const preflightOrphanSweepBefore = deps.session.state.pendingOrphanSweepMinRef;
-        const turn = deps.core.processTurn({
-            messages,
-            state: deps.session.state,
-            config: noEmergencyTruncate(ccrLoopConfig(deps.session, activeConfig)),
-            tokenCount: currentTokens,
-            renderTags: "text-only",
-            contentStore: contentStoreOf(deps.session),
+        const turn = await runWithStateLock(() => {
+            const preflightNudgeBefore = deps.session.state.nudge;
+            const preflightSuppressMintBefore = deps.session.state.suppressMintingOnce;
+            const preflightOrphanSweepBefore = deps.session.state.pendingOrphanSweepMinRef;
+            const t = deps.core.processTurn({
+                messages,
+                state: deps.session.state,
+                config: noEmergencyTruncate(ccrLoopConfig(deps.session, activeConfig)),
+                tokenCount: currentTokens,
+                renderTags: "text-only",
+                contentStore: contentStoreOf(deps.session),
+            });
+            // Preserve live nudge cadence and one-shot latches across internal
+            // preflight probe passes so preflight rounds never advance nudge
+            // cooldowns or consume one-shot host arms.
+            const adoptedState = {
+                ...t.state,
+                nudge: preflightNudgeBefore,
+                ...(preflightSuppressMintBefore !== undefined ? { suppressMintingOnce: preflightSuppressMintBefore } : {}),
+                ...(preflightOrphanSweepBefore !== undefined ? { pendingOrphanSweepMinRef: preflightOrphanSweepBefore } : {}),
+            };
+            if (preflightSuppressMintBefore === undefined) delete adoptedState.suppressMintingOnce;
+            deps.session.state = adoptedState;
+            adoptContentStore(deps.session, t.contentStore);
+            return t;
         });
-        // Preserve live nudge cadence and one-shot latches across internal
-        // preflight probe passes so preflight rounds never advance nudge
-        // cooldowns or consume one-shot host arms.
-        const adoptedState = {
-            ...turn.state,
-            nudge: preflightNudgeBefore,
-            ...(preflightSuppressMintBefore !== undefined ? { suppressMintingOnce: preflightSuppressMintBefore } : {}),
-            ...(preflightOrphanSweepBefore !== undefined ? { pendingOrphanSweepMinRef: preflightOrphanSweepBefore } : {}),
-        };
-        if (preflightSuppressMintBefore === undefined) delete adoptedState.suppressMintingOnce;
-        deps.session.state = adoptedState;
-        adoptContentStore(deps.session, turn.contentStore);
         // Absorbed pairs are hidden on the wire, so the fit check must see the
         // same reduced payload prepare* will actually forward.
         turn.messages = applyAbsorbView(turn.messages, turn.state, activeConfig, currentTokens);
@@ -2382,78 +2399,54 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // inline before #2678 hoisted it so the batch path below commits through
         // the same code (one apply path, no drifted copies). Returns false when
         // the kernel refused the fold (the caller records the skip and moves on).
-        const commitFold = (skipKey: string, startRef: string, endRef: string, summary: string, effectiveMessageIds: readonly string[], externalFold: boolean, targetKey: string): boolean => {
-            const state = deps.session.state;
-            const preview = deps.core.applyCompression({ messages, state, config: activeConfig, ranges: [{ startRef, endRef, summary }] });
-            const known = new Set(state.blocks.map((block) => block.blockId));
-            const target = preview.state.blocks.find((block) => !known.has(block.blockId));
-            if (!target || foldTargetKey(target, state) !== targetKey) {
-                deps.log("warn", `[preflight] discarded summary for ${skipKey}: fold targets changed while awaiting the summary`);
-                noteSkip(`${skipKey}: fold targets changed while awaiting the summary`);
-                skipSet.add(skipKey);
-                return false;
-            }
-            const ctx: RewriteCtx = {
-                core: deps.core,
-                config: activeConfig,
-                messages,
-                session: deps.session,
-                // #4227: pin the receipt tail to THIS round's own nudge offer —
-                // the same source/scope/moment the walk above just acted on.
-                // Without it, postCompressTail falls back to a live recompute
-                // judged on statusInputBaseline (the previous request's usage-
-                // grade input tokens): in an overflow marathon that baseline is
-                // far below the window while the ACTUAL payload is 19x over, so
-                // the tail printed "No compressible ranges remain" in the very
-                // fold whose walk logged "102 viable range(s)" (#4224/#4227).
-                lastNudge: turn.nudge,
-                log: (msg) => deps.log("info", msg),
-            };
-            const creditBefore = deps.session.stats.compressCreditTokens;
-            // Proxy-driven preflight commits fold ranges incrementally on behalf
-            // of the proxy, NOT as a model answer to a T1 nudge. Preserve
-            // `t1HarvestStall` and `lastT1FirePending` across `applyRanges` so a
-            // partial proxy preflight fold never poisons `t1HarvestStall = true`
-            // and starves future T1 compression.
-            const prevHarvestStall = deps.session.state.nudge.t1HarvestStall;
-            const prevLastT1FirePending = deps.session.state.nudge.lastT1FirePending;
-            // #2146: internal lane — must not arm the model-facing loop breaker.
-            const fold = parseCompressInput({ content: [{ startId: startRef, endId: endRef, summary, topic: deps.compressReason === "growth" ? "preflight auto-fold (growth)" : "preflight overflow compress" }] });
-            if (externalFold) for (const range of fold.ranges) range.compressCallId = newExternalCallId();
-            const applied = applyRanges(fold, ctx, { loopTracking: false });
-            deps.session.state.nudge.t1HarvestStall = prevHarvestStall;
-            deps.session.state.nudge.lastT1FirePending = prevLastT1FirePending;
-            if (applied.outcome === "refused") {
-                deps.log("warn", `[preflight] ${applied.text}`);
-                noteSkip(`${skipKey}: apply failed — ${safePrefix(applied.text.replace(/^\[Compression (?:FAILED|refused)[:\s]*/, ""), 200)}`);
-                skipSet.add(skipKey);
-                return false;
-            }
-            // #1993: a fold succeeded after an earlier rejection in this walk — the
-            // payload shrank, so the stale failure no longer describes the end
-            // state; clear it so a later exhaustion reports its own reason (and a
-            // fitting result reports none at all).
-            failure = undefined;
-            // The summary itself re-enters the payload; net its cost against
-            // both the folded size and the session's input baseline. Without a
-            // baseline currentTokens is char-based, so net the folded span's
-            // char count against it instead of the token-based credit.
-            const compressed = deps.session.stats.compressCreditTokens - creditBefore;
-            const folded = baselineKnown ? compressed : coveredMessageChars(messages, effectiveMessageIds);
-            const summaryTokens = countText(summary);
-            const saved = Math.max(0, folded - summaryTokens);
-            currentTokens = Math.max(0, currentTokens - folded + summaryTokens);
-            result.payloadEstimate = Math.max(0, result.payloadEstimate - saved);
-            decisionTokens = Math.max(0, decisionTokens - saved);
-            // The apply path (stream.ts applyRanges) already netted the gross
-            // fold out of lastInputTokens and credited compressCreditTokens;
-            // add the re-entering summary's cost back so the baseline tracks
-            // the post-fold payload size exactly once (#3450 trace: arm 1048576
-            // → −gross +summary = 1047168 after one fold).
-            deps.session.stats.lastInputTokens += defaultCountTokens(summary);
-            appliedThisRound += 1;
-            result.compressedRanges += 1;
-            return true;
+        const commitFold = async (skipKey: string, startRef: string, endRef: string, summary: string, effectiveMessageIds: readonly string[], externalFold: boolean, targetKey: string): Promise<boolean> => {
+            return runWithStateLock(() => {
+                const state = deps.session.state;
+                const preview = deps.core.applyCompression({ messages, state, config: activeConfig, ranges: [{ startRef, endRef, summary }] });
+                const known = new Set(state.blocks.map((block) => block.blockId));
+                const target = preview.state.blocks.find((block) => !known.has(block.blockId));
+                if (!target || foldTargetKey(target, state) !== targetKey) {
+                    deps.log("warn", `[preflight] discarded summary for ${skipKey}: fold targets changed while awaiting the summary`);
+                    noteSkip(`${skipKey}: fold targets changed while awaiting the summary`);
+                    skipSet.add(skipKey);
+                    return false;
+                }
+                const ctx: RewriteCtx = {
+                    core: deps.core,
+                    config: activeConfig,
+                    messages,
+                    session: deps.session,
+                    lastNudge: turn.nudge,
+                    messageTimestamps: deps.messageTimestamps,
+                    log: (msg) => deps.log("info", msg),
+                };
+                const creditBefore = deps.session.stats.compressCreditTokens;
+                const prevHarvestStall = deps.session.state.nudge.t1HarvestStall;
+                const prevLastT1FirePending = deps.session.state.nudge.lastT1FirePending;
+                const fold = parseCompressInput({ content: [{ startId: startRef, endId: endRef, summary, topic: deps.compressReason === "growth" ? "preflight auto-fold (growth)" : "preflight overflow compress" }] });
+                if (externalFold) for (const range of fold.ranges) range.compressCallId = newExternalCallId();
+                const applied = applyRanges(fold, ctx, { loopTracking: false });
+                deps.session.state.nudge.t1HarvestStall = prevHarvestStall;
+                deps.session.state.nudge.lastT1FirePending = prevLastT1FirePending;
+                if (applied.outcome === "refused") {
+                    deps.log("warn", `[preflight] ${applied.text}`);
+                    noteSkip(`${skipKey}: apply failed — ${safePrefix(applied.text.replace(/^\[Compression (?:FAILED|refused)[:\s]*/, ""), 200)}`);
+                    skipSet.add(skipKey);
+                    return false;
+                }
+                failure = undefined;
+                const compressed = deps.session.stats.compressCreditTokens - creditBefore;
+                const folded = baselineKnown ? compressed : coveredMessageChars(messages, effectiveMessageIds);
+                const summaryTokens = countText(summary);
+                const saved = Math.max(0, folded - summaryTokens);
+                currentTokens = Math.max(0, currentTokens - folded + summaryTokens);
+                result.payloadEstimate = Math.max(0, result.payloadEstimate - saved);
+                decisionTokens = Math.max(0, decisionTokens - saved);
+                addSummaryReentryTokens(deps.session, defaultCountTokens(summary));
+                appliedThisRound += 1;
+                result.compressedRanges += 1;
+                return true;
+            });
         };
         // #2678/#2667: fold several disjoint ranges in ONE external-summary call
         // so the executor's pool runs them concurrently — the pass's wall clock
@@ -2652,7 +2645,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         const candidate = assembled[ni];
                         if (candidate === undefined) continue;
                         const nom = nominations[ni];
-                        commitFold(nom.skipKey, nom.startRef, nom.endRef, candidate, nom.effectiveMessageIds, true, nom.targetKey);
+                        await commitFold(nom.skipKey, nom.startRef, nom.endRef, candidate, nom.effectiveMessageIds, true, nom.targetKey);
                     }
                 }
             }
@@ -2992,7 +2985,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                 deps.log("warn", `[preflight] fresh-parallel range ${nom.skipKey} not folded this round (${out.reason}) — re-nominated next round, walk takes over only if this lane commits nothing`);
                                 continue;
                             }
-                            commitFold(nom.skipKey, nom.startRef, nom.endRef, out.candidate, nom.effectiveMessageIds, false, nom.targetKey);
+                            await commitFold(nom.skipKey, nom.startRef, nom.endRef, out.candidate, nom.effectiveMessageIds, false, nom.targetKey);
                             committed += 1;
                         }
                         // A successful commit cleared any stale verdict via
@@ -3409,7 +3402,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     skipSet.add(skipKey);
                     break;
                 }
-                commitFold(skipKey, startRef, endRef, summary, planned.effectiveMessageIds, outcome?.external || externalFold, targetKey);
+                await commitFold(skipKey, startRef, endRef, summary, planned.effectiveMessageIds, outcome?.external || externalFold, targetKey);
                 break;
             }
             if (appliedThisRound >= maxFoldsPerRound) break;

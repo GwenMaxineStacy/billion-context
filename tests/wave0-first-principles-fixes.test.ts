@@ -206,7 +206,7 @@ test("Wave 0: responses wire preserves file_id-only input_image in split message
     const rebuilt = coreToResponses([
         { id: "u1", role: "user", contentType: "text", text: "earlier user msg" },
         { id: "u2", role: "user", contentType: "text", text: "part A\npart B", rawResponsesItem: rawMsg2 } as never,
-    ], parsed.meta);
+    ]);
     const allText = JSON.stringify(rebuilt);
     assert.ok(allText.includes("earlier user msg"), "sibling user message was dropped by fullCover");
 });

@@ -3142,6 +3142,15 @@ export function resolveMessageTimestamps(fileCompress?: CompressSettings, env: N
     return fileCompress?.messageTimestamps !== false;
 }
 
+/** Lazy variant that short-circuits on `BILI_MESSAGE_TIMESTAMPS` BEFORE
+ *  reading the config file from disk, avoiding per-turn synchronous disk I/O
+ *  whenever the env var is set. */
+export function resolveMessageTimestampsFromEnvOrFile(env: NodeJS.ProcessEnv = process.env): boolean {
+    const raw = env.BILI_MESSAGE_TIMESTAMPS;
+    if (raw !== undefined) return raw !== "0";
+    return loadConfigFile().compress?.messageTimestamps !== false;
+}
+
 /** #1660: explicit override of the zcode lane's port (env only — the store
  *  is re-derived at every bootstrap, nothing is baked at install time).
  *  Defined means a strict-port launch; undefined means the lane's sticky

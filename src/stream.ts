@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { collectBlockContent, defaultCountTokens, effectiveMessageChars, effectiveMessageTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
-import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
+import { resolveMessageTimestampsFromEnvOrFile } from "./config.js";
+import { creditCompressedTokens } from "./server/session-meter.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
@@ -51,6 +52,9 @@ import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDE
 
 export type RewriteCtx = ProxyToolCtx & {
     debug?: boolean;
+    /** Pre-resolved message-timestamp display gate so production compress
+     *  commits never perform a synchronous config-file read on disk. */
+    messageTimestamps?: boolean;
     /** #2404: this request's prepare-time nudge — the pre-fold offer the model
      *  acted on. postCompressTail bases "remaining ranges" on it (minus the
      *  just-folded spans) instead of a post-fold recompute, which would advance
@@ -1980,7 +1984,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // opt-out (file `compress.messageTimestamps: false` or env "0") keeps
         // receipts byte-identical to pre-feature master. Storage still stamps
         // unconditionally; this only gates the display span.
-        const messageTimestampsOn = resolveMessageTimestamps(loadConfigFile().compress);
+        const messageTimestampsOn = ctx.messageTimestamps ?? resolveMessageTimestampsFromEnvOrFile();
         const subagentMap = subagentSessionsOf(ctx.session);
         for (const b of changedBlocks) {
             msg += `\n${summaryFingerprintLine(b.blockId, b.summary, messageTimestampsOn ? blockCoverageTimes(b, res.state) : null)}`;
@@ -2022,14 +2026,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // out immediately and keep them as a credit the usage recorders apply,
         // so the next nudge decision sees post-compress reality instead of
         // re-firing on the stale pre-compress number (#252 double-inject).
-        ctx.session.stats.compressCreditTokens = (ctx.session.stats.compressCreditTokens ?? 0) + r.tokensCompressed;
-        // #1911: deliberately NO estimate fallback here. Writing viewTokens − S
-        // into lastInputTokens would leave an estimate-grade value in a
-        // usage-grade field (source stays "usage") and arm kernel context-space
-        // truncation differently from master — mid-history rewrites that break
-        // the #1592 render contract (proven by A/B on fold-round2-shape).
-        // Zero-baseline sessions are handled by the existing #728 machinery.
-        ctx.session.stats.lastInputTokens = Math.max(0, ctx.session.stats.lastInputTokens - r.tokensCompressed);
+        creditCompressedTokens(ctx.session, r.tokensCompressed);
         // #1387: post-compress snapshot / stop signal ride on the netted
         // (post-compress) token count, matching what the next turn sees.
         // #2404: base the "remaining ranges" on this request's pre-fold offer

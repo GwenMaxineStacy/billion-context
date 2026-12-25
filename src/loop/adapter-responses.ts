@@ -7,7 +7,8 @@ import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { hashId, strippedResponseIdWarning } from "../util.js";
 import { jsonTextIfUnderLimit } from "../large-json.js";
-import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
+import { createIdentityStreamFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
+import { createCanonicalEchoFilter } from "./echo-pipeline.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { estimateJsonBytes, SAFE_WHOLE_STRING_BYTES } from "../large-json.js";
@@ -290,23 +291,10 @@ export function createResponsesAdapter(
             // — the absorb section exists on this request's wire iff absorbName
             // was resolved for it).
             const absorbArmedLocal = absorbName !== undefined;
-            const makeFilter = () => composeStreamFilters(
-                composeStreamFilters(
-                    createTagEchoFilter((snippet, duringDrain) => {
-                        const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag";
-                        loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                    }, (snippet) => {
-                        // #2190: residue audit — log-only, see plugin.ts twins.
-                        loggerLog("warn", `[tag-echo] filter released echo-residue-shaped bytes (#2190): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                    }, absorbArmedLocal, shippedRequestText),
-                    createMarkerLineFilter((snippet) => {
-                        loggerLog("warn", `[marker-echo] stripped model-emitted ACP confirmation marker: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                    }),
-                ),
-                createBiliArtifactFilter((snippet) => {
-                    loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                }),
-            );
+            const makeFilter = () => createCanonicalEchoFilter({
+                absorbInstructed: absorbArmedLocal,
+                requestText: shippedRequestText,
+            });
             const tagFilter = makeFilter();
             // Unified ACP invariant: reasoning summaries are the thinking channel —
             // identity filters, byte-verbatim (never rewritten; matches the

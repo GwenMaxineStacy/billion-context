@@ -40,7 +40,9 @@ billion-context/
 │   │   ├── responses-ordering.ts #   #564 Responses assistant-run ordering repair + producer-owned turn-separator provenance (#2627)
 │   │   ├── responses-separator.ts #   Canonical Responses turn-separator literal and carrier predicates (#2627)
 │   │   ├── session-lane.ts       #   Wire-lane switch recorder: one loud line per session wire-lane switch (bounded cross-wire loss list), previous lane persisted in session metadata (#7439 C5 / #7684)
+│   │   ├── session-meter.ts      #   Authoritative monotonic provenance manager for lastInputTokens (overflow-arm > usage > estimate) and compress credit accounting
 │   │   ├── side-request.ts       #   Tool-surface check for auxiliary side requests
+│   │   ├── turn-prep-engine.ts   #   Canonical standing ACP system prompt builder, 3-branch nudge resolver, and post-prepare outbound turn metrics shared by all 4 protocol lanes and round-2 rebuilds
 │   │   ├── attribution-status.ts #   Takeover-failure visibility from host attribution reports (#3581)
 │   │   ├── dsh-authored-compaction.ts #   Bili-authored dsh compaction: answers the summarize call locally (#3733)
 │   │   ├── fastpath.ts           #   Watermark fastpath: full-resend turns decode head + tail only (#5403)
@@ -245,6 +247,7 @@ billion-context/
 │   │   ├── adapter-responses.ts  #   Responses API adapter (+ over-long id healing)
 │   │   ├── adapter-google.ts     #   Google wire adapter
 │   │   ├── cache-control.ts      #   Explicit Anthropic cache_control breakpoints (#1637)
+│   │   ├── echo-pipeline.ts      #   Canonical 3-stage streaming echo filter pipeline (render tag + forged marker + bili artifact) shared by all loop adapters and plugin passthrough pipes
 │   │   └── tag-echo-filter.ts    #   Streaming-safe stripper for model-echoed render tags (#206); tool args byte-exact
 │   ├── agent/                    # Thin agent-side plugins (per-host, each with a -native variant)
 │   │   ├── shared.ts             #   Host plan/bootstrap shared helpers (BILLION_CONTEXT_PLUGIN gate)

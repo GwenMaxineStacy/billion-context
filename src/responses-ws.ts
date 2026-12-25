@@ -25,6 +25,7 @@ import { BILI_TUNNEL_HEADER } from "./tunnel-guard.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings, sseEventData } from "./sse-util.js";
 import type { WsBridgeCodec, WsBridgeContext, WsBridgeSession } from "./ws-bridge.js";
 import { UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
+import { SKIP_SSE_KEEPALIVE_PROP } from "./transport/response-sink.js";
 
 type JsonObject = Record<string, unknown>;
 type DiagnosticLog = (level: "debug" | "info" | "warn", message: string) => void;
@@ -1083,7 +1084,6 @@ function errorFrame(code: string, message: string, status = 400): string {
     return JSON.stringify({ type: "error", status, error: { type: "invalid_request_error", code, message } });
 }
 
-const SKIP_SSE_KEEPALIVE_PROP = Symbol.for("bili.skipSseKeepalive");
 const WS_SSE_BUFFER_CAP = 64 * 1024 * 1024;
 
 const WS_CLIENT_PING_INTERVAL_MS = 15_000;

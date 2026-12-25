@@ -129,6 +129,7 @@ const PENDING_REF_SPAN = new RegExp("^\\s*" + REFS_RUN + "(?:\\s*(?:[\\u2013\\u2
 // else is prose wearing tags — PAIRED must not match it.
 const PAIRED_BODY = "\\s*(?:" + REFS_RUN + ")?\\s*";
 const PAIRED = new RegExp("\x3c" + NAME + "(?:\\s[^<>]*)?>(" + PAIRED_BODY + ")" + "\x3c\\/" + NAME + ">");
+const PAIRED_G = new RegExp(PAIRED.source, "g");
 // An orphan refs run sitting directly against a close tag: the open half was
 // consumed by another branch (or never came), and stripping the close alone
 // leaves the refs behind as residue (#2023). The unit — run plus close — is
@@ -139,11 +140,14 @@ const PAIRED = new RegExp("\x3c" + NAME + "(?:\\s[^<>]*)?>(" + PAIRED_BODY + ")"
 // owns paired closes, #1720). Whole-text: applied to UNMATCHED closes only
 // (see orphanCloseSpans) so a ref cited inside a prose-wearing pair survives.
 const ORPHAN_REF_CLOSE = new RegExp("(?<![\\w>])" + REFS_RUN + "\\s*\x3c\\/" + NAME + "(?=[\\s>])[^<>]{0,32}>");
+const ORPHAN_REF_CLOSE_G = new RegExp(ORPHAN_REF_CLOSE.source, "g");
 // Same unit anchored to the END of a string: the refs run immediately
 // preceding an unmatched close (whole-text orphan pass).
 const ORPHAN_RUN_BEFORE = new RegExp("(?<![\\w>])" + REFS_RUN + "\\s*$");
 const LONE_OPEN = new RegExp("\x3c" + NAME + "(?:\\s[^<>]*)?>");
+const LONE_OPEN_G = new RegExp(LONE_OPEN.source, "g");
 const LONE_CLOSE = new RegExp("\x3c\\/" + NAME + "(?=[\\s>])[^<>]{0,32}>");
+const LONE_CLOSE_G = new RegExp(LONE_CLOSE.source, "g");
 // #2190: a ref body closed by a DEGENERATE close name (any short word — the
 // drift set is open; the attested census alone has p/a/ap/apc/cap/ck/div/
 // warn/aph/ambient/apm). Whole-span strip only: the open must be a valid
@@ -170,6 +174,7 @@ const DEGEN_PAIR = new RegExp("\x3c" + NAME + "(?:\\s[^<>]*)?>\\s*m\\d{4,}\\s*\x
 // every fast path verbatim with zero warns. The slash is MANDATORY here so a
 // genuine unterminated opening (<name …>) still takes the swallow/hold path.
 const SELF_CLOSE = new RegExp("\x3c" + NAME + "(?:\\s[^<>]*)?\\/>");
+const SELF_CLOSE_G = new RegExp(SELF_CLOSE.source, "g");
 // A suffix of the buffer that could still grow into a render tag: either an
 // unterminated \x3c<name> … opening (attrs so far, no \x3e yet — the
 // mangled \x3c<name>=… form counts too, #2066), a short
@@ -245,6 +250,7 @@ const BROKEN_ATTRS = new RegExp("\x3c" + NAME + "\\s[^<>]*(?=\x3c)");
 // real element name carry no `=`, and a properly formed render tag matches
 // LONE_OPEN/PAIRED, not this.
 const MANGLED_OPEN = new RegExp("\x3c" + NAME + "\\s*=\\s*[^<>]*>");
+const MANGLED_OPEN_G = new RegExp(MANGLED_OPEN.source, "g");
 const DEFINITE_TAIL = new RegExp("^\x3c" + NAME + "\\s|^\x3c" + NAME + "=|^\x3c\\/" + NAME);
 const OPEN_WITH_ATTRS = new RegExp("^\x3c" + NAME + "\\s");
 // #6557: a model-emitted opening whose `type` names a TOOL lane
@@ -341,11 +347,11 @@ function degenCloseAfterRef(s: string): { start: number; end: number } | null {
  *  (#1720 prose-wearing pairs keep their content). */
 function orphanCloseSpans(s: string): { start: number; end: number }[] {
     const events: { idx: number; open: boolean }[] = [];
-    const reO = new RegExp(LONE_OPEN.source, "g");
-    const reC = new RegExp(LONE_CLOSE.source, "g");
+    LONE_OPEN_G.lastIndex = 0;
+    LONE_CLOSE_G.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = reO.exec(s)) !== null) events.push({ idx: m.index, open: true });
-    while ((m = reC.exec(s)) !== null) events.push({ idx: m.index, open: false });
+    while ((m = LONE_OPEN_G.exec(s)) !== null) events.push({ idx: m.index, open: true });
+    while ((m = LONE_CLOSE_G.exec(s)) !== null) events.push({ idx: m.index, open: false });
     events.sort((a, b) => a.idx - b.idx);
     const spans: { start: number; end: number }[] = [];
     let depth = 0;
@@ -353,7 +359,7 @@ function orphanCloseSpans(s: string): { start: number; end: number }[] {
         if (ev.open) {
             depth++;
         } else if (depth === 0) {
-            const cm = new RegExp(LONE_CLOSE.source).exec(s.slice(ev.idx));
+            const cm = LONE_CLOSE.exec(s.slice(ev.idx));
             if (cm) spans.push({ start: ev.idx, end: ev.idx + cm[0].length });
         } else {
             depth--;
@@ -514,7 +520,7 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
         out = out.slice(0, open.index);
         break;
     }
-    out = out.replace(new RegExp(PAIRED.source, "g"), "");
+    out = out.replace(PAIRED_G, "");
     // #2023: a refs run sitting directly against an UNMATCHED close is residue
     // (its open was consumed elsewhere or never came) and goes with the close.
     // A close inside any pair — even a prose-wearing one — belongs to that
@@ -531,12 +537,12 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
         }
     }
     out = out
-        .replace(new RegExp(PAIRED.source, "g"), "")
+        .replace(PAIRED_G, "")
         .replace(DEGEN_PAIR, "")
-        .replace(new RegExp(SELF_CLOSE.source, "g"), "")
-        .replace(new RegExp(LONE_OPEN.source, "g"), "")
-        .replace(new RegExp(MANGLED_OPEN.source, "g"), "")
-        .replace(new RegExp(LONE_CLOSE.source, "g"), "")
+        .replace(SELF_CLOSE_G, "")
+        .replace(LONE_OPEN_G, "")
+        .replace(MANGLED_OPEN_G, "")
+        .replace(LONE_CLOSE_G, "")
     // #2862: dead ref-close units (ref + unterminated close head, mid-text or
     // at EOF). Position matters twice: BEFORE the truncate passes — TRUNC_CLOSE
     // eats the \x3c/name tail first and would leave the bare ref behind (the
@@ -552,12 +558,12 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
     // and stays content-preserved (#1760); such sightings remain observable via
     // the residue audits.
     if (attested || out !== text) {
-        out = out.replace(new RegExp(DEAD_REF_CLOSE.source, "g"), "");
+        out = out.replace(DEAD_REF_CLOSE, "");
     }
     out = out
-        .replace(new RegExp(TRUNC_OPEN.source), "")
-        .replace(new RegExp(TRUNC_CLOSE.source), "")
-        .replace(new RegExp(TRUNC_REF_CLOSE.source), "")
+        .replace(TRUNC_OPEN, "")
+        .replace(TRUNC_CLOSE, "")
+        .replace(TRUNC_REF_CLOSE, "")
         .replace(MARKER_LINE, "");
     return stripBiliArtifacts(out);
 }
@@ -706,6 +712,8 @@ const TC_PARAM_REF_RAW = new RegExp(
     "i"
 );
 
+const TC_CLOSE_GI = new RegExp(TC_CLOSE.source, "gi");
+
 /** Span of a whole-field tool-call emission: from the field start (after
  *  leading whitespace) through the last call close. Null when the field is
  *  not shaped as one. Pure shape — the caller gates the drop on
@@ -716,7 +724,8 @@ export function toolCallEmissionSpan(text: string): { start: number; end: number
     if (t.length === 0 || !TC_OPEN_AT_START.test(t)) return null;
     if (!TC_PARAM_REF.test(t) || !TC_PARAM_SUMMARY.test(t)) return null;
     let end = -1;
-    for (const m of t.matchAll(new RegExp(TC_CLOSE.source, "gi"))) end = m.index + m[0].length;
+    TC_CLOSE_GI.lastIndex = 0;
+    for (const m of t.matchAll(TC_CLOSE_GI)) end = m.index + m[0].length;
     if (end === -1) return null;
     return { start: lead, end: lead + end };
 }
@@ -1154,11 +1163,11 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
      *  or \x3e (#644) is not this unit. */
     const stripDeadRefCloses = (s: string, attested = false): string => {
         if ((!attested && !droppedAny) || !s.includes("\x3c/")) return s;
-        const re = new RegExp(DEAD_REF_CLOSE.source, "g");
+        DEAD_REF_CLOSE.lastIndex = 0;
         let out = "";
         let last = 0;
         let mm: RegExpExecArray | null;
-        while ((mm = re.exec(s)) !== null) {
+        while ((mm = DEAD_REF_CLOSE.exec(s)) !== null) {
             if (mm.index === 0 && lastEmitted !== "" && /[\w>]/.test(lastEmitted)) continue;
             out += s.slice(last, mm.index);
             last = mm.index + mm[0].length;
@@ -1168,8 +1177,8 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
     };
     const deadUnitIn = (s: string): boolean => {
         if (!s.includes("\x3c/")) return false;
-        const re = new RegExp(DEAD_REF_CLOSE.source, "g");
-        return re.exec(s) !== null;
+        DEAD_REF_CLOSE.lastIndex = 0;
+        return DEAD_REF_CLOSE.exec(s) !== null;
     };
     /** Character immediately before the refs run of an orphan-unit match —
      *  within the buffer, or the last emitted char when the run sits at the
@@ -1352,9 +1361,8 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             // suffices.
             let r = ORPHAN_REF_CLOSE.exec(buf);
             if (r !== null && /[\w>]/.test(charBeforeRun(r, buf))) {
-                const rescan = new RegExp(ORPHAN_REF_CLOSE.source, "g");
-                rescan.lastIndex = r.index + 1;
-                r = rescan.exec(buf);
+                ORPHAN_REF_CLOSE_G.lastIndex = r.index + 1;
+                r = ORPHAN_REF_CLOSE_G.exec(buf);
             }
             // A mangled open (<name=...>) is a complete self-contained tag:
             // drop it in place, no swallow (a following close dies via
@@ -1619,12 +1627,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 // over-budget-or-EOF tail is content unless it is refs-only —
                 // an imitated marker list (#2023), not a citation; only a
                 // truncated open/close tail is dead markup.
-                const t = new RegExp(TRUNC_OPEN.source).exec(rest);
+                const t = TRUNC_OPEN.exec(rest);
                 if (t) {
                     dropSwallowSpan(t[0], true);
                     result = rest.slice(0, t.index);
                 } else {
-                    const tc = new RegExp(TRUNC_CLOSE.source).exec(rest);
+                    const tc = TRUNC_CLOSE.exec(rest);
                     if (tc) {
                         dropSwallowSpan(tc[0], true);
                         result = rest.slice(0, tc.index);
@@ -1652,13 +1660,13 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                             held = "";
                             swallowUntilClose = false;
                             if (payload === "") break;
-                            const t2 = new RegExp(TRUNC_OPEN.source).exec(payload);
+                            const t2 = TRUNC_OPEN.exec(payload);
                             if (t2 !== null) {
                                 dropSwallowSpan(t2[0], true);
                                 r += payload.slice(0, t2.index);
                                 break;
                             }
-                            const tc2 = new RegExp(TRUNC_CLOSE.source).exec(payload);
+                            const tc2 = TRUNC_CLOSE.exec(payload);
                             if (tc2 !== null) {
                                 dropSwallowSpan(tc2[0], true);
                                 r += payload.slice(0, tc2.index);
@@ -1684,12 +1692,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     }
                 }
             } else {
-                const t = new RegExp(TRUNC_OPEN.source).exec(rest);
+                const t = TRUNC_OPEN.exec(rest);
                 if (t) {
                     drop(t[0], true);
                     result = rest.slice(0, t.index);
                 } else {
-                    const tc = new RegExp(TRUNC_CLOSE.source).exec(rest);
+                    const tc = TRUNC_CLOSE.exec(rest);
                     if (tc) {
                         drop(tc[0], true);
                         result = rest.slice(0, tc.index);

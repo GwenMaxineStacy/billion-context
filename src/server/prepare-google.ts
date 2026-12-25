@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { renderNudgeText, viableRanges } from "acp-kernel";
+import { viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
@@ -8,19 +8,18 @@ import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdP
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { currentCalibrationFactor } from "../util.js";
-import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "./prepare-helpers.js";
-import { runNudgeDecision } from "./upstream-target.js";
+import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "./prepare-helpers.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
+import { buildDecisionPrompt, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../compress-breaker.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { serializeBodySafe } from "../large-json.js";
@@ -28,13 +27,13 @@ import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { recordConflict } from "../conflict-watch.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
-import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, RULE_TOOL_GOOGLE, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, RULE_TOOL_GOOGLE, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, retrieveToolsFor } from "../compress-tool.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { buildBlockOpsSystemPrompt } from "acp-kernel";
-import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, retrieveToolName } from "../store.js";
+import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, dropRetrievals, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
-import { autoFoldEngaged, autoFoldFloor, conversationPromptSections, externalSummaryEnabled, growthFoldingArmed, messageTimestampSections } from "../external-summary-surface.js";
+import { externalSummaryEnabled } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
@@ -52,6 +51,7 @@ import { reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./co
 import { evaluateNudgePolicy } from "./nudge-policy.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "../storage/egress-record.js";
+import { buildStandingCompressPrompt, buildTagsOnlyStandingPrompt, recordOutboundTurnMetrics, resolveTurnNudge } from "./turn-prep-engine.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
     const last = contents[contents.length - 1];
@@ -125,6 +125,8 @@ export async function prepareGoogle(
     let googleOutboundSystem: string | undefined;
     let systemInstruction: GoogleSystemInstruction | undefined = parsed.systemInstruction;
     let processedMessages: CoreMessage[] = [];
+    let attachedRetrievals: PendingRetrieval[] = [];
+    let attachedRetrievalNoteIds: string[] = [];
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let nudge: NudgeDecision | undefined;
@@ -316,6 +318,13 @@ export async function prepareGoogle(
         // checkpoint framing in resent history AND decimated fold coverage;
         // detection runs BEFORE reconcileFoldCoverage/processTurn. No known
         // dsh+google traffic yet — this closes the same hole on the fourth wire.
+        // #6061: honour a generation boundary armed on an earlier request
+        // (parity with prepare-anthropic).
+        if (reconcileNativeCompactionBoundary(session)) {
+            googleRebased = true;
+            log("info", `[${sessionId}] [acp-gen-boundary] ref ledger belongs to a previous generation — ACP compression state rebased onto the current one`);
+        }
+        let dshRebased = false;
         if (!isTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
             const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
@@ -328,7 +337,7 @@ export async function prepareGoogle(
                     recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
                     log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
                     markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
+                    dshRebased = reconcileNativeCompactionBoundary(session);
                 }
             }
         }
@@ -352,7 +361,7 @@ export async function prepareGoogle(
         await yieldToEventLoop();
         let willInjectNudge = false;
         let emergencyPressureHeld = false;
-        emptyTurnPreserved = shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, googleRebased);
+        emptyTurnPreserved = shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, googleRebased || dshRebased);
         if (emptyTurnPreserved) {
             log("info", `[${sessionId}] zero-message google request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
             processedMessages = [];
@@ -409,7 +418,7 @@ export async function prepareGoogle(
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = stripKernelSummaries(turn.messages, turn.state);
-        {
+        if (!dshRebased) {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
                 recordConflict(session, "id-churn-adoption", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known; fold-reconcile re-anchored every covered id (0 unmatched) — bili-side id re-mint across builds (#3642), not a client rewrite — no compaction boundary (#4131)`);
@@ -423,6 +432,13 @@ export async function prepareGoogle(
         applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
         reapOrphansLogged(session, msgs, log, sessionId);
         if (emergencyPressureHeld && nudgeOutcome === undefined) nudgeOutcome = "gated";
+        }
+        // [#1271/#1343] plugin mode CCR retrieval parity with Anthropic/OpenAI.
+        if (pluginMode && ccrEnabled(session)) {
+            reconcileReloadedRetrievals(session);
+            pruneExpiredRetrievals(session);
+            attachedRetrievals = snapshotPendingRetrievals(session);
+            if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
         }
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
@@ -446,10 +462,20 @@ export async function prepareGoogle(
         // and round-2 re-requests — skipping them here would fork the prefix
         // at every fold and collapse the upstream cache hit.
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
-        else if (!isTitleGen && renderStrategy !== "none") {
+        if (laneDecisions.compressSurfaceOn) {
+            sysParts.push(buildStandingCompressPrompt({
+                prompts,
+                surface,
+                config,
+                visibilityMarkers,
+                mcpDialectNote: laneDecisions.mcpDialect,
+                blockOpsActive,
+                protocolKind: "function",
+            }));
+            acpStandingPushed = true;
+        } else if (!isTitleGen && renderStrategy !== "none") {
             // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
-            const tagsOnly = buildAcpTagsOnlyPrompt("function", prompts, messageTimestampSections(surface?.promptSections));
+            const tagsOnly = buildTagsOnlyStandingPrompt(prompts, surface, "function");
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
         }
         // #4305: standing generation-boundary note — rides the ACP standing block,
@@ -496,60 +522,36 @@ export async function prepareGoogle(
         if (sysNotes.length > 0) {
             rebuiltContents = appendGoogleNudge(rebuiltContents, sysNotes.join("\n\n---\n\n"), model);
         }
-        if (willInjectNudge && nudge) {
-            // #2228: model-decided timing (see prepareAnthropic for the policy):
-            // gentle/over-limit T1 arms ask the model first; EMERGENCY and
-            // tier>=2 keep the legacy advisory.
-            const useDecide = decide !== undefined && nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1;
-            if (useDecide && ladderMode(session.metadata) === "fallback") {
-                consumeFallback(session.metadata);
-                try {
-                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "google");
-                    const renderedWithPayload = rendered.text;
-                    if (rendered.text) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
-                        nudgeOutcome = "injected";
-                    } else {
-                        nudgeOutcome = "skipped";
-                    }
-                } catch {
-                    nudgeOutcome = "skipped";
-                }
-            } else if (useDecide) {
-                const ranges = nudge.compressibleRanges ?? [];
-                const sideBody: Record<string, unknown> = { ...parsed, contents: [...rebuiltContents, { role: "user", parts: [{ text: buildDecisionPrompt(ranges) }] }], tools: toolsOut, systemInstruction, generationConfig: { ...(parsed.generationConfig ?? {}), maxOutputTokens: decide.maxTokens } };
+        nudgeOutcome = await resolveTurnNudge({
+            protocol: "google",
+            req,
+            opts,
+            session,
+            config,
+            prompts,
+            surface,
+            visibilityMarkers,
+            nudge,
+            willInjectNudge,
+            emergencyPressureHeld,
+            decide,
+            includeSummaryBudgetNote: false,
+            log,
+            buildSideBody: (ranges) => {
+                const sideBody: Record<string, unknown> = { ...parsed, contents: [...rebuiltContents, { role: "user", parts: [{ text: buildDecisionPrompt(ranges) }] }], tools: toolsOut, systemInstruction, generationConfig: { ...(parsed.generationConfig ?? {}), maxOutputTokens: decide!.maxTokens } };
                 stripDecisionReasoningFields("google", sideBody);
-                const outcome = await runNudgeDecision({ req, opts, protocol: "google", sideBody, session, log });
-                if (outcome.kind === "yes") {
-                    const span = resolveDecisionRange(outcome, ranges);
-                    if (span) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
-                        nudgeOutcome = "injected";
-                    } else {
-                        nudgeOutcome = "skipped";
-                        log("info", `[${sessionId}] [acp-decide] yes but no live range left to target — skipping injection`);
-                    }
-                } else {
-                    nudgeOutcome = "vetoed";
-                    // #3004: arm-level delivery truth (see the openai-lane note).
-                    log("info", `[${sessionId}] [acp-decide] tier-1 nudge arm not injected (${outcome.kind === "failed" ? `decision failed: ${outcome.detail}` : "model declined"}) — nothing sent this round`);
-                }
-            } else {
-                try {
-                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "google");
-                    const renderedWithPayload = rendered.text;
-                    if (rendered.text) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
-                        nudgeOutcome = "injected";
-                    } else {
-                        nudgeOutcome = "skipped";
-                    }
-                } catch {
-                    nudgeOutcome = "skipped";
-                }
-            }
-        } else if (emergencyPressureHeld) {
-            nudgeOutcome = "gated";
+                return sideBody;
+            },
+            appendNudge: (wireText) => {
+                rebuiltContents = appendGoogleNudge(rebuiltContents, wireText, model);
+            },
+        });
+        // [#1343/#1457] surface any earlier undelivered retrieve note (parity with Anthropic/OpenAI).
+        const retrNotes = snapshotRetrievalNotes(session);
+        const retrNote = renderRetrievalNotes(retrNotes);
+        if (retrNote) {
+            rebuiltContents = appendGoogleNudge(rebuiltContents, retrNote, model);
+            attachedRetrievalNoteIds = retrNotes.map((n) => n.id);
         }
     } catch (err) {
         // Envelope fault (malformed / re-anchor): hard 400 with the
@@ -564,6 +566,7 @@ export async function prepareGoogle(
         if (err instanceof EgressAuthorityRejectError) throw err;
         if (err instanceof EgressInvariantFaultError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
     }
 
@@ -580,9 +583,17 @@ export async function prepareGoogle(
     // responses lanes (same estimateCoreMessages caliber, projected thinking
     // mass included); title-gen side requests skip like the rows above.
     if (!isTitleGen) {
-        session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(googleOutboundSystem ?? "", toolsOut);
-        if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
+        const imageReserve = imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin);
+        recordOutboundTurnMetrics({
+            session,
+            processedMessages,
+            originalMessages,
+            systemText: googleOutboundSystem ?? "",
+            tools: toolsOut,
+            imageReserve,
+            pairOrigin: upstreamOrigin || undefined,
+            incomingMsgIds,
+        });
     }
     // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
     if (!emptyTurnPreserved) {
@@ -600,7 +611,7 @@ export async function prepareGoogle(
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
+    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

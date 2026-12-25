@@ -44,6 +44,25 @@ import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSo
 import { preferKiroConversationIdentity } from "../kiro.js";
 import { personaConversationOrder, type SessionOrderResolution } from "../session-resolve.js";
 
+const turnPipelineLocks = new Map<string, Promise<unknown>>();
+
+/** Per-session serialization for main-turn prepare + preflight pipelines,
+ *  decoupled from `withSessionLock(session)` so slow remote preflight
+ *  summarization HTTP I/O never blocks concurrent `/__bili/plugin/tool`,
+ *  status, or state-read operations on the same session. */
+async function withTurnPipelineLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = turnPipelineLocks.get(sessionId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(() => fn());
+    turnPipelineLocks.set(sessionId, next);
+    try {
+        return await next;
+    } finally {
+        if (turnPipelineLocks.get(sessionId) === next) {
+            turnPipelineLocks.delete(sessionId);
+        }
+    }
+}
+
 /** #5686: fork visibility on the server side. The raw stamped id is the
  *  steady state (silent); a #5095 lane-token derived lane is the incident
  *  class → warn level. */
@@ -1797,142 +1816,28 @@ async function handleRequest(
             )
             : undefined;
         const auxSidecar = zcodeMemory ?? qoderSideTask;
+        // #7525 GA: stamped conversation ids ride verbatim across all four
+        // protocols; only Claude Code's #5095 per-dispatch lane token invokes
+        // personaConversationOrder to carve out an isolated subagent lane.
         const conversation = auxSidecar !== undefined ? auxSidecar : protocol === "google"
-            // #2730: the google lane is persona-aware too — dsh stamps its one
-            // conversation id on every wire including gemini (`x-bili-plugin: dsh`
-            // is wire-agnostic, dsh-native.ts; MODEL_API_SUFFIX routes google
-            // paths), so a review persona would otherwise merge into the main
-            // session exactly like #1916/#2203 did on the other wires. The
-            // same order resolver as the other lanes; #7525 GA: the stamped
-            // id rides verbatim (no fork lanes left to route into). An empty
-            // systemInstruction is non-anchoring (kernel anchor semantics):
-            // ride the verbatim id — never route empty-tag traffic through
-            // the order resolver.
-            ? (!dshDeclaredPersona && dshPersona && !sideRequestLike
-                ? (personaSystemText === ""
-                      ? (googleIdentity?.value ?? googleSignal)
-                      : personaConversationOrder(
-                          googleIdentity?.value ?? googleSignal,
-                          personaSystemText,
-                          undefined,
-                          onSessionResolveEvent,
-                      ))
-                  : (googleIdentity?.value ?? googleSignal))
+            ? (googleIdentity?.value ?? googleSignal)
             : protocol === "anthropic"
-            ? // #970: a subagent's conversation value gets its own
-              // `<id>|sub:<agent-id>` namespace so it lands on its own session
-              // (own lock chain, own compression state) instead of queueing
-              // behind the main turn. The identity itself is NOT rewritten:
-              // affinityToken/clientLabel below keep consuming the raw value
-              // so upstream prefix caches and the UI label stay continuous
-              // across main and subagent sessions.
-              (claudeSub !== undefined && opts.subagentSplit !== false
+            ? (claudeSub !== undefined && opts.subagentSplit !== false
                   ? claudeSubagentSplit(anthropicIdentity?.value ?? anthropicSignal, req.headers, systemTextsForSplit)
-                  : !dshDeclaredPersona && dshPersona && !sideRequestLike
-                    // #2241: continuity-aware anchor (pre-GA name) — #7525 GA:
-                    // the stamped id rides verbatim; the resolver is consulted
-                    // only so a lane token could carve its own lane (none on
-                    // this wire).
-                    ? (personaSystemText === ""
-                          // An empty system is non-anchoring (kernel anchor
-                          // semantics): ride the verbatim id — never route
-                          // empty-tag traffic through the order resolver
-                          // (codex turn-1 shape keys by its session header).
-                           ? (anthropicIdentity?.value ?? anthropicSignal)
-                           : personaConversationOrder(
-                               anthropicIdentity?.value ?? anthropicSignal,
-                               personaSystemText,
-                               undefined,
-                               onSessionResolveEvent,
-                           ))
-                     : claudeAnthropicPersonaOrderApplies(req.headers) && opts.subagentSplit !== false
-                       && !sideRequestLike && personaSystemText !== ""
-                       // #4352: header-less claude code subagents (VS Code
-                       // build) ride the raw parent id; the resolver is
-                       // consulted only so a #5095 lane token can carve the
-                       // dispatch onto its own lane (#2944; the |sub:<fp>
-                       // fork retired with the #7525 GA content ladder).
-                       // #5095 D1-C: when the bili SubagentStart hook's token
-                       // rides the first user message, the resolver keys the
-                       // dispatch per-TOKEN — parallel same-type dispatches
-                       // stop merging on the persona fingerprint (token wins:
-                       // uniqueness by construction, no prompt-collision bet).
-                       // Without a token the stamped id rides verbatim.
-                       ? personaConversationOrder(
-                           anthropicIdentity?.value ?? anthropicSignal,
-                           personaSystemText,
-                           claudeSubagentLaneTokenOf((parsed as AnthropicRequestBody).messages),
-                           onSessionResolveEvent,
-                         )
-                       : anthropicIdentity?.value ?? anthropicSignal)
-             : protocol === "openai"
-              ? (!dshDeclaredPersona && dshPersona && !sideRequestLike && personaSystemText !== ""
+                  : claudeAnthropicPersonaOrderApplies(req.headers) && opts.subagentSplit !== false
+                    && !sideRequestLike && personaSystemText !== ""
                     ? personaConversationOrder(
-                          openaiIdentity?.value ?? openaiSignal,
-                          personaSystemText,
-                          undefined,
-                          onSessionResolveEvent,
+                        anthropicIdentity?.value ?? anthropicSignal,
+                        personaSystemText,
+                        claudeSubagentLaneTokenOf((parsed as AnthropicRequestBody).messages),
+                        onSessionResolveEvent,
                       )
-                    : openaiIdentity?.value ?? openaiSignal)
+                    : anthropicIdentity?.value ?? anthropicSignal)
+            : protocol === "openai"
+              ? (openaiIdentity?.value ?? openaiSignal)
               : codexTurn
-                // Trusted Codex turn id enters the verbatim session chain
-                // directly — do NOT route it through subagentNamespace (the
-                // kernel's empty-instructions non-anchoring path is left
-                // untouched for metadata-less clients).
                 ? codexTurn.value
-                 : !dshDeclaredPersona && dshPersona && !sideRequestLike && ((parsed as ResponsesRequestBody).instructions ?? "") !== ""
-                   // #2203: parity with the anthropic/openai lanes —
-                   // dsh-over-Responses consults the same resolver; #7525 GA:
-                   // the stamped id rides verbatim (the |sub:<fp> auto-review
-                   // fork retired with the content ladder). Must sit BEFORE the
-                   // stableSystemAnchor branch below so a plugin request never
-                   // takes the plain-proxy verbatim anchor.
-                   // Empty instructions = non-anchoring (verbatim id).
-                    ? personaConversationOrder(
-                          responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
-                          (parsed as ResponsesRequestBody).instructions ?? "",
-                          undefined,
-                          onSessionResolveEvent,
-                      )
-                 : opts.stableSystemAnchor && pluginAgentHeader(req.headers) === undefined
-                   // #1085: with anchoring on (plain-proxy mode only — see the
-                   // prepare* gates), instruction drift is the expected event —
-                   // the sticky head-system anchor absorbs it (trailing update
-                   // notes), so keying a changed-instructions request into a
-                   // `|sub:<fp>` session would orphan the anchor state and
-                   // defeat the feature. Plugin requests keep default identity
-                   // derivation because they never get anchored. Same
-                   // verbatim-identity treatment as the trusted codexTurn
-                   // branch above.
-                   ? (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader))
-                   : instructionsFingerprintApplies(req.headers, opts.personaSplit === false)
-                     // #1106: the instructions fingerprint is an inverted
-                     // allowlist — it applies ONLY to codex traffic (root
-                     // threads / older builds; subagent threads key by thread-id
-                     // above) and claude-over-Responses (#150/#970 id-sharing
-                     // personas). Everyone else (opencode #1102, grok/mcode,
-                     // plugin lanes, generic x-session-id / body session_id)
-                     // keys verbatim: instructions drift there means the same
-                     // conversation evolved (upgrade / plugin / AGENTS.md),
-                     // not a new persona. See instructionsFingerprintApplies
-                     // in src/session-id.ts.
-                      ? (!sideRequestLike
-                          ? // #2250: same resolver as the dsh lanes — #7525 GA:
-                            // the stamped id rides verbatim regardless of
-                            // instructions drift (the |sub:<fp> fork retired
-                            // with the content ladder). Empty instructions =
-                            // non-anchoring: ride the verbatim id (codex
-                            // turn-1 / metadata-less roots).
-                            ((parsed as ResponsesRequestBody).instructions ?? "") === ""
-                              ? (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader))
-                              : personaConversationOrder(
-                                responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
-                                (parsed as ResponsesRequestBody).instructions ?? "",
-                                undefined,
-                                onSessionResolveEvent,
-                          )
-                          : (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader)))
-                      : (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader));
+                : (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader));
         // #1916/#1307: true when the dsh persona fingerprint actually split
         // this request onto a suffixed session key (kernel anchor mismatch).
         // Used by the recordPluginSession branch below so the fork records
@@ -3788,8 +3693,9 @@ async function handleRequest(
                             codexAutoCompactLimit(requestModel, resolveCodexHome(process.env)),
                         );
                     const takeoverWithoutBlocks = mode === "takeover" && !session.state.blocks.some((b) => b.active);
+                    const withStateLock = <T>(fn: () => T | Promise<T>): Promise<T> => withSessionLock(session, fn);
                     if (codexCompactIntercepts(mode) && (gatePre || codexTakeoverArmed || takeoverWithoutBlocks)) {
-                        prepared = await runPrepare();
+                        prepared = await withStateLock(runPrepare);
                         if ((codexTakeoverArmed || takeoverWithoutBlocks) && prepared && !prepared.codexForge) {
                             const catchup = await preflightCompressIfNeeded(
                                 prepared,
@@ -3812,6 +3718,7 @@ async function handleRequest(
                                 v1Meta,
                                 true,
                                 true,
+                                withStateLock,
                             );
                             if (!isPreflightFailFast(catchup)) {
                                 prepared = catchup;
@@ -3871,33 +3778,45 @@ async function handleRequest(
                         reqConfig.modelContextLimit,
                         codexAutoCompactLimit(requestModel, resolveCodexHome(process.env)),
                     );
-                prepared = await runPrepare();
-                if (isCodexCompactPrompt && !prepared.codexForge) {
-                    // Non-intercepted Codex local compaction prompt: schedule native
-                    // compaction rebase on upstream 2xx so billion-context takes over
-                    // the freshly compacted conversation cleanly instead of staying
-                    // stuck on pre-compaction blocks/latches.
-                    prepared.resetAfterSuccess = true;
-                }
-                memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
-                // #4528: prepare ran the per-turn O(messages) scan passes over
-                // the resent history; yield so UI/API requests queue-drained
-                // during it are served before the (possibly multi-round)
-                // compression pass starts.
+                const withStateLock = <T>(fn: () => T | Promise<T>): Promise<T> => withSessionLock(session, fn);
+                prepared = await withStateLock(async () => {
+                    const p = await runPrepare();
+                    if (isCodexCompactPrompt && !p.codexForge) {
+                        p.resetAfterSuccess = true;
+                    }
+                    memProbe(opts.debug, log, session.id, "prepared", typeof p.body === "string" ? Buffer.byteLength(p.body) : p.body.byteLength);
+                    if (!countTokens && !responsesCompact && protocol && !p.codexForge && bodyMayCarryImages) {
+                        session.incomingImageIndex = Array.isArray(p.originalMessages) && p.originalMessages.length > 0
+                            ? refreshIncomingImageIndexFromCores(p.originalMessages, session.state, session.id, session.incomingImageIndex)
+                            : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
+                    }
+                    if (!selfHealRoundDone && p.nudge !== undefined) {
+                        selfHealRoundDone = true;
+                        evaluateSelfHealRound(session, {
+                            pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined,
+                            biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol),
+                            nudgeActive: p.nudgeOutcome === "injected" || p.nudgeOutcome === "gated",
+                            nudgeDelivered: p.nudgeOutcome === "injected",
+                            nudgeGated: p.nudgeOutcome === "gated",
+                            biliToolUses: countNewBiliToolUses(session, p.processedMessages),
+                            degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),
+                        }, log);
+                    }
+                    storeUnpromptedGate(session, {
+                        nudgeInjected: p.nudgeOutcome === "injected",
+                        requireNudge: preparedCs?.requireNudge === true,
+                        requireRecommendation: preparedCs?.requireRecommendation === true,
+                        postComPressTail: preparedCs?.postComPressTail === true,
+                        modelRound: !countTokens && !responsesCompact && !p.codexForge && !p.threadsLane,
+                    });
+                    if (p.nudgeOutcome === "injected") {
+                        session.uncoveredReceiptNoted = false;
+                    }
+                    return p;
+                });
                 await yieldToEventLoop();
-                // [#2926] anthropic Threads lane: prepare mirrored the turn and
-                // may have armed a reforge (mirror estimate crossed the window
-                // on a continue, rollout flag on). Execute it now — one summary
-                // side-call on the client's auth, then swap the continue for a
-                // fresh create. Runs inside the same session lock so no
-                // interleaved turn can race the mirror. Fail-open: on failure
-                // `body` keeps the original continue and the forward proceeds.
                 if (prepared.threadsReforge !== undefined) {
                     const route0 = route;
-                    // #3569: the side-call must hit the SAME endpoint as the
-                    // main forward — full URL incl. path/query plus the same
-                    // proxy decision. The bare origin 404s on real providers,
-                    // so the fold never completed.
                     const reforgeTarget = buildForwardTarget(req, opts, route0);
                     const outcome = await executeThreadsReforge(
                         prepared.threadsReforge,
@@ -3910,91 +3829,12 @@ async function handleRequest(
                         log,
                     );
                     if (outcome.ok && outcome.body !== undefined) {
-                        prepared.body = outcome.body;
-                        // The old thread is dead: no id in it can ever be a
-                        // useful retarget again (#2701 tail tracking).
-                        resetThreadTailTracking(session);
+                        await withStateLock(() => {
+                            prepared!.body = outcome.body!;
+                            resetThreadTailTracking(session);
+                        });
                     }
                     prepared.threadsReforge = undefined;
-                }
-                // #2607: prepare just assigned numeric refs to this turn's new
-                // messages (archivable media folds by default) — archive their
-                // pixels before preflight or the model can fold them away.
-                // #2824: skipped for provably image-free bodies — the rebuild
-                // would find nothing regardless of which refs prepare just
-                // assigned (refs gate indexing; they cannot create images).
-                if (!countTokens && !responsesCompact && protocol && prepared && !prepared.codexForge && bodyMayCarryImages) {
-                    session.incomingImageIndex = Array.isArray(prepared.originalMessages) && prepared.originalMessages.length > 0
-                        ? refreshIncomingImageIndexFromCores(prepared.originalMessages, session.state, session.id, session.incomingImageIndex)
-                        : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
-                }
-                // #2155 self-heal round: one evaluation per request, whenever
-                // prepare produced a nudge decision — every main round (the
-                // kernel emits one whether it injects or not; #4578). Bypass
-                // lanes leave nudge undefined and skip it. Side requests
-                // (title-gen etc.) never carry a nudge, so they cannot burn
-                // zombie credit either. #3004: nudgeActive is the POST-GATE
-                // delivery fact (prepared.nudgeOutcome === "injected") — the
-                // pre-gate expression credited rounds whose nudge the decide
-                // gate later vetoed, arming suppress-nudge on a channel the
-                // model never received. Actual injection subsumes every factor
-                // the old expression listed: gated-off rounds (suppression /
-                // breaker / gate off / no arm) leave it undefined or yield
-                // "vetoed"/"skipped" — never "injected". #3461: "gated" joins
-                // "injected" as active — a pressure round held only by the
-                // emergency backoff still counts, otherwise the rate limit
-                // starves the streaks (#2155 zombie degrade, D1 suppression)
-                // that exist precisely for sessions pinned under continuous
-                // pressure.
-                if (!selfHealRoundDone && prepared.nudge !== undefined) {
-                    selfHealRoundDone = true;
-                    evaluateSelfHealRound(session, {
-                        pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined,
-                        biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol),
-                        nudgeActive: prepared.nudgeOutcome === "injected" || prepared.nudgeOutcome === "gated",
-                        nudgeDelivered: prepared.nudgeOutcome === "injected",
-                        nudgeGated: prepared.nudgeOutcome === "gated",
-                        biliToolUses: countNewBiliToolUses(session, prepared.processedMessages),
-                        degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),
-                    }, log);
-                }
-                // #5683/#5943: stamp this round's compression-prompt facts for
-                // the unprompted/out-of-bounds gates (applyRanges). nudgeInjected
-                // tracks the SAME post-gate delivery fact as the self-heal credit
-                // above — only an actually delivered nudge ("injected") mints;
-                // "gated" rounds held by the emergency backoff never did reach
-                // the model. #5943: the gate consumes a CREDIT, not this-round
-                // arm — an injected round re-mints NUDGE_CREDIT_ROUNDS model
-                // rounds of eligibility and every un-nudged model round decays
-                // one, so a model that comes back one or several rounds later to
-                // finish a nudge's recommended cleanup is still inside its window
-                // instead of refused (the single-round arm refused all of them).
-                // Stamped on EVERY round (not just nudge-carrying ones) so
-                // un-nudged rounds keep decaying; loop re-requests within the
-                // same turn do not re-run prepare, so the window persists across
-                // them. Non-model shapes pass modelRound:false — they hold the
-                // window open without refreshing it, mirroring the preflight
-                // exclusion predicate below.
-                storeUnpromptedGate(session, {
-                    nudgeInjected: prepared.nudgeOutcome === "injected",
-                    requireNudge: preparedCs?.requireNudge === true,
-                    requireRecommendation: preparedCs?.requireRecommendation === true,
-                    postComPressTail: preparedCs?.postComPressTail === true,
-                    modelRound: !countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane,
-                });
-                // #6522: an ACTUAL injection re-opens the uncovered-history note
-                // latch (postCompressTail, src/stream.ts). A fresh nudge is a new
-                // "context is big enough — compress while you are at it" moment,
-                // so the receipt may note the uncovered runs once more in this
-                // cycle; folds without a new injection stay silent (anti-nag,
-                // #6522 loop). Only the post-gate delivery fact "injected"
-                // resets — the same fact that mints the nudge credit above;
-                // "gated"/"vetoed"/"skipped" never reached the model and never
-                // re-open the note. The note itself only exists while
-                // compress.postComPressTail is on (#7318) — with it off this
-                // latch is inert.
-                if (prepared.nudgeOutcome === "injected") {
-                    session.uncoveredReceiptNoted = false;
                 }
                 // A locally-served codex compaction forge never reaches an
                 // upstream: preflight would burn summarization rounds for a
@@ -4041,6 +3881,7 @@ async function handleRequest(
                         v1Meta,
                         isOverflowRefold || needsStaleCompactCatchup || needsStrictCompactTakeover,
                         needsStrictCompactTakeover,
+                        withStateLock,
                     );
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and
@@ -4208,7 +4049,7 @@ async function handleRequest(
             // stamp; mode relearned as "full" via the header.
             let pendingForward;
             try {
-                pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
+                pendingForward = await withTurnPipelineLock(session.id, () => runPreparedPipeline!(true));
             } catch (err) {
                 if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
                     log("warn", `[${session.id}] watermark delta re-anchor 400 (${err.reason}) — client resends in full form`);
@@ -4242,7 +4083,7 @@ async function handleRequest(
                 // original 400 through verbatim.
                 const overflowRefold = pendingForward.prepared
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true));
+                          const next = await withTurnPipelineLock(session.id, () => runPreparedPipeline!(false, realWindow, true));
                           if (!next || bodiesEqual(next.body, pendingForward.body)) return null;
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;

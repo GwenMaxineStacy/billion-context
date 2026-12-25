@@ -23,7 +23,8 @@ import { executeProxyToolAsync } from "./loop/core.js";
 import { commitExternalSummaryBatch, prepareExternalSummaryBatch, type PreparedExternalSummaryBatch } from "./external-summary-compress.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
-import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
+import { containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
+import { createCanonicalEchoFilter } from "./loop/echo-pipeline.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
 import { ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "./store.js";
@@ -3173,7 +3174,21 @@ export async function pipePluginChatWithStrip(
             // openai reasoning fields — the thinking channel is NEVER
             // rewritten, only the visible text channel is.
             const signedThinking = field === "thinking" || (protocol === "openai" && (field === "reasoning_content" || field === "reasoning"));
-            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
+            s = {
+                filter: createCanonicalEchoFilter({
+                    bypass: signedThinking,
+                    logWarnings: false,
+                    absorbInstructed,
+                    requestText,
+                    onTagDrop,
+                    onResidueWarn,
+                    onMarkerDrop,
+                    onBiliDrop,
+                    onTagDropVerdict,
+                }),
+                field,
+                index,
+            };
             streams.set(key, s);
         }
         return s;
@@ -4460,8 +4475,8 @@ export async function pipePluginJsonlWithStrip(
         loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
         log?.(`[tag-echo] ${head}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const textFilter = composeStreamFilters(createTagEchoFilter(onStrip), createMarkerLineFilter());
-    const reasonFilter = composeStreamFilters(createTagEchoFilter(onStrip), createMarkerLineFilter());
+    const textFilter = createCanonicalEchoFilter({ logWarnings: false, onTagDrop: onStrip });
+    const reasonFilter = createCanonicalEchoFilter({ logWarnings: false, onTagDrop: onStrip });
     let sawTerminal = false;
     let visibleTextChars = 0;
     let finalFinishReason: string | undefined;
@@ -4781,6 +4796,7 @@ export async function pipePluginResponsesWithStrip(
     };
     const who = session ? `[${session.id}] ` : "";
     const onTagDrop = (snippet: string, duringDrain?: boolean) => {
+        sawStrippedEcho = true;
         const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag (plugin passthrough)";
         loggerLog("warn", `${who}[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
@@ -4788,18 +4804,23 @@ export async function pipePluginResponsesWithStrip(
     const onResidueWarn = (snippet: string) => {
         loggerLog("warn", `${who}[tag-echo] filter released echo-residue-shaped bytes (#2190): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
+    const onMarkerDrop = (snippet: string) => {
+        sawStrippedEcho = true;
+        loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+    };
     const onBiliDrop = (snippet: string) => {
+        sawStrippedEcho = true;
         loggerLog("warn", `${who}[bili-artifact] stripped model-emitted internal artifact (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const tagFilter = composeStreamFilters(
-        composeStreamFilters(
-            createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText),
-            createMarkerLineFilter((snippet) => {
-                loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-            }),
-        ),
-        createBiliArtifactFilter(onBiliDrop),
-    );
+    const tagFilter = createCanonicalEchoFilter({
+        logWarnings: false,
+        absorbInstructed,
+        requestText,
+        onTagDrop,
+        onResidueWarn,
+        onMarkerDrop,
+        onBiliDrop,
+    });
     // #673: turn-level observability for degenerate terminal turns.
     let sawFunctionCall = false;
     // #1685 witness feed: function_call items carry their name at
@@ -5202,7 +5223,20 @@ export async function pipePluginResponsesWithStrip(
             for (const k of ["item_id", "output_index", "summary_index"]) {
                 if (ev[k] !== undefined) meta[k] = ev[k];
             }
-            s = { filter: composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createBiliArtifactFilter(onBiliDrop)), type, field, meta };
+            s = {
+                filter: createCanonicalEchoFilter({
+                    logWarnings: false,
+                    absorbInstructed,
+                    requestText,
+                    onTagDrop,
+                    onResidueWarn,
+                    onMarkerDrop,
+                    onBiliDrop,
+                }),
+                type,
+                field,
+                meta,
+            };
             argStreams.set(key, s);
         }
         return s;

@@ -6,7 +6,7 @@ import { resolveCodexHome } from "../client-config.js";
 import { CODEX_COMPACT_HEALTH_RATIO, codexHealthBarApplies, isCodexClient } from "../codex-compact.js";
 import { codexAutoCompactLimit } from "../codex-models.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
-import { findRoute, findRouteKey, type ProxyOptions } from "../config.js";
+import { findRoute, findRouteKey, resolveMessageTimestamps, type ProxyOptions } from "../config.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, estimateRawBodyBreakdown, estimateRawBodyTokens, type RawBodyBreakdown } from "../core-estimate.js";
 import { AUTO_FOLD_MIN_BENEFIT_TOKENS, AUTO_FOLD_TARGET_MIN } from "../external-summary-settings.js";
 import { AUTO_FOLD_BACKOFF_MS, armAutoFoldBackoff, autoFoldEngaged, autoFoldFloor, externalQueueDroppedAll } from "../external-summary-surface.js";
@@ -40,6 +40,7 @@ import {
     resolveUpstream,
     type PreflightFailFast,
 } from "./upstream-target.js";
+import { recordEstimateMeter } from "./session-meter.js";
 
 type V1InternalMeta = PreflightDeps["v1Meta"];
 
@@ -162,7 +163,10 @@ export async function preflightCompressIfNeeded(
     v1Meta?: Record<string, unknown>,
     isOverflowRefold = false,
     compactionTakeover = false,
+    withStateLock?: <T>(fn: () => T | Promise<T>) => Promise<T>,
 ): Promise<Prepared | PreflightFailFast> {
+    const runWithStateLock = <T>(fn: () => T | Promise<T>): Promise<T> =>
+        withStateLock ? withStateLock(fn) : Promise.resolve(fn());
     const session = prepared.session;
     // #3450: when an upstream-stated overflow proved this provider bills the
     // COMPLETION against the same wall ("N in the messages, N in the
@@ -789,27 +793,21 @@ export async function preflightCompressIfNeeded(
             upstreamOrigin: currentOrigin,
             forceStreamSummary,
             streamSummaryOff,
+            withStateLock,
+            messageTimestamps: resolveMessageTimestamps(opts.compress),
         };
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
         if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
-            const probe = await runPrepare();
-            session.stats.requests -= 1;
+            const probe = await runWithStateLock(async () => {
+                const p = await runPrepare();
+                session.stats.requests -= 1;
+                return p;
+            });
             pendingRebuild = probe;
             const probeMsgs = probe.processedMessages.length > 0 ? probe.processedMessages : probe.originalMessages;
             const probeTextSize = estimateCoreMessages(probeMsgs) + overheadEstimate;
-            // #6865: never let the #5974 probe demote an active overflow-arm
-            // baseline — the arm is the evidence floor that keeps an armed
-            // session folding instead of trusting optimistic local estimates
-            // (same doctrine as the #5880 fix and relay.ts #2484
-            // armFailureShrink). Without this, the probe rewrites the armed
-            // tag to "estimate" before the #5880 guard reads it, re-opening
-            // the #5880 400-livelock on a different code path.
-            if (probeTextSize > session.stats.lastInputTokens
-                && session.stats.lastInputTokensSource !== "overflow-arm") {
-                session.stats.lastInputTokens = probeTextSize;
-                session.stats.lastInputTokensSource = "estimate";
-            }
+            await runWithStateLock(() => { recordEstimateMeter(session, probeTextSize); });
             const correctiveMeter = wireMeter ? responsesPreflightMeter(probe, limit) : undefined;
             const probeCalibrated = Math.max(
                 applyEstimateCalibration(probeTextSize, kFactor, kOrigin, currentOrigin) + imageTokens,
@@ -869,12 +867,13 @@ export async function preflightCompressIfNeeded(
     if (result.compressedRanges > 0) {
         // #5974: the corrective probe above may already hold the final rebuild —
         // reuse it (a prepare pass over a multi-MB CJK body is not free).
-        const rebuilt = pendingRebuild ?? await runPrepare();
-        if (pendingRebuild === undefined) {
+        const rebuilt = pendingRebuild ?? await runWithStateLock(async () => {
+            const p = await runPrepare();
             // runPrepare re-incremented stats.requests; the rebuild is internal
             // to this single client request.
             session.stats.requests -= 1;
-        }
+            return p;
+        });
         pendingRebuild = undefined;
         outbound = rebuilt;
         // Local Codex compaction forge sends 0 bytes upstream — return
@@ -901,18 +900,7 @@ export async function preflightCompressIfNeeded(
         const rebuiltImageTokens = imageReserveFor(session, rebuilt.protocol, rebuilt.body, opts, route?.rewrittenUrl ?? upstreamUrl);
         remainingImageTokens = rebuiltImageTokens;
         reducedImageWire = result.compressedRanges > 0 && rebuiltImageTokens < imageTokens;
-        // #6865: same guard as the #5974 probe above — the post-rebuild anchor
-        // must not demote an active overflow-arm either. The probe guard alone
-        // does not hold the arm through the turn: this anchor runs in the same
-        // preflight flow, on the same local estimate, and rewrites the armed
-        // tag to "estimate" before the #5880 guard reads it (same doctrine as
-        // relay.ts #2484 armFailureShrink — an upstream-proven ceiling must
-        // never be demoted by a local payload estimate).
-        if (rebuiltTextSize > session.stats.lastInputTokens
-            && session.stats.lastInputTokensSource !== "overflow-arm") {
-            session.stats.lastInputTokens = rebuiltTextSize;
-            session.stats.lastInputTokensSource = "estimate";
-        }
+        await runWithStateLock(() => { recordEstimateMeter(session, rebuiltTextSize); });
         // Same calibrated caliber as the trigger above — gate, per-round exit
         // and this final fit must judge the payload on one scale (#1933 F1).
         // The baseline anchor above stays raw deliberately: it is a floor for

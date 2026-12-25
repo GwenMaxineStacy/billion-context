@@ -1,19 +1,18 @@
 import http from "node:http";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
+import { defaultCountTokens, buildBlockOpsSystemPrompt, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
 import { effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions } from "../config.js";
 import { currentCalibrationFactor, strippedResponseIdWarning } from "../util.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "./prepare-helpers.js";
-import { runNudgeDecision } from "./upstream-target.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "./prepare-helpers.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
+import { buildDecisionPrompt, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../responses-input-norm.js";
@@ -30,12 +29,12 @@ import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds,
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
-import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, retrieveToolsFor } from "../compress-tool.js";
 import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, retrieveToolName } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
-import { autoFoldEngaged, autoFoldFloor, conversationPromptSections, externalSummaryEnabled, growthFoldingArmed, messageTimestampSections } from "../external-summary-surface.js";
+import { externalSummaryEnabled } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
@@ -62,6 +61,7 @@ import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildStandingCompressPrompt, buildTagsOnlyStandingPrompt, recordOutboundTurnMetrics, resolveTurnNudge } from "./turn-prep-engine.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -914,13 +914,21 @@ export async function prepareResponses(
         injectedForgedSummaries = forgedSummaries;
         // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
         const tagsOnlyPrompt = !compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt() && !knobRenderNone()
-            ? buildAcpTagsOnlyPrompt(responsesTextProtocol ? "hybrid" : "function", prompts, messageTimestampSections(surface?.promptSections, responsesTextProtocol ? "hybrid" : "function"))
+            ? buildTagsOnlyStandingPrompt(prompts, surface, responsesTextProtocol ? "hybrid" : "function")
             : "";
         // #4305: standing generation-boundary note — byte-stable once detected;
         // never on a compaction-trigger passthrough (renderTags="none" there).
         const genBoundaryActive = detectGenerationBoundary(session, processedMessages, log);
         if (compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt()) {
-            const prompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(responsesTextProtocol ? buildCompressHybridSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)), "hybrid")) : buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive));
+            const prompt = buildStandingCompressPrompt({
+                prompts,
+                surface,
+                config,
+                visibilityMarkers,
+                mcpDialectNote: laneDecisions.mcpDialect,
+                blockOpsActive,
+                protocolKind: responsesTextProtocol ? "hybrid" : "function",
+            });
             const devParts = [...projection.systemParts, ...forgedSummaries, prompt];
             if (genBoundaryActive) devParts.push(GENERATION_BOUNDARY_NOTE);
             if (absorbActive) devParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
@@ -960,81 +968,47 @@ export async function prepareResponses(
         // nudge channel of their own, so this proxy-side nudge is the proactive
         // trigger (preflight alone fires only at the hard limit). Ephemeral user
         // message — not persisted, prefix-cache-anchor safe.
-        if (willInjectNudge && nudge) {
-            // #2228: model-decided timing (see prepareAnthropic for the policy):
-            // gentle/over-limit T1 arms ask the model first; EMERGENCY and
-            // tier>=2 keep the legacy advisory.
-            const useDecide = decide !== undefined && nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1;
-            if (useDecide && ladderMode(session.metadata) === "fallback") {
-                consumeFallback(session.metadata);
-                try {
-                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "responses");
-                    const renderedWithPayload = rendered.text;
-                    if (rendered.text) {
-                        const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
-                            ? [{ type: "message", role: "user", content: rebuiltInput }]
-                            : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
-                        rebuiltInput = inputItems;
-                        log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
-                        nudgeOutcome = "injected";
-                    } else {
-                        nudgeOutcome = "skipped";
-                    }
-                } catch {
-                    nudgeOutcome = "skipped";
-                }
-            } else if (useDecide) {
-                const ranges = nudge.compressibleRanges ?? [];
+        let cachedStableItems: ResponseInputItem[] | undefined;
+        nudgeOutcome = await resolveTurnNudge({
+            protocol: "responses",
+            req,
+            opts,
+            session,
+            config,
+            prompts,
+            surface,
+            visibilityMarkers,
+            nudge,
+            willInjectNudge,
+            emergencyPressureHeld,
+            decide,
+            log,
+            buildSideBody: (ranges) => {
                 // Mirror the post-try strict-echo repair on the stable prefix so
                 // the side call's bytes match the main request's cache line.
                 const stableItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                     ? [{ type: "message", role: "user", content: rebuiltInput }]
                     : normalizeStrictEchoResponsesInput([...rebuiltInput], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
-                const sideBody: Record<string, unknown> = { ...parsed, input: [...stableItems, { type: "message", role: "user", content: buildDecisionPrompt(ranges) }], tools: toolsOut, stream: false, max_output_tokens: decide.maxTokens };
+                cachedStableItems = stableItems;
+                const sideBody: Record<string, unknown> = { ...parsed, input: [...stableItems, { type: "message", role: "user", content: buildDecisionPrompt(ranges) }], tools: toolsOut, stream: false, max_output_tokens: decide!.maxTokens };
                 stripDecisionReasoningFields("responses", sideBody);
-                const outcome = await runNudgeDecision({ req, opts, protocol: "responses", sideBody, session, log });
-                if (outcome.kind === "yes") {
-                    const span = resolveDecisionRange(outcome, ranges);
-                    if (span) {
-                        const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
-                            ? [{ type: "message", role: "user", content: rebuiltInput }]
-                            : [...stableItems];
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
-                        rebuiltInput = inputItems;
-                        log("debug", `[${sessionId}] [inject] compress directive appended as trailing user turn`);
-                        nudgeOutcome = "injected";
-                    } else {
-                        nudgeOutcome = "skipped";
-                        log("info", `[${sessionId}] [acp-decide] yes but no live range left to target — skipping injection`);
-                    }
+                return sideBody;
+            },
+            appendNudge: (wireText, kind, rawLength) => {
+                const inputItems: ResponseInputItem[] = kind === "directive" && cachedStableItems !== undefined
+                    ? [...cachedStableItems]
+                    : typeof rebuiltInput === "string"
+                        ? [{ type: "message", role: "user", content: rebuiltInput }]
+                        : rebuiltInput;
+                inputItems.push({ type: "message", role: "user", content: wireText });
+                rebuiltInput = inputItems;
+                if (kind === "directive") {
+                    log("debug", `[${sessionId}] [inject] compress directive appended as trailing user turn`);
                 } else {
-                    nudgeOutcome = "vetoed";
-                    // #3004: arm-level delivery truth (see the openai-lane note).
-                    log("info", `[${sessionId}] [acp-decide] tier-1 nudge arm not injected (${outcome.kind === "failed" ? `decision failed: ${outcome.detail}` : "model declined"}) — nothing sent this round`);
+                    log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rawLength} chars)`);
                 }
-            } else {
-                try {
-                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "responses");
-                    const renderedWithPayload = rendered.text;
-                    if (rendered.text) {
-                        const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
-                            ? [{ type: "message", role: "user", content: rebuiltInput }]
-                            : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
-                        rebuiltInput = inputItems;
-                        log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
-                        nudgeOutcome = "injected";
-                    } else {
-                        nudgeOutcome = "skipped";
-                    }
-                } catch {
-                    nudgeOutcome = "skipped";
-                }
-            }
-        } else if (emergencyPressureHeld) {
-            nudgeOutcome = "gated";
-        }
+            },
+        });
         transformOk = true;
     } catch (err) {
         // #4804: anchored snapshot render miss MUST propagate to ResponsesWsSession
@@ -1144,18 +1118,17 @@ export async function prepareResponses(
     if (!isCompactionTrigger) {
         // One tree walk shared by both calibers (see the anthropic lane).
         const imageReserve = imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin);
-        session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
-            + loadedToolTokens
-            + imageReserve;
-        // #1933 F1: billed-caliber TEXT-ONLY twin (chars/4) for the k̂ learning
-        // pair — imageReserve is kept strictly out of this text denominator so
-        // image-bearing sessions never contaminate text calibration (#5952).
-        session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(responsesDevContent ?? "", toolsOut)
-            + loadedToolTokens;
-        const responsesPairOrigin = billingUpstream ?? upstreamOrigin;
-        if (responsesPairOrigin) session.stats.lastLocalTextEstimateOrigin = responsesPairOrigin;
+        recordOutboundTurnMetrics({
+            session,
+            processedMessages,
+            originalMessages,
+            systemText: responsesDevContent ?? "",
+            tools: toolsOut,
+            imageReserve,
+            extraOverheadTokens: loadedToolTokens,
+            pairOrigin: (billingUpstream ?? upstreamOrigin) || undefined,
+            probeMembership: false,
+        });
     }
     // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
     // On an anchored WS delta turn where ingestAnchoredDelta already persisted the

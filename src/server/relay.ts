@@ -25,13 +25,13 @@ import { builtinCompatRoles, builtinRoleRestorePoints, withRestoredRoles } from 
 import { compressLoopAnthropicJson } from "../compress-loop-anthropic.js";
 import { compressLoopResponsesJson } from "../compress-loop-responses.js";
 import { resolveCompress } from "../compress-settings.js";
-import { buildAbsorbSystemPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
+import { buildAbsorbSystemPrompt } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
-import { findRoute, resolveDeclaredProtocol, type ProxyOptions } from "../config.js";
+import { findRoute, resolveDeclaredProtocol, resolveMessageTimestamps, type ProxyOptions } from "../config.js";
 import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
-import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
+import { externalSummaryEnabled } from "../external-summary-surface.js";
 import { fakeBufCap, injectFakeCompletionHint, isFakeCompletion, maxFakeCompletionRetries } from "../fake-completion.js";
 import { clearTimerOnStreamEnd, fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
 import { applyEgressTransforms, type EgressTransformBase } from "../egress-transforms.js";
@@ -89,6 +89,8 @@ import { beginStreamKeepalive, installV1ResponseFramer } from "../transport/resp
 import { googlePathKind } from "./http-io.js";
 import { effectiveTokenCount, imageBillingFor, imageTokenCapFor, inboundResignCredential, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "./prepare-helpers.js";
 import { buildForwardTarget, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, measuredBreakdownClause, measuredOutbound, outboundContextEstimates, outboundPayloadBreakdown, resolveUpstream } from "./upstream-target.js";
+import { recordEstimateMeter, recordOverflowArmMeter } from "./session-meter.js";
+import { buildStandingCompressPrompt } from "./turn-prep-engine.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -145,21 +147,7 @@ function inferWireProtocol(path: string): "openai" | "responses" | "google" | nu
  *  real usage report overwrites it. */
 function armFailureShrink(prepared: Prepared, log: (level: string, msg: string) => void, reason: string, est: number): void {
     const s = prepared.session;
-    if (!Number.isFinite(est) || est <= 0) return;
-    // An upstream-proven ceiling (overflow-arm) plus its route-origin evidence
-    // must never be demoted by a local payload estimate: demoting it back to
-    // "estimate" drops baselineFloorRaw below the probe threshold and re-fires
-    // the forward-probe loop every turn (#2484). usage→estimate overwrite stays
-    // the intended #604 behavior for generic failures with no overflow marker.
-    if (s.stats.lastInputTokensSource === "overflow-arm") return;
-    if (est > s.stats.lastInputTokens) {
-        s.stats.lastInputTokens = est;
-        s.stats.lastInputTokensSource = "estimate";
-        // #3148: the armed state used to be visible only in this warn line —
-        // record it on the session so acp_status can show it to the host/model.
-        // Cleared by the next real usage report (settleUsageReport).
-        s.stats.emergencyShrinkAt = Date.now();
-        s.stats.emergencyShrinkEstimate = est;
+    if (recordEstimateMeter(s, est, { emergencyShrink: true })) {
         // The error path returns before forward()'s trailing markDirty — the
         // arm must schedule its OWN save or it is lost on restart.
         markDirty(s);
@@ -1383,6 +1371,59 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         releaseUpstreamThrottleProbe(throttleProbeToken);
         throw new Error(wsOversizeDiagnosis(sentBytes, wireBody));
     }
+    // Sync seam forensics, calibration pair, outbound estimates, and image
+    // facts whenever a 400-recovery hop or overflow refold replaces wireBody
+    // with an upstream-accepted body so settleUsageReport pairs against the
+    // exact bytes upstream actually billed.
+    const recordAcceptedWireForensics = (acceptedBody: string | Buffer): void => {
+        if (!prepared?.session || prepared.sidePassthrough || req.method === "GET" || req.method === "HEAD") return;
+        const acceptedStr = typeof acceptedBody === "string"
+            ? acceptedBody
+            : (acceptedBody.length <= SAFE_WHOLE_STRING_BYTES ? acceptedBody.toString("utf8") : "");
+        let acceptedParsed: Record<string, unknown> | null = null;
+        try {
+            const p = acceptedStr ? JSON.parse(acceptedStr) : (prepared.parsedBody ?? parseJsonBodySafe(acceptedBody));
+            acceptedParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
+        } catch {
+            acceptedParsed = null;
+        }
+        const acceptedArr = acceptedParsed !== null ? (acceptedParsed.messages ?? acceptedParsed.input ?? acceptedParsed.contents) : null;
+        noteForwardedBody(prepared.session, acceptedStr, Array.isArray(acceptedArr) ? acceptedArr.length : null, credentialFingerprint(headers), generationParamFp(acceptedParsed));
+        const billingRouteUrl = route?.rewrittenUrl ?? upstreamUrl;
+        const acceptedEst = outboundContextEstimates(prepared, acceptedStr, opts, billingRouteUrl, acceptedParsed);
+        const kFactor = currentCalibrationFactor(prepared.session.stats, prepared.session.metadata?.lastModel);
+        const scaledText = applyEstimateCalibration(acceptedEst.textOverhead, kFactor, prepared.session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamUrl));
+        noteOutboundContextEstimates(prepared.session, {
+            upperBound: acceptedEst.upperBound,
+            scaledText,
+            imageTokens: acceptedEst.imageTokens,
+            calibrated: scaledText !== acceptedEst.textOverhead,
+        });
+        noteCalibrationPair(prepared.session, {
+            estimate: acceptedEst.textOverhead,
+            imageTokens: acceptedEst.imageTokens,
+            origin: normalizeUpstreamOrigin(upstreamUrl),
+            model: typeof acceptedParsed?.model === "string" && acceptedParsed.model !== "" ? acceptedParsed.model : (prepared.model ?? prepared.google?.model),
+        });
+        let nImages = 0;
+        try {
+            if (prepared.protocol) {
+                nImages = acceptedParsed !== null
+                    ? countImagesInParsedBody(prepared.protocol, acceptedParsed)
+                    : countImagesInRawBody(prepared.protocol, acceptedBody);
+            }
+        } catch { /* unparseable — no image facts */ }
+        if (nImages > 0) {
+            const learnUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
+            const msgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+            noteForwardedImageFacts(prepared.session, {
+                nImages,
+                textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, acceptedParsed ?? acceptedBody),
+                host: upstreamHost(learnUpstream),
+                fp: `${imageBillingFor(opts, learnUpstream)}:${imageTokenCapFor(opts, learnUpstream)}`,
+            });
+        }
+    };
     // #552 learn-on-failure: a converting upstream that rejects a role (codex
     // ≥0.153 sends "developer"; vLLM/SGLang-style backends answer 400
     // "Invalid role: developer", serde-based ones such as DeepSeek answer 422
@@ -1474,6 +1515,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         // later same-request re-send (fake-completion hint retry)
                         // derives from what upstream actually accepted.
                         wireBody = fixed.body;
+                        recordAcceptedWireForensics(wireBody);
                         remember(target, fixed.rewritten);
                         upstreamResult = r;
                         return "ok";
@@ -1572,6 +1614,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         // them like the #552/#1900 role hops do, so every later
                         // same-request re-send derives from what upstream accepted.
                         wireBody = strippedPckBody;
+                        recordAcceptedWireForensics(wireBody);
                         recordPckAblation({
                             origin: upstreamUrl,
                             model: pckModel,
@@ -1649,6 +1692,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         if (retried.response.ok) {
                             upstreamResult.clearTimer();
                             wireBody = dropped.body;
+                            recordAcceptedWireForensics(wireBody);
                             rememberStrictThinkingPosture(prepared.session);
                             markDirty(prepared.session);
                             log("info", `[${prepared.session.id}] [thinking-posture] upstream rejected signature-less thinking ("${tsErrText.slice(0, 120)}") — stripped ${dropped.removed} block(s), retry accepted; dropping them proactively for this session (#5998)`);
@@ -1732,38 +1776,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 : typeof s.metadata.effectiveContextLimit === "number" && s.metadata.effectiveContextLimit > 0 ? s.metadata.effectiveContextLimit : 0;
             const unclampedBaseline = measured ?? info.window;
             const armedBaseline = judgingLimit > 0 && judgingLimit < unclampedBaseline ? judgingLimit : unclampedBaseline;
-            s.stats.lastInputTokens = armedBaseline;
-            s.stats.lastInputTokensSource = "overflow-arm";
-            // #2313: the rejection came from THIS upstream — stamp the
-            // evidence origin so the #1933 F2 route gate (and the #2313
-            // probe-forward gate) treat the arm as current-route evidence
-            // instead of demoting it against a stale settle origin.
-            s.stats.lastInputTokensOrigin = normalizeUpstreamOrigin(upstreamUrl);
-            if (typeof reqModel === "string" && reqModel !== "") s.stats.lastInputTokensModel = reqModel;
-            // #1110: record the arm SEPARATELY so the side-request guard
-            // can read it without ever touching the nudge baseline. The guard
-            // keeps the CEILING even when the baseline books a measured or
-            // clamped value (#3450) — it must never clamp below what the
-            // upstream proved, and it reserves each side request's own output
-            // from this value itself, so feeding it a pre-reserved number
-            // would double-subtract the headroom.
-            s.stats.overflowArmTokens = info.window;
-            // #3450: the completion share proves this provider bills OUTPUT
-            // against the same wall — remember it so preflight folds against
-            // window − completion (the foldable quantity is MESSAGES).
             const reserve = typeof info.requestedCompletion === "number" && info.requestedCompletion > 0 ? info.requestedCompletion : undefined;
-            if (reserve !== undefined) {
-                s.stats.overflowArmCompletionReserve = reserve;
-                // #3450 follow-up: same evidence on the provider's lifetime —
-                // the arm retires on the next usage report (#1110), this must
-                // not (see provenCompletionReserve). Scoped to the origin+model.
-                const provenOrigin = normalizeUpstreamOrigin(upstreamUrl);
-                if (provenOrigin !== undefined && reqModel !== undefined) {
-                    s.stats.provenCompletionWall = reserve;
-                    s.stats.provenCompletionWallOrigin = provenOrigin;
-                    s.stats.provenCompletionWallModel = reqModel;
-                }
-            }
+            recordOverflowArmMeter(s, {
+                armedBaseline,
+                overflowWall: info.window,
+                origin: normalizeUpstreamOrigin(upstreamUrl),
+                model: reqModel,
+                completionReserve: reserve,
+            });
             // #3450: one-time mismatch warning — the upstream-stated window
             // differs from the window bili actually judges on. #4205: compare
             // against the UNRESERVED declaration, so routes that reserve output
@@ -1809,14 +1829,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             } catch { est = 0; }
             const arm = Math.max(0, Math.min(judging, Number.isFinite(est) ? est : judging));
             if (arm > 0) {
-                s.stats.lastInputTokens = arm;
-                // #1839: an estimate promoted to "usage" would enter the nudge
-                // denominator unconditionally — tag it "overflow-arm" instead
-                // (still accepted by effectiveTokenCount + the #496 gate).
-                s.stats.lastInputTokensSource = "overflow-arm";
-                s.stats.overflowArmTokens = arm; // #1110: guard reads this, not the baseline
-                s.stats.lastInputTokensOrigin = normalizeUpstreamOrigin(upstreamUrl); // #2313: same-route evidence, see the window branch above
-                if (typeof reqModel === "string" && reqModel !== "") s.stats.lastInputTokensModel = reqModel;
+                recordOverflowArmMeter(s, {
+                    armedBaseline: arm,
+                    overflowWall: arm,
+                    origin: normalizeUpstreamOrigin(upstreamUrl),
+                    model: reqModel,
+                });
             }
             log("warn", `[${s.id}] upstream context overflow (window not parseable, model=${reqModel ?? "unknown"}) — armed emergency shrink at ~${arm} tokens (min of judging window ${judging} and payload estimate), nothing learned (#987): ${info.message}`);
         }
@@ -1943,50 +1961,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                             }
                             if (rejection === null) {
                                 prepared = refolded.prepared;
-                                if (prepared?.session && !prepared.sidePassthrough) {
-                                    const acceptedStr = typeof wireBody === "string" ? wireBody : (wireBody.length <= SAFE_WHOLE_STRING_BYTES ? wireBody.toString("utf8") : "");
-                                    let acceptedParsed: Record<string, unknown> | null = null;
-                                    try {
-                                        const p = acceptedStr ? JSON.parse(acceptedStr) : (prepared.parsedBody ?? parseJsonBodySafe(wireBody));
-                                        acceptedParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
-                                    } catch { acceptedParsed = null; }
-                                    const acceptedArr = acceptedParsed !== null ? (acceptedParsed.messages ?? acceptedParsed.input ?? acceptedParsed.contents) : null;
-                                    noteForwardedBody(prepared.session, acceptedStr, Array.isArray(acceptedArr) ? acceptedArr.length : null, credentialFingerprint(headers), generationParamFp(acceptedParsed));
-                                    const billingRouteUrl = route?.rewrittenUrl ?? upstreamUrl;
-                                    const acceptedEst = outboundContextEstimates(prepared, acceptedStr, opts, billingRouteUrl, acceptedParsed);
-                                    const kFactor = currentCalibrationFactor(prepared.session.stats, prepared.session.metadata?.lastModel);
-                                    const scaledText = applyEstimateCalibration(acceptedEst.textOverhead, kFactor, prepared.session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamUrl));
-                                    noteOutboundContextEstimates(prepared.session, {
-                                        upperBound: acceptedEst.upperBound,
-                                        scaledText,
-                                        imageTokens: acceptedEst.imageTokens,
-                                        calibrated: scaledText !== acceptedEst.textOverhead,
-                                    });
-                                    noteCalibrationPair(prepared.session, {
-                                        estimate: acceptedEst.textOverhead,
-                                        imageTokens: acceptedEst.imageTokens,
-                                        origin: normalizeUpstreamOrigin(upstreamUrl),
-                                        model: typeof acceptedParsed?.model === "string" && acceptedParsed.model !== "" ? acceptedParsed.model : (prepared.model ?? prepared.google?.model),
-                                    });
-                                    let nImages = 0;
-                                    try {
-                                        if (prepared.protocol) {
-                                            nImages = acceptedParsed !== null
-                                                ? countImagesInParsedBody(prepared.protocol, acceptedParsed)
-                                                : countImagesInRawBody(prepared.protocol, wireBody);
-                                        }
-                                    } catch { /* unparseable — no image facts */ }
-                                    if (nImages > 0) {
-                                        const learnUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
-                                        const msgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
-                                        noteForwardedImageFacts(prepared.session, {
-                                            nImages,
-                                            textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, acceptedParsed ?? wireBody),
-                                            host: upstreamHost(learnUpstream),
-                                            fp: `${imageBillingFor(opts, learnUpstream)}:${imageTokenCapFor(opts, learnUpstream)}`,
-                                        });
-                                    }
-                                }
+                                recordAcceptedWireForensics(wireBody);
                                 log("info", `[${s.id}] context overflow — refolded and re-sent within the same request, upstream accepted (#1195)`);
                             }
                         }
@@ -2719,6 +2694,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         session: pRewrite.session,
         log: (msg: string) => log("info", `[${pRewrite.session.id}] ${msg}`),
         debug: opts.debug,
+        messageTimestamps: resolveMessageTimestamps(opts.compress),
         lastNudge: pRewrite.nudge,
     };
     if (pRewrite.stream) {
@@ -2784,7 +2760,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // prepare* path — the round-2 rebuild must keep that exact order or
             // the system-element prefix forks at every fold of an affected session.
             const genBoundaryNote = detectGenerationBoundary(prepared.session, prepared.originalMessages, log) ? GENERATION_BOUNDARY_NOTE : "";
-            const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(textProtocol ? buildCompressHybridSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(conversationPromptSections(prepared.surface?.promptSections, externalSummaryEnabled(config)), "hybrid")) : buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(conversationPromptSections(prepared.surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), prepared.mcpDialectNote === true, blockOpsActive));
+            const baseSystemPrompt = buildStandingCompressPrompt({
+                prompts: prepared.prompts ?? defaultPrompts,
+                surface: prepared.surface,
+                config,
+                visibilityMarkers,
+                mcpDialectNote: prepared.mcpDialectNote === true,
+                blockOpsActive,
+                protocolKind: textProtocol ? "hybrid" : "function",
+            });
             // #6922: Responses goes through the shared section joiner (the
             // steady prepare-responses path calls the very same function), so
             // section order AND separators can no longer drift between the two

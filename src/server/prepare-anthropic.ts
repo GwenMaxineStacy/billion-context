@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { renderNudgeText, viableRanges } from "acp-kernel";
+import { viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { anthropicToCore, buildSystem, coreToAnthropic, extractSystem, healAnthropicSystemPositions, insertBeforeTrailingSystemRun, type AnthropicRequestBody, type AnthropicWireMessage, type BiliMessage } from "acp-kernel/wire";
 import { rewriteInboundThreadContinue } from "./thread-tracking.js";
@@ -9,12 +9,11 @@ import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, stripKernelSummaries, warnAnthropicThinkingPairs, type Prepared } from "./prepare-helpers.js";
-import { runNudgeDecision } from "./upstream-target.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, stripKernelSummaries, warnAnthropicThinkingPairs, type Prepared } from "./prepare-helpers.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
-import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
+import { buildDecisionPrompt, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
+import { nudgeDebugMeta } from "../nudge-debug.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
@@ -25,7 +24,7 @@ import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompac
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
-import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withSummaryBudgetNote } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, retrieveToolsFor } from "../compress-tool.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, dropRetrievals, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
@@ -55,7 +54,7 @@ import { evaluateNudgePolicy } from "./nudge-policy.js";
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
-import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
+import { recordOutboundTurnMetrics, resolveTurnNudge } from "./turn-prep-engine.js";
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
@@ -683,81 +682,37 @@ export async function prepareAnthropic(
         // nudge IS the proactive trigger — preflight alone only fires at the
         // hard limit. Ephemeral user message: not persisted, never enters the
         // agent's re-sent history, safe for the prefix-cache anchor.
-        if (willInjectNudge && nudge) {
-            // #2228: model-decided timing. Only gentle/over-limit T1 arms ask
-            // the model (a cheap side call over the session's cached prefix)
-            // whether compressing NOW serves the current task; a strict-JSON
-            // yes injects an explicit directive with a program-finalized span,
-            // anything else injects nothing this round. EMERGENCY arms and
-            // tier>=2 distillation keep the legacy advisory below.
-            const useDecide = decide !== undefined && nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1;
-            // Nudge debug record fields (billion-context-pi #326 parity) —
-            // computed from the PRE-nudge array so the turnKey is the user
-            // message, stable across the turn's re-injections.
-            const nudgeMeta = nudgeDebugMeta(nudge, rebuiltMessages);
-            if (useDecide && ladderMode(session.metadata) === "fallback") {
-                consumeFallback(session.metadata);
-                try {
-                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "anthropic");
-                    const renderedWithPayload = rendered.text;
-                    if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
-                        rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
-                        nudgeOutcome = "injected";
-                        emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
-                    } else {
-                        nudgeOutcome = "skipped";
-                    }
-                } catch {
-                    nudgeOutcome = "skipped";
-                }
-            } else if (useDecide) {
-                const ranges = nudge.compressibleRanges ?? [];
+        nudgeOutcome = await resolveTurnNudge({
+            protocol: "anthropic",
+            req,
+            opts,
+            session,
+            config,
+            prompts,
+            surface,
+            visibilityMarkers,
+            nudge,
+            willInjectNudge,
+            emergencyPressureHeld,
+            decide,
+            nudgeMeta: willInjectNudge && nudge ? nudgeDebugMeta(nudge, rebuiltMessages) : undefined,
+            log,
+            buildSideBody: (ranges) => {
                 // [#5688] the side call shares the main request's upstream —
                 // un-deduped rebuiltMessages would 400 the decision too.
                 // [#4570] and the side array must obey the system-position rule
                 // on the array actually sent, which is exactly this one; #5432
                 // inserts the prompt BEFORE a trailing client system run so the
                 // backstop below stays a no-op for legal shapes.
-                const sideBody: Record<string, unknown> = { ...parsed, messages: healAnthropicSystemPositions(insertBeforeTrailingSystemRun(dedupeAdjacentOutputConfig(rebuiltMessages), [{ role: "user", content: buildDecisionPrompt(ranges) }])), system: systemOut, tools: toolsOut, stream: false, max_tokens: decide.maxTokens };
+                const sideBody: Record<string, unknown> = { ...parsed, messages: healAnthropicSystemPositions(insertBeforeTrailingSystemRun(dedupeAdjacentOutputConfig(rebuiltMessages), [{ role: "user", content: buildDecisionPrompt(ranges) }])), system: systemOut, tools: toolsOut, stream: false, max_tokens: decide!.maxTokens };
                 delete sideBody.prompt_cache_key;
                 stripDecisionReasoningFields("anthropic", sideBody);
-                const outcome = await runNudgeDecision({ req, opts, protocol: "anthropic", sideBody, session, log });
-                if (outcome.kind === "yes") {
-                    const span = resolveDecisionRange(outcome, ranges);
-                    if (span) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
-                        rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
-                        nudgeOutcome = "injected";
-                        emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
-                    } else {
-                        nudgeOutcome = "skipped";
-                        log("info", `[${sessionId}] [acp-decide] yes but no live range left to target — skipping injection`);
-                    }
-                } else {
-                    nudgeOutcome = "vetoed";
-                    // #3004: arm-level delivery truth (see the openai-lane note).
-                    log("info", `[${sessionId}] [acp-decide] tier-1 nudge arm not injected (${outcome.kind === "failed" ? `decision failed: ${outcome.detail}` : "model declined"}) — nothing sent this round`);
-                }
-            } else {
-                try {
-                    const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, "anthropic");
-                    const renderedWithPayload = rendered.text;
-                    if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
-                        rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
-                        nudgeOutcome = "injected";
-                        emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
-                    } else {
-                        nudgeOutcome = "skipped";
-                    }
-                } catch {
-                    nudgeOutcome = "skipped";
-                }
-            }
-        } else if (emergencyPressureHeld) {
-            nudgeOutcome = "gated";
-        }
+                return sideBody;
+            },
+            appendNudge: (wireText) => {
+                rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
+            },
+        });
         // [#1343/#1457] surface any earlier undelivered retrieve as an ephemeral
         // trailing user note (after every stable message; only a client trailing
         // system run may follow it — #5432).
@@ -849,19 +804,17 @@ export async function prepareAnthropic(
     // blinded to a system+tools-only floor. The image reserve is shared by
     // both calibers below (one tree walk instead of two).
     const imageReserve = imageReserveFor(session, "anthropic", rebuilt, opts, upstreamOrigin);
-    session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
-        + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
-        + imageReserve;
-    // #1933 F1: billed-caliber TEXT-ONLY twin (chars/4) — imageReserve stays
-    // out of this denominator so image-bearing turns never poison k̂ (#5952).
-    session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-        + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut);
-    // #4805: id-membership evidence for the settle gate — the envelope ids
-    // when the lane sends them (any rollout state), else the tool-call ids
-    // resent in the history. Placed after the payload row above so the
-    // main-scale tiebreak sees this request's own upper bound.
-    probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
-    if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
+    recordOutboundTurnMetrics({
+        session,
+        processedMessages,
+        originalMessages,
+        systemText: extractSystem(systemOut),
+        tools: toolsOut,
+        imageReserve,
+        pairOrigin: upstreamOrigin || undefined,
+        incomingMsgIds,
+        membershipMessages: originalMessages,
+    });
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
     // ack (op_seq + element count) — unparseable/absent → it re-creates.
