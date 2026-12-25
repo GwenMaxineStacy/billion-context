@@ -75,7 +75,7 @@ test("official Responses SDK consumes a legacy stream-error completion", async (
 test("official Responses SDK still rejects the default native error", async () => {
     const { res, chunks } = collector();
     emitStreamError(res, "responses", "kaboom");
-    await assert.rejects(consume(created() + chunks.join("")), { type: "error", code: "stream_error", message: "[acp-proxy: kaboom]" });
+    await assert.rejects(consume(created() + chunks.join("")), { type: "server_error", code: "stream_error", message: "[acp-proxy: kaboom]" });
 });
 
 for (const kind of ["text", "marker"] as const) {

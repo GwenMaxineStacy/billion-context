@@ -2483,7 +2483,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     );
                 }
             } else {
-                await pipePluginJson(pluginBody, res, prepared.session, prepared.protocol, targetOrigin, absorbInstructed, wireBodyText, reply);
+                try {
+                    await pipePluginJson(pluginBody, res, prepared.session, prepared.protocol, targetOrigin, absorbInstructed, wireBodyText, reply);
+                } catch (e) {
+                    if (res.destroyed || res.writableEnded) return;
+                    loggerLog("error", `[${prepared.session.id}] [plugin-json] upstream body read failed: ${(e as Error)?.message ?? String(e)}`);
+                    res.destroy(e instanceof Error ? e : new Error(String(e)));
+                    return;
+                }
             }
         } finally {
             clearUpstreamTimer();
@@ -2736,7 +2743,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // so a non-injected JSON response must not hand the model's echoes
             // back untouched. Same pipe as plugin mode; no session, so usage
             // accounting stays off for the same reason as above.
-            await pipePluginJson(responseBody, res, undefined, prepared.protocol, undefined, undefined, undefined, reply);
+            try {
+                await pipePluginJson(responseBody, res, undefined, prepared.protocol, undefined, undefined, undefined, reply);
+            } catch (e) {
+                if (res.destroyed || res.writableEnded) return;
+                loggerLog("error", `[${prepared?.session.id ?? "passthrough"}] [proxy-json] upstream body read failed: ${(e as Error)?.message ?? String(e)}`);
+                res.destroy(e instanceof Error ? e : new Error(String(e)));
+                return;
+            }
         } else {
             await pipeThrough(responseBody, res);
         }
