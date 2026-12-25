@@ -788,7 +788,7 @@ function truncateSummaryToLimit(text: string, maxChars: number, minChars: number
 // preserved downstream: the summarizer request content is split by budget
 // (splitSummaryContent), and the alternative to merging is a guaranteed
 // kernel rejection, not a smaller request.
-function mergeSubMinimumFragments(
+export function mergeSubMinimumFragments(
     messages: CoreMessage[],
     spans: Array<[number, number]>,
     minChars: number,
@@ -815,7 +815,7 @@ function mergeSubMinimumFragments(
     for (let i = 0; i < spans.length; i++) {
         const s = spans[i]!;
         const run: [number, number] = fragStart >= 0 ? [fragStart, s[1]] : [s[0], s[1]];
-        const blockedByCoverage = i + 1 < spans.length && (isCoveredIdx?.(spans[i + 1]![0]) ?? false);
+        const blockedByCoverage = i + 1 < spans.length && hasCoveredBetween(s[1] + 1, spans[i + 1]![1]);
         if (chars(run) < minChars && i < spans.length - 1 && !blockedByCoverage) {
             fragStart = run[0];
             continue;
@@ -828,7 +828,7 @@ function mergeSubMinimumFragments(
         // the covered boundary would fold covered content into a new range —
         // worse than the churn.
         // A trailing fragment (nothing ahead to swallow it) folds backward.
-        if (chars(run) < minChars && out.length > 0 && !hasCoveredBetween(out[out.length - 1]![1] + 1, run[0] - 1)) {
+        if (chars(run) < minChars && out.length > 0 && !hasCoveredBetween(out[out.length - 1]![1] + 1, run[1])) {
             out[out.length - 1]![1] = run[1];
         }
         else out.push(run);

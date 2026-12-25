@@ -356,7 +356,7 @@ export function unregisterRequestAbort(res: http.ServerResponse): void {
     requestAborts.delete(res);
 }
 
-function peekRequestAbort(res: http.ServerResponse): AbortController | undefined {
+export function peekRequestAbort(res: http.ServerResponse): AbortController | undefined {
     return requestAborts.get(res);
 }
 
@@ -4744,62 +4744,63 @@ export async function preflightCompressIfNeeded(
     res.on("close", onPreflightClose);
     const started = Date.now();
     let stopHold: (() => void) | undefined;
-    const holdTimer = setTimeout(() => {
-        stopHold = beginPreflightHold(res, prepared, log);
-    }, preflightHoldGraceMs());
-    holdTimer.unref();
-    // #2133: compress.streamSummary (same three-level cascade as this request's
-    // own reqConfig resolution) forces SSE summarization — the error-driven
-    // learn path can't see gateway timeouts (524/503), so operators behind such
-    // gateways need a deterministic escape hatch.
-    const forceStreamSummary = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === true;
-    // #2155: the same cascade resolved FALSE is an explicit operator opt-out —
-    // neither learn path (400 "stream required" nor the 524/504 first-hit
-    // learn) may arm streaming summaries for this request's session lane.
-    const streamSummaryOff = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === false;
-    // #3226: re-sign the summarization egress over its own body (same arm as the
-    // main forward); undefined for unsigned traffic.
-    const preflightResignCtx = inboundResignCredential(req.headers, opts, upstreamUrl);
-    const responsesProjection = prepared.responsesProjection;
-    const preflightDeps: PreflightDeps = {
-        core,
-        session,
-        config,
-        compressionTarget,
-        compressReason: compactionTakeover || growthArmed ? "growth" : "overflow",
-        prompts: prepared.prompts ?? defaultPrompts,
-        surface: prepared.surface,
-        protocol: prepared.protocol,
-        billingBlock: prepared.anthropicBillingBlock,
-        v1Meta,
-        url: upstreamUrl,
-        headers,
-        resign: preflightResignCtx !== undefined ? (hdrs: Record<string, string>, bodyStr: string) => {
-            try {
-                resignApig(hdrs, preflightResignCtx, "POST", upstreamUrl, bodyStr, findRoute(opts.routes, upstreamUrl));
-            } catch (err) {
-                log("warn", `[${session.id}] [preflight] re-sign failed; sending the previous signature: ${String(err)}`);
-            }
-        } : undefined,
-        model,
-        proxyUrl,
-        signal: clientAbort.signal,
-        log,
-        imageReserve: imageTokens,
-        measureImageReserve: prepared.protocol === "responses" && responsesProjection
-            ? (view) => imageReserveFor(session, "responses", { input: patchResponsesInput(responsesProjection, view) }, opts, route?.rewrittenUrl ?? upstreamUrl)
-            : undefined,
-        wireOverhead: overheadEstimate,
-        measureWireTokens: wireMeter?.measure,
-        unknownBaseline,
-        upstreamOrigin: currentOrigin,
-        forceStreamSummary,
-        streamSummaryOff,
-    };
-    let result: PreflightResult;
+    let holdTimer: ReturnType<typeof setTimeout> | undefined;
+    let result!: PreflightResult;
     // #5974: when the corrective pass below folds nothing, its probe rebuild IS the final outbound — reuse it instead of paying for another prepare over a multi-MB body.
     let pendingRebuild: Prepared | undefined;
     try {
+        holdTimer = setTimeout(() => {
+            stopHold = beginPreflightHold(res, prepared, log);
+        }, preflightHoldGraceMs());
+        holdTimer.unref();
+        // #2133: compress.streamSummary (same three-level cascade as this request's
+        // own reqConfig resolution) forces SSE summarization — the error-driven
+        // learn path can't see gateway timeouts (524/503), so operators behind such
+        // gateways need a deterministic escape hatch.
+        const forceStreamSummary = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === true;
+        // #2155: the same cascade resolved FALSE is an explicit operator opt-out —
+        // neither learn path (400 "stream required" nor the 524/504 first-hit
+        // learn) may arm streaming summaries for this request's session lane.
+        const streamSummaryOff = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === false;
+        // #3226: re-sign the summarization egress over its own body (same arm as the
+        // main forward); undefined for unsigned traffic.
+        const preflightResignCtx = inboundResignCredential(req.headers, opts, upstreamUrl);
+        const responsesProjection = prepared.responsesProjection;
+        const preflightDeps: PreflightDeps = {
+            core,
+            session,
+            config,
+            compressionTarget,
+            compressReason: compactionTakeover || growthArmed ? "growth" : "overflow",
+            prompts: prepared.prompts ?? defaultPrompts,
+            surface: prepared.surface,
+            protocol: prepared.protocol,
+            billingBlock: prepared.anthropicBillingBlock,
+            v1Meta,
+            url: upstreamUrl,
+            headers,
+            resign: preflightResignCtx !== undefined ? (hdrs: Record<string, string>, bodyStr: string) => {
+                try {
+                    resignApig(hdrs, preflightResignCtx, "POST", upstreamUrl, bodyStr, findRoute(opts.routes, upstreamUrl));
+                } catch (err) {
+                    log("warn", `[${session.id}] [preflight] re-sign failed; sending the previous signature: ${String(err)}`);
+                }
+            } : undefined,
+            model,
+            proxyUrl,
+            signal: clientAbort.signal,
+            log,
+            imageReserve: imageTokens,
+            measureImageReserve: prepared.protocol === "responses" && responsesProjection
+                ? (view) => imageReserveFor(session, "responses", { input: patchResponsesInput(responsesProjection, view) }, opts, route?.rewrittenUrl ?? upstreamUrl)
+                : undefined,
+            wireOverhead: overheadEstimate,
+            measureWireTokens: wireMeter?.measure,
+            unknownBaseline,
+            upstreamOrigin: currentOrigin,
+            forceStreamSummary,
+            streamSummaryOff,
+        };
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
         if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
@@ -4851,7 +4852,7 @@ export async function preflightCompressIfNeeded(
             }
         }
     } finally {
-        clearTimeout(holdTimer);
+        if (holdTimer !== undefined) clearTimeout(holdTimer);
         stopHold?.();
         res.off("close", onPreflightClose);
         if (prevAbort) registerRequestAbort(res, prevAbort);

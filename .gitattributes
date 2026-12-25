@@ -29,4 +29,6 @@ docs/**/*.md text eol=lf
 # byte-exactly by tools/gen-config-docs.mjs; pin LF so Windows autocrlf
 # checkouts do not break the docs-coverage seed parser or inject CRLF diffs.
 website/config-reference/*.yaml text eol=lf
-website/**/*.{js,html,css} text eol=lf
+website/**/*.js text eol=lf
+website/**/*.html text eol=lf
+website/**/*.css text eol=lf

@@ -660,7 +660,7 @@ export async function* runCompressLoop(
                 });
             }
         }
-        if (typeof wireBodyStr !== "string" || !ctx.protocol) {
+        if (typeof wireBodyStr !== "string" || !ctx.protocol || wireShedRewrote) {
             clearCalibrationPair(ctx.session);
         } else {
             const loopImageTokens = wireShedRewrote

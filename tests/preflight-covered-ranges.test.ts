@@ -75,10 +75,9 @@ test("preflight skips fully covered raw chunks and relaxes unusable normal range
     assert.ok(summaries.every((content) => content.length <= Math.floor(272000 * 0.6) * 4), "each summary input obeys the chunk budget");
     assert.ok(summaries.every((content) => !content.includes("HIDDEN_RAW")), "covered raw chunks must not be resummarized by raw ref");
     assert.ok(logs.some((message) => message.includes("relaxing soft protection")));
-    // #1372: the already-covered skip must leave a diagnosable trace carrying
-    // the kernel's verdict (previously silent; the behavioral guarantee that
-    // covered raw is never re-summarized is the HIDDEN_RAW check above).
-    assert.ok(logs.some((message) => message.includes("preview rejected") && message.includes("already covered")), logs.join("\n"));
+    // §3.1: covered raw is a hard coverage gap in kernel recommendation, so it
+    // is skipped before preview/summarization rather than retried as a range.
+    assert.ok(logs.every((message) => !message.includes("HIDDEN_RAW")));
 });
 
 test("preflight keeps hard-protected tools excluded after unusable normal ranges", async () => {

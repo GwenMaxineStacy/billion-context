@@ -23,7 +23,7 @@ import { coveredRefSpan } from "./decompress-shared.js";
 import { describeUncoveredRuns, formatProtectedMass, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import { withoutTurnSeparators } from "./turn-separator.js";
 import { forkAdoptionSkippedOf } from "./fork-adoption.js";
-import { preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
+import { droppedContentStoreRefs, preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
 import { compressBreakerDetail, compressLastFailureCause } from "./stream.js";
 import { describeAdvisory, getAdvisoryState } from "./advisory.js";
 import { getResolverWedgeState } from "./resolver-wedge.js";
@@ -471,7 +471,9 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     // #1097: the processTurn above already resolved the envelope when armed
     // (contentStoreOf is idempotent); when disarmed skip the disk read.
     const ccrArmed = ccrEnabled(ctx.session);
-    const storeCount = ccrArmed ? Object.keys(contentStoreOf(ctx.session).byRef).length : 0;
+    const store = ccrArmed ? contentStoreOf(ctx.session) : undefined;
+    const knownRefs = store !== undefined ? droppedContentStoreRefs(store) : null;
+    const storeCount = store === undefined ? 0 : knownRefs !== null ? knownRefs.size : Object.keys(store.byRef).length;
     if (ccrArmed && (storeCount > 0 || (ctx.session.stats.retrieveCalls ?? 0) > 0)) {
         const st = ctx.session.stats;
         const calls = st.retrieveCalls ?? 0;

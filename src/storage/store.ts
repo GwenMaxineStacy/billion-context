@@ -738,6 +738,24 @@ export class UnifiedStore {
         return this.legacyTablesPresent;
     }
 
+    /** KDD #25 shared gate for legacy-only entrypoints: a 7-table (egress)
+     *  store has no legacy projection, so structural readers/mutators take
+     *  the shared empty/refusal value instead of rolling back a transaction
+     *  on "no such table". */
+    private whenLegacyTables<T>(fallback: T, run: () => T): T {
+        return this.legacyTablesPresent ? run() : fallback;
+    }
+
+    /** Structural-change chokepoint: every per-session cache memo derived from
+     *  legacy rows (state fields, refs digest, retired count, first-touch) must
+     *  die whenever those rows are deleted, archived, restored, or reaped. */
+    private clearSessionStructureCaches(sessionId: string): void {
+        this.stateFieldCache.delete(sessionId);
+        this.refsSyncMemo.delete(sessionId);
+        this.retiredCountMemo.delete(sessionId);
+        this.ingestTouchedThisProcess.delete(sessionId);
+    }
+
     static open(
         path: string,
         engine?: SqliteEngineName,
@@ -2728,17 +2746,25 @@ export class UnifiedStore {
             // skip writing them.
             if (!ok) this.stateFieldCache.delete(s.sessionId);
         }
-        if (ok) this.maybeCheckpointWal();
+        if (ok) {
+            // A successful ingest writes this process's own watermark; mark the
+            // session trusted so a delete+re-import cycle resumes the delta path
+            // without treating the freshly written prefix as foreign.
+            this.ingestTouchedThisProcess.add(s.sessionId);
+            this.maybeCheckpointWal();
+        }
         return ok;
     }
 
     /** L1 witness probe: a sampled fingerprint of the FIRST live ids (the
      *  head of the id space is what survives rounds — the tail churns). */
     private snapWitnessProbe(sid: string): string {
-        const rows = this.db
-            .prepare("SELECT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq LIMIT 8")
-            .all(sid) as { msg_id: string }[];
-        return sha256Hex(rows.length ? rows.map((r) => r.msg_id).join("\u0000") : "empty");
+        return this.whenLegacyTables(sha256Hex("empty"), () => {
+            const rows = this.db
+                .prepare("SELECT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq LIMIT 8")
+                .all(sid) as { msg_id: string }[];
+            return sha256Hex(rows.length ? rows.map((r) => r.msg_id).join("\u0000") : "empty");
+        });
     }
 
 
@@ -2757,6 +2783,7 @@ export class UnifiedStore {
         // the v1 identity map), so the answer is the sid itself and the
         // lookup is dropped entirely for those sessions.
         if (this.isEgressOnSession(sid)) return sid;
+        if (!this.legacyTablesPresent) return sid;
         return (
             (this.db.prepare("SELECT conversation_id FROM conversations WHERE session_id = ?").get(sid) as { conversation_id: string } | undefined)
                 ?.conversation_id ?? sid
@@ -2771,7 +2798,7 @@ export class UnifiedStore {
      *  session. Storage faults read NOT egress-on (the legacy path is the
      *  floor — a false negative costs one redundant l1 row, never an
      *  identity decision). */
-    private isEgressOnSession(sid: string): boolean {
+    isEgressOnSession(sid: string): boolean {
         try {
             const row = this.db
                 .prepare("SELECT metadata_json FROM sessions WHERE session_id = ?")
@@ -2880,6 +2907,23 @@ export class UnifiedStore {
                 explainedGone: new Set<string>(),
             };
         }
+        if (!this.legacyTablesPresent) {
+            // KDD #25: a 7-table store has no l1_world/messages projection to
+            // anchor against — stay stateless (no l1 write) and treat every
+            // incoming id as fresh, mirroring the egress-on anchor arm.
+            const newIdPos = incoming.map((id, i) => ({ id, pos: i + 1 }));
+            return {
+                decision: {
+                    mode: "anchor",
+                    window: { tailIds: incoming.slice(-64), headIds: incoming.slice(0, 8), count: incoming.length, maxPos: incoming.length },
+                    newIdPos,
+                    goneIds: [],
+                    issuedAt: Date.now(),
+                    witness: `anchor: 7-table store (no legacy ledger), ${incoming.length} ids`,
+                },
+                explainedGone: new Set<string>(),
+            };
+        }
         const sessRaw = this.snapSessRawOf(sid);
         const now = Date.now();
         const l1 = snapL1Record(this.db, sessRaw, sid, this.snapWitnessProbe(sid), now);
@@ -2935,6 +2979,7 @@ export class UnifiedStore {
         // re-baselined by this path (the lane takes the legacy full path
         // this turn and the next pin re-anchors from the client's array).
         if (this.isEgressOnSession(sid)) return;
+        if (!this.legacyTablesPresent) return;
         const sessRaw = this.snapSessRawOf(sid);
         this.db
             .prepare("UPDATE l1_world SET tail_json = NULL, head_json = NULL, count = NULL, max_pos = NULL WHERE sess_raw = ?")
@@ -2951,10 +2996,12 @@ export class UnifiedStore {
         // EVERY session (conversation_id = session_id — a self-claim, not a
         // host identity). D2 applies only to HOST-namespace claims (the
         // agent registered a real conversation): namespace <> 'proxy'.
-        const row = this.db
-            .prepare("SELECT 1 FROM conversations WHERE session_id = ? AND namespace <> 'proxy' LIMIT 1")
-            .get(sid);
-        return row !== undefined;
+        return this.whenLegacyTables(false, () => {
+            const row = this.db
+                .prepare("SELECT 1 FROM conversations WHERE session_id = ? AND namespace <> 'proxy' LIMIT 1")
+                .get(sid);
+            return row !== undefined;
+        });
     }
 
     /** #7064 §8: the ledger's LIVE stamped ids in seq order (0-based index ⇔
@@ -2964,10 +3011,12 @@ export class UnifiedStore {
      *  only stays stable when every presented id matches the ledger. Empty
      *  array = empty ledger (bootstrap: the full-list path must run). */
     snapMsgIdLiveIds(sid: string): string[] {
-        const rows = this.db
-            .prepare("SELECT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq")
-            .all(sid) as { msg_id: string }[];
-        return rows.map((r) => r.msg_id);
+        return this.whenLegacyTables([], () => {
+            const rows = this.db
+                .prepare("SELECT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq")
+                .all(sid) as { msg_id: string }[];
+            return rows.map((r) => r.msg_id);
+        });
     }
 
     /** #7474 P2 (ruling 7439): the pin ledger of an egress-on session lives
@@ -3026,6 +3075,7 @@ export class UnifiedStore {
             // READ-FALLBACK only (pre-migration latches stay readable until
             // that table is dropped — nothing NEW ever lands there).
             if (snapR3LatchedReadOnSession(this.db, sid)) return true;
+            if (!this.legacyTablesPresent) return false;
             return snapR3LatchedRead(this.db, this.snapSessRawOf(sid));
         } catch {
             return false; // schema/column edge: treat as unlatched, the in-memory breaker still fires
@@ -3042,7 +3092,7 @@ export class UnifiedStore {
      *  Read / clear / list stay dual-carrier (a superset, always correct). */
     snapR3Latch(sid: string): void {
         try {
-            if (egressPlaneGateOn()) {
+            if (egressPlaneGateOn() || !this.legacyTablesPresent) {
                 snapR3LatchWriteOnSession(this.db, sid, Date.now());
             } else {
                 // egressPlane off → legacy l1 carrier, byte-identical to
@@ -3073,7 +3123,7 @@ export class UnifiedStore {
             // dropped. Return non-null when EITHER carrier was latched — the
             // admin caller uses that to clear the in-memory breaker too.
             const fromSession = snapR3LatchClearOnSession(this.db, sessRaw);
-            const fromL1 = snapR3LatchClear(this.db, sessRaw);
+            const fromL1 = this.legacyTablesPresent ? snapR3LatchClear(this.db, sessRaw) : null;
             return fromSession ?? fromL1;
         } catch {
             return null;
@@ -3090,9 +3140,11 @@ export class UnifiedStore {
         try {
             const byRaw = new Map<string, { sessRaw: string; ledgerId: string; latchedAt: number }>();
             for (const r of snapR3LatchedListOnSessions(this.db)) byRaw.set(r.sessRaw, r);
-            for (const r of snapR3LatchedList(this.db)) {
-                const have = byRaw.get(r.sessRaw);
-                if (!have || r.latchedAt > have.latchedAt) byRaw.set(r.sessRaw, r);
+            if (this.legacyTablesPresent) {
+                for (const r of snapR3LatchedList(this.db)) {
+                    const have = byRaw.get(r.sessRaw);
+                    if (!have || r.latchedAt > have.latchedAt) byRaw.set(r.sessRaw, r);
+                }
             }
             return [...byRaw.values()].sort((a, b) => b.latchedAt - a.latchedAt);
         } catch {
@@ -3108,6 +3160,7 @@ export class UnifiedStore {
      *  while the breaker itself is keyed by the real sid. */
     snapSidOfRaw(sessRaw: string): string | null {
         if (sessRaw.length === 0) return null;
+        if (!this.legacyTablesPresent) return null;
         try {
             return (this.db.prepare("SELECT session_id FROM conversations WHERE conversation_id = ? LIMIT 1").get(sessRaw) as { session_id: string } | undefined)
                 ?.session_id ?? null;
@@ -3392,6 +3445,7 @@ export class UnifiedStore {
             const view = egressStateView(this.db, sessionId);
             const out: Record<string, number> = {};
             for (const row of view) {
+                if (row.msgid === EGRESS_SYSTEM_MSGID || row.msgid === undefined || row.msgid === "") continue;
                 if (row.ts !== undefined) {
                     if (!(row.msgid in out)) out[row.msgid] = row.ts;
                     if (row.partNum !== undefined) out[renderCoreId(row.msgid, row.partNum)] = row.ts;
@@ -3913,6 +3967,7 @@ export class UnifiedStore {
      *  without resurrecting state.blocks. Idempotent; unknown ids no-op. */
     reapBlocks(sessionId: string, reapedIds: Set<string>, orphanContents: Map<string, { one: unknown; full: unknown }>): void {
         if (reapedIds.size === 0 && orphanContents.size === 0) return;
+        if (!this.legacyTablesPresent) return;
         this.db.transaction(() => {
             for (const blockId of reapedIds) {
                 const row = this.db
@@ -3927,6 +3982,7 @@ export class UnifiedStore {
             // now (same merge semantics the column had — incoming entries win
             // on key collision, trimmed entries survive).
             this.applyOrphanBlocks(sessionId, orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null);
+            this.clearSessionStructureCaches(sessionId);
         });
     }
 
@@ -3985,9 +4041,7 @@ export class UnifiedStore {
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
-            this.refsSyncMemo.delete(sessionId);
-            this.retiredCountMemo.delete(sessionId);
-            this.ingestTouchedThisProcess.delete(sessionId);
+            this.clearSessionStructureCaches(sessionId);
             for (const hash of refs) this.releaseContent(hash);
             // #4796 follow-up: scoped collection over this session's own
             // released hashes (see collectZeroRefIn) — never the whole table.
@@ -4201,6 +4255,7 @@ export class UnifiedStore {
         // carries the op log (follow-up, same batch as the l1/conversations
         // physical DROP).
         if (this.isEgressOnSession(sessionId)) return { ok: false, reason: "egress-on session: the archive format does not carry the egress op log yet — refusing (follow-up)" };
+        if (!this.legacyTablesPresent) return { ok: false, reason: "legacy-tables-absent: archive requires the legacy projection" };
         // #3901 review: sessions are small and numerous — a per-session file
         // per archive would spray tiny files across the archive dir. One
         // append-only JSONL holds every archived session, one line each.
@@ -4261,7 +4316,7 @@ export class UnifiedStore {
             this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
-            this.stateFieldCache.delete(sessionId);
+            this.clearSessionStructureCaches(sessionId);
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
@@ -4284,6 +4339,7 @@ export class UnifiedStore {
      *  re-claims ON CONFLICT DO NOTHING (first claimant wins; the binding
      *  never left, so this is normally a no-op). */
     restoreArchived(sessionId: string, opts: { archiveDir: string }): { ok: boolean; reason?: string } {
+        if (!this.legacyTablesPresent) return { ok: false, reason: "legacy-tables-absent: restore requires the legacy projection" };
         const exportPath = join(opts.archiveDir, UnifiedStore.ARCHIVE_LOG_NAME);
         if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
         let dump: {
@@ -4397,7 +4453,7 @@ export class UnifiedStore {
             for (const o of dump.orphanBlocks ?? []) insOrphan.run(sessionId, o.block_id, o.one_json ?? null, o.full_json);
             const insStateField = this.db.prepare("INSERT INTO state_fields (session_id, field, value_json) VALUES (?, ?, ?) ON CONFLICT(session_id, field) DO NOTHING");
             for (const f of dump.stateFields ?? []) insStateField.run(sessionId, f.field, f.value_json);
-            this.stateFieldCache.delete(sessionId);
+            this.clearSessionStructureCaches(sessionId);
             this.db
                 .prepare(`UPDATE sessions SET parent_session_id = ?, fork_point_seq = ?, protocol = ?, label = ?, title = ?, host_title = ?, namespace = ?, origin = ?,
                     created_at = ?, updated_at = ?, next_block_id = ?, next_run_id = ?, meta_json = ?, stats_json = ?, metadata_json = ?, kstate_json = ?, tail_json = ?, ccr_json = ?, last_ingested_seq = ?, orphans_json = ?, status = 'active' WHERE session_id = ?`)
@@ -4451,6 +4507,7 @@ export class UnifiedStore {
      *  is preserved, not journaled-lossy. Idempotent: an already-absent block
      *  no-ops with reason 'not-found'. */
     archiveBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } {
+        if (!this.legacyTablesPresent) return { ok: false, reason: "legacy-tables-absent: archive requires the legacy projection" };
         const row = this.db.prepare(
             "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes, start_msgid, end_msgid FROM blocks WHERE session_id = ? AND block_id = ?",
         ).get(sessionId, blockId) as Record<string, unknown> | undefined;
@@ -4471,6 +4528,7 @@ export class UnifiedStore {
             this.releaseContent(row.summary_hash as string);
             if (row.one_hash !== null && row.one_hash !== undefined) this.releaseContent(row.one_hash as string);
             contentRowsDeleted = this.collectZeroRefIn(wanted);
+            this.clearSessionStructureCaches(sessionId);
             // Publish only after the sweep, while append failures can still roll it back.
             appendFileSync(exportPath, archiveLine);
         });
@@ -4488,6 +4546,7 @@ export class UnifiedStore {
      *  foreign key onto content; ON CONFLICT DO NOTHING stays as belt-and-
      *  braces behind the explicit twin probe. */
     restoreBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; reason?: string } {
+        if (!this.legacyTablesPresent) return { ok: false, reason: "legacy-tables-absent: restore requires the legacy projection" };
         const exportPath = join(opts.archiveDir, UnifiedStore.BLOCK_ARCHIVE_LOG_NAME);
         if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
         let rawLines: string[];
@@ -4527,6 +4586,7 @@ export class UnifiedStore {
                 dump.block.active as number, dump.block.created_at as number, dump.block.covered_hash as string, dump.block.payload_json as string,
                 reviveArchivedBlob(dump.block.summary_bytes), (dump.block.start_msgid as string | null) ?? null, (dump.block.end_msgid as string | null) ?? null,
             );
+            this.clearSessionStructureCaches(sessionId);
         });
         const kept: string[] = [];
         for (const l of rawLines) {

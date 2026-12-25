@@ -14,7 +14,7 @@ import { BILI_INTERNAL_SIDE_CALL_HEADER, hasInternalSideCallHeader, stripInterna
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { ResponsesWsUpstream, ResponsesWsSession } from "../src/responses-ws.ts";
-import { preflightCompressIfNeeded, startServer } from "../src/server.ts";
+import { peekRequestAbort, preflightCompressIfNeeded, registerRequestAbort, startServer, unregisterRequestAbort } from "../src/server.ts";
 import { prepareResponses } from "../src/server/prepare-responses.ts";
 import { isCodexAuxiliaryRequest } from "../src/server/side-request.ts";
 import { createSession, listSessions, peekSession, _resetSessionsForTest } from "../src/session.ts";
@@ -380,6 +380,46 @@ test("preflightCompressIfNeeded: non-Codex managed turn respects one-shot gate (
         codexLogs.some((m) => m.includes("Codex proactive takeover (preventing native auto-compact) bypassing one-shot preflight gate")),
         `expected Codex proactive takeover bypass log, got: ${codexLogs.join(" | ")}`,
     );
+
+    // 4. Sync throw inside the preflight setup window must still remove the
+    // close listener and restore any previous abort controller (#2.6).
+    const boomRes = new http.ServerResponse(reqNonCodex);
+    const prevAbort = new AbortController();
+    registerRequestAbort(boomRes, prevAbort);
+    const listenersBefore = boomRes.listenerCount("close");
+    const throwingPrepared = Object.assign(Object.create(Object.getPrototypeOf(prepared)), prepared);
+    Object.defineProperty(throwingPrepared, "surface", {
+        get(): never {
+            throw new Error("sync boom");
+        },
+    });
+    await assert.rejects(
+        () => preflightCompressIfNeeded(
+            throwingPrepared,
+            async () => throwingPrepared,
+            reqNonCodex,
+            Buffer.from("{}"),
+            boomRes,
+            opts,
+            core,
+            cfg,
+            50_000,
+            "gpt-6.3-astra",
+            50_000,
+            undefined,
+            route,
+            undefined,
+            false,
+            () => undefined,
+            "inst-test",
+            undefined,
+            true,
+        ),
+        /sync boom/,
+    );
+    assert.equal(boomRes.listenerCount("close"), listenersBefore);
+    assert.equal(peekRequestAbort(boomRes), prevAbort);
+    unregisterRequestAbort(boomRes);
 });
 
 // ---------------------------------------------------------------------------

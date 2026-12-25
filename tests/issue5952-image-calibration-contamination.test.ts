@@ -10,7 +10,7 @@ process.env.NODE_ENV = "test";
 process.env.BILI_STORAGE_UNIFIED = "legacy";
 
 import { createCore, createInitialState, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
-import { noteCalibrationPair, settleOverflowCalibration, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";
+import { clearCalibrationPair, noteCalibrationPair, settleOverflowCalibration, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";
 import { SessionStore } from "../src/persist.ts";
 import { preflightCompress, type PreflightDeps } from "../src/preflight.ts";
 import type { Session } from "../src/session.ts";
@@ -239,4 +239,19 @@ test("#5952: text-only provenance survives a reload round-trip", async () => {
     } finally {
         rmrf(dir, { recursive: true, force: true });
     }
+});
+
+test("#5952: clearCalibrationPair suppresses the shared prepare fallback for a rewritten body", async () => {
+    const s = makeSession();
+    const st = s.stats;
+    st.lastLocalTextEstimate = 10000;
+    st.lastLocalTextEstimateOrigin = ORIGIN;
+    await withCacheCapture(s, async () => {
+        clearCalibrationPair(s);
+        settleUsageReport(s, { total: 5000, reportedCached: null, upstream: ORIGIN });
+        clearCalibrationPair(s);
+        settleUsageReport(s, { total: 5000, reportedCached: null, upstream: ORIGIN });
+    });
+    assert.equal(st.calibrationRing, undefined, "suppressed samples never enter the ring");
+    assert.equal(st.calibratedEstimate, undefined, "pre-rewrite prepare estimate is not trained");
 });

@@ -1040,6 +1040,14 @@ export class UnifiedShadow {
         }
     }
 
+    /** Whether the unified view for `id` is rebuilt from the egress op log.
+     *  Armed sessions freeze the `sessions` stats columns, so envelope
+     *  freshness comparisons must not use them. */
+    isEgressBacked(id: string, metadata?: Record<string, unknown>): boolean {
+        if (metadata?.["egressAuthority"] === true) return true;
+        return this.sync?.isEgressOnSession(id) ?? false;
+    }
+
     /** Loads the unified view of one session (full mode read path).
      *  Returns null on miss — the caller falls back to the legacy file. */
     viewFor(id: string): LegacySessionLike | null {
@@ -1074,13 +1082,10 @@ export class UnifiedShadow {
                 // row.ts the first-observed wall clock) so the kernel's <acp
                 // time=> stamps survive restarts. The async (MySQL) leg has no
                 // egress tables — the egress plane is the SQLite lane only.
-                const egressOn =
-                    view.metadata["egressAuthority"] === true
-                    // The skeleton row a fork materializes for an egress-on
-                    // parent carries no metadata_json (the unified upsert
-                    // never runs for armed sessions) — but the flow rows
-                    // themselves are the egress-on proof.
-                    || store.egressStateMaxSeq(id) > 0;
+                // The skeleton row a fork materializes for an egress-on parent
+                // carries no metadata_json (the unified upsert never runs for
+                // armed sessions) — but the flow rows themselves are the proof.
+                const egressOn = this.isEgressBacked(id, view.metadata);
                 if (egressOn) {
                     // #7658 PR-B: the FULL egress-on kstate retirement — the
                     // unified legs are frozen for these sessions (the

@@ -562,6 +562,10 @@ type Capture = {
     // relay main-lane send chokepoint. The settle that bills this body
     // consumes exactly this entry instead of the shared prepare slot.
     calibration?: { estimate: number; imageTokens: number; origin?: string; model?: string };
+    // A modified loop re-request rewrote the wire body after prepare measured
+    // it; the pre-rewrite estimate must not train calibration through either
+    // the capture pair OR the shared prepare fallback slot.
+    calibrationSuppressed?: boolean;
 };
 const captures = new AsyncLocalStorage<Capture>();
 let captureOrder = 0;
@@ -580,6 +584,7 @@ export async function withCacheCapture<T>(session: Session | undefined, fn: () =
                 delete capture.inBody;
                 delete capture.imageFacts;
                 delete capture.calibration;
+                delete capture.calibrationSuppressed;
             }
         }
     });
@@ -908,12 +913,12 @@ export function noteForwardedImageFacts(session: Session, facts: ForwardedImageF
  *  lanes outside the capture (loop/plugin) keep the legacy shared slot. */
 export function noteCalibrationPair(session: Session, pair: { estimate: number; imageTokens: number; origin?: string; model?: string }): void {
     const capture = captures.getStore();
-    if (capture?.session === session) { capture.calibration = pair; return; }
+    if (capture?.session === session) { capture.calibration = pair; delete capture.calibrationSuppressed; return; }
 }
 
 export function clearCalibrationPair(session: Session): void {
     const capture = captures.getStore();
-    if (capture?.session === session) delete capture.calibration;
+    if (capture?.session === session) { delete capture.calibration; capture.calibrationSuppressed = true; }
 }
 
 function settleImageLearning(session: Session, billedTotal: number, upstreamOrigin?: string): void {
@@ -1993,7 +1998,14 @@ function ingestCalibrationPair(session: Session, billed: number, upstream: strin
     // it, so a concurrent settle can never re-read it as its own.
     const capture = captures.getStore();
     const capturePair = capture?.session === session ? capture.calibration : undefined;
-    if (capture?.session === session) delete capture.calibration;
+    const captureSuppressed = capture?.session === session && capture.calibrationSuppressed === true;
+    if (capture?.session === session) {
+        delete capture.calibration;
+        delete capture.calibrationSuppressed;
+    }
+    // A suppressed pair means the wire body no longer matches ANY local
+    // estimate (modified loop re-request): skip the shared fallback slot too.
+    if (captureSuppressed) return;
     // An image-bearing sample carries no text-only signal: it must not train
     // the text multiplier at all — not even through the legacy slot, which a
     // concurrent prepare may have left holding another request's estimate.

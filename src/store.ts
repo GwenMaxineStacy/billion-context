@@ -20,6 +20,7 @@ import { getStore } from "./persist.js";
 import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
 import type { PendingRetrieval, Session } from "./session.js";
+import { droppedContentStoreRefs } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 
 export type CcrSettings = NonNullable<CompressSettings["ccr"]>;
@@ -144,10 +145,15 @@ export function adoptContentStore(session: Session, store: MessageContentStore):
     // save instead of hard-erroring on every subsequent touch.
     let prevRefs: Set<string> | null = null;
     if (prev) {
-        try {
-            prevRefs = new Set(Object.keys(prev.byRef));
-        } catch (err) {
-            loggerLog("warn", `[ccr] lazy content store for ${session.id} could not be re-materialized during adopt (${String(err instanceof Error ? err.message : err)}) — proceeding with the incoming store as the full set`);
+        const knownRefs = droppedContentStoreRefs(prev);
+        if (knownRefs !== null) {
+            prevRefs = new Set(knownRefs);
+        } else {
+            try {
+                prevRefs = new Set(Object.keys(prev.byRef));
+            } catch (err) {
+                loggerLog("warn", `[ccr] lazy content store for ${session.id} could not be re-materialized during adopt (${String(err instanceof Error ? err.message : err)}) — proceeding with the incoming store as the full set`);
+            }
         }
     }
     const added = !prev || prevRefs === null

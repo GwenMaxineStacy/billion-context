@@ -578,7 +578,7 @@ export class SessionStore {
      *  (~1.3s of #6780's pre-forward cost on a 23k-message session). Any
      *  mismatch falls through to the full build; the arm is a hint, never a
      *  commitment. */
-    private readonly durabilityArms = new Map<string, { epoch: number; messagesRef: CoreMessage[] | undefined; metadata: Record<string, unknown>; metadataFp: string }>();
+    private readonly durabilityArms = new Map<string, { epoch: number; messagesRef: CoreMessage[] | undefined; metadata: Record<string, unknown>; metadataFp?: string }>();
     /** #5408: per-session cooldown for the frozen-skip ERROR log (epoch ms of
      *  the last notice) — a live session saves every turn, so without it the
      *  line would spam; one notice per cooldown still makes the freeze loud. */
@@ -634,6 +634,11 @@ export class SessionStore {
      *  no JSON envelope fallback, so a held session read after closeQuietly
      *  would hit "database is not open" and lose metadata/blockContents. */
     private readonly droppedResidentSessions = new Set<WeakRef<Session>>();
+    /** Sessions whose egress projection is frozen (metadata.egressAuthority &&
+     *  egressPlaneGateOn). Remembered by id so the answer survives a folded
+     *  metadata proxy — checking isDroppedMetadata must not flip frozen → false
+     *  and let the idle spill thin the frozen session into self-invalidation. */
+    private readonly egressFrozenIds = new Set<string>();
     private readonly debounceMs: number;
 
     constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow }) {
@@ -1858,7 +1863,7 @@ export class SessionStore {
             // index: their envelope IS the index). Serve the file directly
             // and skip organic import (importing a record the digest just
             // proved divergent would re-stamp the watermark as if verified).
-            if (this.shadow.driftedSessions.has(id)) {
+            if (this.shadow.driftedSessions.has(id) && !this.shadow.isEgressBacked(id)) {
                 const driftedEnvelope = this.loadEnvelope(id, meta);
                 if (driftedEnvelope) {
                     // #4323: the latch historically served the envelope
@@ -1914,6 +1919,14 @@ export class SessionStore {
             }
             const unified = this.loadUnified(id);
             if (unified) {
+                // #7474/#7577: an egress-on session's `sessions` stats columns
+                // are deliberately frozen (the op log is the authority), so
+                // envelope progress is not comparable against them. The
+                // unified rebuild is the load point; the envelope is the
+                // rollback copy, not a newer generation.
+                if (this.shadow?.isEgressBacked(id, unified.metadata) === true) {
+                    return this.afterLoad(id, unified);
+                }
                 // #4216/#4370 defensive cold-load sync: the freeze shapes are
                 // wider than the orphan fingerprint — a journal-write failure
                 // or an async-backend importRecord miss freezes the index with
@@ -2202,7 +2215,8 @@ export class SessionStore {
         }
         const envelope = this.loadEnvelope(id, meta);
         let useEnvelope = indexed === null;
-        if (indexed && envelope) {
+        const egressBacked = indexed !== null && (this.shadow?.isEgressBacked(id, indexed.metadata) ?? false);
+        if (indexed && envelope && !egressBacked) {
             if (this.shadow?.driftedSessions.has(id)) {
                 const envActive = countActiveBlocks(envelope.payload);
                 const envRefs = Object.keys(envelope.payload.state?.messageRefs?.byRef ?? {}).length;
@@ -2950,6 +2964,9 @@ export class SessionStore {
      *  backend queue. Fire-and-forget from the save paths. */
     private async maybeCutForkBaseAsync(session: Session): Promise<void> {
         if (!this.shadow || this.shadow.stats.disabled) return;
+        // Folded metadata: the fork-base cut is a best-effort mirror of a
+        // resident save; never re-materialize the record just to inspect it.
+        if (isDroppedMetadata(session.metadata)) return;
         // #7577 D5: egress-on sessions fork via point copy (egressPointFork),
         // not a fork_base checkpoint — skip the checkpoint cut entirely.
         if (session.metadata["egressAuthority"] === true) return;
@@ -3569,14 +3586,22 @@ export class SessionStore {
      *  rollback resumes normal ingest at once. The JSON envelope (where
      *  active) keeps flowing — only the unified legs are skipped. */
     private egressProjectionFrozen(session: Session): boolean {
-        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return false;
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled || !egressPlaneGateOn()) {
+            this.egressFrozenIds.delete(session.id);
+            return false;
+        }
         // Reading a folded metadata proxy would re-materialize the very record
         // resident-field discharge just freed; frozen sessions never drop it.
-        if (isDroppedMetadata(session.metadata)) return false;
+        // The remembered id keeps the gate closed even if another path thinned
+        // the metadata first (the proxy can no longer answer egressAuthority).
+        if (isDroppedMetadata(session.metadata)) return this.egressFrozenIds.has(session.id);
         try {
-            return (session.metadata as Record<string, unknown> | undefined)?.["egressAuthority"] === true && egressPlaneGateOn();
+            const frozen = (session.metadata as Record<string, unknown> | undefined)?.["egressAuthority"] === true;
+            if (frozen) this.egressFrozenIds.add(session.id);
+            else this.egressFrozenIds.delete(session.id);
+            return frozen;
         } catch {
-            return false;
+            return this.egressFrozenIds.has(session.id);
         }
     }
 
@@ -3716,6 +3741,10 @@ export class SessionStore {
      *  heavy legs. Validated against LIVE state at run time — see
      *  scheduleSave's writerOff branch for the gate. */
     private armDurabilitySkip(session: Session, record: PersistedSession): void {
+        // A folded metadata proxy cannot be fingerprinted without hydrating the
+        // whole record; leave the arm unfingerprinted so the next save takes the
+        // full build instead of forcing a lazy re-materialization here.
+        const metadataFp = isDroppedMetadata(session.metadata) ? undefined : JSON.stringify(session.metadata);
         this.durabilityArms.set(session.id, {
             epoch: session.revisionEpoch ?? 0,
             messagesRef: session.lastMessages,
@@ -3724,7 +3753,7 @@ export class SessionStore {
             // publicSnapshotStoredRefs mutation is idempotent), so this
             // fingerprint is stable as long as nothing else touches the
             // metadata before the coalesced build runs.
-            metadataFp: JSON.stringify(session.metadata),
+            metadataFp,
         });
     }
 
@@ -3806,11 +3835,13 @@ export class SessionStore {
                 // hint, never a commitment).
                 const armed = this.durabilityArms.get(session.id);
                 const durabilitySkip = armed !== undefined &&
+                    armed.metadataFp !== undefined &&
                     (session.revisionEpoch ?? 0) === armed.epoch + 1 &&
                     session.lastMessages === armed.messagesRef &&
                     session.decompositionLog === undefined &&
                     !session.contentStoreDirty &&
                     session.pendingLedgerAlign === undefined &&
+                    !isDroppedMetadata(session.metadata) &&
                     JSON.stringify(session.metadata) === armed.metadataFp;
                 // #6780 P0 (review F2): single-shot arm — this run made the
                 // decision; the arm must not survive to justify a skip for a
@@ -4048,6 +4079,10 @@ export class SessionStore {
 
     private runIdleSpill(session: Session): void {
         if (session.inFlight > 0) return;
+        // Shared release-chokepoint gate: an egress-frozen session keeps its
+        // full resident projection until the plane rolls back; thinning it
+        // would self-invalidate the frozen authority on the next metadata read.
+        if (this.egressProjectionFrozen(session)) return;
         // Disk-proof gate: durableRevision EQUAL to the live epoch means every
         // markDirty since the last disk proof has itself landed, so all four
         // fields are reconstructable from disk via their narrow-read loaders;
@@ -4218,6 +4253,7 @@ export class SessionStore {
      *  it, and snapshotMessages re-arms the raw copy on the next request. */
     private foldResidentTail(session: Session): void {
         if (session.inFlight > 0) return;
+        if (this.egressProjectionFrozen(session)) return;
         const raw = session.lastMessages;
         if (!raw || raw.length === 0) return;
         session.lastMessages = boundedFoldedSnapshot(session);
@@ -4404,6 +4440,7 @@ export class SessionStore {
         this.committedMetaFp.delete(id);
         this.writerOffPending.delete(id);
         this.durabilityArms.delete(id);
+        this.egressFrozenIds.delete(id);
     }
 
     /** Active session IDs currently persisted in the unified SQLite index
