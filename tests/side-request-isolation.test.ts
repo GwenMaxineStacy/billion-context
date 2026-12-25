@@ -1350,8 +1350,9 @@ test("e2e: the overflow arm survives a restart round-trip; usage after reload re
         assert.equal(rig.upstreamHits, 3);
     } finally {
         await closeRig(rig);
-        store.cancelAll();
-        store2?.cancelAll();
+        store.closeQuietly();
+        store2?.closeQuietly();
+        _setStoreForTest(new SessionStore({ enabled: false }));
         rmrf(dir);
     }
 });

@@ -2094,6 +2094,7 @@ export class BatchedViewVerification {
     private readonly tail: { tailSeqs: number[] | null; pluginSnapshotSeqs: number[] | null; tailFolded?: boolean };
     private readonly remainingContents: LegacySessionLike["blockContents"];
     private readonly orphans: LegacySessionLike["blockContents"];
+    private readonly columnOnlyIds = new Set<string>();
     // #5677: the parsed row rides along with its signature so the FIRST
     // divergent slot can be field-diffed without re-reading the store; the
     // verifier is per-sample and short-lived, so the extra retention is bounded.
@@ -2109,6 +2110,16 @@ export class BatchedViewVerification {
     constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], ccrRows: readonly CcrLedgerRow[] = [], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false, private readonly preserveRawTail = false, private readonly preserveExistingCcr = false) {
         const header = loadLegacyView({ session, refs, deadRefs, messages: [], blocks: [] }, ccrRows, stateFieldsRows, orphanViews ?? undefined);
         this.orphans = header.blockContents;
+        if (typeof session.orphansJson === "string" && session.orphansJson !== "") {
+            try {
+                const parsed = JSON.parse(session.orphansJson) as unknown;
+                if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    for (const id of Object.keys(parsed)) this.columnOnlyIds.add(id);
+                }
+            } catch {
+                this.changed("blockContents");
+            }
+        }
         this.remainingContents = new Map(completeBlockContents(legacy.blockContents, legacy.state.blocks));
         this.tail = JSON.parse(session.tailJson);
         this.messageSeqs = [...new Set([...(this.tail.tailSeqs ?? []), ...(this.tail.pluginSnapshotSeqs ?? [])])];
@@ -2146,7 +2157,10 @@ export class BatchedViewVerification {
             this.blockCount++;
             this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
             // A current block wins over an identically named journal entry.
-            this.orphans.delete(row.blockId);
+            if (row.blockId !== undefined) {
+                this.orphans.delete(row.blockId);
+                this.columnOnlyIds.delete(row.blockId);
+            }
         }
     }
 
@@ -2247,7 +2261,11 @@ export class BatchedViewVerification {
             // Verify every orphan entry still present in live blockContents; entries
             // retained only in the journal are expected, while any live entry missing
             // from both blocks and orphan_blocks is caught by remainingContents.size > 0.
-            if (!this.remainingContents.has(id)) continue;
+            // Entries in the legacy orphans_json column (always NULL after ingest)
+            // are NOT expected journal survivors: a non-null column diverging from
+            // live contents is an external write / lost migration and must drift.
+            if (!this.remainingContents.has(id) && !this.columnOnlyIds.has(id)) continue;
+            this.columnOnlyIds.delete(id);
             this.compareContents(id, view);
         }
         if (this.remainingContents.size > 0) this.changed("blockContents");

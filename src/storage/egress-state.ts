@@ -201,20 +201,6 @@ export interface EgressViewRow {
     opSeq?: number;
 }
 
-/** One accepted I row from the append-only flow (the frozen original bytes a
- *  session ever inserted). Used by restart-time readers that need the raw
- *  historical conversation rather than the folded live view — e.g. rebuilding
- *  prefix-affinity chains in egressPlane mode without adding a storage table. */
-export interface EgressFlowInputRow {
-    rid: number;
-    msgid: string;
-    partNum?: number;
-    type?: string;
-    role?: string;
-    bytes: string;
-    opSeq: number;
-}
-
 type EgressOpType = "I" | "D" | "U";
 
 interface FlowRow {
@@ -666,47 +652,6 @@ export function egressStateView(db: SqliteDatabase, sessionId: string): EgressVi
         view.push(row);
     }
     return view;
-}
-
-/** All accepted I rows for a session in append order. `bytes` are the frozen
- *  recorded core JSON (system row is raw text); callers filter system and
- *  summary carriers themselves. */
-export function egressFlowInputs(db: SqliteDatabase, sessionId: string): EgressFlowInputRow[] {
-    const rows = db
-        .prepare(
-            `SELECT op_seq, rid, msgid, part_num, payload, bytes
-               FROM egress_flow
-              WHERE session_id = ? AND row_type = 'I'
-              ORDER BY op_seq ASC`,
-        )
-        .all(sessionId) as unknown as {
-            op_seq: number;
-            rid: number | null;
-            msgid: string | null;
-            part_num: number | null;
-            payload: string;
-            bytes: string | null;
-        }[];
-    const out: EgressFlowInputRow[] = [];
-    for (const r of rows) {
-        if (typeof r.rid !== "number" || typeof r.msgid !== "string" || typeof r.bytes !== "string") continue;
-        let payload: { type?: unknown; role?: unknown } = {};
-        try {
-            payload = JSON.parse(r.payload) as { type?: unknown; role?: unknown };
-        } catch {
-            payload = {};
-        }
-        out.push({
-            rid: r.rid,
-            msgid: r.msgid,
-            ...(r.part_num !== null ? { partNum: r.part_num } : {}),
-            ...(typeof payload.type === "string" ? { type: payload.type } : {}),
-            ...(typeof payload.role === "string" ? { role: payload.role } : {}),
-            bytes: r.bytes,
-            opSeq: r.op_seq,
-        });
-    }
-    return out;
 }
 
 /** The STRUCTURAL integrity check (7773): state and flow are no longer

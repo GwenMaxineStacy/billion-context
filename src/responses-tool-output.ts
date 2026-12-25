@@ -282,6 +282,10 @@ export function patchResponsesInputWithToolImages(projection: ResponsesProjectio
 // (which lack the in-memory `responsesPartBinding` symbol) still coalesce back
 // into a single multi-part user wire item instead of shattering per core, while
 // re-voiced `acp_summary_*` carriers flush individually (#4767).
+function pushAll<T>(target: T[], items: readonly T[]): void {
+    for (const item of items) target.push(item);
+}
+
 export function coreToResponsesWithToolImages(messages: CoreMessage[], customToolCallIds: Set<string> = new Set()): ResponseInputItem[] {
     const out: ResponseInputItem[] = [];
     let pending: PartBoundMessage[] = [];
@@ -296,7 +300,7 @@ export function coreToResponsesWithToolImages(messages: CoreMessage[], customToo
     };
     const flushBatch = (): void => {
         if (batch.length === 0) return;
-        out.push(...coreToResponses(batch, customToolCallIds));
+        pushAll(out, coreToResponses(batch, customToolCallIds));
         batch = [];
     };
     for (const message of systemToUser(messages, (m) => isRenderedSummaryMessage(m))) {
@@ -317,7 +321,7 @@ export function coreToResponsesWithToolImages(messages: CoreMessage[], customToo
         }
         if (isRevoicedSummary) {
             flushBatch();
-            out.push(...coreToResponses([message], customToolCallIds));
+            pushAll(out, coreToResponses([message], customToolCallIds));
             continue;
         }
         batch.push(message);

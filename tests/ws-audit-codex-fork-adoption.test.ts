@@ -18,6 +18,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 const PARENT = "11111111-1111-4111-8111-111111111111";
 const CHILD_HEAD = "22222222-2222-4222-8222-222222222222";
 const CHILD_TRUNC = "33333333-3333-4333-8333-333333333333";
+const CHILD_SUBAGENT = "44444444-4444-4444-8444-444444444444";
 
 function sseBlock(type: string, data: Record<string, unknown>): string {
     return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
@@ -109,10 +110,10 @@ test("§3.4: Codex rollout forked_from_id adopts parent blocks across fork shape
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
     const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/responses`;
-    const post = async (sessionId: string, input: unknown[]) => {
+    const post = async (sessionId: string, input: unknown[], extraHeaders: Record<string, string> = {}) => {
         const res = await fetch(url, {
             method: "POST",
-            headers: { "content-type": "application/json", "session-id": sessionId, "thread-id": sessionId, "user-agent": "codex-cli/1.0" },
+            headers: { "content-type": "application/json", "session-id": sessionId, "thread-id": sessionId, "user-agent": "codex-cli/1.0", ...extraHeaders },
             body: JSON.stringify({ model: "gpt-test", stream: true, instructions: "", input }),
             duplex: "half",
         } as RequestInit);
@@ -162,6 +163,16 @@ test("§3.4: Codex rollout forked_from_id adopts parent blocks across fork shape
             assert.equal(child!.state.blocks.filter((b) => b.active).length, 1, `${shape.label}: parent block adopted`);
             assert.ok(child!.blockContents.has("b-fork"), `${shape.label}: block content adopted`);
         }
+
+        // `codexTurnIdentity` partitions `thread-id === session-id` + `x-openai-subagent`
+        // into `${threadId}|subagent:...`; rollout lineage must resolve the thread UUID.
+        writeRollout(codexHome, CHILD_SUBAGENT, PARENT);
+        const subSessionId = `${CHILD_SUBAGENT}|subagent:fork_context`;
+        await post(CHILD_SUBAGENT, [message("user", "subagent directive"), ...HISTORY.slice(0, 3)], { "x-openai-subagent": "fork_context" });
+        const subChild = peekSession(subSessionId);
+        assert.ok(subChild, `subagent session created under partitioned id ${subSessionId}`);
+        assert.equal(subChild!.metadata.derivedFromSessionId, PARENT, "subagent fork adopts rollout parent lineage");
+        assert.equal(subChild!.state.blocks.filter((b) => b.active).length, 1, "subagent fork adopts parent block");
     } finally {
         await new Promise<void>((resolve) => proxy.close(() => resolve()));
         await new Promise<void>((resolve) => upstream.close(() => resolve()));

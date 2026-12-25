@@ -419,7 +419,7 @@ class ResponsesWsOutput {
 // multi-hundred-MiB media sessions (e.g., 135-556 MiB) from staying pinned in
 // V8 heap across idle WebSocket connections. Overridable via BILI_WS_CHECKPOINT_BYTES.
 const DEFAULT_WS_CHECKPOINT_MAX_BYTES = 128 * 1024 * 1024;
-export const MAX_WS_PRESERVED_PREFIX_BYTES = 4 * 1024 * 1024;
+const MAX_WS_PRESERVED_PREFIX_BYTES = 4 * 1024 * 1024;
 
 function resolveWsCheckpointLimitBytes(limitBytes: number): number {
     const raw = process.env.BILI_WS_CHECKPOINT_BYTES;
