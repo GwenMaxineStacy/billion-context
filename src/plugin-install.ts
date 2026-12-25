@@ -47,9 +47,9 @@ import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFi
 import { DSH_PACKAGE, dshBundleInstalled, dshHasLegacyManagedBlock, dshProfileDependsOnBili, dshProfileDepSpec, dshProfileDirs, isRegistryDepSpec, planDshSpawn, refreshDshProfileBundles, runDshPlugin, stripLegacyManagedBlock } from "./dsh-channel.js";
 import { piNpmCopyRoot } from "./pi-channel.js";
 import { clearOwnerLaneBackoff, fetchRegistryVersion } from "./update.js";
-import { restoreKimiBackup, unrouteKimi } from "./kimi/native.js";
+import { restoreKimiBackup, unrouteKimi } from "./kimi/unroute.js";
 import { inspectZcodeRouting, resolveZcodeDataDir } from "./zcode/json-edit.js";
-import { restoreZcodeBackup, unrouteZcode } from "./zcode/native.js";
+import { restoreZcodeBackup, unrouteZcode } from "./zcode/unroute.js";
 
 /** Build a SessionStart hook command line that parses in every shell the
  *  supported agents run hooks through. Two Windows traps, both measured on

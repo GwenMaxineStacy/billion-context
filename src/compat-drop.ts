@@ -19,7 +19,8 @@
 //   no re-stringify, so the default path stays byte-for-byte identical and
 //   #661's fingerprinting contract is untouched.
 
-import { findRoute, type ProviderRoutes } from "./config.js";
+import type { ProviderRoutes } from "./config.js";
+import { findRoute } from "./route-match.js";
 
 const SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
 

@@ -105,10 +105,49 @@ interface OpenedDatabase {
     readonly source: SqliteEngineSource;
 }
 
-function wrapBetterSqlite3(db: BetterSqlite3Database): SqliteDatabase {
+const STMT_CACHE_MAX = 256;
+const DDL_INVALIDATE_RE = /^\s*(?:CREATE|DROP|ALTER|ATTACH|DETACH|VACUUM)\b/i;
+
+function makeCachedPrepare(compile: (sql: string) => SqliteStatement): {
+    prepare: (sql: string) => SqliteStatement;
+    onExec: (sql: string) => void;
+    clear: () => void;
+} {
+    const cache = new Map<string, SqliteStatement>();
     return {
-        exec: (sql) => void db.exec(sql),
-        prepare: (sql) => db.prepare(sql),
+        prepare(sql: string): SqliteStatement {
+            const hit = cache.get(sql);
+            if (hit !== undefined) {
+                // Promote to MRU slot
+                cache.delete(sql);
+                cache.set(sql, hit);
+                return hit;
+            }
+            const stmt = compile(sql);
+            if (cache.size >= STMT_CACHE_MAX) {
+                const oldest = cache.keys().next();
+                if (!oldest.done) cache.delete(oldest.value);
+            }
+            cache.set(sql, stmt);
+            return stmt;
+        },
+        onExec(sql: string): void {
+            if (DDL_INVALIDATE_RE.test(sql)) cache.clear();
+        },
+        clear(): void {
+            cache.clear();
+        },
+    };
+}
+
+function wrapBetterSqlite3(db: BetterSqlite3Database): SqliteDatabase {
+    const stmtCache = makeCachedPrepare((sql) => db.prepare(sql));
+    return {
+        exec: (sql) => {
+            stmtCache.onExec(sql);
+            void db.exec(sql);
+        },
+        prepare: stmtCache.prepare,
         // BEGIN IMMEDIATE, not the default deferred: the multi-process
         // topology (two bili lanes sharing one sessions dir, #394) is
         // SUPPORTED, and a deferred read-then-write transaction upgrades to
@@ -133,7 +172,10 @@ function wrapBetterSqlite3(db: BetterSqlite3Database): SqliteDatabase {
             }
         },
         readTransaction: (fn) => db.transaction(fn).deferred(),
-        close: () => void db.close(),
+        close: () => {
+            stmtCache.clear();
+            void db.close();
+        },
         get open() {
             return db.open;
         },
@@ -201,12 +243,19 @@ function openNodeSqlite(path: string, readOnly = false): SqliteDatabase {
             depth--;
         }
     };
+    const stmtCache = makeCachedPrepare((sql) => adaptNodeSqliteStatement(db.prepare(sql)));
     return {
-        exec: (sql) => void db.exec(sql),
-        prepare: (sql) => adaptNodeSqliteStatement(db.prepare(sql)),
+        exec: (sql) => {
+            stmtCache.onExec(sql);
+            void db.exec(sql);
+        },
+        prepare: stmtCache.prepare,
         transaction: (fn) => transaction(fn, false),
         readTransaction: (fn) => transaction(fn, true),
-        close: () => void db.close(),
+        close: () => {
+            stmtCache.clear();
+            void db.close();
+        },
         get open() {
             return db.open;
         },
@@ -356,14 +405,19 @@ function openBunSqlite(path: string, readOnly = false): SqliteDatabase {
         // which busy_timeout cannot resolve), so writers take the lock up front.
         return t[variant] ? t[variant]() : t();
     };
+    const stmtCache = makeCachedPrepare((sql) => adaptBunSqliteStatement(db.prepare(sql), bunNamedParamForms(sql)));
     return {
-        exec: (sql) => void db.exec(sql),
-        prepare: (sql) => adaptBunSqliteStatement(db.prepare(sql), bunNamedParamForms(sql)),
+        exec: (sql) => {
+            stmtCache.onExec(sql);
+            void db.exec(sql);
+        },
+        prepare: stmtCache.prepare,
         transaction: (fn) => mode(fn, "immediate"),
         readTransaction: (fn) => mode(fn, "deferred"),
         close: () => {
             if (closed) return;
             closed = true;
+            stmtCache.clear();
             db.close();
         },
         get open() {

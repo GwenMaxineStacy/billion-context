@@ -2,7 +2,7 @@ import type { CompressionCore, Config, CoreMessage } from "acp-kernel";
 import type { GooglePart } from "acp-kernel/wire";
 import type { Session } from "./session.js";
 import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
-import { executeProxyToolAsync } from "./loop/core.js";
+import { executeProxyToolAsync, executeProxyToolWithLock } from "./loop/core.js";
 import { drainPendingRetrievals } from "./store.js";
 import { runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { jsonTextIfUnderLimit } from "./large-json.js";
@@ -10,6 +10,10 @@ import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText
 
 export async function rewriteGoogleJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
     return runJsonRewriteAsync(rewriteGoogleJsonSteps(body, ctx), async (call) => (await executeProxyToolAsync(call.name, call.args as Record<string, unknown>, ctx, call.id, undefined, signal)).text);
+}
+
+export async function rewriteGoogleJsonResponseWithLock(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
+    return runJsonRewriteAsync(rewriteGoogleJsonSteps(body, ctx), async (call) => (await executeProxyToolWithLock(ctx.session, call.name, call.args as Record<string, unknown>, ctx, call.id, undefined, signal)).text);
 }
 
 function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {

@@ -20,6 +20,7 @@ import { salvageCompressArgs } from "./plugin-compress-salvage.js";
 import { absorbEnabled, effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
+import { commitExternalSummaryBatch, prepareExternalSummaryBatch, type PreparedExternalSummaryBatch } from "./external-summary-compress.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
@@ -2722,7 +2723,48 @@ export async function handlePluginTool(
     let result: ProxyToolResult | undefined;
     let retrievalExport: RetrievalExport | undefined;
     try {
-        result = await withSessionLock(session, async () => {
+        const makeToolCtx = (
+            messages: CoreMessage[],
+            mem: NonNullable<Session["transient"]>["pluginMessages"] | undefined,
+        ) => ({
+            core: deps.core,
+            config: effectiveConfig(session, deps.config),
+            messages,
+            compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
+            session,
+            log: (m: string) => deps.log("info", `[${session.id}] [plugin] ${m}`),
+        });
+        const recordPostToolObservation = (
+            toolResult: ProxyToolResult,
+            before: ReturnType<typeof currentContextObservation>,
+            creditBefore: number,
+            compressBefore: Session["lastCompress"],
+            pendingBefore: Set<string>,
+        ): ProxyToolResult => {
+            if (nativeCaller && tool === retrieveToolName(session) && typeof args.ref === "string") {
+                const retrieved = applyRetrieve({ store: contentStoreOf(session), ref: args.ref, exportDir: path.join(stateDir(), "retrieve") });
+                if (retrieved.ok && retrieved.toolResultText === toolResult.text) retrievalExport = retrieved.export;
+            }
+            const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
+            const restoredInjections = session.pendingRetrievals.filter((p) => !pendingBefore.has(p.ref));
+            const restored = tool === "decompress" && (/^\[Block [^\n]+ content /.test(toolResult.text) || /^\[decompress [^\n]+: restored \d+ item\(s\)/.test(toolResult.text));
+            if (before && (creditDelta !== 0 || session.lastCompress !== compressBefore || restored)) {
+                const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) + restoredInjections.reduce((sum, p) => sum + countMessageTokens(p.injection), 0) : 0;
+                recordContextObservation(session, Math.max(0, before.tokens - creditDelta) + restoredTokens, "estimate");
+            }
+            return toolResult;
+        };
+
+        type PendingPluginCompress = {
+            readonly kind: "pending";
+            readonly prepared: Extract<PreparedExternalSummaryBatch, { kind: "pending" }>;
+            readonly toolCtx: ReturnType<typeof makeToolCtx>;
+            readonly before: ReturnType<typeof currentContextObservation>;
+            readonly creditBefore: number;
+            readonly compressBefore: Session["lastCompress"];
+            readonly pendingBefore: Set<string>;
+        };
+        const phase1 = await withSessionLock<ProxyToolResult | PendingPluginCompress | undefined>(session, async () => {
             if (parsed.expectedRevision !== undefined) {
                 try {
                     if (sessionRevisionOf(session) !== parsed.expectedRevision) {
@@ -2734,57 +2776,34 @@ export async function handlePluginTool(
                     return undefined;
                 }
             }
-            // Read the remembered snapshot UNDER the session lock: the model
-            // request rewrites remembered atomically under this same lock
-            // (rememberPluginMessages), so a racing tool call sees a consistent
-            // state instead of a stale/empty window.
             const mem = session.transient?.pluginMessages;
             const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
-            // #7439 follow-up (C6): egress-on sessions number their live
-            // messages in the op log (the renumbered citation space — the
-            // system row holds 0). Stamp
-            // that space onto the fold's cores BEFORE the kernel runs — the
-            // same way the four wire lanes stamp their processTurn input.
-            // The kernel attests a fold block's startSeq/endSeq only from
-            // cores that carry ledgerSeq; without this, a plugin-channel fold
-            // on an egress-on session lands an unattested block ([-1,-1]).
             const messages = stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, rawMessages);
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
             const pendingBefore = new Set(session.pendingRetrievals.map((p) => p.ref));
-            const toolResult = await executeProxyToolAsync(tool, args, {
-                core: deps.core,
-                // #833: run proxy tools under the session's last resolved Config
-                // (same values the wire path used), not the base kernelConfig.
-                config: effectiveConfig(session, deps.config),
-                messages,
-                // #2627: compress against the RAW history, not the processed
-                // outbound view — on the Responses wire that view carries the
-                // synthetic acp_turn_sep_* ordering separators, which would be
-                // registered into new blocks' coverage and read back as
-                // permanent drift against the client's unchanged history
-                // (same split as the relay loop ctx).
-                compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
-                session,
-                log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
-            }, callId, undefined, deps.signal);
-            if (nativeCaller && tool === retrieveToolName(session) && typeof args.ref === "string") {
-                // Preserve the session's export before a same-ref concurrent lookup.
-                const retrieved = applyRetrieve({ store: contentStoreOf(session), ref: args.ref, exportDir: path.join(stateDir(), "retrieve") });
-                if (retrieved.ok && retrieved.toolResultText === toolResult.text) retrievalExport = retrieved.export;
+            const toolCtx = makeToolCtx(messages, mem);
+            if (tool === "compress") {
+                const prepared = prepareExternalSummaryBatch(args, toolCtx, callId, deps.signal);
+                if (prepared.kind === "pending") {
+                    return { kind: "pending", prepared, toolCtx, before, creditBefore, compressBefore, pendingBefore };
+                }
+                return recordPostToolObservation(prepared.result, before, creditBefore, compressBefore, pendingBefore);
             }
-            const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
-            const restoredInjections = session.pendingRetrievals.filter((p) => !pendingBefore.has(p.ref));
-            // The string tool protocol has distinct success headers for whole/derived and range restores.
-            const restored = tool === "decompress" && (/^\[Block [^\n]+ content /.test(toolResult.text) || /^\[decompress [^\n]+: restored \d+ item\(s\)/.test(toolResult.text));
-            if (before && (creditDelta !== 0 || session.lastCompress !== compressBefore || restored)) {
-                // Credit was already applied to lastInputTokens by the tool; do not net it twice.
-                const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) + restoredInjections.reduce((sum, p) => sum + countMessageTokens(p.injection), 0) : 0;
-                recordContextObservation(session, Math.max(0, before.tokens - creditDelta) + restoredTokens, "estimate");
-            }
-            return toolResult;
+            const toolResult = await executeProxyToolAsync(tool, args, toolCtx, callId, undefined, deps.signal);
+            return recordPostToolObservation(toolResult, before, creditBefore, compressBefore, pendingBefore);
         });
+        if (phase1 && "kind" in phase1 && phase1.kind === "pending") {
+            // Release session lock during slow external-summary HTTP I/O; commit via revisionEpoch CAS.
+            const batch = await phase1.prepared.plan.summarize(phase1.prepared.work, deps.signal);
+            result = await withSessionLock(session, () => {
+                const committed = commitExternalSummaryBatch(phase1.prepared, batch, phase1.toolCtx, deps.signal);
+                return recordPostToolObservation(committed, phase1.before, phase1.creditBefore, phase1.compressBefore, phase1.pendingBefore);
+            });
+        } else if (phase1 !== undefined && !("kind" in phase1)) {
+            result = phase1;
+        }
     } catch (err) {
         releaseInFlight(session);
         deps.log("warn", `[${session.id}] [plugin] tool ${tool} threw: ${String(err)}`);

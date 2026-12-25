@@ -3,7 +3,7 @@ import { summaryAbortSource } from "./external-summary.js";
 import { defaultCountTokens } from "acp-kernel";
 import { classifyUpstreamFailure, isFailFastUpstreamKind, type UpstreamFailureKind } from "./upstream-fail.js";
 import { BILI_INTERNAL_SIDE_CALL_HEADER, fetchWithTimeout, isTransientUpstreamError, sleep } from "./fetch-util.js";
-import { extractSummaryFromSse, extractSummaryText, summaryPayload, type PreflightProtocol } from "./preflight.js";
+import { extractSummaryFromSse, extractSummaryText, summaryPayload, type PreflightProtocol } from "./summary-wire.js";
 import { log as loggerLog } from "./logger.js";
 import { maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { bufferedSseEvents, finalizeSseLineEndings } from "./sse-util.js";

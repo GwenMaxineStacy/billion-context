@@ -50,7 +50,7 @@ import { serializeBodySafe } from "./large-json.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
-import { applyConfiguredCompression } from "./external-summary-compress.js";
+import { applyConfiguredCompressionWithLock } from "./external-summary-compress.js";
 import { executeAnthropicProxyTool, type RewriteCtx } from "./stream.js";
 import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
 import { clearCalibrationPair, noteCalibrationPair } from "./cache-ledger.js";
@@ -131,9 +131,9 @@ export async function compressLoopAnthropicJson(
         // tool_result below — the model-facing carrier matches the stream lane.
         const results: string[] = [];
         for (const call of proxyCalls) {
-            const res = await withSessionLock(session, () => call.name === COMPRESS_TOOL_NAME
-                ? applyConfiguredCompression(call.input, ctx, call.id, options.signal)
-                : Promise.resolve(executeAnthropicProxyTool(call.name, call.input, ctx)));
+            const res = call.name === COMPRESS_TOOL_NAME
+                ? await applyConfiguredCompressionWithLock(call.input, ctx, (fn) => withSessionLock(session, fn), call.id, options.signal)
+                : await withSessionLock(session, () => executeAnthropicProxyTool(call.name, call.input, ctx));
             results.push(res.text);
         }
         // #1097: retrieval injections ride the re-request after their ack

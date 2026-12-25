@@ -12,6 +12,8 @@ import { isPidAlive } from "../instance.js";
 import { nativeAttachOrigin, nativeProxyScriptPath, proxyEnvOrigin } from "../agent/native-bootstrap.js";
 import { reportRuntimeInfo, type RuntimeInfoReport } from "../agent/shared.js";
 import { resolveZcodeNativePort, zcodeDirectPrefixes } from "../config.js";
+import { defaultZcodeLog, removeZcodeSnapshots as removeSnapshots, restoreZcodeBackup, unrouteZcode } from "./unroute.js";
+export { restoreZcodeBackup, unrouteZcode };
 import {
     applyZcodeRouting,
     defaultZcodeRoutePolicy,
@@ -19,7 +21,6 @@ import {
     detectZcodeStore,
     resolveZcodeDataDir,
     stampZcodePluginHeader,
-    unrouteZcodeText,
     zcodeSigningBlocksRouting,
     zcodeStoreCandidates,
     ZcodeRoutePolicy,
@@ -164,14 +165,7 @@ function snapshotAndWrite(file: string, text: string): void {
     } catch {}
 }
 
-function removeSnapshots(file: string): void {
-    try {
-        fs.rmSync(`${file}.bili-bak`, { force: true });
-    } catch {}
-    try {
-        fs.rmSync(`${file}.bili-last`, { force: true });
-    } catch {}
-}
+// removeSnapshots moved to ./unroute.ts
 
 /** Policy for entry points that don't thread a resolved policy through
  *  options (mcp-entry watchdog, SessionStart hook, drift repair, exit
@@ -308,59 +302,8 @@ export async function activateZcodePluginMode(applied: ZcodeRouteApplied, opts: 
     }
 }
 
-/** Revert both provider stores to pre-native routing (watchdog give-up /
- *  kill-switch): strips the /bili/ wrapper in place so edits made while native
- *  mode was active survive. */
-export function unrouteZcode(opts: { env?: NodeJS.ProcessEnv; dataDir?: string; log?: (msg: string) => void }): void {
-    const env = opts.env ?? process.env;
-    const log = opts.log ?? defaultLog;
-    const dataDir = opts.dataDir ?? resolveZcodeDataDir(env);
-    try {
-        for (const kind of ["legacy", "new"] as const) {
-            for (const file of zcodeStoreCandidates(dataDir, kind, env)) {
-                try {
-                    const text = fs.readFileSync(file, "utf8");
-                    if (text.includes("/bili/")) {
-                        fs.writeFileSync(file, unrouteZcodeText(text, kind).text);
-                        log(`reverted ${path.basename(file)} to pre-native routing`);
-                    }
-                } catch {}
-                removeSnapshots(file);
-            }
-        }
-    } catch (err) {
-        log(`unroute failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-}
-
-interface RestoreZcodeBackupResult {
-    readonly restored: boolean;
-}
-
-/** Uninstall-level restore: put the pristine .bili-bak text back verbatim
- *  for every store that has one. */
-export function restoreZcodeBackup(opts: { env?: NodeJS.ProcessEnv; dataDir?: string; log?: (msg: string) => void }): RestoreZcodeBackupResult {
-    const env = opts.env ?? process.env;
-    const log = opts.log ?? defaultLog;
-    const dataDir = opts.dataDir ?? resolveZcodeDataDir(env);
-    let restoredAny = false;
-    for (const kind of ["legacy", "new"] as const) {
-        for (const file of zcodeStoreCandidates(dataDir, kind, env)) {
-            try {
-                const bak = fs.readFileSync(`${file}.bili-bak`, "utf8");
-                fs.writeFileSync(file, bak);
-                removeSnapshots(file);
-                log(`restored ${path.basename(file)} from the pre-install snapshot`);
-                restoredAny = true;
-            } catch {}
-        }
-    }
-    if (!restoredAny) unrouteZcode(opts);
-    return { restored: restoredAny };
-}
-
 export function defaultLog(msg: string): void {
-    process.stderr.write(`[bili-zcode] ${msg}\n`);
+    defaultZcodeLog(msg);
 }
 
 export type BootstrapMode =

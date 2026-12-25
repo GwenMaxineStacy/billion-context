@@ -9,14 +9,15 @@ import { resolveKimiHome } from "../client-config.js";
 import { isPidAlive } from "../instance.js";
 import { nativeAttachOrigin, nativeProxyScriptPath, proxyEnvOrigin } from "../agent/native-bootstrap.js";
 import { reportRuntimeInfo, type RuntimeInfoReport } from "../agent/shared.js";
+import { defaultKimiLog, restoreKimiBackup, unrouteKimi } from "./unroute.js";
 import {
     applyKimiManagedConfig,
-    unrouteKimiConfig,
     resolveKimiRoute,
     scanKimiModelWindows,
     stampKimiPluginHeader,
     type KimiRouteState,
 } from "./toml-edit.js";
+export { restoreKimiBackup, unrouteKimi };
 
 type KimiNativePlan =
     | { readonly mode: "off" }
@@ -198,56 +199,8 @@ export async function activateKimiPluginMode(applied: KimiRouteApplied, opts: Om
 /** Revert config.toml to pre-native routing (watchdog give-up / kill-switch /
  *  uninstall). Prefers the pristine snapshot; falls back to the in-block
  *  prev-default-model record. */
-export function unrouteKimi(opts: { env?: NodeJS.ProcessEnv; kimiHome?: string; log?: (msg: string) => void }): void {
-    const env = opts.env ?? process.env;
-    const log = opts.log ?? defaultLog;
-    const home = opts.kimiHome ?? resolveKimiHome(env);
-    const cfgPath = path.join(home, "config.toml");
-    const bakPath = path.join(home, "config.toml.bili-bak");
-    try {
-        let text: string;
-        try {
-            text = fs.readFileSync(cfgPath, "utf8");
-        } catch {
-            return;
-        }
-        if (text.includes("# bili begin")) {
-            fs.writeFileSync(cfgPath, unrouteKimiConfig(text));
-            log("reverted config.toml to pre-native routing");
-        }
-        try {
-            fs.rmSync(bakPath, { force: true });
-        } catch {}
-    } catch (err) {
-        log(`unroute failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-}
-
-interface RestoreKimiBackupResult {
-    readonly restored: boolean;
-}
-
-/** Uninstall-level restore: put the pristine .bili-bak text back verbatim. */
-export function restoreKimiBackup(opts: { env?: NodeJS.ProcessEnv; kimiHome?: string; log?: (msg: string) => void }): RestoreKimiBackupResult {
-    const env = opts.env ?? process.env;
-    const log = opts.log ?? defaultLog;
-    const home = opts.kimiHome ?? resolveKimiHome(env);
-    const cfgPath = path.join(home, "config.toml");
-    const bakPath = path.join(home, "config.toml.bili-bak");
-    try {
-        const bak = fs.readFileSync(bakPath, "utf8");
-        fs.writeFileSync(cfgPath, bak);
-        fs.rmSync(bakPath, { force: true });
-        log("restored config.toml from the pre-install snapshot");
-        return { restored: true };
-    } catch {
-        unrouteKimi(opts);
-        return { restored: false };
-    }
-}
-
 export function defaultLog(msg: string): void {
-    process.stderr.write(`[bili-kimi] ${msg}\n`);
+    defaultKimiLog(msg);
 }
 
 export type BootstrapMode =

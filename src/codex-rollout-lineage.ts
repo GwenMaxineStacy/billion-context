@@ -88,7 +88,7 @@ type RolloutParentLookup =
     | { kind: "parent"; parentId: string; rollout: string }
     | { kind: "none"; reason: "invalid-id" | "no-rollout" | "no-fork-marker" | "ambiguous" };
 
-export function codexRolloutParent(
+function codexRolloutParent(
     sessionId: string,
     codexHome: string = resolveCodexHome(process.env),
 ): RolloutParentLookup {

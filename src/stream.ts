@@ -18,8 +18,31 @@ import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
 import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
 import { METADATA_DRIFT_ESCALATED } from "./fold-reconcile.js";
+import {
+    breakerRescueAvailable,
+    breakerRescueGrant,
+    clearCompressLoopStreak,
+    COMPRESS_LOOP_DECAY_MS,
+    COMPRESS_LOOP_DISCHARGE_MIN_TOKENS,
+    COMPRESS_LOOP_THRESHOLD,
+    compressBreakerArmed,
+    compressBreakerDetail,
+    compressLastFailureCause,
+    markBreakerRescued,
+    readCompressLoopStreak,
+    withBreakerRescueSuffix,
+    writeCompressLoopStreak,
+} from "./compress-breaker.js";
+export {
+    breakerRescueAvailable,
+    breakerRescueGrant,
+    compressBreakerArmed,
+    compressBreakerDetail,
+    compressLastFailureCause,
+    markBreakerRescued,
+    withBreakerRescueSuffix,
+};
 import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
-import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { jsonTextIfUnderLimit } from "./large-json.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
@@ -230,38 +253,8 @@ function compressFailOccurrencesOf(session: Session, key: string): number {
 // success or 10 min of quiet — refs keep advancing DURING the loop (each
 // failed round appends messages), so a frontier-based decay would disarm
 // mid-loop and be defeated the same way.
-const COMPRESS_LOOP_KEY = "compressFailStreak";
-const COMPRESS_LOOP_THRESHOLD = 3;
-const COMPRESS_LOOP_DECAY_MS = 10 * 60 * 1000;
-// #7300: a success only discharges the breaker when it is a SUBSTANTIAL fold.
-// The incident loop was "fail×N → trivial-success×1 → fail×N": each trivial
-// fold (86–290 tokens saved — a barely-over-minimum range) reset the streak,
-// so the 3-strike breaker never armed and the model burned tokens probing
-// forever. A fold below this threshold is still the model probing, not
-// "compression is working" — it must not reset the strikes. Hardcoded by
-// design (config-surface discipline, same as COMPRESS_LOOP_THRESHOLD above).
-const COMPRESS_LOOP_DISCHARGE_MIN_TOKENS = 500;
-
-type CompressLoopStreak = { n: number; lastAt: number; cause?: string; rescued?: boolean };
-
-function readCompressLoopStreak(session: Session): CompressLoopStreak | undefined {
-    const v = session.metadata[COMPRESS_LOOP_KEY];
-    if (!v || typeof v !== "object") return undefined;
-    const o = v as Record<string, unknown>;
-    if (typeof o["n"] !== "number" || !Number.isFinite(o["n"]) || typeof o["lastAt"] !== "number") return undefined;
-    return {
-        n: Math.max(0, Math.floor(o["n"] as number)),
-        lastAt: o["lastAt"] as number,
-        ...(typeof o["cause"] === "string" && (o["cause"] as string).length > 0 ? { cause: o["cause"] as string } : {}),
-        ...(o["rescued"] === true ? { rescued: true } : {}),
-    };
-}
-
-function writeCompressLoopStreak(session: Session, s: CompressLoopStreak | undefined): void {
-    if (s === undefined) delete session.metadata[COMPRESS_LOOP_KEY];
-    else session.metadata[COMPRESS_LOOP_KEY] = s;
-    markDirty(session);
-}
+// Compress loop breaker state & constants live in `./compress-breaker.ts`
+// and are imported/re-exported at the top of this module.
 
 // #2146: the loop-noise pause paragraph. Wording kept VERBATIM on purpose
 // (owner decision, 2026-10-07) — the direct voice is part of the fix's
@@ -317,69 +310,8 @@ function armedGateRefusalReceipt(n: number, decayMinutes: number): string {
     return `[Compression refused: the compress circuit breaker is still armed (${n} consecutive failures) and this range folded nothing — while it stays armed, ranges like it keep failing identically and their diagnostics are withheld. Do not re-issue any previously refused range. If an emergency nudge has named a larger compressible range, fold that one instead: one substantial fold clears the breaker (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call disarm it. Otherwise continue your task without compressing.]`;
 }
 
-// #8193: the armed breaker's `!breakerArmed` nudge conjunct welded shut the ONE
-// channel that names foldable mass (the cross-tier emergency nudge) — the
-// incident sat at 70→100% usage with "EMERGENCY T1: max effective pending
-// 88,235" suppressed 132 times while 146 failing compress calls bled the
-// context to overflow. Each armed streak therefore carries a one-shot rescue
-// permission: ONE emergency nudge may punch through the armed gate, and the
-// permission is consumed when the nudge text reaches the wire (no re-issuance
-// while the streak lives). The permission lives on the streak object itself,
-// so it dies with the streak (substantial success / 10 min quiet / cause
-// flip) and restarts with a fresh arm.
-const BREAKER_RESCUE_SUFFIX = ` [BREAKER RESCUE: the compress circuit breaker is still armed from earlier failures. This nudge overrides its STOP order for ONE call: compress one of the ranges it names. One substantial fold clears the breaker (a trivial one that saves almost nothing does not count); if that call fails, stop compressing and continue your task.]`;
-
-/** #8193: the one-shot rescue permission — armed AND not yet rescued this
- *  streak. */
-export function breakerRescueAvailable(session: Session): boolean {
-    return compressBreakerDetail(session) !== undefined && readCompressLoopStreak(session)?.rescued !== true;
-}
-
-/** #8193: consume the one-shot rescue permission on the live armed streak.
- *  No-op when the breaker is not armed (or already consumed). */
-export function markBreakerRescued(session: Session): void {
-    const s = readCompressLoopStreak(session);
-    if (!s || s.n < COMPRESS_LOOP_THRESHOLD || s.rescued) return;
-    writeCompressLoopStreak(session, { ...s, rescued: true });
-}
-
-/** #8205: whether the armed breaker grants the one-shot rescue THIS turn.
- *  The grant follows `modelWantsIt` — a kernel-driven decision
- *  (`shouldInject`, e.g. the 70–75% escalation-band T2 distill pick or an
- *  OVER-LIMIT/EMERGENCY max-pending pick) OR a host emergency arm — not only
- *  the host emergency arm. #8193 wired it to the host arm alone, and
- *  `emergencyNudge()` refuses to arm over a kernel decision by construction
- *  (it is the early-advertising path for kernel silence), so a kernel-named
- *  rescue was still sealed behind an armed breaker: incident 2026-12-03
- *  armed at usage 68%, the kernel named the 42,042-token T2 pool from 70%
- *  on, 135 suppressions, zero injections, session died on overflow. The
- *  kernel re-decides every request against actual pending (cadence +
- *  minimum-benefit gates intact), so admitting its pick as the one-shot
- *  rescue is safe; the one-shot consumption (markBreakerRescued) and the
- *  short refusal receipts are unchanged (#8193). */
-export function breakerRescueGrant(session: Session, modelWantsIt: boolean): boolean {
-    // #2432: a substrate-destruction-armed breaker recovers through the
-    // acp_status + live-range steps carried by its (never-collapsed, see
-    // above) failure receipt — a kernel-named compress prompt would invite
-    // exactly the failing call #2432 sealed (the DSH 0.1.188 shape: host
-    // native compaction destroys the fold substrate, the same range stays
-    // un-anchorable). No rescue in that cause class.
-    if (readCompressLoopStreak(session)?.cause?.startsWith("substrate-destruction")) return false;
-    return modelWantsIt && breakerRescueAvailable(session);
-}
-
-/** #8193/#8205: append the rescue framing to a nudge the breakerRescue
- *  permission let through (a kernel-named or host-armed emergency nudge
- *  injected while the breaker is armed) and consume the permission. No-op —
- *  text untouched — when disarmed OR when the one-shot permission is already
- *  spent: the one-shot guarantee holds at the wire itself, not only via the
- *  lane-level nudgeOn admission (a same-request double-injection must not
- *  double-spend the framing). */
-export function withBreakerRescueSuffix(session: Session, wireText: string): string {
-    if (!breakerRescueAvailable(session)) return wireText;
-    markBreakerRescued(session);
-    return `${wireText}${BREAKER_RESCUE_SUFFIX}`;
-}
+// #8193/#8205: breaker rescue helpers live in `./compress-breaker.ts` and are
+// re-exported at the top of this module.
 
 // #5986 review fix: the observed failure mode after a compress rejection is the
 // model getting entangled in compression bookkeeping and then stopping out —
@@ -431,30 +363,6 @@ function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs?: stri
     return loopNoisePauseParagraph(n);
 }
 
-/** #7300: discharge the breaker streak on a SUBSTANTIAL fold only. A trivial
- *  success (tokensCompressed < COMPRESS_LOOP_DISCHARGE_MIN_TOKENS) is the
- *  model still probing (a barely-over-minimum range), not "compression is
- *  working" — it must not reset the strikes, or the "fail×N → trivial
- *  success×1 → fail×N" loop never arms the breaker. A substantial fold means
- *  the model found a range that genuinely shrank the context, so the loop is
- *  over and the strikes reset. */
-function clearCompressLoopStreak(session: Session, tokensCompressed: number): void {
-    if (tokensCompressed < COMPRESS_LOOP_DISCHARGE_MIN_TOKENS) return;
-    if (readCompressLoopStreak(session)) writeCompressLoopStreak(session, undefined);
-}
-
-/** #2432: armed-breaker state for surfaces outside the receipt (acp_status,
- *  nudge injection gates). A streak counts as armed while n ≥ threshold AND
- *  within the decay window — the same two conditions noteCompressLoopFailure
- *  applies, so a decayed-but-not-yet-overwritten streak reads as disarmed
- *  here even before the next failure rewrites the metadata. */
-export function compressBreakerDetail(session: Session): { n: number; threshold: number; decayMinutes: number; cause?: string } | undefined {
-    const s = readCompressLoopStreak(session);
-    if (!s || s.n < COMPRESS_LOOP_THRESHOLD) return undefined;
-    if (Date.now() - s.lastAt > COMPRESS_LOOP_DECAY_MS) return undefined;
-    return { n: s.n, threshold: COMPRESS_LOOP_THRESHOLD, decayMinutes: Math.round(COMPRESS_LOOP_DECAY_MS / 60000), ...(s.cause !== undefined ? { cause: s.cause } : {}) };
-}
-
 function externalSummaryPauseParagraph(n: number): string {
     return ` [COMPRESS CIRCUIT BREAKER: ${n} consecutive compress failures in this session. External summary requests are paused; changing ranges does not repair a failed summary service. Continue the task without compressing. Requests may resume after the external summary configuration or resolved credentials change, or after 10 minutes of cooldown. One successful fold clears the failure streak.]`;
 }
@@ -485,21 +393,6 @@ export function externalSummaryBreakerRefusal(ctx: RewriteCtx, planFingerprint: 
 export function recordExternalSummaryFailure(ctx: RewriteCtx, ranges: ParsedRange[], advice: string): string {
     const key = normalizedSpecKey(ranges);
     return recordCompressFailure(ctx.session, key, advice, false) + noteCompressLoopFailure(ctx, key, undefined, "external-summary");
-}
-
-export function compressBreakerArmed(session: Session): boolean {
-    return compressBreakerDetail(session) !== undefined;
-}
-
-/** #2432: the last recorded compress-failure cause, readable while the breaker
- *  is NOT yet armed (n < threshold) and within the decay window. acp_status
- *  uses it to stop advertising ranges the moment a failure is attributed to a
- *  dead substrate or a foreign ref generation — before the third failure arms
- *  the breaker and the model has already been pointed at failing ranges twice. */
-export function compressLastFailureCause(session: Session): string | undefined {
-    const s = readCompressLoopStreak(session);
-    if (!s || Date.now() - s.lastAt > COMPRESS_LOOP_DECAY_MS) return undefined;
-    return s.cause;
 }
 
 // #2360 §2: while the breaker is armed, the kernel's per-error retry guidance
@@ -2149,13 +2042,7 @@ export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
     return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
 }
 
-export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
-        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
-}
-
-function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
+export function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
     if (!body || typeof body !== "object") return body;
     const b = body as { content?: unknown[]; stop_reason?: string };
     if (!Array.isArray(b.content)) return body;

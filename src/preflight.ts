@@ -1,6 +1,5 @@
 import {
     BLOCKED_REF,
-    countMessageTokens,
     defaultCountTokens,
     effectiveMessageChars,
     effectiveMessageTokens,
@@ -13,6 +12,38 @@ import {
     type PackSurface,
     type NudgeDecision,
 } from "acp-kernel";
+import {
+    clearEstimateCoreMessagesMemoForTests,
+    estimateCoreMessages,
+    estimateCoreMessagesUpper,
+    estimateCoreMessagesUpperBytes,
+    estimateRawBodyBreakdown,
+    estimateRawBodyTokens,
+    formatForwardFieldSizes,
+    type RawBodyBreakdown,
+} from "./core-estimate.js";
+export {
+    clearEstimateCoreMessagesMemoForTests,
+    estimateCoreMessages,
+    estimateCoreMessagesUpper,
+    estimateCoreMessagesUpperBytes,
+    estimateRawBodyBreakdown,
+    estimateRawBodyTokens,
+    formatForwardFieldSizes,
+    type RawBodyBreakdown,
+};
+import {
+    extractSummaryFromSse,
+    extractSummaryText,
+    summaryPayload,
+    type PreflightProtocol,
+} from "./summary-wire.js";
+export {
+    extractSummaryFromSse,
+    extractSummaryText,
+    summaryPayload,
+    type PreflightProtocol,
+};
 import { createHash } from "node:crypto";
 import { yieldToEventLoop } from "./yield-loop.js";
 import { bufferedSseEvents } from "./sse-util.js";
@@ -28,7 +59,6 @@ import { isTlsTrustCode, tlsTrustRemediation, TLS_TRUST_CODES, UPSTREAM_FIRST_BY
 import { lastCompressSuffix, type Session } from "./session.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { deadSkipKeys, filterDeadRanges, parseStructuralEmptyVerdict, recordDeadRange } from "./dead-ranges.js";
-import { peekRegistryOutputLimit } from "./registry.js";
 import { safePrefix } from "./text-safe.js";
 import { applyEstimateCalibration, currentCalibrationFactor } from "./util.js";
 import { configuredSummaryPlan, type ConfiguredSummaryPlan } from "./external-summary-runtime.js";
@@ -66,15 +96,6 @@ const MIN_SUMMARY_CHARS = 50;
 // spreading maxSummaryLength across chunks so the assembled candidate fits the
 // cap when every chunk lands exactly on its per-chunk budget.
 const SUMMARY_JOIN_GAP = 2;
-// #853: thinking-on-by-default models spend the shared output budget on
-// reasoning_content before any answer text (observed ~9.5k reasoning tokens on
-// deepseek-flash, whose real output ceiling is 384k) — the old 8192 cap
-// guaranteed content:"" + finish_reason:"length". 32k leaves ~3x headroom
-// over the observed reasoning while still bounding runaway output.
-// summaryPayload() clamps this per model against known models.dev ceilings
-// (peekRegistryOutputLimit — warm cache first, bundled snapshot floor) so
-// models with a smaller real cap are not over-asked.
-const MAX_SUMMARY_OUTPUT_TOKENS = 32768;
 // #574: bound on upstream summarization calls per invocation — the multi-range
 // walk can otherwise spend a call per viable range in a block-dense history.
 export const MAX_SUMMARY_CALLS_PER_PREFLIGHT = 16;
@@ -210,8 +231,6 @@ const FRESH_PARALLEL_FOLDS = 2;
 // #2383 extends coverage past the bound: an entry overshoot above
 // EMERGENCY_FOLD_COVERAGE switches every fold to a deterministic digest
 // (zero upstream calls), so structurally unconvergent payloads converge too.
-
-export type PreflightProtocol = "anthropic" | "openai" | "responses" | "google";
 
 // #2189: subscription-OAuth credentials (Claude Code login) accept only
 // requests whose system carries the client's billing-attribution block; every
@@ -435,209 +454,9 @@ function refNum(ref: string): number {
 // (`acp_summary_*`) may reuse an id across differing texts and bypass it.
 // Live messages own the immutable text/count entries. The global index is
 // weak so it cannot keep whole histories alive after their messages go away.
-interface MessageTokenEstimate {
-    text: string | undefined;
-    tokens: number;
-}
-const messageTokenMemo = new Map<string, WeakRef<MessageTokenEstimate>>();
-const MESSAGE_TOKEN_MEMO_CAP = 200_000;
-const KERNEL_MINTED_ID = /^h_[0-9a-f]{16}(?:_\d+)?$/;
-
-export function estimateCoreMessages(messages: CoreMessage[]): number {
-    let tokens = 0;
-    for (const m of messages) {
-        const id = m.id;
-        if (KERNEL_MINTED_ID.test(id)) {
-            const textLength = m.text === undefined ? -1 : m.text.length;
-            const key = `${id}|${textLength}|${m.thinkingTokens ?? ""}`;
-            const cached = messageTokenMemo.get(key)?.deref();
-            if (cached !== undefined && cached.text === m.text) {
-                tokens += cached.tokens;
-                continue;
-            }
-            const counted = countMessageTokens(m, defaultCountTokens);
-            if (messageTokenMemo.size >= MESSAGE_TOKEN_MEMO_CAP) messageTokenMemo.clear();
-            const entry = { text: m.text, tokens: counted };
-            messageTokenMemo.set(key, new WeakRef(entry));
-            tokens += counted;
-        } else {
-            tokens += countMessageTokens(m, defaultCountTokens);
-        }
-    }
-    return tokens;
-}
-
-export function clearEstimateCoreMessagesMemoForTests(): void {
-    messageTokenMemo.clear();
-}
-
-// #554: side requests bypass the pipeline (#388) and are forwarded VERBATIM,
-// so their fit decision must be made on the RAW client body — the kernel view
-// is empty on that path (processedMessages: []). Walks every string leaf of
-// the parsed body (iterative explicit stack — client bodies may nest beyond
-// recursion depth, #6038) through the same CJK-aware defaultCountTokens;
-// binary-carrying fields (base64 image data, data-URLs) are excluded because
-// imageTokensInParsedBody charges those separately. Slightly overcounts (ids,
-// roles, structural strings) — a conservative bias is right for a guard that
-// fails closed.
-// #5932: `image_url` is the responses-lane/OpenAI data-URL shape (the blob sits
-// DIRECTLY under that key) — counting it as text once made a 40 MB screenshot
-// body "measure" ~10M tokens and doom-gates 413'd image turns that belong in
-// the #496/#1800 billing arbitration. OpenAI chat `image_url.url`, Anthropic
-// `source.data` and Gemini `inline_data.data` were already excluded.
-// Opaque cryptographic thinking signatures (`signature`, `thoughtSignature`,
-// `thought_signature`) are excluded alongside media blobs so multi-megabyte
-// signature payloads never masquerade as ~1M+ prompt tokens. OpenAI Responses
-// `encrypted_content` stays counted because it carries encrypted reasoning
-// token mass that counts toward the context window and must trigger preflight.
-const NON_TEXT_BODY_KEYS = new Set([
-    "data",
-    "url",
-    "b64_json",
-    "file_data",
-    "image_url",
-    "signature",
-    "thoughtSignature",
-    "thought_signature",
-]);
-// DSH official-API extension plugins attach transport-only top-level sibling fields
-// (such as `dsh_session_log` up to 8 MiB and `dsh_plugin_packages`) that consume 0 model
-// tokens and are stripped/ignored before inference, whereas nested fields inside
-// `messages[]` remain model-visible and must still be counted.
-const NON_MODEL_TOP_LEVEL_KEYS = new Set(["dsh_session_log", "dsh_plugin_packages"]);
-
-function isNonModelTopLevelKey(key: string): boolean {
-    return NON_MODEL_TOP_LEVEL_KEYS.has(key) || key.startsWith("dsh_");
-}
-
-function formatBodySize(bytes: number): string {
-    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)}MB`;
-    if (bytes >= 1024) return `${Math.round(bytes / 1024)}KB`;
-    return `${bytes}B`;
-}
-
-/**
- * #7587: one-line breakdown of the outbound top-level fields, so a body
- * bloated by transport-only telemetry (DSH's `dsh_session_log` is the
- * motivating case) is visible without reverse-engineering the inbound log.
- * `JSON.stringify` is used because it measures the bytes that actually go on
- * the wire; non-model fields are marked so they are not mistaken for prompt.
- */
-export function formatForwardFieldSizes(parsed: unknown): string | undefined {
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const entries = Object.entries(parsed as Record<string, unknown>);
-    if (entries.length === 0) return undefined;
-    return entries.map(([key, value]) => {
-        const text = JSON.stringify(value) ?? "";
-        const bytes = Buffer.byteLength(text, "utf8");
-        return `${key}=${formatBodySize(bytes)}${isNonModelTopLevelKey(key) ? " (non-prompt)" : ""}`;
-    }).join(", ");
-}
-
-export function estimateRawBodyTokens(parsed: unknown): number {
-    let tokens = 0;
-    const pending: [unknown, string | undefined][] = [];
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-            if (isNonModelTopLevelKey(k)) continue;
-            pending.push([v, k]);
-        }
-    } else {
-        pending.push([parsed, undefined]);
-    }
-    while (pending.length > 0) {
-        const [value, key] = pending.pop()!;
-        if (typeof value === "string") {
-            if (!key || !NON_TEXT_BODY_KEYS.has(key)) tokens += defaultCountTokens(value);
-            continue;
-        }
-        if (Array.isArray(value)) {
-            for (const item of value) pending.push([item, key]);
-            continue;
-        }
-        if (value && typeof value === "object") {
-            for (const [k, v] of Object.entries(value as Record<string, unknown>)) pending.push([v, k]);
-        }
-    }
-    return tokens;
-}
-
-/** #5000 item 3: which DIMENSION carries the outbound mass. The doom messages
- *  must say whether it is messages[] (a giant paste / tool result), tools[]
- *  (84 schemas in #5000), the system prompt, or structural other — "trim the
- *  oversized content" is actively misleading for a 55.2 MiB body whose
- *  messages[] is only 1.44 MiB. Same walk + same exclusions as
- *  estimateRawBodyTokens, split on the TOP-LEVEL field, so `total` always
- *  equals estimateRawBodyTokens(parsed) exactly. */
-export interface RawBodyBreakdown {
-    total: number;
-    messages: number;
-    tools: number;
-    system: number;
-    other: number;
-}
-
-export function estimateRawBodyBreakdown(parsed: unknown): RawBodyBreakdown {
-    const buckets: [number, number, number, number] = [0, 0, 0, 0]; // messages, tools, system, other
-    const pending: [unknown, string | undefined, number][] = [];
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-            if (isNonModelTopLevelKey(k)) continue;
-            const bucket = k === "messages" ? 0 : k === "tools" ? 1 : k === "system" ? 2 : 3;
-            pending.push([v, k, bucket]);
-        }
-    } else {
-        pending.push([parsed, undefined, 3]);
-    }
-    while (pending.length > 0) {
-        const [value, key, bucket] = pending.pop()!;
-        if (typeof value === "string") {
-            if (!key || !NON_TEXT_BODY_KEYS.has(key)) buckets[bucket] += defaultCountTokens(value);
-            continue;
-        }
-        if (Array.isArray(value)) {
-            for (const item of value) pending.push([item, key, bucket]);
-            continue;
-        }
-        if (value && typeof value === "object") {
-            for (const [k, v] of Object.entries(value as Record<string, unknown>)) pending.push([v, k, bucket]);
-        }
-    }
-    return {
-        total: buckets[0] + buckets[1] + buckets[2] + buckets[3],
-        messages: buckets[0],
-        tools: buckets[1],
-        system: buckets[2],
-        other: buckets[3],
-    };
-}
-
-// #553: upper-bound variant of estimateCoreMessages — every character counts
-// as one token. A BPE token covers >=1 char (Latin/code) and CJK is already
-// ~1 token/char, so this never undershoots the real count, unlike
-// defaultCountTokens' 4-chars-per-token for non-CJK. Used only for anonymous
-// prefix-affinity sessions without a measured baseline (a fork mints a new
-// session id with lastInputTokens == 0 after an ACP compression breaks the
-// chain hash), where an undershoot lets an over-window payload slip past the
-// trigger and the fit checks and get forwarded raw.
-export function estimateCoreMessagesUpper(messages: CoreMessage[]): number {
-    let chars = 0;
-    for (const m of messages) chars += (m.text ?? "").length;
-    return chars;
-}
-
-// #2490: UTF-8 byte twin of the char upper bound. Chars and bytes diverge on
-// CJK (1 char = 3 bytes, real density as low as ~1.5 chars/token) — a pure-CJK
-// monster can be char-harmless yet byte-doomed, so the doomed-probe guard
-// prices the floor in bytes: even the densest tokenizer observed on a live
-// route compresses agent traffic to ~6.8 bytes/token (#2122), so a core-text
-// mass beyond window×7.5 bytes cannot fit under ANY plausible tokenizer and
-// forwarding it "to acquire evidence" is a guaranteed 400, not an experiment.
-export function estimateCoreMessagesUpperBytes(messages: CoreMessage[]): number {
-    let bytes = 0;
-    for (const m of messages) bytes += Buffer.byteLength(m.text ?? "", "utf8");
-    return bytes;
-}
+// Token estimation helpers (`estimateCoreMessages`, `estimateRawBodyTokens`,
+// `estimateRawBodyBreakdown`, `formatForwardFieldSizes`, `estimateCoreMessagesUpper`,
+// `estimateCoreMessagesUpperBytes`) live in `./core-estimate.ts` and are re-exported above.
 
 // #4079: the byte floor above prices every message independently — that is what
 // a tokenizer charges (a repeat is billed again, never free) — but it cannot
@@ -879,70 +698,8 @@ function safeHost(url: string): string | undefined {
         return undefined;
     }
 }
-function summaryOutputTokens(model: string, host?: string): number {
-    const known = peekRegistryOutputLimit(model, host);
-    return known === undefined ? MAX_SUMMARY_OUTPUT_TOKENS : Math.min(MAX_SUMMARY_OUTPUT_TOKENS, known);
-}
 
-// #987: the summary call's own payload must fit the model window too. Most
-// upstreams enforce input + output <= window; asking for 32k of output on a
-// small (often learned) window makes them answer with an EMPTY completion
-// instead of an error — every summary attempt reads as unusable and preflight
-// dead-ends on exactly the sessions this module exists to save. Clamp to the
-// headroom when it is smaller than the registry/default cap above.
-const SUMMARY_SCRAFFOLDING_TOKENS = 256;
-const MIN_CLAMPED_SUMMARY_OUTPUT = 64;
-function windowClampedOutput(base: number, window: number | undefined, system: string, content: string): number {
-    if (!window || window <= 0) return base;
-    const input = defaultCountTokens(system) + defaultCountTokens(content) + SUMMARY_SCRAFFOLDING_TOKENS;
-    const headroom = window - input;
-    if (headroom <= 0) return base; // input alone does not fit — clamping cannot save the call
-    return Math.min(base, Math.max(MIN_CLAMPED_SUMMARY_OUTPUT, headroom));
-}
-
-export function summaryPayload(protocol: PreflightProtocol, model: string, system: string, content: string, stream: boolean, includeMaxOutputTokens: boolean, host?: string, window?: number, billingBlock?: { type: "text"; text: string }, codexClient?: boolean): Record<string, unknown> {
-    const maxOutputTokens = windowClampedOutput(summaryOutputTokens(model, host), window, system, content);
-    if (protocol === "anthropic") {
-        // #2189: carry the client's billing-attribution block as system[0] with
-        // the bili prompt as system[1]; subscription-OAuth upstreams reject
-        // calls lacking it. Absent → legacy string system byte-identical.
-        const systemOut = billingBlock ? [billingBlock, { type: "text", text: system }] : system;
-        return { model, max_tokens: maxOutputTokens, system: systemOut, messages: [{ role: "user", content }], stream };
-    }
-    if (protocol === "openai") {
-        return { model, max_tokens: maxOutputTokens, messages: [{ role: "system", content: system }, { role: "user", content }], stream };
-    }
-    if (protocol === "google") {
-        // Gemini carries the model in the request PATH (never in the body) and
-        // has no `stream` field either — the `:streamGenerateContent` path
-        // decides. The summary call therefore carries only the conversation
-        // shape: contents + the system channel, with the output cap living in
-        // generationConfig (there is no top-level max_tokens).
-        const payload: Record<string, unknown> = { contents: [{ role: "user", parts: [{ text: content }] }] };
-        if (system) payload.systemInstruction = { parts: [{ text: system }] };
-        if (includeMaxOutputTokens) payload.generationConfig = { maxOutputTokens };
-        return payload;
-    }
-    // #488: codex relays reject Responses calls without store:false ("Store must be set to false").
-    // #663: max_output_tokens is optional — omit it once the upstream has
-    // rejected the parameter (learned per URL+model); the model's default
-    // output cap then applies.
-    // #2733: new-api / anyrouter-family codex relays validate inbound calls as
-    // "legitimate Codex requests" — input must be typed message items AND carry
-    // include:["reasoning.encrypted_content"] (the real codex CLI's signature,
-    // sent unconditionally by codex-rs core client.rs); anything else is 400
-    // invalid_responses_request. The main path forwards real codex bytes
-    // verbatim, so only bili's own side-channel summary call was rejected
-    // (preflight lane dead → codex local auto-compaction won the race).
-    // Non-codex clients keep the minimal shape byte-identical.
-    const input = codexClient
-        ? [{ type: "message", role: "user", content: [{ type: "input_text", text: content }] }]
-        : [{ role: "user", content }];
-    const payload: Record<string, unknown> = { model, instructions: system, input, stream, store: false };
-    if (codexClient) payload.include = ["reasoning.encrypted_content"];
-    if (includeMaxOutputTokens) payload.max_output_tokens = maxOutputTokens;
-    return payload;
-}
+// Summary payload builder (`summaryPayload`) lives in `./summary-wire.ts` and is re-exported above.
 
 // #626: some upstreams (ChatGPT-login codex backend) reject non-stream calls
 // outright with 400 "Stream must be set to true". #2494: no phrase list can
@@ -1002,186 +759,8 @@ function summaryHeaders(deps: PreflightDeps): Record<string, string> {
     return headers;
 }
 
-// Gemini carries the summary text in candidates[0].content.parts[].text. A
-// `thought:true` part is the model's reasoning (thinkingConfig), not summary
-// output, so it is skipped; several candidates only occur when n>1 is
-// requested, which the summary call never is — first candidate wins, mirroring
-// the OpenAI/Anthropic extractors.
-function unwrapGoogleResponseChunk(chunk: Record<string, unknown>): Record<string, unknown> {
-    if (
-        chunk.response &&
-        typeof chunk.response === "object" &&
-        !Array.isArray(chunk.response) &&
-        !("candidates" in chunk) &&
-        !("usageMetadata" in chunk) &&
-        !("promptFeedback" in chunk)
-    ) {
-        return chunk.response as Record<string, unknown>;
-    }
-    return chunk;
-}
-
-function googleChunkText(chunk: Record<string, unknown>): string {
-    const inner = unwrapGoogleResponseChunk(chunk);
-    const candidates = inner.candidates;
-    if (!Array.isArray(candidates) || candidates.length === 0) return "";
-    const first = candidates[0];
-    if (!first || typeof first !== "object") return "";
-    const content = (first as Record<string, unknown>).content;
-    if (!content || typeof content !== "object") return "";
-    const parts = (content as Record<string, unknown>).parts;
-    if (!Array.isArray(parts)) return "";
-    let out = "";
-    for (const p of parts) {
-        if (!p || typeof p !== "object") continue;
-        const part = p as Record<string, unknown>;
-        if (part.thought === true) continue;
-        if (typeof part.text === "string") out += part.text;
-    }
-    return out;
-}
-
-// #780: extraction carries a validity contract — it must separate "the stream
-// delivered a complete summary" from "the stream died mid-delivery". The naive
-// accumulator conflated the two: a gateway truncation (#764: half-line data,
-// no [DONE]) left a partial `out` that was persisted as a complete tier-1
-// summary — silently worse than an empty one, because #727's diagnosis chain
-// only fires on empty results. Rejection rules:
-//   - a data line that fails to parse is corruption (badFrame), not noise to skip
-//   - failure terminals (response.incomplete/.failed/.error, generic error /
-//     bare {error}) invalidate any text accumulated before them
-//   - responses requires the spec-mandatory response.completed terminal; its
-//     response object reuses the JSON extractor and is authoritative — once
-//     seen it is trusted as-is (no framing check on top, so gateways that close
-//     right after the final event without a trailing blank line are safe)
-//   - anthropic/openai do NOT require finish_reason/[DONE]/message_stop (#764:
-//     real gateways omit these occasionally), and the Gemini wire requires no
-//     finishReason either; the body must at least end on a frame boundary
-//     (\n\n, CRLF-tolerant), else it may have been cut mid-frame
-// A rejected stream returns "" so requestSummary routes it into
-// diagnoseEmptySummary + the #726 halving/cooldown chain.
-export function extractSummaryFromSse(protocol: PreflightProtocol, text: string): string {
-    const framed = /\r?\n\r?\n$/.test(text);
-    let out = "";
-    let terminalText = "";
-    let completed = false;
-    let invalid = false;
-    let badFrame = false;
-    for (const { event: eventType, data } of bufferedSseEvents(text)) {
-        const payload = data.trim();
-        if (!payload || payload === "[DONE]") continue;
-        let obj: unknown;
-        try {
-            obj = JSON.parse(payload);
-        } catch {
-            badFrame = true;
-            continue;
-        }
-        if (!obj || typeof obj !== "object") {
-            badFrame = true;
-            continue;
-        }
-        const o = obj as Record<string, unknown>;
-        const type = typeof o.type === "string" ? o.type : eventType;
-        if (type === "error" || type === "response.incomplete" || type === "response.failed" || type === "response.error" || (!type && o.error && typeof o.error === "object")) {
-            invalid = true;
-            continue;
-        }
-        if (protocol === "anthropic") {
-            if (type === "content_block_delta") {
-                const d = o.delta as Record<string, unknown> | undefined;
-                if (d && d.type === "text_delta" && typeof d.text === "string") out += d.text;
-            }
-        } else if (protocol === "openai") {
-            const choices = o.choices;
-            if (Array.isArray(choices) && choices.length > 0) {
-                const delta = (choices[0] as Record<string, unknown>).delta as Record<string, unknown> | undefined;
-                if (delta && typeof delta.content === "string") out += delta.content;
-            }
-        } else if (protocol === "google") {
-            out += googleChunkText(o);
-        } else {
-            if (type === "response.output_text.delta" && typeof o.delta === "string") {
-                out += o.delta;
-            } else if (type === "response.output_text.done" && typeof o.text === "string") {
-                terminalText += o.text;
-            } else if (type === "response.output_item.done" && o.item && typeof o.item === "object") {
-                terminalText += extractSummaryText("responses", { output: [o.item] });
-            } else if (type === "response.completed" && o.response && typeof o.response === "object") {
-                completed = true;
-                const full = extractSummaryText("responses", o.response as Record<string, unknown>);
-                if (full) terminalText = full;
-            }
-        }
-    }
-    if (invalid) return "";
-    if (protocol === "responses") return completed ? terminalText || out : "";
-    if (badFrame || !framed) return "";
-    return out || terminalText;
-}
-
-export function extractSummaryText(protocol: PreflightProtocol, json: Record<string, unknown>): string {
-    if (protocol === "anthropic") {
-        const content = json.content;
-        if (!Array.isArray(content)) return "";
-        return content
-            .map((c) => (c && typeof c === "object" && (c as Record<string, unknown>).type === "text" && typeof (c as Record<string, unknown>).text === "string" ? (c as Record<string, string>).text : ""))
-            .join("");
-    }
-    if (protocol === "openai") {
-        const choices = json.choices;
-        if (!Array.isArray(choices) || choices.length === 0) return "";
-        const msg = (choices[0] as Record<string, unknown>).message;
-        if (!msg || typeof msg !== "object") return "";
-        const c = (msg as Record<string, unknown>).content;
-        if (typeof c === "string") return c;
-        if (Array.isArray(c)) {
-            return c.map((p) => (p && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string" ? (p as Record<string, string>).text : "")).join("");
-        }
-        return "";
-    }
-    if (protocol === "google") {
-        // Without `alt=sse` the same chunk objects arrive as a JSON ARRAY (the
-        // non-SSE streaming form), which the caller's JSON.parse hands us whole.
-        const chunks = Array.isArray(json) ? (json as unknown[]) : [json];
-        return chunks.map((c) => (c && typeof c === "object" ? googleChunkText(c as Record<string, unknown>) : "")).join("");
-    }
-    // #2309: an HTTP-200 Responses body declares its terminal state in
-    // `status`. incomplete/failed means whatever text rides below is NOT a
-    // finished summary, whatever its length — the SSE path already rejects
-    // those terminals (#780/#784); mirror them on the JSON path too, across
-    // both the flat output_text shortcut and the output[] walk, or a 95-char
-    // fragment sails past MIN_SUMMARY_CHARS into a compression block.
-    // Omitted status stays accepted (compat gateways that never send it).
-    const status = typeof json.status === "string" ? json.status : undefined;
-    if (status === "incomplete" || status === "failed") return "";
-    if (typeof json.output_text === "string") return json.output_text;
-    const output = json.output;
-    if (!Array.isArray(output)) return "";
-    // #2308: an explicit type declares what the bytes are — only assistant
-    // message items and their output_text parts are summary body; reasoning
-    // items/parts (reasoning_text, summary_text, ...) must not leak into the
-    // saved summary. Typeless shapes stay accepted for gateways that omit
-    // `type`; top-level output_text compat above is untouched.
-    return output
-        .map((o) => {
-            if (!o || typeof o !== "object") return undefined;
-            const item = o as Record<string, unknown>;
-            const itemType = typeof item.type === "string" ? item.type : "";
-            if (itemType !== "" && itemType !== "message") return undefined;
-            return item.content;
-        })
-        .filter((c): c is unknown[] => Array.isArray(c))
-        .flatMap((c) => c)
-        .map((p) => {
-            if (!p || typeof p !== "object") return "";
-            const part = p as Record<string, unknown>;
-            const partType = typeof part.type === "string" ? part.type : "";
-            if (partType !== "" && partType !== "output_text") return "";
-            return typeof part.text === "string" ? part.text : "";
-        })
-        .join("");
-}
+// Summary extractors (`extractSummaryFromSse`, `extractSummaryText`) live in
+// `./summary-wire.ts` and are re-exported above.
 
 // #726: an HTTP-200 summarization body can still be a rejection — the upstream
 // may end its SSE stream with an error event (`error`, `response.failed`) or an

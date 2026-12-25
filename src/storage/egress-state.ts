@@ -364,54 +364,54 @@ export type EgressOp = InsertOp | DeleteOp | UpdateOp;
  */
 export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId = "diff"): EgressViewRow[] {
     const view: EgressViewRow[] = prev.map((r) => ({ ...r }));
-    const idxOf = (rid: number): number => view.findIndex((r) => r.rid === rid);
-    // Row ids (2026-11-27; 2026-11-28: = the message numbers): unique among
-    // LIVE rows — a D retires its rids forever (the flow keeps them spent),
-    // an I reuses none of them.
-    const liveRids = new Set<number>();
-    for (const r of view) if (typeof r.rid === "number") liveRids.add(r.rid);
+    const ridToIdx = new Map<number, number>();
+    for (let i = 0; i < view.length; i++) {
+        const rid = view[i].rid;
+        if (typeof rid === "number") ridToIdx.set(rid, i);
+    }
+    const reindexFrom = (start: number): void => {
+        for (let i = start; i < view.length; i++) {
+            const rid = view[i].rid;
+            if (typeof rid === "number") ridToIdx.set(rid, i);
+        }
+    };
     for (const op of ops) {
         if (op.type === "I") {
             if (!Number.isInteger(op.rid) || op.rid < 0 || (op.msgid !== EGRESS_SYSTEM_MSGID && op.rid < 1)) {
                 throw new EgressStateCorruptError(sessionId, `insert ${op.msgid} has no row id`);
             }
-            if (liveRids.has(op.rid)) throw new EgressStateCorruptError(sessionId, `duplicate row id ${op.rid} (msgid ${op.msgid})`);
-            // `after: null` = the first row of the new view → the front.
-            // #7574: idxOf answers -1 for a missing anchor, so the old
-            // `at < -1` test could never fire and a missing anchor inserted
-            // the row at index 0 in silence. (after: 0 = the sentinel system
-            // row — a live anchor like any other, 2026-11-29.)
-            const at = op.after === null ? -1 : idxOf(op.after);
+            if (ridToIdx.has(op.rid)) throw new EgressStateCorruptError(sessionId, `duplicate row id ${op.rid} (msgid ${op.msgid})`);
+            const at = op.after === null ? -1 : (ridToIdx.get(op.after) ?? -1);
             if (at === -1 && op.after !== null) throw new EgressStateCorruptError(sessionId, `insert anchor rid ${op.after} missing`);
-            liveRids.add(op.rid);
             const entry: EgressViewRow = { rid: op.rid, msgid: op.msgid, tokens: op.tokens, type: op.typeTag, bytes: op.bytes };
             if (op.role !== undefined) entry.role = op.role;
             if (op.ts !== undefined) entry.ts = op.ts;
-            // #8098 (found via the part-structure regression test): the
-            // part id must ride the replayed entry — without it the stamped
-            // view loses a fresh part row's identity (the DB state table
-            // keeps part_num via applyOpsToState, but every in-memory consumer
-            // of egressAppendTurn's return value saw a part-less row).
             if (op.partNum !== undefined) entry.partNum = op.partNum;
             if (op.sysIn !== undefined) entry.sysIn = op.sysIn;
-            view.splice(at + 1, 0, entry);
+            const insertAt = at + 1;
+            if (insertAt === view.length) {
+                view.push(entry);
+                ridToIdx.set(op.rid, insertAt);
+            } else {
+                view.splice(insertAt, 0, entry);
+                reindexFrom(insertAt);
+            }
         } else if (op.type === "D") {
-            const s = idxOf(op.start);
-            const e = idxOf(op.end);
+            const s = ridToIdx.get(op.start) ?? -1;
+            const e = ridToIdx.get(op.end) ?? -1;
             if (s < 0) throw new EgressStateCorruptError(sessionId, `delete start rid ${op.start} missing`);
             if (e < 0) throw new EgressStateCorruptError(sessionId, `delete end rid ${op.end} missing`);
             if (s > e) throw new EgressStateCorruptError(sessionId, "delete range inverted");
             for (let i = s; i <= e; i++) {
                 const r = view[i];
-                if (r !== undefined && typeof r.rid === "number") liveRids.delete(r.rid);
+                if (r !== undefined && typeof r.rid === "number") ridToIdx.delete(r.rid);
             }
             view.splice(s, e - s + 1);
+            reindexFrom(s);
         } else {
-            const i = idxOf(op.rid);
+            const i = ridToIdx.get(op.rid) ?? -1;
             if (i < 0) throw new EgressStateCorruptError(sessionId, `update target rid ${op.rid} missing`);
             const row = view[i];
-            // Cross-check: the flow row's msgid column must name the same
-            // row the rid resolves to — a stale column is corruption.
             if (row.msgid !== op.msgid) throw new EgressStateCorruptError(sessionId, `update rid ${op.rid} points at msgid ${row.msgid}, not ${op.msgid}`);
             view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}), ...(op.sysIn !== undefined ? { sysIn: op.sysIn } : {}) };
         }
@@ -1044,7 +1044,7 @@ export function egressFork(db: SqliteDatabase, fromSessionId: string, toSessionI
  * scan (egressFlowWalkBack). The caller owns the density check for bulk
  * replays (it spans rows); here it is the caller's loop that passes
  * `prevSeq`. */
-function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): EgressViewRow[] {
+function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow, ridToIdx: Map<number, number>): EgressViewRow[] {
     let parsed: Record<string, unknown>;
     try {
         parsed = JSON.parse(row.payload) as Record<string, unknown>;
@@ -1052,15 +1052,16 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
         throw new EgressStateCorruptError(sessionId, `payload at op_seq=${row.op_seq} is not an object`);
     }
     const p: Record<string, unknown> = parsed;
-    const idxOf = (rid: number): number => view.findIndex((e) => e.rid === rid);
+    const reindexFrom = (start: number): void => {
+        for (let i = start; i < view.length; i++) {
+            const rid = view[i].rid;
+            if (typeof rid === "number") ridToIdx.set(rid, i);
+        }
+    };
     if (row.row_type === "I") {
         if (typeof row.msgid !== "string") throw new EgressStateCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no msgid`);
         if (!isValidEgressRid(row.rid, row.msgid)) throw new EgressStateCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no row id`);
-        if (idxOf(row.rid) >= 0) throw new EgressStateCorruptError(sessionId, `duplicate row id ${row.rid} at op_seq=${row.op_seq}`);
-        // 2026-11-28: the rid IS the message number (one-shot); the old
-        // log_seq/ref/num machinery is gone from the flow rows. `after` is
-        // the I-time anchor (the preceding row's rid) — kept in the
-        // payload, never duplicated into a state column.
+        if (ridToIdx.has(row.rid)) throw new EgressStateCorruptError(sessionId, `duplicate row id ${row.rid} at op_seq=${row.op_seq}`);
         if (typeof p.tokens !== "number" || typeof p.type !== "string" || typeof row.bytes !== "string") {
             throw new EgressStateCorruptError(sessionId, `insert at op_seq=${row.op_seq} has a malformed payload or missing bytes`);
         }
@@ -1076,23 +1077,32 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
         if (p.role !== undefined) entry.role = p.role as string;
         if (typeof p.ts === "number") entry.ts = p.ts;
         if (typeof p.sysIn === "string") entry.sysIn = p.sysIn;
-        // `after: null` = the row goes to the FRONT — it was the first
-        // row of the view the diff described (a replaced system prompt).
-        // 2026-11-27: the anchor is a rid (never a msgid).
-        const at = p.after == null ? -1 : typeof p.after === "number" ? idxOf(p.after) : -2;
+        const at = p.after == null ? -1 : typeof p.after === "number" ? (ridToIdx.get(p.after) ?? -1) : -2;
         if (at === -2) throw new EgressStateCorruptError(sessionId, `insert at op_seq=${row.op_seq} has a malformed anchor`);
         if (at < 0 && p.after != null) throw new EgressStateCorruptError(sessionId, `insert anchor rid ${String(p.after)} missing at op_seq=${row.op_seq}`);
-        view.splice(at + 1, 0, entry);
+        const insertAt = at + 1;
+        if (insertAt === view.length) {
+            view.push(entry);
+            ridToIdx.set(row.rid, insertAt);
+        } else {
+            view.splice(insertAt, 0, entry);
+            reindexFrom(insertAt);
+        }
     } else if (row.row_type === "D") {
         if (typeof p.start !== "number" || typeof p.end !== "number") {
             throw new EgressStateCorruptError(sessionId, `delete at op_seq=${row.op_seq} has a malformed payload`);
         }
-        const s = idxOf(p.start);
-        const e = idxOf(p.end);
+        const s = ridToIdx.get(p.start) ?? -1;
+        const e = ridToIdx.get(p.end) ?? -1;
         if (s < 0) throw new EgressStateCorruptError(sessionId, `delete start rid ${p.start} missing at op_seq=${row.op_seq}`);
         if (e < 0) throw new EgressStateCorruptError(sessionId, `delete end rid ${p.end} missing at op_seq=${row.op_seq}`);
         if (s > e) throw new EgressStateCorruptError(sessionId, `delete range inverted (start after end) at op_seq=${row.op_seq}`);
+        for (let i = s; i <= e; i++) {
+            const r = view[i];
+            if (r !== undefined && typeof r.rid === "number") ridToIdx.delete(r.rid);
+        }
         view.splice(s, e - s + 1);
+        reindexFrom(s);
     } else if (row.row_type === "U") {
         if (typeof row.msgid !== "string" || typeof row.bytes !== "string") {
             throw new EgressStateCorruptError(sessionId, `update at op_seq=${row.op_seq} has a malformed payload or missing bytes`);
@@ -1100,14 +1110,12 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
         if (!isValidEgressRid(row.rid, row.msgid)) {
             throw new EgressStateCorruptError(sessionId, `update at op_seq=${row.op_seq} has no row id`);
         }
-        const i = idxOf(row.rid);
+        const i = ridToIdx.get(row.rid) ?? -1;
         if (i < 0) throw new EgressStateCorruptError(sessionId, `update target rid ${row.rid} missing at op_seq=${row.op_seq}`);
         if (view[i].msgid !== row.msgid) throw new EgressStateCorruptError(sessionId, `update at op_seq=${row.op_seq}: rid ${row.rid} points at msgid ${view[i].msgid}, not ${row.msgid}`);
         view[i] = {
             ...view[i],
             bytes: row.bytes,
-            // 2026-11-29: the row's producing op moves to this U (the
-            // state table's op_seq column mirrors this when materialized).
             opSeq: row.op_seq,
             ...(p.role !== undefined ? { role: p.role as string } : {}),
             ...(typeof p.sysIn === "string" ? { sysIn: p.sysIn } : {}),
@@ -1124,29 +1132,18 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
  * EgressStateCorruptError on any anchor/endpoint/id violation. */
 function applyOps(sessionId: string, rows: FlowRow[]): EgressViewRow[] {
     let view: EgressViewRow[] = [];
+    const ridToIdx = new Map<number, number>();
     let prevSeq: number | null = null;
     for (const row of rows) {
         if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
             throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
         }
         prevSeq = row.op_seq;
-        view = applyRow(sessionId, view, row);
+        view = applyRow(sessionId, view, row, ridToIdx);
     }
     return view;
 }
 
-/** The walk-back reconstruction (7773 §2: "walk-back 恢复 = 全史单趟扫找
- * 最后健康前缀"): one pass over the flow's FULL history, row by row,
- * tracking the view — the FIRST row that does not apply is the answer:
- * the healthy prefix is everything before it (a prefix that includes a
- * bad row can never replay, so the healthy points are exactly 0..k-1 for
- * a failure at row k). Equivalent to replaying every candidate prefix
- * (O(n²)) in a single O(n) pass. Returns the newest healthy NON-EMPTY
- * prefix (seq + view), or null when no non-empty healthy prefix exists
- * (corruption reaching the floor — the caller hard-fails the turn; the
- * only legitimate empty flow is a row-less session, which the try path
- * never walks back from). Non-corruption errors are rethrown (this
- * ladder's consumer DELETES rows — it must never run on a guess). */
 export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq: number; view: EgressViewRow[] } | null {
     const rows = db
         .prepare(
@@ -1154,6 +1151,7 @@ export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq
         )
         .all(sessionId) as unknown as FlowRow[];
     let view: EgressViewRow[] = [];
+    const ridToIdx = new Map<number, number>();
     let prevSeq: number | null = null;
     for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
@@ -1162,7 +1160,7 @@ export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq
                 throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
             }
             prevSeq = row.op_seq;
-            view = applyRow(sessionId, view, row);
+            view = applyRow(sessionId, view, row, ridToIdx);
         } catch (err) {
             if (!(err instanceof EgressStateCorruptError)) throw err;
             // Row i does not apply: the newest healthy prefix ends at i-1.

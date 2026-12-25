@@ -1,6 +1,6 @@
 import { defaultCountTokens, type CoreMessage, type NudgeDecision } from "acp-kernel";
 import { googleSystemText, type BiliMessage, type GoogleRequestBody } from "acp-kernel/wire";
-import { estimateCoreMessages } from "../preflight.js";
+import { estimateCoreMessages } from "../core-estimate.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
 import { applyEstimateCalibration } from "../util.js";

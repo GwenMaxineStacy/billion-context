@@ -24,7 +24,7 @@ import { describeUncoveredRuns, formatProtectedMass, shortTokenCount, uncoveredA
 import { withoutTurnSeparators } from "./turn-separator.js";
 import { forkAdoptionSkippedOf } from "./fork-adoption.js";
 import { droppedContentStoreRefs, preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
-import { compressBreakerDetail, compressLastFailureCause } from "./stream.js";
+import { compressBreakerDetail, compressLastFailureCause } from "./compress-breaker.js";
 import { describeAdvisory, getAdvisoryState } from "./advisory.js";
 import { getResolverWedgeState } from "./resolver-wedge.js";
 import { getUpdateVisibility, updateBannerPayload } from "./update-notes.js";

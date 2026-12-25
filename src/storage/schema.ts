@@ -120,7 +120,8 @@ export const STORAGE_SCHEMA_VERSION = 12;
  *  a positive cap via storage.walJournalSizeLimitBytes /
  *  BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES (resolved by src/knobs.ts) or
  *  shrink on demand with ?vacuum=full. */
-export const WAL_JOURNAL_SIZE_LIMIT = 0;
+import { WAL_JOURNAL_SIZE_LIMIT } from "../runtime-defaults.js";
+export { WAL_JOURNAL_SIZE_LIMIT };
 
 /** Connection pragmas for every index.db opener. The journal cap is
  *  per-opener and only issued when positive (0 = unlimited, the SQLite
@@ -157,6 +158,8 @@ export function storagePragmas(walJournalSizeLimitBytes: number): string[] {
         "PRAGMA synchronous = NORMAL",
         "PRAGMA busy_timeout = 5000",
         "PRAGMA foreign_keys = ON",
+        "PRAGMA cache_size = -65536",
+        "PRAGMA temp_store = MEMORY",
     ];
     if (walJournalSizeLimitBytes > 0) {
         pragmas.push(`PRAGMA journal_size_limit = ${walJournalSizeLimitBytes}`);

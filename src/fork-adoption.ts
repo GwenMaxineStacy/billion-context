@@ -1,7 +1,7 @@
 import { anthropicToCore, googleToCore, openaiToCore } from "acp-kernel/wire";
 import { BLOCKED_REF, STORED_PLACEHOLDER_MARKER, highestUsedIndex, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { stripRawStage } from "./marker/engine.js";
-import { normalizeResponsesMessageItems, sanitizeResponsesInputIds, dropWhitespaceResponsesMessages } from "./loop/adapter-responses.js";
+import { normalizeResponsesMessageItems, sanitizeResponsesInputIds, dropWhitespaceResponsesMessages } from "./responses-input-norm.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { replaceBiliCompactionItems } from "./codex-compact.js";
 import { peekSession, markDirty, reserveRefsThrough, type Session } from "./session.js";

@@ -10,13 +10,9 @@ import { classifyUpstreamFailure, hintWithSkippedProxy, isTlsTrustCode, redactPr
 import { upstreamCaIdentity, upstreamExtraCa } from "./upstream-ca.js";
 import { proxyKeepAliveMaxMs as knobProxyKeepAliveMaxMs } from "./knobs.js";
 
-type ParsedHttpProxy = {
-    url: string;
-    host: string;
-    port: number;
-    protocol: "http:" | "https:";
-    authorization?: string;
-};
+import { PROXY_KEEPALIVE_MAX_MS } from "./runtime-defaults.js";
+import { defaultPort, parseHttpProxy, unsupportedProxyScheme, validateHttpProxy, type ParsedHttpProxy } from "./proxy-url.js";
+export { PROXY_KEEPALIVE_MAX_MS, parseHttpProxy, unsupportedProxyScheme, validateHttpProxy };
 
 export type ProxyFallbackOptions = {
     httpProxy?: string;
@@ -68,69 +64,7 @@ let dispatcherCaIdentity: string | undefined;
 let lastConnection: UpstreamConnectionStatus = {};
 let windowsProxyCache: { at: number; value: WindowsSystemProxy } | undefined;
 
-function defaultPort(protocol: string): number {
-    return protocol === "https:" ? 443 : 80;
-}
-
-function hostIsLoopback(host: string): boolean {
-    const normalized = host.replace(/^\[|\]$/g, "").toLowerCase();
-    return normalized === "localhost" ||
-        normalized === "0.0.0.0" ||
-        normalized === "::" ||
-        normalized === "::1" ||
-        normalized === "0:0:0:0:0:0:0:1" ||
-        normalized.startsWith("127.") ||
-        normalized.startsWith("::ffff:127.") ||
-        /^::ffff:7f[0-9a-f]{2}:/.test(normalized);
-}
-
-function proxyAuthorization(url: URL): string | undefined {
-    if (!url.username && !url.password) return undefined;
-    const username = decodeURIComponent(url.username);
-    const password = decodeURIComponent(url.password);
-    return `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
-}
-
-export function parseHttpProxy(proxy?: string, biliPort?: number): ParsedHttpProxy | undefined {
-    if (!proxy || typeof proxy !== "string" || !proxy.trim()) return undefined;
-    const candidate = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(proxy.trim()) ? proxy.trim() : `http://${proxy.trim()}`;
-    let url: URL;
-    try {
-        url = new URL(candidate);
-    } catch {
-        return undefined;
-    }
-    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
-    if ((url.pathname && url.pathname !== "/") || url.search || url.hash) return undefined;
-    const port = url.port ? Number.parseInt(url.port, 10) : defaultPort(url.protocol);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
-    if (biliPort && hostIsLoopback(url.hostname) && port === biliPort) {
-        throw new Error(`upstream proxy would loop back into bili: ${redactProxyUrl(url.href)}`);
-    }
-    return {
-        url: url.href,
-        host: url.hostname.replace(/^\[|\]$/g, ""),
-        port,
-        protocol: url.protocol,
-        ...(proxyAuthorization(url) ? { authorization: proxyAuthorization(url) } : {}),
-    };
-}
-
-/** Non-http(s) scheme of a proxy value (e.g. "socks5h"), or undefined when the
- *  value is empty/unparseable/http(s). MUST stay in sync with parseHttpProxy's
- *  schemeless `http://` normalization — otherwise a bare `host:port` would be
- *  flagged unsupported while parseHttpProxy accepts it. */
-export function unsupportedProxyScheme(proxy?: string): string | undefined {
-    if (!proxy || typeof proxy !== "string" || !proxy.trim()) return undefined;
-    const candidate = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(proxy.trim()) ? proxy.trim() : `http://${proxy.trim()}`;
-    let url: URL;
-    try {
-        url = new URL(candidate);
-    } catch {
-        return undefined;
-    }
-    return url.protocol === "http:" || url.protocol === "https:" ? undefined : url.protocol.replace(/:$/, "");
-}
+// parseHttpProxy, unsupportedProxyScheme, validateHttpProxy moved to ./proxy-url.ts (re-exported above)
 
 const warnedUnsupportedSchemes = new Set<string>();
 
@@ -150,16 +84,7 @@ function warnInvalidProxyOrigin(value: string): void {
     loggerLog("warn", `[upstream-proxy] ignoring proxy=${key}: not a usable HTTP/HTTPS proxy origin (expected http://host:port).`);
 }
 
-export function validateHttpProxy(proxy: string | undefined, biliPort?: number): void {
-    if (!proxy?.trim()) return;
-    const scheme = unsupportedProxyScheme(proxy);
-    if (scheme) {
-        throw new Error(`upstream proxy uses unsupported scheme "${scheme}" (${redactProxyUrl(proxy)}) — only http:// and https:// proxies are supported; for Clash/mihomo use the same mixed port over http:// (e.g. http://127.0.0.1:7890)`);
-    }
-    if (!parseHttpProxy(proxy, biliPort)) {
-        throw new Error(`upstream proxy must be an HTTP/HTTPS proxy origin: ${redactProxyUrl(proxy)}`);
-    }
-}
+// validateHttpProxy moved to ./proxy-url.ts (re-exported above)
 
 function targetUrl(upstreamUrl: string | undefined): URL | undefined {
     if (!upstreamUrl) return undefined;
@@ -363,7 +288,7 @@ export function resolveProxy(
  *  Capping our reuse window BELOW the common recycle cadence trades a few
  *  reconnects for that failure mode. Default 55s; env-tunable; 0 = uncapped
  *  (undici defaults). Read per call so tests tune it live. */
-export const PROXY_KEEPALIVE_MAX_MS = 55_000;
+// PROXY_KEEPALIVE_MAX_MS re-exported from ./runtime-defaults.js
 
 export function proxyKeepAliveMaxMs(): number {
     return knobProxyKeepAliveMaxMs();

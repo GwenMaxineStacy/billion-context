@@ -56,11 +56,12 @@ export type { LogCoverage };
  *  cap: it bounds what one crash or truncated read can take. */
 export const LOG_SEGMENT_BYTES = 10 * 1024 * 1024;
 /** Default retention TARGET: wall-clock history the budget is spent to keep. */
-export const LOG_RETENTION_TARGET_MS = 48 * 60 * 60 * 1000;
+import { LOG_RETENTION_TARGET_MS, LOG_RETENTION_BUDGET_BYTES } from "./runtime-defaults.js";
+export { LOG_RETENTION_TARGET_MS, LOG_RETENTION_BUDGET_BYTES };
 /** Default total-byte budget across the active file + sealed generations: 256 MiB
  *  ≈ 25 segments at the default segment size, which keeps the store finite under
  *  a log storm while still allowing a multi-day window at ordinary rates. */
-export const LOG_RETENTION_BUDGET_BYTES = 256 * 1024 * 1024;
+// LOG_RETENTION_BUDGET_BYTES re-exported from ./runtime-defaults.js
 /** Owner-only rw for every FILE bili creates or takes ownership of. */
 export const LOG_FILE_MODE = 0o600;
 /** Owner-only rwx for every DIRECTORY bili creates: the owner must be able to

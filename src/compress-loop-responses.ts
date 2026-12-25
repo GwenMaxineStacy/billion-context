@@ -3,18 +3,18 @@ import {
     type Config,
     type CoreMessage,
 } from "acp-kernel";
-import { lastCompressSuffix, withSessionLock, type Session } from "./session.js";
+import { lastCompressSuffix, type Session } from "./session.js";
 import { extractResponsesTextTriggers, MUTATING_PROXY_TOOLS } from "./compress-tool.js";
 import { log as loggerLog } from "./logger.js";
 import { drainPendingRetrievals, imageRescaleToolArmed } from "./store.js";
 import { imageRescaleMaxDim } from "./knobs.js";
 import { applyImageRescaleItems } from "./image-rescale.js";
-import { executeProxyToolAsync, buildVisibilityMarker } from "./loop/core.js";
+import { executeProxyToolAsync, executeProxyToolWithLock, buildVisibilityMarker } from "./loop/core.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { mergeAdjacentConfigurationUpdates, responsesToCoreWithToolImages as responsesToCore } from "./responses-tool-output.js";
 import { type ResponseInputItem, type ResponsesRequestBody } from "acp-kernel/wire";
 import { clearCalibrationPair, noteCalibrationPair } from "./cache-ledger.js";
-import { estimateCoreMessages } from "./preflight.js";
+import { estimateCoreMessages } from "./core-estimate.js";
 import { estimateWireOverhead } from "./server/budget.js";
 import { imageTokensInParsedBody } from "./image-tokens.js";
 import { MAX_LOOP_ROUNDS } from "./loop/index.js";
@@ -130,7 +130,7 @@ async function surfaceProxyJson(
         let result: string;
         try {
             const toolResult = mutating
-                ? await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal))
+                ? await executeProxyToolWithLock(ctx.session, call.name, args, ctx, call.callId, rawArgs, ctx.signal)
                 : await executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal);
             result = toolResult.text;
             ctx.log(`[acp-proxy: responses JSON ${call.name}${mutating ? "" : " (read-only)"} → ${result.slice(0, 120).replace(/\n/g, " ")}]`);
@@ -207,7 +207,7 @@ export async function compressLoopResponsesJson(
                 loggerLog("warn", `[acp-compress-args] ${call.name} JSON.parse failed: ${String(error)} (len=${call.arguments.length}, head=${safePrefix(call.arguments, 200)}, tail=${safeSuffix(call.arguments, 200)})`);
                 rawArgs = call.arguments;
             }
-                const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
+            const toolResult = await executeProxyToolWithLock(ctx.session, call.name, args, ctx, call.callId, rawArgs, ctx.signal);
             ctx.log(`[acp-proxy: responses JSON ${call.name} → ${toolResult.text.slice(0, 120).replace(/\n/g, " ")}]`);
             if (ctx.visibilityMarkers !== false) inputItems.push({ type: "message", role: "user", content: buildVisibilityMarker(call.name, toolResult.text) });
         }

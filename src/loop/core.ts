@@ -5,7 +5,7 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import type { HandoffReply } from "../server/handoff-response.js";
-import { estimateCoreMessages } from "../preflight.js";
+import { estimateCoreMessages } from "../core-estimate.js";
 import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
@@ -30,7 +30,7 @@ import { ccrEnabled, drainPendingRetrievals, executeRetrieve, imageRescaleToolAr
 import { applyImageRescalePass, applyImageRescaleItems, executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
 import { applyRanges } from "../stream.js";
-import { applyConfiguredCompression } from "../external-summary-compress.js";
+import { applyConfiguredCompression, applyConfiguredCompressionWithLock } from "../external-summary-compress.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
 import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
@@ -443,6 +443,25 @@ export interface CompressLoopAdapter {
     // inbound continue targeting an id the proxy itself consumed can be
     // rewritten to the current tail.
     threadResponseIds?(): string[];
+}
+
+export async function executeProxyToolWithLock(
+    session: Session,
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: LoopCtx,
+    callId?: string,
+    rawArguments?: string,
+    signal?: AbortSignal,
+): Promise<ProxyToolResult> {
+    if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) {
+        return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
+    }
+    if (toolName === "compress") {
+        const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
+        return applyConfiguredCompressionWithLock(input, ctx, (fn) => withSessionLock(session, fn), callId, signal);
+    }
+    return withSessionLock(session, () => executeProxyTool(toolName, args, ctx, callId, rawArguments));
 }
 
 export async function executeProxyToolAsync(
@@ -1457,7 +1476,7 @@ export async function* runCompressLoop(
                         rawArgs = call.arguments;
                         parsedArgs = {};
                     }
-                    const result = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal));
+                    const result = await executeProxyToolWithLock(ctx.session, call.name, parsedArgs, ctx, call.callId, rawArgs, signal);
                     proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
                     if (ctx.visibilityMarkers !== false) {
                         const markerKey = `${call.name}\u0000${result.text}`;

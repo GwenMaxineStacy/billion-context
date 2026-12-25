@@ -24,7 +24,8 @@ import { log } from "./logger.js";
 
 export { MAX_REQUEST_BYTES } from "./request-body-budget.js";
 import { checkOutboundBody } from "./request-body-budget.js";
-export const UPSTREAM_TIMEOUT_MS = 12 * 60 * 1000;
+import { UPSTREAM_TIMEOUT_MS, REPLAY_MAX_ATTEMPTS, REPLAY_BASE_DELAY_MS } from "./runtime-defaults.js";
+export { UPSTREAM_TIMEOUT_MS, REPLAY_MAX_ATTEMPTS, REPLAY_BASE_DELAY_MS };
 
 // NOTE (#5917 review): there is deliberately NO UPSTREAM_FIRST_BYTE_MS default
 // constant here — the unset fallback of the first-byte knob is the RESOLVED
@@ -608,7 +609,7 @@ function parseJsonObject(text: string): object | undefined {
 }
 
 /** Total requests per replay attempt (initial + retries). */
-export const REPLAY_MAX_ATTEMPTS = 3;
+// REPLAY_MAX_ATTEMPTS re-exported from ./runtime-defaults.js
 
 /** Total requests per replay attempt; overridable via BILI_REPLAY_RETRY_MAX
  *  (1 = legacy fail-fast behavior, no retry). Read on each call so tests can
@@ -618,7 +619,7 @@ export function replayMaxAttempts(): number {
 }
 
 /** Default base backoff delay in ms; override tiers in knobs.replayBaseDelayMs. */
-export const REPLAY_BASE_DELAY_MS = 1500;
+// REPLAY_BASE_DELAY_MS re-exported from ./runtime-defaults.js
 
 export function replayBaseDelayMs(): number {
     return knobReplayBaseDelayMs();

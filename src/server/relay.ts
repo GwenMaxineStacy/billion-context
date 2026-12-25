@@ -58,12 +58,13 @@ import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
 import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, markNativeCompactionBoundary, withSessionLock, type Session } from "../session.js";
 import { adoptContentStore, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
-import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
+import { rewriteGoogleJsonResponseWithLock } from "../stream-google.js";
 import { v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
-import { rewriteOpenaiJsonResponseAsync } from "../stream-openai.js";
-import { rewriteResponsesJsonResponseAsync } from "../stream-responses.js";
+import { rewriteOpenaiJsonResponseWithLock } from "../stream-openai.js";
+import { rewriteResponsesJsonResponseWithLock } from "../stream-responses.js";
 import { observeResponsesTerminalState } from "../stream-terminal.js";
-import { rewriteJsonResponseAsync, type RewriteCtx } from "../stream.js";
+import { rewriteJsonResponseWithLock } from "../external-summary-compress.js";
+import type { RewriteCtx } from "../stream.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogatesOnWire } from "../text-safe.js";
 import { clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, upstreamCircuitBlockReason, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds, upstreamCircuitSkippedProxy } from "../upstream-alerts.js";
 import { describeUpstreamFailure, formatUpstreamError, proxyDispatcher, recordUpstreamConnection } from "../upstream-proxy.js";
@@ -1186,10 +1187,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // after the current round without killing the in-flight round-1 stream
     // (the upstream still answers with its own terminal frame).
     const loopAbort = new AbortController();
+    const onClientAbortForLoop = (): void => {
+        if (!loopAbort.signal.aborted) loopAbort.abort();
+    };
+    clientAbort.signal.addEventListener("abort", onClientAbortForLoop, { once: true });
     const unregisterInterrupt = registerRequestInterrupt(res, () => {
         if (!loopAbort.signal.aborted) loopAbort.abort();
     });
     if (clientAbort.signal.aborted) {
+        clientAbort.signal.removeEventListener("abort", onClientAbortForLoop);
         unregisterInterrupt();
         unregisterRequestAbort(res);
         return;
@@ -1218,17 +1224,25 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // (loop/core.ts fetchUpstream); side requests never settle usage and must
     // not clobber the slot.
     const mainSend = prepared !== null && prepared.session !== undefined && !prepared.sidePassthrough && req.method !== "GET" && req.method !== "HEAD";
+    let runPendingJudge: (() => void) | undefined;
     if (mainSend && prepared?.session) {
         const wireTooLargeForStr = typeof wireBody !== "string" && wireBody.length > SAFE_WHOLE_STRING_BYTES;
         const sentBody = typeof wireBody === "string" ? wireBody : (wireTooLargeForStr ? "" : wireBody.toString("utf8"));
-        // #2078: ONE parse of the outbound body for the whole seam block — the
-        // estimate's projection, its wire-overhead term, and the image reserve
-        // each used to re-parse this same string independently.
+        // #2078: ONE parse of the outbound body for the whole seam block — and
+        // skip JSON.parse completely when wireBody is still the exact payload
+        // prepare already built into prepared.parsedBody.
         let sentParsed: Record<string, unknown> | null;
+        const canReusePreparedParsed =
+            !outboundCopyRewritten &&
+            prepared.parsedBody !== undefined &&
+            ((typeof wireBody === "string" && wireBody === prepared.body) ||
+                (Buffer.isBuffer(wireBody) && wireBody === prepared.body));
         try {
-            const p = wireTooLargeForStr
-                ? (prepared.parsedBody ?? parseJsonBuffer(wireBody as Buffer))
-                : JSON.parse(sentBody);
+            const p = canReusePreparedParsed
+                ? prepared.parsedBody
+                : wireTooLargeForStr
+                    ? (prepared.parsedBody ?? parseJsonBuffer(wireBody as Buffer))
+                    : JSON.parse(sentBody);
             sentParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
         } catch {
             sentParsed = null;
@@ -1293,43 +1307,27 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const renderTailStart = typeof prepared.session.metadata["snapshotRenderTailStart"] === "number"
             ? (prepared.session.metadata["snapshotRenderTailStart"] as number)
             : undefined;
-        // #564/#2627: keep the proven marker indexes with the body just noted, so a
-        // compress-loop round re-sending these markers judges them as bili's own.
-        const ownedSeparatorCores = maybeRunInvariantJudge({
-            // #2078: reuse the seam block's single parse of sentBody instead of
-            // paying another full JSON.parse of the largest payload per turn.
-            // Kiro: judge with the built-in role re-voicing undone (see judgeRoleRestore).
+        // #564/#2627: defer the advisory judge until immediately after upstream
+        // fetch() starts so its CPU work overlaps the upstream network RTT
+        // instead of adding to pre-TTFT, while still completing deterministically
+        // before upstream headers arrive or loop round 2 can run.
+        const judgeSession = prepared.session;
+        const judgeInput = {
             parsed: withRestoredRoles(sentParsed, judgeRoleRestore),
-            // #4241: a render-lane turn's outbound is built from the SERVER
-            // transcript (summary anchors + store rows), so its ground truth
-            // is the rendered view — reconciling the client's inbound bytes
-            // against it false-positives I2 on every folded render turn.
-            // judgeBaseline is set only when the view was actually replaced
-            // (reference-inequality); otherwise this is byte-identical to
-            // prepared.originalMessages.
             originalMessages: prepared.judgeBaseline ?? prepared.originalMessages,
             body: sentBody,
             protocol: prepared.protocol,
             sessionId: prepared.session.id,
-            // The judge validates this body-bound manifest while reusing its
-            // one actual-wire projection; relay does not decode the history again.
-            // #564/#2627: this is the manifest RE-ANCHORED onto the final graph by
-            // carrier identity (or dropped outright when a rewrite could not prove
-            // lineage), never prepare's stale index list.
             ...(separatorManifest !== undefined ? { separatorManifest } : {}),
-            // #564/#2627: an opaque host rewrite may have destroyed the proof
-            // while the bytes still hold genuine host separators. Tell the judge
-            // ownership is UNKNOWN so it stops asserting separator findings for
-            // this send — rather than telling it "no producer claims exist",
-            // which would accuse the client of an insertion bili itself made.
             ...(separatorOwnershipUnknown ? { separatorOwnershipUnknown: true } : {}),
             ...(renderTailStart !== undefined ? { renderTailStart } : {}),
-            // #4401: active-block coverage — in the plugin carrier regime the
-            // covered cells' absence is the fold itself, not a drop.
             coveredIds: activeBlockCoveredIds(prepared.session.state),
-        });
-        const sentSlot = lastForwardedBody(prepared.session);
-        if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
+        };
+        runPendingJudge = () => {
+            const ownedSeparatorCores = maybeRunInvariantJudge(judgeInput);
+            const sentSlot = lastForwardedBody(judgeSession);
+            if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
+        };
     }
     // #3148: round-level breaker — while the endpoint is provably dead, fail
     // fast WITHOUT contacting it instead of burning another full cold send +
@@ -1386,6 +1384,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             log("warn", `[${prepared?.session.id ?? "unknown"}] [acp-proxy] upstream ${info.detail}; retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})`);
         }), upstreamUrl, init, clientAbort.signal, log);
         const firstByteTimer = armFirstByteWatchdog({ url: upstreamUrl, method: req.method ?? "UNKNOWN", lane, sessionId: prepared?.session.id ?? "passthrough", log, signal: clientAbort.signal });
+        if (runPendingJudge) {
+            const run = runPendingJudge;
+            runPendingJudge = undefined;
+            run();
+        }
         try {
             upstreamResult = await fetchPromise;
         } finally {
@@ -3005,14 +3008,16 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     // #4899: output USD billed at the stamped price, in lockstep with the token counter.
                     billOutputUsage(prepared.session, out);
                 }
+                const activeSession = prepared.session;
+                const withActiveLock = <T>(fn: () => T | Promise<T>) => withSessionLock(activeSession, fn);
                 if (prepared.protocol === "openai") {
-                    await withSessionLock(prepared.session, () => rewriteOpenaiJsonResponseAsync(json, ctx, clientAbort.signal));
+                    await rewriteOpenaiJsonResponseWithLock(json, ctx, withActiveLock, clientAbort.signal);
                 } else if (prepared.protocol === "responses") {
-                    await withSessionLock(prepared.session, () => rewriteResponsesJsonResponseAsync(json, ctx, clientAbort.signal));
+                    await rewriteResponsesJsonResponseWithLock(json, ctx, withActiveLock, clientAbort.signal);
                 } else if (prepared.protocol === "google") {
-                    await withSessionLock(prepared.session, () => rewriteGoogleJsonResponseAsync(json, ctx, clientAbort.signal));
+                    await rewriteGoogleJsonResponseWithLock(json, ctx, clientAbort.signal);
                 } else {
-                    await withSessionLock(prepared.session, () => rewriteJsonResponseAsync(json, ctx, clientAbort.signal));
+                    await rewriteJsonResponseWithLock(json, ctx, withActiveLock, clientAbort.signal);
                 }
                 captureHandoffJson(reply, prepared.protocol, json);
                 reply?.save();
@@ -3031,6 +3036,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     }
     } finally {
         res.off("close", onClientClose);
+        clientAbort.signal.removeEventListener("abort", onClientAbortForLoop);
         unregisterInterrupt();
         unregisterRequestAbort(res);
         // #411 safety net: clears on every exit — the early returns above, the

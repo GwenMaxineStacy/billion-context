@@ -1,13 +1,13 @@
 import { collectBlockContent } from "acp-kernel";
 import { blockContentSnapshot } from "./session.js";
-import { buildCompressSystemPrompt, parseCompressInput, type ParsedRange } from "./compress-tool.js";
+import { buildCompressSystemPrompt, COMPRESS_TOOL_NAME, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
-import { configuredSummaryPlan } from "./external-summary-runtime.js";
+import { configuredSummaryPlan, type ConfiguredSummaryPlan } from "./external-summary-runtime.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
-import { applyRanges, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, supersededRefRejection, type RewriteCtx } from "./stream.js";
+import { applyRanges, executeAnthropicProxyTool, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, rewriteJsonSteps, runJsonRewriteAsync, supersededRefRejection, type RewriteCtx } from "./stream.js";
 import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import { imagePlaceholders } from "./image-note.js";
-import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
+import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryLengthBudgetClause, type ExternalSummaryBatchResult, type SummaryWork } from "./external-summary.js";
 import { newExternalCallId } from "./external-summary-marker.js";
 
 // Re-exported for callers that historically imported it here; the canonical
@@ -34,36 +34,45 @@ function withOptionalSummaries(input: unknown): unknown {
     return Array.isArray(content) ? { ...object, content: content.map(fill) } : fill(object);
 }
 
-/** Called under the host session lock; generation is separate from kernel commit. */
-export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx, callId?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
-    if (signal?.aborted) return compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0);
+export type PreparedExternalSummaryBatch =
+    | { readonly kind: "immediate"; readonly result: ProxyToolResult }
+    | {
+        readonly kind: "pending";
+        readonly plan: ConfiguredSummaryPlan;
+        readonly parsed: ReturnType<typeof parseCompressInput>;
+        readonly valid: ParsedRange[];
+        readonly work: SummaryWork[];
+        readonly state: RewriteCtx["session"]["state"];
+        readonly revision: number | undefined;
+        readonly before: Map<string, RewriteCtx["session"]["state"]["blocks"][number]>;
+    };
+
+/** Phase 1 (sync, <1 ms under session lock): validate ranges, run kernel
+ *  protection preview, and collect immutable SummaryWork payloads so Phase 2
+ *  network I/O can run without holding the per-session mutex. */
+export function prepareExternalSummaryBatch(input: unknown, ctx: RewriteCtx, callId?: string, signal?: AbortSignal): PreparedExternalSummaryBatch {
+    if (signal?.aborted) return { kind: "immediate", result: compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0) };
     // The plan rides the request Config rail (#833: ctx.config is the
     // session's effective Config — same cascade that produced the wire).
-    let plan;
+    let plan: ConfiguredSummaryPlan | undefined;
     try { plan = configuredSummaryPlan((ctx.config as ResolvedKernelConfig).externalSummary, ctx.session.id); }
     catch {
         const advice = "Check the external summary configuration and resolve its credentials before retrying.";
         const breaker = externalSummaryBreakerRefusal(ctx, "invalid-external-summary-config");
         const guard = breaker || recordExternalSummaryFailure(ctx, parseCompressInput(withOptionalSummaries(input), callId).ranges, advice);
-        return compressResult(`[Compression FAILED: external summary configuration is invalid. Nothing compressed. ${advice}]${guard}`, "refused", 0);
+        return { kind: "immediate", result: compressResult(`[Compression FAILED: external summary configuration is invalid. Nothing compressed. ${advice}]${guard}`, "refused", 0) };
     }
-    if (!plan) return applyRanges(parseCompressInput(input, callId), ctx);
+    if (!plan) return { kind: "immediate", result: applyRanges(parseCompressInput(input, callId), ctx) };
     const parsed = parseCompressInput(withOptionalSummaries(input), callId);
-    if (parsed.ranges.length === 0) return applyRanges(parsed, ctx);
+    if (parsed.ranges.length === 0) return { kind: "immediate", result: applyRanges(parsed, ctx) };
     normalizeRangeOrder(parsed.ranges);
     recoverEvictedView(ctx);
     const noView = noVisibleContextRefusal(ctx, parsed.ranges);
-    if (noView) return noView;
-    // #5558: resolve superseded refs BEFORE the probe preview — the preview
-    // judges foldability while applyRanges re-resolves refs on every entry, so
-    // judging on untranslated refs lets an unanchorable stale cite read as "no
-    // change" here yet translate and fold under a synthetic probe summary in
-    // there, committing content without the configured external summarizer.
-    // One projection for judgment AND execution (#3236 discipline).
+    if (noView) return { kind: "immediate", result: noView };
     const resolved = supersededRefRejection(parsed.ranges, ctx.session);
-    if (resolved.rejection !== null) return applyRanges({ ...parsed, ranges: resolved.translatedRanges }, ctx);
+    if (resolved.rejection !== null) return { kind: "immediate", result: applyRanges({ ...parsed, ranges: resolved.translatedRanges }, ctx) };
     const breaker = externalSummaryBreakerRefusal(ctx, plan.fingerprint, parsed.ranges);
-    if (breaker) return compressResult(`[Compression FAILED: external summary requests paused. Nothing compressed.]${breaker}`, "refused", 0);
+    if (breaker) return { kind: "immediate", result: compressResult(`[Compression FAILED: external summary requests paused. Nothing compressed.]${breaker}`, "refused", 0) };
     const state = ctx.session.state;
     const revision = ctx.session.revisionEpoch;
     const messages = (ctx.compressMessages ?? ctx.messages).map((message) => {
@@ -73,7 +82,6 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     const work: SummaryWork[] = [];
     const valid: ParsedRange[] = [];
     let hasProbeChanges = false;
-    // Kernel protection and aggregate size checks must see the complete batch.
     const probes = resolved.translatedRanges.map((range, index) => {
         const maximum = Math.min(ctx.config.compress.maxSummaryLength, range.summaryMaxChars ?? Infinity);
         const length = Math.min(maximum, Math.max(64, ctx.config.compress.minSummaryLength));
@@ -91,7 +99,6 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         const content = blocks.map((block) => {
             const collected = collectBlockContent(state, block, source, { full: false }).text;
             if (collected.trim()) return collected;
-            // An inline-restored block may no longer have originals in the wire view.
             const cached = blockContentSnapshot(ctx.session.blockContents, block);
             return cached?.one?.text ?? cached?.full?.text ?? "";
         }).join("\n\n");
@@ -106,36 +113,28 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
                 .map(({ topic, summary }) => ({ topic, summary })),
         });
         valid.push(range);
-        // #3635: state the EXACT cap the validator enforces in the instructions
-        // — the preflight path has told its summarizers this number since #1775;
-        // without it the compress path asked for output it could never accept.
         const maxSummaryChars = Math.min(range.summaryMaxChars ?? Infinity, ctx.config.compress.maxSummaryLength);
         work.push({ content, reference, minSummaryChars: ctx.config.compress.minSummaryLength, maxSummaryChars,
             instructions: `${ctx.session.meta.summaryInstructions ?? buildCompressSystemPrompt(undefined, messageTimestampSections(undefined))}\nWrite a faithful summary of the selected range ${range.startRef}-${range.endRef}. Preserve task status, constraints, decisions, exact code identifiers, paths and errors, and unfinished objectives with their source message refs. Submitted summary hints are non-authoritative. Never summarize or change the read-only reference.`
                 + summaryLengthBudgetClause(maxSummaryChars, ctx.config.compress.minSummaryLength) });
     }
     if (work.length === 0) {
-        // #5558: an unchanged preview can be an already-covered/protected no-op
-        // or a kernel refusal; the normal path supplies that truthful receipt.
-        // If a probe changed state but yielded no content, never fold a hint
-        // without the configured external summary.
-        if (!hasProbeChanges) return applyRanges({ ...parsed, ranges: probes }, ctx);
-        return compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0);
+        if (!hasProbeChanges) return { kind: "immediate", result: applyRanges({ ...parsed, ranges: probes }, ctx) };
+        return { kind: "immediate", result: compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0) };
     }
-    const batch = await plan.summarize(work, signal);
+    return { kind: "pending", plan, parsed, valid, work, state, revision, before };
+}
+
+/** Phase 3 (sync, <1 ms under session lock): optimistic CAS commit on
+ *  (session.state, session.revisionEpoch) after unlocked summarization finishes. */
+export function commitExternalSummaryBatch(
+    prepared: Extract<PreparedExternalSummaryBatch, { kind: "pending" }>,
+    batch: ExternalSummaryBatchResult,
+    ctx: RewriteCtx,
+    signal?: AbortSignal,
+): ProxyToolResult {
+    const { plan, parsed, valid, state, revision, before } = prepared;
     if (signal?.aborted || ctx.session.state !== state || ctx.session.revisionEpoch !== revision) {
-        // #8146: split the two reasons apart. A SESSION CHANGE (the revision
-        // moved under the summary) is benign — the conversation advanced, the
-        // model may legitimately retry on the new revision — so it keeps its
-        // receipt and stays OUT of the consecutive-failure count. A CALLER
-        // ABORT (the host gave up on this tool call — the OpenCode tool
-        // timeout shape) is not benign: a summary WAS dispatched and never
-        // arrived, the fold cannot land, and the receipt the caller would
-        // have read is undelivered. Counting it is what bounds the loop: the
-        // streak grows, the breaker arms, and the next call is refused BEFORE
-        // another dispatch instead of repeating forever. Nothing is folded
-        // either way — a cancelled summary is never applied (no stale summary
-        // reaches a newer revision).
         const sessionMoved = ctx.session.state !== state || ctx.session.revisionEpoch !== revision;
         const dispatched = batch.results.some((result) => result.attempts.length > 0);
         if (!sessionMoved && signal?.aborted === true && dispatched) {
@@ -149,23 +148,13 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     for (const [index, result] of batch.results.entries()) {
         if (result.status === "success") successful.push({ ...valid[index], summary: result.summary, compressCallId: newExternalCallId() });
     }
-    // #3635: full failure description (parity with the preflight log line) so
-    // an over-cap rejection is visible with its length reason, not bare "batch=finished".
     ctx.log(`[external-summary] completed ${successful.length}/${parsed.ranges.length} range(s); ${describeExternalSummaryFailure(batch)}`);
-    // #4833: the bounded attempt diagnostics (source + budgets + outcomes) ride
-    // the tool result too — enums and numbers only, never payload bytes.
-    // #6885: the advice follows the batch's own stop reason and attempt
-    // outcomes — the old text blamed maxSummaryLength for every failure,
-    // including budget and parse failures that knob cannot help. #6905 rides
-    // the same line with the consecutive-failure guard (recovery after repair).
     if (successful.length === 0) {
         const advice = externalSummaryFailureAdvice(batch);
         const guard = plan.stats.attempts > 0 ? recordExternalSummaryFailure(ctx, parsed.ranges, advice) : "";
         return compressResult(`[Compression FAILED: all configured external summary candidates failed or exceeded their budget. Nothing compressed; do not retry unchanged configuration — ${advice}] [${describeExternalSummaryFailure(batch)}]${guard}`, "refused", 0);
     }
     const applied = applyRanges({ ...parsed, ranges: successful }, ctx);
-    // Client call arguments carry only an optional hint, never the generated summary.
-    // In-place refolds retain their old call id in the kernel; keep their anchor too.
     for (const block of ctx.session.state.blocks) {
         if (before.get(block.blockId)?.restoredInline && !block.restoredInline) block.compressCallId = newExternalCallId();
     }
@@ -173,4 +162,44 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         ...applied, outcome: "partial", text: `${applied.text}\n[External summary: ${parsed.ranges.length - successful.length} selected range(s) were not compressed.]`,
     };
     return applied;
+}
+
+/** Run external-summary compression WITHOUT holding the per-session lock during
+ *  network I/O: acquires `withLock` only for <1 ms snapshot prep and <1 ms CAS commit. */
+export async function applyConfiguredCompressionWithLock(
+    input: unknown,
+    ctx: RewriteCtx,
+    withLock: <T>(fn: () => T | Promise<T>) => Promise<T>,
+    callId?: string,
+    signal?: AbortSignal,
+): Promise<ProxyToolResult> {
+    const prepared = await withLock(() => prepareExternalSummaryBatch(input, ctx, callId, signal));
+    if (prepared.kind === "immediate") return prepared.result;
+    const batch = await prepared.plan.summarize(prepared.work, signal);
+    return await withLock(() => commitExternalSummaryBatch(prepared, batch, ctx, signal));
+}
+
+/** Compatibility entrypoint for direct callers that do not pass an explicit lock runner. */
+export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx, callId?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
+    const prepared = prepareExternalSummaryBatch(input, ctx, callId, signal);
+    if (prepared.kind === "immediate") return prepared.result;
+    const batch = await prepared.plan.summarize(prepared.work, signal);
+    return commitExternalSummaryBatch(prepared, batch, ctx, signal);
+}
+
+export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
+    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
+        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
+        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+}
+
+export async function rewriteJsonResponseWithLock(
+    body: unknown,
+    ctx: RewriteCtx,
+    withLock: <T>(fn: () => T | Promise<T>) => Promise<T>,
+    signal?: AbortSignal,
+): Promise<unknown> {
+    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
+        ? (await applyConfiguredCompressionWithLock(call.args, ctx, withLock, call.id, signal)).text
+        : (await withLock(() => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx))).text);
 }

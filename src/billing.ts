@@ -1,5 +1,7 @@
 import type { Session } from "./session.js";
 import { peekRegistryCostRow, scanRegistryCostRow, type CostRow, type CostsShape } from "./registry.js";
+import { billingOverrides, onBillingOverridesChange, parseBillingSettings, setBillingOverrides, type BillingPrice } from "./billing-settings.js";
+export { billingOverrides, parseBillingSettings, setBillingOverrides, type BillingPrice };
 
 /**
  * #4899: per-model billing prices ($ per million tokens).
@@ -26,66 +28,12 @@ import { peekRegistryCostRow, scanRegistryCostRow, type CostRow, type CostsShape
  * price at all (the session shows tokens only, never fake dollars).
  */
 
-export interface BillingPrice {
-    /** $ per 1M input tokens. Required — a price anchored on nothing bills nothing honestly. */
-    input: number;
-    /** $ per 1M output tokens. Defaults to the input rate when absent. */
-    output?: number;
-    /** $ per 1M cache-READ tokens. Defaults to the input rate when absent. */
-    cacheRead?: number;
-    /** $ per 1M cache-WRITE tokens. Defaults to the input rate when absent. */
-    cacheWrite?: number;
-}
-
-interface BillingSettings {
-    prices: Record<string, BillingPrice>;
-}
-
 interface ResolvedBillingPrice {
     input: number;
     output: number;
     cacheRead: number;
     cacheWrite: number;
     source: "config" | "registry";
-}
-
-/** Parse the root `billing` block. Returns undefined on ANY shape violation —
- *  the caller drops the whole block (loud-reject discipline, #155): a typo'd
- *  field must never silently no-op into "no pricing". */
-export function parseBillingSettings(value: unknown): BillingSettings | undefined {
-    if (value === undefined || value === null) return undefined;
-    if (typeof value !== "object" || Array.isArray(value)) return undefined;
-    const root = value as Record<string, unknown>;
-    for (const k of Object.keys(root)) if (k !== "prices") return undefined;
-    if (root["prices"] === undefined) {
-        return { prices: {} };
-    }
-    if (root["prices"] === null || typeof root["prices"] !== "object" || Array.isArray(root["prices"])) return undefined;
-    const prices: Record<string, BillingPrice> = {};
-    for (const [key, entry] of Object.entries(root["prices"] as Record<string, unknown>)) {
-        if (!key || key.length > 256) return undefined;
-        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return undefined;
-        const o = entry as Record<string, unknown>;
-        for (const k of Object.keys(o)) {
-            if (k !== "input" && k !== "output" && k !== "cacheRead" && k !== "cacheWrite") return undefined;
-        }
-        const input = posNum(o.input);
-        if (input === undefined) return undefined;
-        const p: BillingPrice = { input };
-        // Present-but-invalid optional values reject the whole block (loud,
-        // #155): `output: -1` is a typo, not "use the default".
-        const out = nonNegNumStrict(o.output);
-        if (out === REJECT) return undefined;
-        if (out !== undefined) p.output = out;
-        const cacheRead = nonNegNumStrict(o.cacheRead);
-        if (cacheRead === REJECT) return undefined;
-        if (cacheRead !== undefined) p.cacheRead = cacheRead;
-        const cacheWrite = nonNegNumStrict(o.cacheWrite);
-        if (cacheWrite === REJECT) return undefined;
-        if (cacheWrite !== undefined) p.cacheWrite = cacheWrite;
-        prices[key] = p;
-    }
-    return { prices };
 }
 
 function posNum(v: unknown): number | undefined {
@@ -96,34 +44,17 @@ function nonNegNum(v: unknown): number | undefined {
     return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 }
 
-/** Tri-state for optional fields: undefined = absent, REJECT = present but invalid. */
-const REJECT = Symbol("reject");
-function nonNegNumStrict(v: unknown): number | undefined | typeof REJECT {
-    if (v === undefined) return undefined;
-    return nonNegNum(v) !== undefined ? (v as number) : REJECT;
-}
-
-/** Module-level override table — set by loadOptions (startup + every config
- *  reload path funnels through it) and by nothing else. Keeps deep settle
- *  sites free of options plumbing, mirroring the registry costCache pattern. */
-let overridePrices: Record<string, BillingPrice> = {};
 let overrideCostRows: CostsShape | null = null;
+onBillingOverridesChange((prices) => {
+    overrideCostRows = overrideCosts(prices);
+});
 
-export function setBillingOverrides(prices: Record<string, BillingPrice> | undefined): void {
-    overridePrices = prices ?? {};
-    overrideCostRows = overrideCosts();
-}
-
-export function billingOverrides(): Record<string, BillingPrice> {
-    return overridePrices;
-}
-
-function overrideCosts(): CostsShape | null {
-    const keys = Object.keys(overridePrices);
+function overrideCosts(prices: Record<string, BillingPrice> = billingOverrides()): CostsShape | null {
+    const keys = Object.keys(prices);
     if (keys.length === 0) return null;
     const costs: CostsShape = {};
     for (const k of keys) {
-        const v = overridePrices[k];
+        const v = prices[k];
         if (v === undefined) continue;
         costs[k] = { input: v.input, output: v.output, cache_read: v.cacheRead, cache_write: v.cacheWrite };
     }

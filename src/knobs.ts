@@ -25,10 +25,16 @@ import { stateDir } from "./paths.js";
 import { loadConfigFile } from "./config.js";
 import { log } from "./logger.js";
 import { parseDurationField } from "./duration.js";
-import { UPSTREAM_TIMEOUT_MS, REPLAY_MAX_ATTEMPTS, REPLAY_BASE_DELAY_MS } from "./fetch-util.js";
-import { PROXY_KEEPALIVE_MAX_MS } from "./upstream-proxy.js";
-import { WAL_JOURNAL_SIZE_LIMIT } from "./storage/schema.js";
-import { LOG_RETENTION_BUDGET_BYTES, LOG_RETENTION_TARGET_MS } from "./log-retention.js";
+import { registerAllowPrivateHttpReader } from "./external-summary-settings.js";
+import {
+    UPSTREAM_TIMEOUT_MS,
+    REPLAY_MAX_ATTEMPTS,
+    REPLAY_BASE_DELAY_MS,
+    PROXY_KEEPALIVE_MAX_MS,
+    WAL_JOURNAL_SIZE_LIMIT,
+    LOG_RETENTION_BUDGET_BYTES,
+    LOG_RETENTION_TARGET_MS,
+} from "./runtime-defaults.js";
 
 /** Tiered raw number: the env var wins when SET (even empty/garbage — the
  *  caller applies the historical validation), else a finite number from the
@@ -279,6 +285,7 @@ export function allowPrivateHttpProviders(): boolean {
     if (envRaw !== undefined) return envRaw === "1" || envRaw === "true";
     return fileNetwork().allowPrivateHttpProviders === true;
 }
+registerAllowPrivateHttpReader(allowPrivateHttpProviders);
 
 const MITM_HANDSHAKE_TIMEOUT_MS_DEFAULT = 10_000;
 

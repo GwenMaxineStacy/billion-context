@@ -1,5 +1,5 @@
 import type { ProviderRoutes } from "./config.js";
-import { findRoute } from "./config.js";
+import { findRoute } from "./route-match.js";
 
 /** A resolved wire-compat role map: source role → role name upstream accepts. */
 export type CompatRoles = Record<string, string>;

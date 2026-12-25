@@ -5,7 +5,10 @@ import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { configFile } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
-import { validateHttpProxy, type ProxyFallbackOptions } from "./upstream-proxy.js";
+import type { ProxyFallbackOptions } from "./upstream-proxy.js";
+import { validateHttpProxy } from "./proxy-url.js";
+import { findRouteKey, findRoute } from "./route-match.js";
+export { findRouteKey, findRoute };
 import { maskUrlForLog } from "./log-mask.js";
 import { resolveOutputHeadroomCap, type WireProtocol } from "./util.js";
 import { DEFAULT_MITM_DOMAINS, matchesAnyMitmDomain } from "./mitm-domains.js";
@@ -17,7 +20,7 @@ import type { ImageBillingMode } from "./image-tokens.js";
 import type { ReasoningGuardConfig } from "./reasoning-guard.js";
 import type { OutputSteeringConfig } from "./output-steering.js";
 import { parseExternalSummaryChain, type ExternalSummaryChain, validSummaryCredentialName } from "./external-summary-settings.js";
-import { parseBillingSettings, setBillingOverrides } from "./billing.js";
+import { parseBillingSettings, setBillingOverrides } from "./billing-settings.js";
 import { parseEgressTransformEntries, type EgressTransformEntry } from "./egress-transforms.js";
 
 export function safeReadJson(path: string): unknown {
@@ -909,24 +912,7 @@ export function resolveContextLimit(
  *  route-object return cannot express. A key matches if upstreamUrl === key OR
  *  upstreamUrl starts with key + "/" (boundary-safe: "https://x.com" does not
  *  match "https://x.com.evil"); longest (most specific) key wins. */
-export function findRouteKey(routes: ProviderRoutes, upstreamUrl: string | undefined): string | undefined {
-    if (!upstreamUrl) return undefined;
-    let bestKey = "";
-    for (const key of Object.keys(routes)) {
-        if (upstreamUrl === key || upstreamUrl.startsWith(key + "/")) {
-            if (key.length > bestKey.length) bestKey = key;
-        }
-    }
-    return bestKey || undefined;
-}
-
-/** Longest-URL-prefix match over the providers map. Returns the most specific
- *  ProviderRoute whose key is a prefix of `upstreamUrl`, or undefined. Shared by
- *  context-limit / compress-protocol / compress-settings resolution. */
-export function findRoute(routes: ProviderRoutes, upstreamUrl: string | undefined): ProviderRoute | undefined {
-    const key = findRouteKey(routes, upstreamUrl);
-    return key ? routes[key] : undefined;
-}
+// findRouteKey & findRoute moved to ./route-match.ts (re-exported above)
 
 /** #5612: clients like Qoder Desktop rewrite model ids client-side (`/`,`.`→`-`),
  *  so an EXACT-name lookup misses the operator's declared entry and silently

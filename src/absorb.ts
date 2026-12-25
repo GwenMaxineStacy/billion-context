@@ -49,7 +49,7 @@ export function storeEffectiveAbsorb(session: Session, config: Config): void {
     session.metadata[EFFECTIVE_ABSORB_KEY] = config.absorb ?? null;
 }
 
-export interface ProxyToolIdentityOptions {
+interface ProxyToolIdentityOptions {
     absorbName?: string;
     isProxyTool?: (name: string) => boolean;
 }

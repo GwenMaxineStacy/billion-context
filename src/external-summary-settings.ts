@@ -3,7 +3,16 @@ import type { NamedProviderRecipe } from "./config.js";
 import type { SummaryBudget } from "./external-summary.js";
 import type { PreflightProtocol } from "./preflight.js";
 import { plainHttpTrusted } from "./private-host.js";
-import { allowPrivateHttpProviders } from "./knobs.js";
+
+let allowPrivateHttpReader: () => boolean = () => {
+    const envRaw = process.env.BILI_ALLOW_PRIVATE_HTTP_PROVIDERS;
+    return envRaw === "1" || envRaw === "true";
+};
+
+/** Registered by knobs.ts at startup so external-summary-settings stays cycle-free. */
+export function registerAllowPrivateHttpReader(fn: () => boolean): void {
+    allowPrivateHttpReader = fn;
+}
 
 interface ExternalSummaryTarget {
     name: string;
@@ -241,7 +250,7 @@ function derivedSummaryEndpoint(recipe: NamedProviderRecipe, model: string, stre
         path = /\/+v\d+[a-z]*$/.test(base) ? suffix : `/v1${suffix}`;
     }
     const url = new URL(`${base}${path}`);
-    if ((url.protocol !== "https:" && !(url.protocol === "http:" && plainHttpTrusted(url, allowPrivateHttpProviders()))) || url.username || url.password || url.hash
+    if ((url.protocol !== "https:" && !(url.protocol === "http:" && plainHttpTrusted(url, allowPrivateHttpReader()))) || url.username || url.password || url.hash
         || [...url.searchParams.keys()].some((key) => key !== "alt")
         || url.pathname.includes("/bili/") || url.pathname.startsWith("/__bili/")) throw new Error(`External summary endpoint derived from "${recipe.baseUrl}" is not usable; use HTTPS and no embedded credentials or proxy recursion`);
     return url.href;
@@ -279,7 +288,7 @@ export function parseExternalSummarySettings(value: unknown, options: { inlineKe
         const endpoint = text(target.url, 2048);
         let url: URL;
         try { url = new URL(endpoint); } catch { throw new Error("Invalid external summary endpoint"); }
-        if ((url.protocol !== "https:" && !(url.protocol === "http:" && plainHttpTrusted(url, allowPrivateHttpProviders()))) || url.username || url.password || url.hash
+        if ((url.protocol !== "https:" && !(url.protocol === "http:" && plainHttpTrusted(url, allowPrivateHttpReader()))) || url.username || url.password || url.hash
             || [...url.searchParams.keys()].some((key) => key !== "alt")
             || url.pathname.includes("/bili/") || url.pathname.startsWith("/__bili/")) throw new Error("Invalid external summary endpoint; use HTTPS and no embedded credentials or proxy recursion");
         const inlineKey = inlineKeys ? target.apiKey : undefined;
