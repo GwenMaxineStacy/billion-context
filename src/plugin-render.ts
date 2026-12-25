@@ -14,7 +14,7 @@ import { coreToAnthropic, type BiliMessage } from "acp-kernel/wire";
 import { getStore } from "./persist.js";
 import { peekSession } from "./session.js";
 import { pluginAgentHeader } from "./plugin.js";
-import { readBody } from "./server.js";
+import { readBody } from "./server/http-io.js";
 import { featureEnabled } from "./rollout.js";
 import { loadSystem } from "./incremental-lane.js";
 import type { MessageRow } from "./storage/store.js";

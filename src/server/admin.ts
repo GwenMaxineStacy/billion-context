@@ -24,7 +24,7 @@ import { clearPinAction, installVersionAction, pinCurrentAction, triggerManualCh
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { r3FaultTracker } from "../snapshot/plane.js";
-import { BodyTooLargeError, headerValue, readBody } from "../server.js";
+import { BodyTooLargeError, headerValue, readBody } from "./http-io.js";
 import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-notice.js";
 import { dismissUpgradeNotice } from "../pck-notice.js";
 import { mergedNotices, localDismissKey, localDismissMode, markInstanceDismissal } from "../announcements.js";

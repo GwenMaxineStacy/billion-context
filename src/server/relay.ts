@@ -52,14 +52,15 @@ import { attachSubagentSessions } from "../subagent-sessions.js";
 import { resolveInitialTakeoverConfig } from "./nudge-policy.js";
 import { pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
 import { extractWsOversizeError } from "../responses-ws.js";
-import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
+import { estimateCoreMessages, estimateCoreMessagesUpperBytes, formatForwardFieldSizes } from "../core-estimate.js";
+import { describeCoreTextDuplication } from "../preflight.js";
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
 import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, markNativeCompactionBoundary, withSessionLock, type Session } from "../session.js";
 import { adoptContentStore, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseWithLock } from "../stream-google.js";
-import { v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
+import { v1UnwrapStream, wrapV1Internal } from "../v1internal.js";
 import { rewriteOpenaiJsonResponseWithLock } from "../stream-openai.js";
 import { rewriteResponsesJsonResponseWithLock } from "../stream-responses.js";
 import { observeResponsesTerminalState } from "../stream-terminal.js";
@@ -83,7 +84,11 @@ import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { decodeBodySafe, parseJsonBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
-import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, registerRequestInterrupt, unregisterRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { registerRequestAbort, registerRequestInterrupt, unregisterRequestAbort } from "../request-abort.js";
+import { beginStreamKeepalive, installV1ResponseFramer } from "../transport/response-sink.js";
+import { googlePathKind } from "./http-io.js";
+import { effectiveTokenCount, imageBillingFor, imageTokenCapFor, inboundResignCredential, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "./prepare-helpers.js";
+import { buildForwardTarget, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, measuredBreakdownClause, measuredOutbound, outboundContextEstimates, outboundPayloadBreakdown, resolveUpstream } from "./upstream-target.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -118,63 +123,7 @@ function inferWireProtocol(path: string): "openai" | "responses" | "google" | nu
     return null;
 }
 
-// #3129: wrap every SSE data frame written to a v1internal client into the
-// {"response":...} envelope. Buffers blank-line-delimited frames across write()
-// calls, rewrites only `data:` payloads carrying a JSON object ([DONE]/empty/
-// non-JSON and event:/comment keep-alive lines pass through), preserves the
-// write() backpressure boolean on flush, and flushes a trailing partial frame
-// on end(). Installs over res.write/res.end only for v1 responses.
-function installV1ResponseFramer(res: http.ServerResponse): void {
-    let buf = "";
-    const origWrite = res.write.bind(res);
-    const origEnd = res.end.bind(res);
-    const flushFrames = (): string => {
-        let out = "";
-        let idx: number;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-            out += wrapV1SseFrame(buf.slice(0, idx)) + "\n\n";
-            buf = buf.slice(idx + 2);
-        }
-        return out;
-    };
-    const toStr = (c: unknown): string =>
-        typeof c === "string" ? c : c == null ? "" : Buffer.isBuffer(c) ? c.toString("utf8") : Buffer.from(c as Uint8Array).toString("utf8");
-    const pickCb = (a?: unknown, b?: unknown): (() => void) | undefined => {
-        if (typeof a === "function") return a as () => void;
-        if (typeof b === "function") return b as () => void;
-        return undefined;
-    };
-    // A trailing chunk with no blank-line terminator is either an unterminated
-    // SSE frame (has a data: line) or a whole non-streaming JSON body — wrap
-    // accordingly so neither leaks to the client un-enveloped.
-    const wrapChunk = (s: string): string =>
-        /(^|\n)\s*data:/.test(s) ? wrapV1SseFrame(s) : wrapV1ResponseJson(s);
-    res.write = ((chunk?: unknown, a?: unknown, b?: unknown): boolean => {
-        const cb = pickCb(a, b);
-        if (chunk == null) {
-            if (cb) setImmediate(cb);
-            return true;
-        }
-        buf += toStr(chunk);
-        const s = flushFrames();
-        if (s.length > 0) return origWrite(s, cb);
-        if (cb) setImmediate(cb);
-        return true;
-    }) as typeof res.write;
-    res.end = ((chunk?: unknown, a?: unknown, b?: unknown): http.ServerResponse => {
-        const cb = pickCb(a, b);
-        if (chunk != null) {
-            buf += toStr(chunk);
-            const s = flushFrames();
-            if (s.length > 0) origWrite(s);
-        }
-        if (buf.trim().length > 0) {
-            origWrite(wrapChunk(buf));
-            buf = "";
-        }
-        return origEnd(cb);
-    }) as typeof res.end;
-}
+// installV1ResponseFramer now lives in ../transport/response-sink.ts (unified ResponseSink).
 
 /** #604/#1839: record an upstream failure that will never report usage
  *  (relay/gateway 5xx, network-level failure). #604 raises

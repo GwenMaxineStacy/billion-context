@@ -64,7 +64,7 @@ import { anthropicToCore, coreToAnthropic, type BiliMessage } from "acp-kernel/w
 import { getStore } from "./persist.js";
 import { peekSession } from "./session.js";
 import { pluginAgentHeader, pluginReportedModel } from "./plugin.js";
-import { headerValue, readBody } from "./server.js";
+import { headerValue, readBody } from "./server/http-io.js";
 import { featureEnabled } from "./rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, validateMsgIds } from "./msgid-pin.js";
 

@@ -1,6 +1,7 @@
 import http from "node:http";
 import { logDumpFailure } from "./observability.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
+import { pipeReadableToResponse } from "../transport/stream-passthrough.js";
 
 /** Read a (small) fetch Response body stream fully into a Buffer. Used for the
  *  non-2xx error path, where we inspect the body for a context-overflow before
@@ -130,30 +131,9 @@ export function awaitDrain(res: DrainableResponse): Promise<void> {
 }
 
 export async function pipeThrough(stream: ReadableStream<Uint8Array>, res: http.ServerResponse): Promise<void> {
-    const reader = stream.getReader();
-    let completed = false;
-    const cancel = (): void => { void reader.cancel().catch(() => {}); };
-    res.once("close", cancel);
-    res.once("error", cancel);
     try {
-        if (res.destroyed || res.writableEnded) return;
-        for (;;) {
-            const { done, value } = await reader.read();
-            if (done) {
-                completed = true;
-                break;
-            }
-            if (res.destroyed || res.writableEnded) break;
-            if (!res.write(Buffer.from(value))) {
-                await awaitDrain(res);
-            }
-        }
+        await pipeReadableToResponse(stream, res);
     } finally {
-        res.removeListener("close", cancel);
-        res.removeListener("error", cancel);
-        // A tee branch can wait for its sibling's cancellation. Do not hold cleanup on it.
-        if (!completed) cancel();
-        reader.releaseLock();
         res.end();
     }
 }
