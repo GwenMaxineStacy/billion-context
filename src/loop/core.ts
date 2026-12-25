@@ -879,6 +879,7 @@ export async function* runCompressLoop(
                 // sign thinking, so it can keep round-2 thinking off the wire until
                 // the signature makes it valid (see ParseStreamOpts).
                 const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn };
+                let streamReadError: unknown = undefined;
                 try {
                 for await (const ev of adapter.parseStream(currentUpstream, round, parseOpts)) {
                     if (signal?.aborted) break;
@@ -980,6 +981,7 @@ export async function* runCompressLoop(
                 }
                 } catch (err) {
                     if (signal?.aborted) break;
+                    streamReadError = err;
                     const errMsg = err instanceof Error ? err.message : String(err);
                     ctx.log(`[acp-loop] round ${round}: upstream stream read failed: ${errMsg}`);
                     if (!sawDone) {
@@ -1099,6 +1101,14 @@ export async function* runCompressLoop(
                             ctx.log(`[acp-loop] round ${round}: truncation retry failed (${e instanceof Error ? e.message : String(e)})`);
                         }
                     }
+                }
+
+                // F4: if the upstream transport threw during read() and was not
+                // recovered by the zero-side-effect blind retry above (e.g. visible
+                // output already reached the client), propagate the read error so
+                // consumers and relay.ts observe the real transport failure.
+                if (streamReadError !== undefined && !sawDone) {
+                    throw streamReadError;
                 }
 
                 // #413 follow-up: the stream died AFTER visible text already

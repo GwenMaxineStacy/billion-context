@@ -936,7 +936,10 @@ export function patchResponsesInput(
   projection.layout.forEach((slot, index) => {
     if (slot.coreId) slotById.set(slot.coreId, index);
   });
-  const nextSlotTarget = new Array<number>(messages.length);
+  const nextSlotTarget: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    nextSlotTarget.push(projection.layout.length);
+  }
   let followingSlot = projection.layout.length;
   for (let index = messages.length - 1; index >= 0; index--) {
     nextSlotTarget[index] = followingSlot;
