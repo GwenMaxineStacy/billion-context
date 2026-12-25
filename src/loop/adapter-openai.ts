@@ -5,7 +5,7 @@ import { buildVisibilityMarker } from "./core.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
-import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
+import { readSseFrames, sseEventData, replaceSseEventData } from "../sse-util.js";
 import { hardenOpenaiAssistantContent, systemToUser } from "../util.js";
 import { jsonTextIfUnderLimit } from "../large-json.js";
 import { isProxyToolIdentity } from "../absorb.js";
@@ -104,32 +104,6 @@ interface ToolCallBuffer {
     frags: number;
     /** Set on first fragment: did THAT fragment carry the (first part of) the name? */
     nameInFirst?: boolean;
-}
-
-async function* iterSseChunks(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    const framer = createSseFramer();
-    try {
-        while (true) {
-            let done: boolean;
-            let value: Uint8Array | undefined;
-            try {
-                ({ done, value } = await reader.read());
-            } catch {
-                break;
-            }
-            if (done) break;
-            for (const raw of framer.push(decoder.decode(value, { stream: true }))) {
-                if (raw.trim().length > 0) yield raw;
-            }
-        }
-        for (const raw of framer.finish()) {
-            if (raw.trim().length > 0) yield raw;
-        }
-    } finally {
-        reader.releaseLock();
-    }
 }
 
 // Rebuild one SSE frame's choices[0].delta with cleaned field values (#1881):
@@ -494,7 +468,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                 }
                 pending.clear();
             };
-            for await (const eventStr of iterSseChunks(upstream)) {
+            for await (const eventStr of readSseFrames(upstream)) {
                 const data = sseEventData(eventStr);
                 if (data === null) continue;
                 const jsonStr = data.trim();

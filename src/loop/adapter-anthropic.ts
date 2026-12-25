@@ -7,7 +7,7 @@ import { buildVisibilityMarker } from "./core.js";
 import { composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
-import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
+import { readSseFrames, sseEventData, replaceSseEventData } from "../sse-util.js";
 import { jsonTextIfUnderLimit } from "../large-json.js";
 import type {
     CompressLoopAdapter,
@@ -20,32 +20,6 @@ interface ToolUseBuffer {
     id: string;
     name: string;
     json: string;
-}
-
-async function* iterSseEvents(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    const framer = createSseFramer();
-    try {
-        while (true) {
-            let done: boolean;
-            let value: Uint8Array | undefined;
-            try {
-                ({ done, value } = await reader.read());
-            } catch {
-                break;
-            }
-            if (done) break;
-            for (const raw of framer.push(decoder.decode(value, { stream: true }))) {
-                if (raw.trim().length > 0) yield raw;
-            }
-        }
-        for (const raw of framer.finish()) {
-            if (raw.trim().length > 0) yield raw;
-        }
-    } finally {
-        reader.releaseLock();
-    }
 }
 
 function parseAnthropicSse(eventStr: string): { type: string; data: Record<string, unknown> } | null {
@@ -416,7 +390,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                 return remapIndexInEvent(held, ci);
             };
 
-            for await (const eventStr of iterSseEvents(upstream)) {
+            for await (const eventStr of readSseFrames(upstream)) {
                 const parsed = parseAnthropicSse(eventStr);
                 if (!parsed) continue;
                 const { type, data } = parsed;

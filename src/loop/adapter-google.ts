@@ -173,13 +173,7 @@ async function* iterGoogleChunks(stream: ReadableStream<Uint8Array>): AsyncGener
     let arrayDone = false;
     try {
         while (true) {
-            let done: boolean;
-            let value: Uint8Array | undefined;
-            try {
-                ({ done, value } = await reader.read());
-            } catch {
-                break;
-            }
+            const { done, value } = await reader.read();
             if (done) break;
             buf += decoder.decode(value, { stream: true });
             if (mode === "unknown") {
