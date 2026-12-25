@@ -249,6 +249,9 @@ test("makeContinuationRefetch rotates the nudge per attempt (attempt i sends nud
         for (let i = 0; i < 3; i += 1) {
             const out = await refetch();
             assert.ok(out, `attempt ${i + 1} yields its stream`);
+            const reader = out.getReader();
+            while (!(await reader.read()).done) { /* drain */ }
+            reader.releaseLock();
         }
         const bodies = srv.bodies();
         assert.equal(bodies.length, 3, "three attempts hit the upstream three times");
@@ -274,8 +277,10 @@ test("makeContinuationRefetch falls back to DEFAULT_DEGENERATE_RETRY_NUDGES when
             log: () => {},
             label: "default-rotation",
         });
-        await refetch();
-        await refetch();
+        for (let i = 0; i < 2; i += 1) {
+            const out = await refetch();
+            await out?.cancel();
+        }
         const bodies = srv.bodies();
         assert.ok(bodies[0].includes(DEFAULT_DEGENERATE_RETRY_NUDGES[0]), "attempt 1 defaults to the historical sentence");
         assert.ok(bodies[1].includes(DEFAULT_DEGENERATE_RETRY_NUDGES[1]), "attempt 2 defaults to the second built-in sentence");

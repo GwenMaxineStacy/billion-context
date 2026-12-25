@@ -44,12 +44,16 @@ function safeWrite(res: http.ServerResponse, chunk: string): void {
 // (#568) / emitUpstreamTruncation (#721). A mid-stream failure must reach the
 // client on the error channel, never as a synthesized successful completion
 // (that silences client retry logic — see the loop adapters' emitError).
+function responsesErrorPayload(code: string, message: string, status = 500): Record<string, unknown> {
+    return { type: "error", status, error: { type: "server_error", code, message }, code, message };
+}
+
 function nativeErrorChunk(protocol: Protocol, message: string): string {
     if (protocol === "openai") {
         return `data: ${JSON.stringify({ error: { type: "server_error", code: "stream_error", message } })}\n\ndata: [DONE]\n\n`;
     }
     if (protocol === "responses") {
-        return `event: error\ndata: ${JSON.stringify({ type: "error", code: "stream_error", message })}\n\n`;
+        return `event: error\ndata: ${JSON.stringify(responsesErrorPayload("stream_error", message))}\n\n`;
     }
     if (protocol === "google") {
         // Gemini's error object is `{code: number, message, status}` — a
@@ -269,7 +273,7 @@ export function emitUpstreamTruncation(res: http.ServerResponse, protocol: Proto
                 safeWrite(res, `data: ${JSON.stringify({ error: { type: "server_error", code: "upstream_stream_truncated", message } })}\n\ndata: [DONE]\n\n`);
             }
         } else if (protocol === "responses") {
-            safeWrite(res, `event: error\ndata: ${JSON.stringify({ type: "error", code: "upstream_stream_truncated", message })}\n\n`);
+            safeWrite(res, `event: error\ndata: ${JSON.stringify(responsesErrorPayload("upstream_stream_truncated", message))}\n\n`);
         } else if (protocol === "google") {
             // The finishReason chunk IS Gemini's stream terminator: when it was
             // delivered, the client is already done and an extra terminal
@@ -321,7 +325,7 @@ export function emitPreflightError(res: http.ServerResponse, protocol: Protocol,
         if (protocol === "openai") {
             safeWrite(res, `data: ${JSON.stringify({ error: err })}\n\ndata: [DONE]\n\n`);
         } else if (protocol === "responses") {
-            safeWrite(res, `event: error\ndata: ${JSON.stringify({ type: "error", code: err.code, message: err.message })}\n\n`);
+            safeWrite(res, `event: error\ndata: ${JSON.stringify(responsesErrorPayload(err.code, err.message, error.retryable ? 503 : 500))}\n\n`);
         } else if (protocol === "google") {
             safeWrite(res, `data: ${JSON.stringify({ error: { code: error.retryable ? 503 : 500, message: error.message, status: error.retryable ? "UNAVAILABLE" : "INTERNAL" } })}\n\n`);
         } else if (protocol === "commandcode") {

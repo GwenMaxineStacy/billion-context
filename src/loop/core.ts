@@ -27,7 +27,7 @@ import {
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
 import { ccrEnabled, drainPendingRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
-import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
+import { applyImageRescalePass, applyImageRescaleItems, executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
@@ -39,7 +39,7 @@ import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429Model
 import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
-import { dumpRejectedBody } from "../error-dump.js";
+import { dump4xxEnabled, dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
 import { SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
@@ -328,7 +328,7 @@ export interface RequestOptions {
 // segments, text runs and redacted_thinking blocks are recorded as they
 // arrive instead of being re-laid out as [reasoning…, text, tool…].
 type RoundPart =
-    | { kind: "reasoning"; text: string; signature: string }
+    | { kind: "reasoning"; text: string; signature: string; rawResponsesItem?: Record<string, unknown> }
     | { kind: "text"; text: string; rawGooglePart?: GooglePart }
     | { kind: "redacted"; data: string }
     // #3158: a Gemini part whose only payload is a thoughtSignature (no text,
@@ -347,7 +347,7 @@ export type ParsedStreamEvent =
     // accounting (re-request rebuild, stats) but must NEVER be forwarded: the
     // adapter releases the real bytes itself, together with the signature, in
     // one burst — so a truncation before that signature leaves no client state.
-    | { kind: "reasoning"; delta: string; raw?: Buffer; rawHandled?: boolean; signature?: string; blockEnd?: boolean; withheld?: boolean }
+    | { kind: "reasoning"; delta: string; raw?: Buffer; rawHandled?: boolean; signature?: string; blockEnd?: boolean; withheld?: boolean; rawResponsesItem?: Record<string, unknown> }
     // #1960: Anthropic redacted_thinking arrives whole in content_block_start
     // (opaque base64 `data`). The loop must rebuild it byte-exact in position
     // on re-request — Anthropic rejects modified thinking-family blocks — so
@@ -839,6 +839,11 @@ export async function* runCompressLoop(
     // never perturb the upstream prefix cache.
     const rescaleForEncode = async (messages: CoreMessage[]): Promise<BiliMessage[]> =>
         applyImageRescalePass(messages as BiliMessage[], { session: ctx.session, sessionId: ctx.session.id, log: (lvl, msg) => ctx.log(`[${lvl}] ${msg}`), maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(ctx.session) });
+    const rescaleResponsesBody = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+        if (ctx.protocol !== "responses" || !Array.isArray(body.input)) return body;
+        const input = await applyImageRescaleItems(body.input, { session: ctx.session, sessionId: ctx.session.id, log: (lvl, msg) => ctx.log(`[${lvl}] ${msg}`), maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(ctx.session) });
+        return input === body.input ? body : { ...body, input };
+    };
     const buildThreadBody = async (extra: CoreMessage[]): Promise<Record<string, unknown> | undefined> => {
         const tail = threadCurrentTail();
         if (tail === undefined) return undefined;
@@ -855,6 +860,9 @@ export async function* runCompressLoop(
         if (threadContinue) {
             const body = await buildThreadBody(extra);
             if (body !== undefined) return body;
+        }
+        if (ctx.protocol === "responses") {
+            return rescaleResponsesBody(withStrictEchoRepair(adapter.buildRequest([...coreMessages, ...extra], systemPrompt, requestBody)));
         }
         return withStrictEchoRepair(adapter.buildRequest(await rescaleForEncode([...coreMessages, ...extra]), systemPrompt, requestBody));
     };
@@ -982,6 +990,7 @@ export async function* runCompressLoop(
                             reasoningSealed = false;
                         }
                         seg.text += ev.delta;
+                        if (ev.rawResponsesItem) seg.rawResponsesItem = ev.rawResponsesItem;
                         if (ev.signature) {
                             seg.signature += ev.signature;
                             // #2501: the open thinking block just got its signature —
@@ -1507,7 +1516,7 @@ export async function* runCompressLoop(
                 let sigIdx = 0;
                 for (const part of roundParts) {
                     if (part.kind === "reasoning") {
-                        if (part.text.length === 0 || (requiresThinkingSignature && part.signature.length === 0)) continue;
+                        if ((part.text.length === 0 && !part.rawResponsesItem) || (requiresThinkingSignature && part.signature.length === 0)) continue;
                         reasoningIdx += 1;
                         const reasoningMsg: BiliMessage = {
                             id: reasoningIdx === 1 ? `acp_loop_r${round}_reasoning` : `acp_loop_r${round}_reasoning_${reasoningIdx}`,
@@ -1525,6 +1534,7 @@ export async function* runCompressLoop(
                                     ? { googleThoughtSignature: part.signature }
                                     : { thinkingSignature: part.signature }
                                 : {}),
+                            ...(part.rawResponsesItem ? { rawResponsesItem: part.rawResponsesItem } : {}),
                         };
                         coreMessages.push(reasoningMsg);
                     } else if (part.kind === "text") {
@@ -1913,8 +1923,8 @@ export async function* runCompressLoop(
                     loggerLog("warn", `[acp-loop] learned strictReasoningEcho (session ${ctx.session.id}); reasoning-drop disabled (#684)`);
                 }
                 // #762: persist the exact re-requested body on 4xx (env-gated: BILI_DUMP_4XX=1).
-                if (e.status >= 400 && e.status < 500) {
-                    dumpRejectedBody(e.status, ctx.session.id ?? "unknown", JSON.stringify(newBody));
+                if (e.status >= 400 && e.status < 500 && dump4xxEnabled()) {
+                    dumpRejectedBody(e.status, ctx.session.id ?? "unknown", serializeBodySafe(newBody));
                 }
                 const suffix = e.attempts > 1 ? ` after ${e.attempts} attempt(s)` : "";
                 ctx.log(`[acp-proxy: compress loop upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}]`);

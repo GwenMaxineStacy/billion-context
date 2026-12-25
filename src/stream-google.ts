@@ -5,6 +5,7 @@ import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { executeProxyToolAsync } from "./loop/core.js";
 import { drainPendingRetrievals } from "./store.js";
 import { runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
+import { jsonTextIfUnderLimit } from "./large-json.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 
 export async function rewriteGoogleJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
@@ -34,7 +35,7 @@ function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
         && (part as { thought?: boolean }).thought !== true
         && !(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0)
         && typeof part.text === "string" && containsEcho(part.text))
-        ? JSON.stringify(ctx.messages) : undefined;
+        ? jsonTextIfUnderLimit(ctx.messages) : undefined;
     for (const part of parts) {
         if (!part || typeof part !== "object") continue;
         const fc = part.functionCall as { name?: unknown; args?: unknown; id?: unknown } | undefined;

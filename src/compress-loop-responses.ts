@@ -4,7 +4,7 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import { lastCompressSuffix, withSessionLock, type Session } from "./session.js";
-import { extractResponsesTextTriggers, PROXY_TOOL_NAMES, MUTATING_PROXY_TOOLS } from "./compress-tool.js";
+import { extractResponsesTextTriggers, MUTATING_PROXY_TOOLS } from "./compress-tool.js";
 import { log as loggerLog } from "./logger.js";
 import { drainPendingRetrievals, imageRescaleToolArmed } from "./store.js";
 import { imageRescaleMaxDim } from "./knobs.js";
@@ -22,6 +22,8 @@ import { stripResponsesText } from "./loop/tag-echo-filter.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { safePrefix, safeSuffix } from "./text-safe.js";
+import { serializeBodySafe } from "./large-json.js";
+import { isProxyToolFor } from "./absorb.js";
 
 interface CompressLoopResponsesCtx {
     signal?: AbortSignal;
@@ -165,8 +167,8 @@ export async function compressLoopResponsesJson(
         const output = responsesJsonOutput(current);
         const extracted = extractResponsesTextTriggers(output.text);
         const allCalls = [...output.calls, ...extracted.calls.map((c): FunctionCallAccumulator => ({ itemId: `fc_${c.callId}`, callId: c.callId, name: c.name, arguments: c.arguments }))].filter((call) => call.name.length > 0);
-        const proxyCalls = allCalls.filter((call) => PROXY_TOOL_NAMES.has(call.name));
-        const realCalls = allCalls.filter((call) => !PROXY_TOOL_NAMES.has(call.name));
+        const proxyCalls = allCalls.filter((call) => isProxyToolFor(call.name, ctx.session, ctx.config));
+        const realCalls = allCalls.filter((call) => !isProxyToolFor(call.name, ctx.session, ctx.config));
         const mutatingProxy = proxyCalls.filter((call) => MUTATING_PROXY_TOOLS.has(call.name));
         // #1459: the gate decides ONLY whether to re-request. Proxy tools are
         // executed in BOTH branches — mirroring the streaming loop, which runs
@@ -223,7 +225,7 @@ export async function compressLoopResponsesJson(
         // #1999 carrier concern does not apply here: this re-request is built
         // from the RAW client input, which never contains kernel carriers.
         requestBody.input = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(inputItems));
-        let roundBody: string | Buffer = JSON.stringify(requestOptions.wireTransform ? requestOptions.wireTransform(requestBody) : requestBody);
+        let roundBody: string | Buffer = serializeBodySafe(requestOptions.wireTransform ? requestOptions.wireTransform(requestBody) : requestBody);
         // #6003 phase 2: user egress-transform pipeline before the re-sign so the
         // signature covers the shipped bytes.
         if (requestOptions.egress) roundBody = await requestOptions.egress(roundBody);

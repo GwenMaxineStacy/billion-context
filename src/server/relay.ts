@@ -10,13 +10,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { type CompressionCore, type Config, type CoreMessage, buildBlockOpsSystemPrompt, defaultCountTokens, defaultPrompts, resolveOutputSteeringConfig } from "acp-kernel";
 import { type BiliMessage } from "acp-kernel/wire";
-import { absorbToolName, applyAbsorbView } from "../absorb.js";
+import { absorbToolName, applyAbsorbView, isProxyToolFor } from "../absorb.js";
 import { APIG_RESIGN_SCHEME, resignApig } from "../apig-resign.js";
 import { noteSuccessfulForward } from "../cache-keepalive.js";
 import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteClientAbort, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, noteOutboundContextEstimates, settleOverflowCalibration, settleUsageReport, withCacheCapture } from "../cache-ledger.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { stampOutbound } from "../chain-checkpoint.js";
 import { rewrapCommandcodeBody } from "../commandcode-wire.js";
+import { hasCompactionTrigger, isCodexHost } from "../codex-compact.js";
 import { rewrapZedEnvelope } from "../zed-wire.js";
 import { applyCompatDropFields, dropCompatFieldsJson, resolveCompatDropFields } from "../compat-drop.js";
 import { applyCompatRoles, applyCompatRolesJson, detectRoleRejection, detectSystemPlacementError, hasOffHeadSystem, resolveCompatRoles, type CompatRoles } from "../compat-roles.js";
@@ -32,7 +33,7 @@ import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { fakeBufCap, injectFakeCompletionHint, isFakeCompletion, maxFakeCompletionRetries } from "../fake-completion.js";
-import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
+import { clearTimerOnStreamEnd, fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
 import { applyEgressTransforms, type EgressTransformBase } from "../egress-transforms.js";
 import { currentFetchTransport } from "../fetch-transport.js";
 import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
@@ -47,6 +48,8 @@ import { pickAdapter, runCompressLoop } from "../loop/index.js";
 import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
+import { attachSubagentSessions } from "../subagent-sessions.js";
+import { resolveInitialTakeoverConfig } from "./nudge-policy.js";
 import { pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
 import { extractWsOversizeError } from "../responses-ws.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
@@ -432,9 +435,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // the direct fetch sites; object-level via wireTransform below for loop re-sends.
     const v1Active = v1Meta !== undefined && prepared !== null;
     const v1Wrap = (b: string | Buffer): string | Buffer => {
-        if (!v1Active || typeof b !== "string") return b;
+        if (!v1Active) return b;
         try {
-            return JSON.stringify(wrapV1Internal(JSON.parse(b) as Record<string, unknown>, v1Meta));
+            const inner = parseJsonBodySafe(b) as Record<string, unknown>;
+            return serializeBodySafe(wrapV1Internal(inner, v1Meta));
         } catch {
             return b;
         }
@@ -2343,7 +2347,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // signal, or end raw for permitlist hosts that own the handling.)
         let clearFakeRetryTimer: (() => void) | undefined;
         try {
-            let pluginBody = upstream.body as ReadableStream<Uint8Array>;
+            let pluginBody = clearTimerOnStreamEnd(upstream.body as ReadableStream<Uint8Array>, clearUpstreamTimer);
             // #1295: the JSONL wire has no fake-completion shape to detect —
             // its finish event IS the terminal frame.
             if (prepared.stream && !prepared.commandcode && maxFakeCompletionRetries() > 0) {
@@ -2365,7 +2369,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     log,
                     model: prepared.model ?? prepared.google?.model,
                 });
-                pluginBody = resolved.body;
+                pluginBody = resolved.clearTimer ? clearTimerOnStreamEnd(resolved.body, resolved.clearTimer) : resolved.body;
                 clearFakeRetryTimer = resolved.clearTimer;
             }
             // #2347: raw-dump twin of the tee below — this branch returns
@@ -2514,7 +2518,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // #371: detect + retry a fake completion for every non-plugin streaming
     // response (any turn, not just compress-injected). Buffering is required:
     // the retry re-requests before the client sees the fake completion.
-    let responseBody: ReadableStream<Uint8Array> = upstream.body;
+    let responseBody: ReadableStream<Uint8Array> = clearTimerOnStreamEnd(upstream.body, clearUpstreamTimer);
     {
         // #1295: commandcode streams terminate with their own finish event —
         // no fake-completion shape exists to buffer-and-retry (#371 off).
@@ -2536,7 +2540,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 log,
                 model: prepared.model ?? prepared.google?.model,
             });
-            responseBody = resolved.body;
+            responseBody = resolved.clearTimer ? clearTimerOnStreamEnd(resolved.body, resolved.clearTimer) : resolved.body;
             clearFakeRetryTimer = resolved.clearTimer;
         }
     // #2347: dump the FINAL upstream body for every prepared streaming turn,
@@ -2754,7 +2758,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // emitStreamError sends a protocol-appropriate error + finish so the
         // client ends cleanly instead of seeing a bare truncated stream.
         try {
-            const parsedReq = parseJsonBodySafe(body) as Record<string, unknown>;
+            const parsedReq = parseJsonBodySafe(wireBody) as Record<string, unknown>;
             const reqHeaders = buildForwardHeaders(headers);
             const textProtocol = prepared.protocol === "responses" && !!prepared.responsesTextProtocol;
             // Same absorb gate as prepare*: the section only exists where the
@@ -2766,7 +2770,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // rebuild exactly like the steady prepare* paths (hybrid lane on
             // text protocol — it is a function tool there).
             const blockOpsActive = effectiveBlockOpsEnabled(prepared.pluginMode === true, config, opts.compress.blockOps) && opts.compress.injectTool;
-            const loopConfig = ccrLoopConfig(prepared.session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
+            const isCompactionTrigger = prepared.protocol === "responses" && hasCompactionTrigger(parsedReq.input);
+            const codexLane = !isCompactionTrigger && isCodexHost(headers);
+            const loopConfig = resolveInitialTakeoverConfig(
+                pRewrite.session,
+                ccrLoopConfig(prepared.session, { ...config, absorb: absorbActive ? absorbBlock : undefined }),
+                { codexLane },
+            );
             // Cache-seam: the compress<->absorb join must be byte-identical to
             // the steady prepare* paths. The Responses wire joins its system
             // sections with the "---" divider (see joinResponsesSystemSections,
@@ -2812,8 +2822,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // #1295: commandcode keeps the internal protocol "openai" (request
             // shape is openai-completions) but speaks bare JSONL on the wire.
             const adapter = prepared.commandcode
-                ? createCommandcodeAdapter(parsedReq, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.systemNotes)
-                : pickAdapter(prepared.protocol, parsedReq, textProtocol, prepared.responsesProjection, prepared.anthropicSystem, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, prepared.systemNotes, opts.streamErrorShape, prepared.anthropicCacheMarks, prepared.anthropicClientCacheControls, absorbActive);
+                ? createCommandcodeAdapter(parsedReq, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.systemNotes, (name: string) => isProxyToolFor(name, pRewrite.session, loopConfig))
+                : pickAdapter(prepared.protocol, parsedReq, textProtocol, prepared.responsesProjection, prepared.anthropicSystem, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, prepared.systemNotes, opts.streamErrorShape, prepared.anthropicCacheMarks, prepared.anthropicClientCacheControls, absorbActive, (name: string) => isProxyToolFor(name, pRewrite.session, loopConfig));
             // #564/#2627: separator slots for the CURRENT round's body, refreshed
             // by each fold. The loop reads this through `ctx.separatorSlots` so the
             // continuity judge sees the same producer record prepare sees.
@@ -2831,8 +2841,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     pRewrite.session.state = turn.state;
                     adoptContentStore(pRewrite.session, turn.contentStore);
                     const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(pRewrite.session, turn.messages).tokens);
+                    const withSubagents = attachSubagentSessions(viewed, pRewrite.session);
                     const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_"));
-                    const outBase = [...stripKernelSummaries(viewed as BiliMessage[], turn.state), ...(records as BiliMessage[])] as BiliMessage[];
+                    const outBase = [...stripKernelSummaries(withSubagents as BiliMessage[], turn.state), ...(records as BiliMessage[])] as BiliMessage[];
                     const out = outBase;
                     const dropped = pRewrite.dropReasoning ? pRewrite.dropReasoning(out) : out;
                     if (pRewrite.protocol === "responses") {
@@ -2913,7 +2924,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             try {
                 let json = JSON.parse(text) as Record<string, unknown>;
                 if (prepared.protocol === "responses" && prepared.responsesTextProtocol) {
-                    const requestBody = parseJsonBodySafe(body) as Record<string, unknown>;
+                    const requestBody = parseJsonBodySafe(wireBody) as Record<string, unknown>;
                     const requestHeaders = buildForwardHeaders(headers);
                     const visibilityMarkers = resolveCompress(opts.routes, route?.rewrittenUrl, (requestBody as { model?: string }).model, opts.compress).visibilityMarkers ?? true;
                     json = await compressLoopResponsesJson(
@@ -2929,7 +2940,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // model never saw the fold result. Terminal/mixed rounds fall
                 // through to the one-shot rewriter below.
                 if (prepared.protocol === "anthropic") {
-                    const requestBody = parseJsonBodySafe(body) as Record<string, unknown>;
+                    const requestBody = parseJsonBodySafe(wireBody) as Record<string, unknown>;
                     // #6003 phase 2: one header object shared by both the re-sign
                     // and the egress pipeline — a plugin-set header must land on
                     // the exact object the signature will cover.

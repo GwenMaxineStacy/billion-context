@@ -74,8 +74,10 @@ export function createCommandcodeAdapter(
     clientSystem?: string,
     absorbName?: string,
     notes?: string[],
+    isProxyTool?: (name: string) => boolean,
 ): CompressLoopAdapter {
-    const base = createOpenaiAdapter(requestBody, clientSystem, absorbName, notes);
+    const isProxyToolName = (name: string): boolean => PROXY_TOOL_SET.has(name) || name === absorbName || isProxyTool?.(name) === true;
+    const base = createOpenaiAdapter(requestBody, clientSystem, absorbName, notes, "protocol", isProxyTool);
     return {
         ...base,
 
@@ -110,7 +112,7 @@ export function createCommandcodeAdapter(
             const settleToolCalls = function* (): Generator<ParsedStreamEvent> {
                 const realIndexes = new Set<number>();
                 for (const [idx, tc] of pending) {
-                    if (tc.name.length > 0 && !PROXY_TOOL_SET.has(tc.name) && tc.name !== absorbName) realIndexes.add(idx);
+                    if (tc.name.length > 0 && !isProxyToolName(tc.name)) realIndexes.add(idx);
                 }
                 sawRealToolCall = realIndexes.size > 0;
                 if (!sawRealToolCall) {

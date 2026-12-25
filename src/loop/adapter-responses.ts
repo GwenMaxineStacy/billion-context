@@ -6,6 +6,7 @@ import { coreToResponsesWithToolImages as coreToResponses, patchResponsesInputWi
 import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { hashId, strippedResponseIdWarning } from "../util.js";
+import { jsonTextIfUnderLimit } from "../large-json.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
@@ -24,6 +25,7 @@ interface FunctionCallBuffer {
     callId: string;
     name: string;
     arguments: string;
+    kind: "function_call" | "custom_tool_call";
     // #6056: positional identity of the item within this response. Copilot
     // rotates function_call item ids across lifecycle events (added vs done);
     // output_index stays stable, so it is the fallback correlation key.
@@ -180,19 +182,17 @@ function rebuildResponsesEvent(type: string, obj: Record<string, unknown>): Buff
     return Buffer.from(`event: ${type}\ndata: ${JSON.stringify(obj)}\n\n`, "utf8");
 }
 
+function rewriteEventIndex(type: string, obj: Record<string, unknown>, index: number): Buffer {
+    return Buffer.from(`event: ${type}\ndata: ${JSON.stringify({ ...obj, output_index: index })}\n\n`, "utf8");
+}
+
 async function* iterSseEvents(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     const framer = createSseFramer();
     try {
         while (true) {
-            let done: boolean;
-            let value: Uint8Array | undefined;
-            try {
-                ({ done, value } = await reader.read());
-            } catch {
-                break;
-            }
+            const { done, value } = await reader.read();
             if (done) break;
             for (const raw of framer.push(decoder.decode(value, { stream: true }))) {
                 if (raw.trim().length > 0) yield raw;
@@ -284,7 +284,13 @@ function buildCompleted(responseObj: Record<string, unknown> | null): Buffer {
     );
 }
 
-export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, notes?: string[]): CompressLoopAdapter {
+export function createResponsesAdapter(
+    textProtocol?: boolean,
+    projection?: ResponsesProjection,
+    absorbName?: string,
+    notes?: string[],
+    isProxyTool?: (name: string) => boolean,
+): CompressLoopAdapter {
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
@@ -298,6 +304,8 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     // kernel prompt section excluded) — buildRequest runs before parseStream,
     // so the filters below can echo-check an emission-shaped span against it.
     let shippedRequestText: string | undefined;
+    const isProxyToolName = (name: string): boolean =>
+        PROXY_TOOL_NAMES.has(name) || name === absorbName || isProxyTool?.(name) === true;
     const ensureCreated = (): Buffer | null => {
         if (createdForwarded) return null;
         createdForwarded = true;
@@ -310,7 +318,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
     return {
         buildRequest(coreMessages, systemPrompt, requestBody) {
-            shippedRequestText = JSON.stringify(requestBody);
+            shippedRequestText = jsonTextIfUnderLimit(requestBody);
             const customToolCallIds = new Set<string>();
             for (const m of coreMessages) {
                 const bm = m as BiliMessage;
@@ -350,6 +358,11 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
         },
 
         async *parseStream(upstream, round) {
+            // Terminal state is per-stream. Round 1 completing must not make a
+            // round-2 EOF look complete, and attempt 2 must not inherit attempt 1.
+            responseObj = null;
+            terminalRaw = null;
+            terminalKind = null;
             const pending = new Map<string, FunctionCallBuffer>();
             // #6056: resolve a buffered ACP function_call by its event identifiers.
             // The primary key is the item id, but Copilot rotates function_call item
@@ -381,6 +394,40 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 namelessFc.clear();
             };
             const remapped = new Map<string, MappedItem>();
+            const remappedByIndex = new Map<number, MappedItem>();
+            const mappedIndexByUpstream = new Map<number, number>();
+            const itemIndexById = new Map<string, number>();
+            const allocateMappedIndex = (upstreamIdx: number | undefined): number => {
+                if (upstreamIdx !== undefined) {
+                    const existing = mappedIndexByUpstream.get(upstreamIdx);
+                    if (existing !== undefined) return existing;
+                }
+                const index = outputIndex++;
+                if (upstreamIdx !== undefined) mappedIndexByUpstream.set(upstreamIdx, index);
+                return index;
+            };
+            const mapUpstreamIndex = (upstreamIdx: number | undefined): number | undefined => {
+                if (upstreamIdx === undefined) return undefined;
+                if (round === 1) return upstreamIdx;
+                return allocateMappedIndex(upstreamIdx);
+            };
+            const mappedIndexForItem = (itemId: string, upstreamIdx: number | undefined): number | undefined => {
+                if (round === 1) return upstreamIdx;
+                if (upstreamIdx !== undefined) return mapUpstreamIndex(upstreamIdx);
+                return itemId ? itemIndexById.get(itemId) : undefined;
+            };
+            const ensureMessageMapping = (itemId: string, upstreamIdx: number | undefined): MappedItem => {
+                const existing = (itemId ? remapped.get(itemId) : undefined)
+                    ?? (upstreamIdx !== undefined ? remappedByIndex.get(upstreamIdx) : undefined);
+                if (existing) return existing;
+                const mapped: MappedItem = {
+                    id: `${PROXY_MESSAGE_ID_PREFIX}${round}-${hashId(itemId || String(upstreamIdx ?? outputIndex))}`,
+                    index: allocateMappedIndex(upstreamIdx),
+                };
+                if (itemId) remapped.set(itemId, mapped);
+                if (upstreamIdx !== undefined) remappedByIndex.set(upstreamIdx, mapped);
+                return mapped;
+            };
             // #206: render-tag echo filter — deltas stream through the filter;
             // full-text events (.done / output_item.done / completed response)
             // are stripped wholesale via stripResponsesText. #1881: reasoning
@@ -413,6 +460,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             // identity filters, byte-verbatim (never rewritten; matches the
             // openai adapter's reasoning_filter and #1960/KDD#10).
             const reasoningFilters = new Map<string, { filter: TagEchoFilter; ref: { itemId: string; outputIndex: number; summaryIndex: number } }>();
+            const reasoningDeltaKeys = new Set<string>();
             let lastTextRef: { itemId: string; outputIndex: number; contentIndex: unknown } | null = null;
             const flushFilter = function* (): Generator<ParsedStreamEvent> {
                 const tail = tagFilter.flush();
@@ -426,15 +474,15 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     const rtail = entry.filter.flush();
                     if (rtail.length > 0) {
                         yield {
-                            kind: "meta",
-                            chunk: rebuildResponsesEvent("response.reasoning_summary_text.delta", {
+                            kind: "reasoning",
+                            delta: rtail,
+                            raw: rebuildResponsesEvent("response.reasoning_summary_text.delta", {
                                 type: "response.reasoning_summary_text.delta",
                                 item_id: entry.ref.itemId,
                                 output_index: entry.ref.outputIndex,
                                 summary_index: entry.ref.summaryIndex,
                                 delta: rtail,
                             }),
-                            firstRoundOnly: true,
                         } as ParsedStreamEvent;
                     }
                 }
@@ -462,6 +510,42 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 const total = tagFilter.stats().dropCount;
                 if (total > 1) loggerLog("warn", `[tag-echo] stripped ${total} occurrence(s) total in this response`);
             };
+            const normalizeCompletedResponse = (rawResp: Record<string, unknown> | null): Record<string, unknown> | null => {
+                if (!rawResp) return null;
+                const stripped = stripResponsesText(rawResp, absorbArmedLocal, shippedRequestText) as Record<string, unknown>;
+                const normalized: Record<string, unknown> = { ...stripped };
+                if (createdRespId) normalized.id = createdRespId;
+                if (Array.isArray(stripped.output)) {
+                    const output: unknown[] = [];
+                    stripped.output.forEach((rawItem, arrayIndex) => {
+                        if (typeof rawItem !== "object" || rawItem === null) {
+                            output.push(rawItem);
+                            return;
+                        }
+                        const item = { ...(rawItem as Record<string, unknown>) };
+                        const itemType = item.type;
+                        const itemName = typeof item.name === "string" ? item.name : "";
+                        if ((itemType === "function_call" || itemType === "custom_tool_call") && itemName && isProxyToolName(itemName)) {
+                            return;
+                        }
+                        if (itemType === "message" && round > 1 && !suppressTextLifecycle) {
+                            const origId = typeof item.id === "string" ? item.id : "";
+                            const mapped = remapped.get(origId)
+                                ?? (typeof item.output_index === "number" ? remappedByIndex.get(item.output_index) : undefined)
+                                ?? remappedByIndex.get(arrayIndex);
+                            if (mapped) {
+                                item.id = mapped.id;
+                            } else {
+                                const lazy = ensureMessageMapping(origId, arrayIndex);
+                                item.id = lazy.id;
+                            }
+                        }
+                        output.push(item);
+                    });
+                    normalized.output = output;
+                }
+                return normalized;
+            };
             for await (const eventStr of iterSseEvents(upstream)) {
                 const explicitType = extractEventType(eventStr);
                 const dataLine = extractDataLine(eventStr);
@@ -480,45 +564,90 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 if (!type) continue;
                 if (type.startsWith("response.reasoning")) sawReasoning = true;
                 const rawBuf = Buffer.from(eventStr + "\n\n", "utf8");
-                if (round === 1 && typeof obj.output_index === "number") {
-                    outputIndex = Math.max(outputIndex, obj.output_index + 1);
+                const upstreamOutputIndex = typeof obj.output_index === "number" ? obj.output_index : undefined;
+                if (round === 1 && upstreamOutputIndex !== undefined) {
+                    outputIndex = Math.max(outputIndex, upstreamOutputIndex + 1);
                 }
 
                 if (type === "response.created" || type === "response.in_progress") {
                     if (type === "response.created") {
                         const resp = obj.response as Record<string, unknown> | undefined;
-                        if (resp && typeof resp.id === "string") createdRespId = resp.id;
-                        if (round === 1) createdForwarded = true;
+                        if (round === 1) {
+                            if (resp && typeof resp.id === "string") createdRespId = resp.id;
+                            createdForwarded = true;
+                        } else if (!createdRespId && resp && typeof resp.id === "string") {
+                            createdRespId = resp.id;
+                        }
                     }
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 } else if (type === "response.output_item.added") {
                     const item = obj.item as Record<string, unknown> | undefined;
                     if (item?.type === "function_call") {
                         const fcName = typeof item.name === "string" ? item.name : "";
+                        const itemId = typeof item.id === "string" ? item.id : "";
+                        const callId = typeof item.call_id === "string" ? item.call_id : "";
                         // absorb is deliberately outside PROXY_TOOL_NAMES (kernel ACP_TOOL_NAMES);
                         // without absorbName it would be raw-replayed as a real call and never executed.
-                        if (PROXY_TOOL_NAMES.has(fcName) || fcName === absorbName) {
-                            const itemId = typeof item.id === "string" ? item.id : "";
+                        if (isProxyToolName(fcName)) {
                             pending.set(itemId, {
                                 itemId,
-                                callId: typeof item.call_id === "string" ? item.call_id : "",
+                                callId,
                                 name: fcName,
                                 arguments: "",
-                                outputIndex: typeof obj.output_index === "number" ? obj.output_index : undefined,
+                                kind: "function_call",
+                                outputIndex: upstreamOutputIndex,
                             });
                         } else {
-                            if (fcName.length === 0) {
-                                namelessFc.set(typeof item.id === "string" ? item.id : "", { callId: typeof item.call_id === "string" ? item.call_id : "", argsLen: 0, frags: 1 });
+                            const mappedIdx = mappedIndexForItem(itemId, upstreamOutputIndex);
+                            if (mappedIdx !== undefined) {
+                                if (itemId) itemIndexById.set(itemId, mappedIdx);
+                                if (callId) itemIndexById.set(callId, mappedIdx);
                             }
-                            yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                            if (fcName.length === 0) {
+                                namelessFc.set(itemId, { callId, argsLen: 0, frags: 1 });
+                            }
+                            const chunk = round > 1 && mappedIdx !== undefined
+                                ? rewriteEventIndex(type, obj, mappedIdx)
+                                : rawBuf;
+                            yield { kind: "meta", chunk, firstRoundOnly: false } as ParsedStreamEvent;
                         }
                     } else if (item?.type === "custom_tool_call") {
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        const ctcName = typeof item.name === "string" ? item.name : "";
+                        const itemId = typeof item.id === "string" ? item.id : "";
+                        const callId = typeof item.call_id === "string" ? item.call_id : "";
+                        if (isProxyToolName(ctcName)) {
+                            pending.set(itemId, {
+                                itemId,
+                                callId,
+                                name: ctcName,
+                                arguments: "",
+                                kind: "custom_tool_call",
+                                outputIndex: upstreamOutputIndex,
+                            });
+                        } else {
+                            const mappedIdx = mappedIndexForItem(itemId, upstreamOutputIndex);
+                            if (mappedIdx !== undefined) {
+                                if (itemId) itemIndexById.set(itemId, mappedIdx);
+                                if (callId) itemIndexById.set(callId, mappedIdx);
+                            }
+                            const chunk = round > 1 && mappedIdx !== undefined
+                                ? rewriteEventIndex(type, obj, mappedIdx)
+                                : rawBuf;
+                            yield { kind: "meta", chunk, firstRoundOnly: false } as ParsedStreamEvent;
+                        }
                     } else if (item?.type === "message" && round > 1 && !suppressTextLifecycle) {
                         const origId = typeof item.id === "string" ? item.id : "";
-                        const mapped = { id: `${PROXY_MESSAGE_ID_PREFIX}${round}-${hashId(origId || String(outputIndex))}`, index: outputIndex++ };
-                        if (origId) remapped.set(origId, mapped);
+                        const mapped = ensureMessageMapping(origId, upstreamOutputIndex);
                         yield { kind: "meta", chunk: rewriteItemEvent(type, obj, mapped), firstRoundOnly: false } as ParsedStreamEvent;
+                    } else if (item?.type === "reasoning") {
+                        const mappedIdx = mapUpstreamIndex(upstreamOutputIndex);
+                        if (mappedIdx !== undefined && typeof item.id === "string" && item.id) {
+                            itemIndexById.set(item.id, mappedIdx);
+                        }
+                        const chunk = round > 1 && mappedIdx !== undefined
+                            ? rewriteEventIndex(type, obj, mappedIdx)
+                            : rawBuf;
+                        yield { kind: "reasoning", delta: "", raw: chunk } as ParsedStreamEvent;
                     } else if (item?.type !== "message" || !suppressTextLifecycle) {
                         // #1881: reasoning items carry whole-text summaries in
                         // this fallthrough — strip on detection like the message
@@ -532,20 +661,29 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     type === "response.content_part.done" ||
                     type === "response.output_text.done"
                 ) {
-                    const mapped = remapped.get(typeof obj.item_id === "string" ? obj.item_id : "");
+                    const itemId = typeof obj.item_id === "string" ? obj.item_id : "";
+                    const mapped = remapped.get(itemId)
+                        ?? (upstreamOutputIndex !== undefined ? remappedByIndex.get(upstreamOutputIndex) : undefined);
                     if (mapped) {
                         yield { kind: "meta", chunk: rewriteRefEvent(type, stripResponsesText(obj), mapped), firstRoundOnly: false } as ParsedStreamEvent;
                     } else if (!suppressTextLifecycle) {
-                        const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
-                        yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
+                        if (round > 1) {
+                            const lazy = ensureMessageMapping(itemId, upstreamOutputIndex);
+                            yield { kind: "meta", chunk: rewriteRefEvent(type, stripResponsesText(obj), lazy), firstRoundOnly: false } as ParsedStreamEvent;
+                        } else {
+                            const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                            yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
+                        }
                     }
                 } else if (type === "response.output_text.delta") {
                     const delta = typeof obj.delta === "string" ? obj.delta : "";
                     if (delta.length > 0) {
                         const itemId = typeof obj.item_id === "string" ? obj.item_id : "";
-                        const outputIndex = typeof obj.output_index === "number" ? obj.output_index : 0;
-                        const mapped = remapped.get(itemId);
-                        lastTextRef = { itemId: mapped ? mapped.id : itemId, outputIndex: mapped ? mapped.index : outputIndex, contentIndex: obj.content_index };
+                        const mapped = remapped.get(itemId)
+                            ?? (upstreamOutputIndex !== undefined ? remappedByIndex.get(upstreamOutputIndex) : undefined)
+                            ?? (round > 1 && !suppressTextLifecycle ? ensureMessageMapping(itemId, upstreamOutputIndex) : undefined);
+                        const eventIndex = mapped ? mapped.index : (upstreamOutputIndex ?? 0);
+                        lastTextRef = { itemId: mapped ? mapped.id : itemId, outputIndex: eventIndex, contentIndex: obj.content_index };
                         const clean = tagFilter.push(delta);
                         if (clean.length > 0) {
                             if (mapped) {
@@ -569,7 +707,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     else {
                         const nf = namelessFc.get(itemId);
                         if (nf) { nf.argsLen += delta.length; nf.frags++; }
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        const mappedIdx = mappedIndexForItem(itemId, upstreamOutputIndex);
+                        if (mappedIdx !== undefined && itemId) itemIndexById.set(itemId, mappedIdx);
+                        const chunk = round > 1 && mappedIdx !== undefined
+                            ? rewriteEventIndex(type, obj, mappedIdx)
+                            : rawBuf;
+                        yield { kind: "meta", chunk, firstRoundOnly: false } as ParsedStreamEvent;
                     }
                 } else if (type === "response.function_call_arguments.done") {
                     const itemId = typeof obj.item_id === "string" ? obj.item_id : "";
@@ -579,11 +722,28 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     else {
                         const nf = namelessFc.get(itemId);
                         if (nf && args) { nf.argsLen = args.length; nf.frags++; }
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        const mappedIdx = mappedIndexForItem(itemId, upstreamOutputIndex);
+                        if (mappedIdx !== undefined && itemId) itemIndexById.set(itemId, mappedIdx);
+                        const chunk = round > 1 && mappedIdx !== undefined
+                            ? rewriteEventIndex(type, obj, mappedIdx)
+                            : rawBuf;
+                        yield { kind: "meta", chunk, firstRoundOnly: false } as ParsedStreamEvent;
                     }
                 } else if (type === "response.custom_tool_call_input.delta" || type === "response.custom_tool_call_input.done") {
-                    // #1864: forward every round like the function_call_arguments siblings (the catch-all drops them in re-request rounds).
-                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                    const itemId = typeof obj.item_id === "string" ? obj.item_id : "";
+                    const fc = resolvePending(itemId, undefined, upstreamOutputIndex);
+                    if (fc && fc.kind === "custom_tool_call") {
+                        if (typeof obj.delta === "string" && obj.delta.length > 0) fc.arguments += obj.delta;
+                        if (type === "response.custom_tool_call_input.done" && typeof obj.input === "string") fc.arguments = obj.input;
+                    } else {
+                        // #1864: forward every round like the function_call_arguments siblings (the catch-all drops them in re-request rounds).
+                        const mappedIdx = mappedIndexForItem(itemId, upstreamOutputIndex);
+                        if (mappedIdx !== undefined && itemId) itemIndexById.set(itemId, mappedIdx);
+                        const chunk = round > 1 && mappedIdx !== undefined
+                            ? rewriteEventIndex(type, obj, mappedIdx)
+                            : rawBuf;
+                        yield { kind: "meta", chunk, firstRoundOnly: false } as ParsedStreamEvent;
+                    }
                 } else if (type === "response.output_item.done") {
                     const item = obj.item as Record<string, unknown> | undefined;
                     if (item?.type === "function_call") {
@@ -608,7 +768,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                                 callId: fc.callId,
                                 arguments: fc.arguments,
                             } as ParsedStreamEvent;
-                        } else if (doneName.length > 0 && (PROXY_TOOL_NAMES.has(doneName) || doneName === absorbName)) {
+                        } else if (doneName.length > 0 && isProxyToolName(doneName)) {
                             // #6056 safety net: an ACP-named call that was never buffered
                             // (nameless or otherwise uncorrelatable added event). It is bili's
                             // own surface — intercept it server-side and NEVER forward the raw
@@ -629,7 +789,15 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                                 nf.frags++;
                                 namelessFc.set(itemId, nf);
                             }
-                            yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                            const mappedIdx = mappedIndexForItem(itemId, upstreamOutputIndex);
+                            if (mappedIdx !== undefined) {
+                                if (itemId) itemIndexById.set(itemId, mappedIdx);
+                                if (doneCallId) itemIndexById.set(doneCallId, mappedIdx);
+                            }
+                            const chunk = round > 1 && mappedIdx !== undefined
+                                ? rewriteEventIndex(type, obj, mappedIdx)
+                                : rawBuf;
+                            yield { kind: "meta", chunk, firstRoundOnly: false } as ParsedStreamEvent;
                             toolCallsEmitted++;
                             yield {
                                 kind: "tool_call",
@@ -640,31 +808,76 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             } as ParsedStreamEvent;
                         }
                     } else if (item?.type === "custom_tool_call") {
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        const itemId = typeof item.id === "string" ? item.id : "";
+                        const doneName = typeof item.name === "string" ? item.name : "";
+                        const doneCallId = typeof item.call_id === "string" ? item.call_id : "";
+                        const input = typeof item.input === "string" ? item.input : "";
+                        const fc = resolvePending(itemId, doneCallId || undefined, upstreamOutputIndex);
+                        if (fc && fc.kind === "custom_tool_call") {
+                            if (input) fc.arguments = input;
+                            pending.delete(fc.itemId);
+                            toolCallsEmitted++;
+                            yield {
+                                kind: "tool_call",
+                                name: fc.name,
+                                callId: fc.callId,
+                                arguments: fc.arguments,
+                            } as ParsedStreamEvent;
+                        } else if (doneName.length > 0 && isProxyToolName(doneName)) {
+                            toolCallsEmitted++;
+                            yield {
+                                kind: "tool_call",
+                                name: doneName,
+                                callId: doneCallId,
+                                arguments: input,
+                            } as ParsedStreamEvent;
+                        } else {
+                            const mappedIdx = mappedIndexForItem(itemId, upstreamOutputIndex);
+                            if (mappedIdx !== undefined) {
+                                if (itemId) itemIndexById.set(itemId, mappedIdx);
+                                if (doneCallId) itemIndexById.set(doneCallId, mappedIdx);
+                            }
+                            const chunk = round > 1 && mappedIdx !== undefined
+                                ? rewriteEventIndex(type, obj, mappedIdx)
+                                : rawBuf;
+                            yield { kind: "meta", chunk, firstRoundOnly: false } as ParsedStreamEvent;
+                            toolCallsEmitted++;
+                            yield {
+                                kind: "tool_call",
+                                name: doneName,
+                                callId: doneCallId,
+                                arguments: input,
+                                passthrough: true,
+                            } as ParsedStreamEvent;
+                        }
                         // #1862: a completed custom tool call IS executable output — count it
                         // like function_call so the degenerate-retry gate (calls.length === 0)
                         // does not treat a reasoning+custom-tool turn as an empty turn and
                         // re-issue the request (duplicating the action). Passthrough: the wire
                         // bytes already reached the client verbatim above, so the loop must not
                         // re-emit it via emitToolCall. `input` is the custom-tool argument field.
-                        toolCallsEmitted++;
-                        yield {
-                            kind: "tool_call",
-                            name: typeof item.name === "string" ? item.name : "",
-                            callId: typeof item.call_id === "string" ? item.call_id : "",
-                            arguments: typeof item.input === "string" ? item.input : "",
-                            passthrough: true,
-                        } as ParsedStreamEvent;
                     } else if (item?.type === "message") {
                         const origId = typeof item.id === "string" ? item.id : "";
-                        const mapped = remapped.get(origId);
+                        const mapped = remapped.get(origId)
+                            ?? (upstreamOutputIndex !== undefined ? remappedByIndex.get(upstreamOutputIndex) : undefined);
                         if (mapped) {
-                            remapped.delete(origId);
                             yield { kind: "meta", chunk: rewriteItemEvent(type, stripResponsesText(obj), mapped), firstRoundOnly: false } as ParsedStreamEvent;
+                        } else if (round > 1 && !suppressTextLifecycle) {
+                            const lazy = ensureMessageMapping(origId, upstreamOutputIndex);
+                            yield { kind: "meta", chunk: rewriteItemEvent(type, stripResponsesText(obj), lazy), firstRoundOnly: false } as ParsedStreamEvent;
                         } else if (!suppressTextLifecycle) {
                             const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
                             yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                         }
+                    } else if (item?.type === "reasoning") {
+                        const mappedIdx = mapUpstreamIndex(upstreamOutputIndex);
+                        if (mappedIdx !== undefined && typeof item.id === "string" && item.id) {
+                            itemIndexById.set(item.id, mappedIdx);
+                        }
+                        const chunk = round > 1 && mappedIdx !== undefined
+                            ? rewriteEventIndex(type, obj, mappedIdx)
+                            : rawBuf;
+                        yield { kind: "reasoning", delta: "", raw: chunk, rawResponsesItem: item, blockEnd: true } as ParsedStreamEvent;
                     } else if (item?.type !== "message" || !suppressTextLifecycle) {
                         // #1881: reasoning items carry whole-text summaries in
                         // this fallthrough — strip on detection like the message
@@ -676,7 +889,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 } else if (type === "response.completed") {
                     yield* flushFilter();
                     yield* settleNamelessDiag();
-                    responseObj = stripResponsesText((obj.response as Record<string, unknown>) ?? null, absorbArmedLocal, shippedRequestText);
+                    responseObj = normalizeCompletedResponse((obj.response as Record<string, unknown>) ?? null);
                     terminalKind = "completed";
                     terminalRaw = null;
                     const respUsage = (responseObj as Record<string, unknown> | null)?.usage as
@@ -716,31 +929,43 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     // per-summary filter instead of the raw passthrough this
                     // used to fall into. firstRoundOnly keeps multi-round
                     // forwarding semantics unchanged — only the bytes are cleaned.
+                    const mappedIdx = mapUpstreamIndex(upstreamOutputIndex);
+                    const baseChunk = round > 1 && mappedIdx !== undefined
+                        ? rewriteEventIndex(type, obj, mappedIdx)
+                        : rawBuf;
                     const rsDelta = typeof obj.delta === "string" ? obj.delta : "";
+                    const itemId = typeof obj.item_id === "string" ? obj.item_id : "";
+                    const summaryIndex = typeof obj.summary_index === "number" ? obj.summary_index : 0;
+                    const key = `${itemId}:${summaryIndex}`;
                     if (rsDelta.length > 0) {
-                        const key = `${typeof obj.item_id === "string" ? obj.item_id : ""}:${typeof obj.summary_index === "number" ? obj.summary_index : 0}`;
+                        reasoningDeltaKeys.add(key);
                         let entry = reasoningFilters.get(key);
                         if (!entry) {
                             entry = {
                                 filter: createIdentityStreamFilter(),
                                 ref: {
-                                    itemId: typeof obj.item_id === "string" ? obj.item_id : "",
-                                    outputIndex: typeof obj.output_index === "number" ? obj.output_index : 0,
-                                    summaryIndex: typeof obj.summary_index === "number" ? obj.summary_index : 0,
+                                    itemId,
+                                    outputIndex: mappedIdx ?? (typeof obj.output_index === "number" ? obj.output_index : 0),
+                                    summaryIndex,
                                 },
                             };
                             reasoningFilters.set(key, entry);
                         }
                         const clean = entry.filter.push(rsDelta);
                         if (clean.length > 0) {
-                            const chunk = clean === rsDelta ? rawBuf : rebuildResponsesEvent(type, { ...obj, delta: clean });
-                            yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
+                            const chunk = clean === rsDelta
+                                ? baseChunk
+                                : rebuildResponsesEvent(type, { ...obj, delta: clean, ...(mappedIdx !== undefined ? { output_index: mappedIdx } : {}) });
+                            yield { kind: "reasoning", delta: clean, raw: chunk } as ParsedStreamEvent;
                         }
+                    } else if (type === "response.reasoning_summary_text.done" && typeof obj.text === "string" && obj.text.length > 0 && !reasoningDeltaKeys.has(key)) {
+                        reasoningDeltaKeys.add(key);
+                        yield { kind: "reasoning", delta: obj.text, raw: baseChunk } as ParsedStreamEvent;
                     } else {
                         // Unified ACP invariant: non-delta reasoning-summary
                         // events (.done with whole text) are thinking channel —
                         // byte-verbatim, no strip pass.
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                        yield { kind: "reasoning", delta: "", raw: baseChunk } as ParsedStreamEvent;
                     }
                 } else {
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;

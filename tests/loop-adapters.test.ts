@@ -740,16 +740,21 @@ test("F3: anthropic remaps forwarded block indices to be strictly sequential whe
     );
 });
 
-test("F4 (network drop): responses parseStream completes normally when upstream read() throws", async () => {
+test("F4 (network drop): responses parseStream propagates upstream read() errors after yielding prior text", async () => {
     const firstChunk = sseLf("response.output_text.delta", {
         type: "response.output_text.delta",
         item_id: "m1",
         output_index: 0,
         delta: "before-drop",
     });
-    const events = await collectParseEvents(createResponsesAdapter(), erroringStream(firstChunk), 1);
+    const events: ParsedStreamEvent[] = [];
+    await assert.rejects(async () => {
+        for await (const ev of createResponsesAdapter().parseStream(erroringStream(firstChunk), 1)) {
+            events.push(ev);
+        }
+    }, /simulated network drop/);
     const textEv = events.find((e) => e.kind === "text");
-    assert.ok(textEv, "pre-drop text yielded; iterator completed normally without rethrowing the read() error");
+    assert.ok(textEv, "pre-drop text yielded before the read error propagated to core");
 });
 
 test("F4 (network drop): openai parseStream completes normally when upstream read() throws", async () => {

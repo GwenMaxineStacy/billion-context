@@ -576,8 +576,11 @@ export async function runReasoningGuard(p: GuardParams): Promise<void> {
                 return;
             }
             const contBody = roundRes.response.body;
-            roundRes.stopIdleTimer();
-            result = contBody ? await consumeRound(contBody, st, p.res) : { error: "no_body" };
+            try {
+                result = contBody ? await consumeRound(contBody, st, p.res) : { error: "no_body" };
+            } finally {
+                roundRes.clearTimer();
+            }
             continue;
         }
         flushCleanStop(st, p.res);

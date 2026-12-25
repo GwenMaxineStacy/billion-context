@@ -657,6 +657,17 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
             out.push(item);
             continue;
         }
+        // Loop carrier message for acp_read_original_image: the original image
+        // rides an ephemeral user message (no call_id); exempt it structurally
+        // by its text marker so a re-request never shrinks the original again.
+        if (i?.type === "message" && Array.isArray(i.content)
+            && i.content.some((part) => {
+                const p = asPart(part);
+                return p?.type === "input_text" && typeof p.text === "string" && p.text.startsWith("[bili] 原图");
+            })) {
+            out.push(item);
+            continue;
+        }
         // Image-bearing shapes on the Responses wire: user/message items
         // (content array) and tool outputs (output array — see
         // responsesToolImageParts, which models both).
@@ -665,11 +676,16 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
             const parts = i[partsKey] as unknown[];
             const changed: unknown[] = [];
             let any = false;
-            for (const part of parts) {
+            for (let index = 0; index < parts.length; index++) {
+                const part = parts[index];
                 const p = asPart(part);
+                const next = asPart(parts[index + 1]);
+                const alreadyAnnotated = next?.type === "input_text"
+                    && typeof next.text === "string"
+                    && next.text.startsWith("[bili][resized]");
                 if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
                     const d = parseDataUrl(p.image_url);
-                    if (d && !(partsKey === "output" && matchesOriginalImageReceipt(d.base64, parts))) {
+                    if (d && !alreadyAnnotated && !(partsKey === "output" && matchesOriginalImageReceipt(d.base64, parts))) {
                         const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
                         if (r) {
                             any = true;

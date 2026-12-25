@@ -7,6 +7,7 @@ import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
 import { hardenOpenaiAssistantContent, systemToUser } from "../util.js";
+import { jsonTextIfUnderLimit } from "../large-json.js";
 
 import type {
     CompressLoopAdapter,
@@ -193,7 +194,8 @@ function openaiCachedTokens(u: Record<string, unknown>): number | null {
     return null;
 }
 
-export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, notes?: string[], errorShape: "protocol" | "completion" = "protocol"): CompressLoopAdapter {
+export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, notes?: string[], errorShape: "protocol" | "completion" = "protocol", isProxyTool?: (name: string) => boolean): CompressLoopAdapter {
+    const isProxyToolName = (name: string): boolean => PROXY_TOOL_SET.has(name) || name === absorbName || isProxyTool?.(name) === true;
     const model = (requestBody.model as string) ?? "unknown";
     // OpenAI clients opt into the trailing usage frame with
     // stream_options.include_usage. bili forces the upstream option on for its
@@ -317,7 +319,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             const absorbArmedLocal = absorbName !== undefined;
             // m00885: the shipped request text lets the filter keep an
             // emission-shaped span the user asked to be output verbatim.
-            const requestText = JSON.stringify(requestBody);
+            const requestText = jsonTextIfUnderLimit(requestBody);
             const makeFieldFilter = () => composeStreamFilters(
                 composeStreamFilters(
                     createTagEchoFilter((snippet, duringDrain) => {
@@ -431,7 +433,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                 for (const [idx, tc] of pending) {
                     // absorb joins PROXY_TOOL_SET dynamically: its name is configurable per session,
                     // and misclassifying it as real would raw-replay its chunks to the client.
-                    if (tc.name.length > 0 && !PROXY_TOOL_SET.has(tc.name) && tc.name !== absorbName) realIndexes.add(idx);
+                    if (tc.name.length > 0 && !isProxyToolName(tc.name)) realIndexes.add(idx);
                 }
                 sawRealToolCall = realIndexes.size > 0;
                 // #1484: per-call frame summary at the transform boundary so an

@@ -1,4 +1,4 @@
-import { fetchWithTimeout } from "./fetch-util.js";
+import { clearTimerOnStreamEnd, fetchWithTimeout } from "./fetch-util.js";
 import { beginProvisionalUpstreamThrottle429, noteUpstreamThrottleResolved, releaseUpstreamThrottleProbe, requestModelFromBody, reserveUpstreamThrottleClassification, throttle429ModelScope, upstreamThrottleGate, type ThrottleClassificationReservation } from "./upstream-throttle.js";
 import { hasCompactionTrigger } from "./codex-compact.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
@@ -254,12 +254,10 @@ export function makeContinuationRefetch(opts: ContinuationRetryOpts): () => Prom
             classificationReservation.release();
             classificationReservation = undefined;
             const body = r.response.body as ReadableStream<Uint8Array>;
-            // The retry stream is spliced into a response the caller already
-            // owns, so its own idle timer is dropped — a stalled retry then ends
-            // with the client abort instead of an upstream watchdog (the
-            // streamed re-request in reasoning-guard.ts does the same).
-            r.stopIdleTimer();
-            return body;
+            // Keep the idle watchdog armed while the spliced retry is being
+            // consumed, then release both the timer and abort listener when
+            // the stream reaches EOF, errors, or is cancelled.
+            return clearTimerOnStreamEnd(body, r.clearTimer);
         } catch (e) {
             settleProvisional?.();
             classificationReservation?.release();

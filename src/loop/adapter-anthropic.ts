@@ -8,6 +8,7 @@ import { composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter,
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
+import { jsonTextIfUnderLimit } from "../large-json.js";
 import type {
     CompressLoopAdapter,
     EmitCompletionOpts,
@@ -323,7 +324,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             const absorbArmedLocal = absorbArmed === true;
             // m00885: the shipped request text lets the filter keep an
             // emission-shaped span the user asked to be output verbatim.
-            const requestText = JSON.stringify(requestBody);
+            const requestText = jsonTextIfUnderLimit(requestBody);
             const makeFilter = () => composeStreamFilters(
                 composeStreamFilters(
                     createTagEchoFilter((snippet, duringDrain) => {

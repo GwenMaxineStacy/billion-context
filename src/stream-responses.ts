@@ -1,9 +1,10 @@
 import type { CompressionCore, Config, CoreMessage } from "acp-kernel";
 import type { Session } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput } from "./compress-tool.js";
-import { applyRanges, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
+import { applyRanges, executeAnthropicProxyTool, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
-import { effectiveAbsorbConfig } from "./absorb.js";
+import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
+import { jsonTextIfUnderLimit } from "./large-json.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripResponsesText } from "./loop/tag-echo-filter.js";
 
 /**
@@ -14,11 +15,28 @@ import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText
  * correct output_item.added → delta → done sequence); it has been removed.
  */
 export function rewriteResponsesJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteResponsesJsonSteps(body, ctx), (call) => applyRanges(parseCompressInput(call.args, call.id), ctx).text);
+    return runJsonRewrite(rewriteResponsesJsonSteps(body, ctx), (call) => call.name === COMPRESS_TOOL_NAME
+        ? applyRanges(parseCompressInput(call.args, call.id), ctx).text
+        : executeAnthropicProxyTool(call.name, proxyArgs(call.args), ctx).text);
 }
 
 export async function rewriteResponsesJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteResponsesJsonSteps(body, ctx), async (call) => (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text);
+    return runJsonRewriteAsync(rewriteResponsesJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
+        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
+        : executeAnthropicProxyTool(call.name, proxyArgs(call.args), ctx).text);
+}
+
+function proxyArgs(raw: unknown): Record<string, unknown> {
+    if (raw && typeof raw === "object") return raw as Record<string, unknown>;
+    if (typeof raw === "string" && raw.trim().length > 0) {
+        try {
+            const parsed: unknown = JSON.parse(raw);
+            if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
+        } catch {
+            return {};
+        }
+    }
+    return {};
 }
 
 function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
@@ -28,7 +46,7 @@ function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<J
         status?: string;
     };
     if (!Array.isArray(b.output)) return body;
-    const probe = JSON.stringify(b.output);
+    const probe = jsonTextIfUnderLimit(b.output);
     // #460 residual: the other two wires' JSON rewriters strip model-emitted
     // render tags from prose (stream.ts on content[].text, stream-openai.ts on
     // message.content); this wire must too. Strip the upstream items here, on
@@ -38,9 +56,9 @@ function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<J
     // Absorb signature in whole text (m00885): drop only when the request
     // actually instructed the model about absorb.
     const absorbArmed = effectiveAbsorbConfig(ctx.session, ctx.config)?.enabled === true;
-    if (containsRenderTagText(probe) || containsMarkerLineText(probe) || containsBiliInternalText(probe) || (absorbArmed && containsToolCallEmissionText(probe))) {
+    if (probe !== undefined && (containsRenderTagText(probe) || containsMarkerLineText(probe) || containsBiliInternalText(probe) || (absorbArmed && containsToolCallEmissionText(probe)))) {
         ctx.log(`[tag-echo] stripped: non-stream responses output ACP echo (render tags/markers/internal artifacts): ${probe.slice(0, 120).replace(/\n/g, " ")}`);
-        const requestText = absorbArmed ? JSON.stringify(ctx.messages) : undefined;
+        const requestText = absorbArmed ? jsonTextIfUnderLimit(ctx.messages) : undefined;
         stripResponsesText(b, absorbArmed, requestText);
     }
     let converted = false;
@@ -48,11 +66,13 @@ function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<J
     const noteParts: string[] = [];
     const keep: Record<string, unknown>[] = [];
     for (const item of b.output) {
-        if (item.type === "function_call" && item.name === COMPRESS_TOOL_NAME) {
+        const callType = item.type === "function_call" || item.type === "custom_tool_call";
+        if (callType && typeof item.name === "string" && isProxyToolFor(item.name, ctx.session, ctx.config)) {
             converted = true;
-            noteParts.push(yield { name: COMPRESS_TOOL_NAME, args: String(item.arguments ?? ""), id: typeof item.call_id === "string" ? item.call_id : undefined });
+            const args = item.type === "function_call" ? item.arguments : item.input;
+            noteParts.push(yield { name: item.name, args: typeof args === "string" ? args : (jsonTextIfUnderLimit(args ?? "") ?? ""), id: typeof item.call_id === "string" ? item.call_id : undefined });
         } else {
-            if (item.type === "function_call") sawReal = true;
+            if (callType) sawReal = true;
             keep.push(item);
         }
     }

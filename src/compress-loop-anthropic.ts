@@ -46,6 +46,7 @@ import { MAX_LOOP_ROUNDS } from "./loop/index.js";
 import { isProxyToolFor } from "./absorb.js";
 import { withSessionLock } from "./session.js";
 import { drainPendingRetrievals } from "./store.js";
+import { serializeBodySafe } from "./large-json.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
@@ -148,7 +149,7 @@ export async function compressLoopAnthropicJson(
             { role: "assistant", content: original },
             { role: "user", content: userTurn },
         ];
-        let roundBody: string | Buffer = JSON.stringify(requestOptions.wireTransform ? requestOptions.wireTransform(requestBody) : requestBody);
+        let roundBody: string | Buffer = serializeBodySafe(requestOptions.wireTransform ? requestOptions.wireTransform(requestBody) : requestBody);
         // #6003 phase 2: user egress-transform pipeline before the re-sign so the
         // signature covers the shipped bytes.
         if (requestOptions.egress) roundBody = await requestOptions.egress(roundBody);

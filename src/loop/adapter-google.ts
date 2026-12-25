@@ -6,6 +6,7 @@ import { ACP_NAME_ALT, composeStreamFilters, createBiliArtifactFilter, createMar
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
+import { jsonTextIfUnderLimit } from "../large-json.js";
 
 import type {
     CompressLoopAdapter,
@@ -468,7 +469,9 @@ export function createGoogleAdapter(
     absorbName?: string,
     model?: string,
     notes?: string[],
+    isProxyTool?: (name: string) => boolean,
 ): CompressLoopAdapter {
+    const isProxyToolName = (name: string): boolean => PROXY_TOOL_SET.has(name) || name === absorbName || isProxyTool?.(name) === true;
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
     const modelVersion = model ?? (typeof requestBody.model === "string" ? requestBody.model : undefined);
@@ -534,7 +537,7 @@ export function createGoogleAdapter(
             const absorbArmedLocal = absorbName !== undefined;
             // m00885: the shipped request text lets the filter keep an
             // emission-shaped span the user asked to be output verbatim.
-            const requestText = JSON.stringify(requestBody);
+            const requestText = jsonTextIfUnderLimit(requestBody);
             const makeFilter = () => composeStreamFilters(
                 composeStreamFilters(
                     createTagEchoFilter((snippet, duringDrain) => {
@@ -662,7 +665,7 @@ export function createGoogleAdapter(
                     // absorb joins PROXY_TOOL_SET dynamically: its name is
                     // configurable per session, and misclassifying it as real
                     // would raw-replay its part to the client.
-                    if (tc.name.length > 0 && !PROXY_TOOL_SET.has(tc.name) && tc.name !== absorbName) realIndexes.add(idx);
+                    if (tc.name.length > 0 && !isProxyToolName(tc.name)) realIndexes.add(idx);
                 }
                 sawRealToolCall = realIndexes.size > 0;
                 if (!sawRealToolCall) {

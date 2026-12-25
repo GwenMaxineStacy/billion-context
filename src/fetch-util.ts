@@ -433,6 +433,47 @@ function armIdleBody(body: ReadableStream<Uint8Array>, rearm: () => void): Reada
     });
 }
 
+/** Wrap a response stream so `clearTimer` runs exactly once when the consumer
+ *  reaches EOF, errors, or cancels. The idle watchdog stays armed while the
+ *  stream is being read and is released only at true settlement. */
+export function clearTimerOnStreamEnd(body: ReadableStream<Uint8Array>, clearTimer: () => void): ReadableStream<Uint8Array> {
+    const reader = body.getReader();
+    let settled = false;
+    const settle = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimer();
+    };
+    return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            try {
+                const result = await reader.read();
+                if (result.done) {
+                    settle();
+                    try { reader.releaseLock(); } catch { /* already released */ }
+                    controller.close();
+                    return;
+                }
+                controller.enqueue(result.value);
+            } catch (error) {
+                settle();
+                try { reader.releaseLock(); } catch { /* already released */ }
+                controller.error(error);
+            }
+        },
+        async cancel(reason) {
+            settle();
+            try {
+                await reader.cancel(reason);
+            } catch {
+                /* upstream already gone */
+            } finally {
+                try { reader.releaseLock(); } catch { /* already released */ }
+            }
+        },
+    });
+}
+
 const REPLAY_ERROR_BODY_BYTES = 1 << 20;
 
 async function readReplayErrorBody(response: Response): Promise<string> {

@@ -23,6 +23,7 @@ import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_
 import { BILI_TUNNEL_HEADER } from "./tunnel-guard.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings, sseEventData } from "./sse-util.js";
 import type { WsBridgeCodec, WsBridgeContext, WsBridgeSession } from "./ws-bridge.js";
+import { UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
 
 type JsonObject = Record<string, unknown>;
 type DiagnosticLog = (level: "debug" | "info" | "warn", message: string) => void;
@@ -75,6 +76,7 @@ class ResponsesWsUpstreamError extends Error {
         readonly closeCode: number | "none",
         readonly phase: "handshake" | "await-first-event" | "stream",
         readonly receivedEvents: number,
+        readonly code?: string,
     ) {
         super(message);
         this.name = "ResponsesWsUpstreamError";
@@ -816,6 +818,7 @@ export class ResponsesWsUpstream {
             let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
             let settled = false;
             let ended = false;
+            let exchange: { fail: (error: Error, reason?: string) => void } | undefined;
             let retryFull = request.previous_response_id !== undefined;
             let receivedEvents = 0;
             let send = 0;
@@ -834,7 +837,11 @@ export class ResponsesWsUpstream {
                 settled = true;
                 const readable = new ReadableStream<Uint8Array>({
                     start: c => { controller = c; },
-                    cancel: () => { fail(new DOMException("Aborted", "AbortError"), "response-cancel"); this.close("response-cancel"); },
+                    cancel: () => {
+                        if (ended || !exchange || this.active !== exchange) return;
+                        fail(new DOMException("Aborted", "AbortError"), "response-cancel");
+                        this.close("response-cancel");
+                    },
                 }, { highWaterMark: streamBackpressureCap, size: chunk => chunk.byteLength });
                 resolve(new Response(readable, { headers: { "content-type": "text/event-stream" } }));
                 for (const p of preamble) {
@@ -890,6 +897,7 @@ export class ResponsesWsUpstream {
                     closeCode(event),
                     phase,
                     receivedEvents,
+                    settled ? undefined : UPSTREAM_FIRST_BYTE_TIMEOUT_CODE,
                 ), "upstream-disconnect");
             };
             const aborted = (): void => {
@@ -1004,7 +1012,8 @@ export class ResponsesWsUpstream {
                     this.close("invalid-event");
                 }
             };
-            this.active = { fail };
+            exchange = { fail };
+            this.active = exchange;
             socket.addEventListener("message", message);
             socket.addEventListener("error", failed);
             socket.addEventListener("close", failed);
@@ -1104,7 +1113,20 @@ class ResponsesWsResponse extends http.ServerResponse {
                 }
                 if (["response.completed", "response.failed", "response.incomplete", "error"].includes(String(frame.type))) this.terminal = true;
             }
-            if (this.peer.readyState === WebSocket.OPEN) this.peer.send(data, { binary: false });
+            let outbound = data;
+            if (object(frame) && frame.type === "error" && !object(frame.error)) {
+                const status = typeof frame.status === "number" && frame.status >= 400 && frame.status <= 599
+                    ? frame.status
+                    : (this.statusCode >= 400 ? this.statusCode : 500);
+                const code = typeof frame.code === "string" && frame.code.length > 0 ? frame.code : "upstream_error";
+                const message = typeof frame.message === "string" && frame.message.length > 0
+                    ? frame.message
+                    : typeof frame.error === "string" && frame.error.length > 0
+                        ? frame.error
+                        : "Responses upstream error";
+                outbound = JSON.stringify({ ...frame, type: "error", status, error: { type: "server_error", code, message } });
+            }
+            if (this.peer.readyState === WebSocket.OPEN) this.peer.send(outbound, { binary: false });
         }
         if (this.readOffset > 0 && (this.readOffset >= this.buffer.length || this.readOffset >= 64 * 1024)) {
             this.buffer = this.buffer.slice(this.readOffset);

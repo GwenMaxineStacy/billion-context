@@ -318,6 +318,18 @@ export function serializeBodySafe(value: unknown): string | Buffer {
         : (JSON.stringify(value) ?? "null");
 }
 
+/** Best-effort whole-string JSON for bounded echo/diagnostic text. Returns
+ *  undefined instead of throwing when the value would cross V8's string cap. */
+export function jsonTextIfUnderLimit(value: unknown, limit = SAFE_WHOLE_STRING_BYTES): string | undefined {
+    if (estimateJsonBytesBounded(value, limit) > limit) return undefined;
+    try {
+        return JSON.stringify(value);
+    } catch (error) {
+        if (error instanceof RangeError) return undefined;
+        throw error;
+    }
+}
+
 /** Parse either a JS string or UTF-8 Buffer JSON body safely past V8's string limit. */
 export function parseJsonBodySafe(body: string | Buffer): unknown {
     return typeof body === "string" ? JSON.parse(body) : parseJsonBuffer(body);

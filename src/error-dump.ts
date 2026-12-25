@@ -81,14 +81,22 @@ function writeIncident(dir: string, prefix: string, sid: string, status: number,
 /** Write the rejected forwarded body to `<dumpDir>/err-<ts>-<sid>-<status>.json`
  *  (with a unique suffix on collision)
  *  when BILI_DUMP_4XX=1. Returns the file path, or null when disabled/skipped/failed. */
+export function dump4xxEnabled(): boolean {
+    return knobDump4xxEnabled();
+}
+
 export function dumpRejectedBody(status: number, sessionId: string, body: string | Buffer): string | null {
     if (!knobDump4xxEnabled()) return null;
-    const raw = typeof body === "string" ? body : body.toString("utf8");
-    if (!raw) return null;
     try {
         const cap = cappedBudget();
+        const isBuffer = typeof body !== "string";
+        const exceeded = isBuffer && body.length > cap;
+        const raw = typeof body === "string"
+            ? body
+            : (exceeded ? `${body.subarray(0, cap + 4).toString("utf8")}${" ".repeat(64)}` : body.toString("utf8"));
+        if (!raw) return null;
         let text = raw;
-        if (Buffer.byteLength(raw) <= cap) {
+        if (!exceeded && Buffer.byteLength(raw) <= cap) {
             try { text = JSON.stringify(JSON.parse(raw), null, 2); } catch { /* keep non-JSON bodies raw */ }
         }
         text = capText(text, cap);

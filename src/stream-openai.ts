@@ -1,17 +1,35 @@
 import type { CompressionCore, Config, CoreMessage } from "acp-kernel";
 import type { Session } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput } from "./compress-tool.js";
-import { applyRanges, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
+import { applyRanges, executeAnthropicProxyTool, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
-import { effectiveAbsorbConfig } from "./absorb.js";
+import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
+import { jsonTextIfUnderLimit } from "./large-json.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 
 export function rewriteOpenaiJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteOpenaiJsonSteps(body, ctx), (call) => applyRanges(parseCompressInput(call.args, call.id), ctx).text);
+    return runJsonRewrite(rewriteOpenaiJsonSteps(body, ctx), (call) => call.name === COMPRESS_TOOL_NAME
+        ? applyRanges(parseCompressInput(call.args, call.id), ctx).text
+        : executeAnthropicProxyTool(call.name, proxyArgs(call.args), ctx).text);
 }
 
 export async function rewriteOpenaiJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteOpenaiJsonSteps(body, ctx), async (call) => (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text);
+    return runJsonRewriteAsync(rewriteOpenaiJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
+        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
+        : executeAnthropicProxyTool(call.name, proxyArgs(call.args), ctx).text);
+}
+
+function proxyArgs(raw: unknown): Record<string, unknown> {
+    if (raw && typeof raw === "object") return raw as Record<string, unknown>;
+    if (typeof raw === "string" && raw.trim().length > 0) {
+        try {
+            const parsed: unknown = JSON.parse(raw);
+            if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
+        } catch {
+            return {};
+        }
+    }
+    return {};
 }
 
 function* rewriteOpenaiJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
@@ -30,9 +48,10 @@ function* rewriteOpenaiJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
     const toolCalls = msg.tool_calls as Array<{ id?: string; function?: { name?: string; arguments?: string } }> | undefined;
     if (Array.isArray(toolCalls)) {
         for (const tc of toolCalls) {
-            if (tc.function?.name === COMPRESS_TOOL_NAME) {
+            const tcName = tc.function?.name;
+            if (typeof tcName === "string" && isProxyToolFor(tcName, ctx.session, ctx.config)) {
                 converted = true;
-                noteParts.push(yield { name: COMPRESS_TOOL_NAME, args: tc.function?.arguments ?? "", id: tc.id });
+                noteParts.push(yield { name: tcName, args: tc.function?.arguments ?? "", id: tc.id });
             } else {
                 sawReal = true;
                 keepToolCalls.push(tc);
@@ -57,7 +76,7 @@ function* rewriteOpenaiJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
     const absorbArmed = effectiveAbsorbConfig(ctx.session, ctx.config)?.enabled === true;
     if (existingText && (containsRenderTagText(existingText) || containsMarkerLineText(existingText) || containsBiliInternalText(existingText) || (absorbArmed && containsToolCallEmissionText(existingText)))) {
         ctx.log(`[tag-echo] stripped: non-stream openai output ACP echo (render tags/markers/internal artifacts): ${existingText.slice(0, 120).replace(/\n/g, " ")}`);
-        const requestText = absorbArmed ? JSON.stringify(ctx.messages) : undefined;
+        const requestText = absorbArmed ? jsonTextIfUnderLimit(ctx.messages) : undefined;
         existingText = stripAcpTags(existingText, absorbArmed, requestText);
         msg.content = existingText;
     }

@@ -351,12 +351,13 @@ test("Responses WS: client cancellation closes the upstream and clears idle time
     } finally { await f.close(); }
 });
 
-test("Responses WS: disconnect fails the turn; next full request reconnects without old state", async () => {
+test("Responses WS: pre-output disconnect retries quickly; next full request reconnects without old state", async () => {
     const f = await fixture();
     try {
         f.disconnectNext();
         const events = await f.turn([user("first attempt")]);
-        assert.equal(events.at(-1)?.type, "error");
+        completed(events);
+        assert.equal(f.rows.length, 2, "one fail-fast transport retry after a pre-output WS disconnect");
         completed(await f.turn([user("second attempt")]));
         assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined);
         assert.ok(!JSON.stringify(f.rows.at(-1)?.full).includes("first attempt"));

@@ -4410,6 +4410,7 @@ export async function pipePluginChatWithStrip(
         emitUpstreamTruncation(res, protocol, finalFinishReason !== undefined, log, buildTruncationDiag("read-error", e), transparentTruncationApplies(session));
         return;
     } finally {
+        void reader.cancel().catch(() => {});
         reader.releaseLock();
         res.end();
     }
@@ -4563,6 +4564,7 @@ export async function pipePluginJsonlWithStrip(
         emitUpstreamTruncation(res, "commandcode", finalFinishReason !== undefined, log);
         return;
     } finally {
+        void reader.cancel().catch(() => {});
         reader.releaseLock();
         res.end();
     }
@@ -5506,6 +5508,7 @@ export async function pipePluginResponsesWithStrip(
         emitUpstreamTruncation(res, "responses", false, log, buildTruncationDiag("read-error", e), transparentTruncationApplies(session));
         return;
     } finally {
+        void reader.cancel().catch(() => {});
         reader.releaseLock();
         res.end();
     }
