@@ -2431,7 +2431,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     pressure &&
     input.tokenCountSource === "estimate" &&
     config.nudge.requireUsageSampleForPressure !== false &&
-    estimateHoldStreak <= maxEstimateHoldRounds;
+    estimateHoldStreak <= maxEstimateHoldRounds &&
+    usage < 2.0;
 
   const baseline = state.nudge.lastPerMessageNudgeTokens;
   const hadPendingNudge = state.nudge.lastNudgeShownTokens > 0;
@@ -2585,12 +2586,24 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     // the kernel would atomically reject. emergency vs over-limit only
     // changes the reason label/voice; truncate.threshold remains the
     // independent last resort when there is genuinely nothing to compress.
-    // #5698: with the T1 channel proven non-draining, max-pending would just
-    // re-select the tier that demonstrated it cannot deliver (T1 447K pending,
-    // 3-6K per nudge) — take T1 out of the running when a distill tier can pay
-    // the minimum benefit, so pressure routes to the channel that works.
+    // #5698 + first-principles pressure mass invariant:
+    // With the T1 channel proven non-draining, take T1 out of the pressure
+    // candidate set ONLY when a distillation tier holds genuinely material
+    // pressure relief (at least its tier threshold or 10% of the context window)
+    // AND does not get dwarfed by catastrophic raw T1 backlog under EMERGENCY
+    // overflow (e.g. T1 = 1.5M tok vs T2 = 15K tok: distilling 15K of summaries
+    // cannot possibly resolve a 400% raw overflow, so T1 must stay eligible).
     const candidates: CompressionTier[] = [];
-    if (!(t1HarvestStall && Math.max(t2Pen, t3Pen) >= minPressureBenefit)) {
+    const distillPending = Math.max(t2Pen, t3Pen);
+    const distillMaterialFloor = Math.min(
+      tierThresholds[2],
+      Math.max(minPressureBenefit, Math.round(limit * 0.1)),
+    );
+    const distillCanRelievePressure =
+      config.tiers.enabled &&
+      distillPending >= distillMaterialFloor &&
+      !(emergencyOverride && t1Eff >= limit && distillPending < t1Eff * 0.15);
+    if (!(t1HarvestStall && distillCanRelievePressure)) {
       candidates.push(1);
     }
     if (config.tiers.enabled) {

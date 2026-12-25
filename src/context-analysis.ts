@@ -206,7 +206,7 @@ function clock(ts: number): string {
     return `${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function ringSlopePerHour(ring: { ts: number; v: number }[], now: number): number | null {
+function ringSlopePerHour(ring: { ts: number; v: number }[], now: number, anchorEndToNow = false): number | null {
     // Slope over the last hour of the ring (needs ≥5 min of span to be meaningful).
     const cutoff = now - 3_600_000;
     let first: { ts: number; v: number } | null = null;
@@ -217,7 +217,8 @@ function ringSlopePerHour(ring: { ts: number; v: number }[], now: number): numbe
         last = s;
     }
     if (first === null || last === null || first === last) return null;
-    const spanH = (last.ts - first.ts) / 3_600_000;
+    const endTs = anchorEndToNow ? Math.max(last.ts, now) : last.ts;
+    const spanH = (endTs - first.ts) / 3_600_000;
     if (spanH < 5 / 60) return null;
     return (last.v - first.v) / spanH;
 }
@@ -228,15 +229,18 @@ function buildVerdict(a: ContextAnalysis, now = Date.now()): string[] {
     const spanMs = a.lastSeen - a.firstSeen;
     if (spanMs < 60_000) return out; // too young to diagnose
     const inflow = ringSlopePerHour(a.usage.map((u) => ({ ts: u.ts, v: u.tokenCount })), now);
-    // Drain is the slope of CUMULATIVE compressed tokens (each commit sample
-    // is a per-commit amount, not a running total).
+    // Drain is the slope of CUMULATIVE compressed tokens anchored to `now` so
+    // a session whose last compression happened 40m ago does not report a stale
+    // burst rate as "usage falling" while pending context is climbing.
     const cumCommits: { ts: number; v: number }[] = [];
     let cumTokens = 0;
     for (const c of a.commits) {
         cumTokens += c.tokens;
         cumCommits.push({ ts: c.ts, v: cumTokens });
     }
-    const drain = ringSlopePerHour(cumCommits, now);
+    const lastCommitTs = a.commits.length > 0 ? a.commits[a.commits.length - 1]!.ts : 0;
+    const commitStale = lastCommitTs > 0 && now - lastCommitTs > 15 * 60_000;
+    const drain = commitStale ? 0 : ringSlopePerHour(cumCommits, now, true);
     const limit = a.usage.length > 0 ? a.usage[a.usage.length - 1]!.limit : 0;
 
     if (a.init && limit > 0 && a.init.estTokens >= 0.15 * limit) {

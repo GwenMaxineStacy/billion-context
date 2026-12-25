@@ -22,6 +22,12 @@ import { markDirty, setPostRebuildAnchor, type Session } from "../session.js";
 import { beginPreflightHold } from "../transport/response-sink.js";
 import { applyEstimateCalibration, currentCalibrationFactor, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin } from "../util.js";
 import { dshLedgerFloorTokens, outputBudgetField, readOutputBudget } from "./budget.js";
+import {
+    clearPreflightAbortGuard,
+    evaluatePreflightAdmission,
+    readPreflightAbortGuard,
+    recordPreflightAbort,
+} from "./preflight-admission.js";
 import { armJudgingWallLogged, effectiveTokenCount, imageReserveFor, inboundResignCredential, usageGradeInputBaseline, type Prepared } from "./prepare-helpers.js";
 import {
     buildForwardTarget,
@@ -428,42 +434,38 @@ export async function preflightCompressIfNeeded(
     // and once the new fold commits the latch clears on the first clean pass,
     // so this gate blocks again on the fresh committed count.
     const epochReplaced = epochConfirmPending(session);
-    const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
-    const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
-    // Codex takeover invariant (#321): on Codex hosts with `BILI_CODEX_COMPACT=intercept`,
-    // letting outbound usage climb past `overflowTarget` (90% of window) causes Codex CLI
-    // to fire its own irreversible client-side `auto-compact`. Keep `bili`'s preflight
-    // compression armed whenever `!preflightSpent` so `bili` always folds into reversible
-    // SQLite blocks BEFORE Codex's native compaction threshold can ever be reached.
-    const codexProactiveTakeover =
+    const compressionCount = session.state.stats?.compressionCount ?? 0;
+    const codexProactiveEligible =
         prepared.protocol === "responses" &&
-        codexHealthBarApplies(req.headers) &&
-        !preflightSpent;
-    // Proactive catch-up exception for non-Codex stale cold-load / #1921 drift:
-    // when unfolded core text ALONE exceeds both 2x the configured window AND 1.05x
-    // the model's native window, run one catch-up preflight fold before forwarding.
-    const extremeUnfoldedTextBacklog =
-        compressionCommitted &&
-        !preflightSpent &&
-        limit > 0 &&
-        textChannel >= Math.max(limit * 2, (resolvedNativeWindow ?? 0) * 1.05);
-    const bypassOneShotForRefold = isOverflowRefold || compactionTakeover;
-    if (!bypassOneShotForRefold && !codexProactiveTakeover && !extremeUnfoldedTextBacklog && (compressionCommitted || preflightSpent)) {
-        if (!preflightGateBlockedLogged.has(session.id)) {
+        codexHealthBarApplies(req.headers);
+    const admission = evaluatePreflightAdmission({
+        limit,
+        tokenCount,
+        textChannel,
+        resolvedNativeWindow,
+        epochReplaced,
+        compressionCount,
+        legacyPreflightRuns: session.stats.preflightRuns ?? 0,
+        abortGuard: readPreflightAbortGuard(session),
+        isOverflowRefold,
+        compactionTakeover,
+        codexProactiveEligible,
+    });
+    if (!admission.allow) {
+        if (!preflightGateBlockedLogged.has(session.id) || admission.blockReason === "abort-cooldown") {
             preflightGateBlockedLogged.add(session.id);
-            log("warn", `[${session.id}] preflight trigger fired but the session's one-shot fold is already spent (${compressionCommitted ? `session compression-managed (${session.state.stats?.compressionCount} committed fold(s))` : "an earlier fold attempt was aborted by a client disconnect"}) — forwarding as-is; overflow recovery stays with #1195 in-request refold and the egress fuse`);
+            const detail = admission.blockReason === "abort-cooldown"
+                ? `abort-livelock cooldown active (${Math.max(1, Math.ceil((admission.retryAfterMs ?? 0) / 1000))}s remaining)`
+                : admission.blockReason === "compression-managed"
+                    ? `session compression-managed (${compressionCount} committed fold(s))`
+                    : "an earlier fold attempt was aborted by a client disconnect";
+            log("warn", `[${session.id}] preflight trigger fired but the session's one-shot fold is already spent (${detail}) — forwarding as-is; overflow recovery stays with #1195 in-request refold and the egress fuse`);
         }
         return prepared;
     }
-    if ((bypassOneShotForRefold || codexProactiveTakeover || extremeUnfoldedTextBacklog) && (compressionCommitted || preflightSpent)) {
-        const why = compactionTakeover
-            ? "Codex compaction takeover fold"
-            : isOverflowRefold
-                ? "#1195 overflow refold"
-                : codexProactiveTakeover
-                    ? "Codex proactive takeover (preventing native auto-compact)"
-                    : `extreme unfolded backlog (~${Math.round(textChannel)} text tok)`;
-        log("info", `[${session.id}] ${why} bypassing one-shot preflight gate (${compressionCommitted ? `${session.state.stats?.compressionCount} committed fold(s)` : "prior preflight abort"}, limit=${limit})`);
+    if (admission.bypassReason !== undefined) {
+        preflightGateBlockedLogged.delete(session.id);
+        log("info", `[${session.id}] ${admission.bypassReason} bypassing one-shot preflight gate (${!epochReplaced && compressionCount > 0 ? `${compressionCount} committed fold(s)` : "prior preflight abort"}, limit=${limit})`);
     }
     // #3846: an earlier local 413 for THIS origin+model at an equal or wider
     // window is independent evidence the payload cannot fit here — the
@@ -509,7 +511,7 @@ export async function preflightCompressIfNeeded(
         upstreamEndpoint: route?.rewrittenUrl,
         knownKeys: Object.keys(opts.routes),
     });
-    const probeForEvidence = !isOverflowRefold && !compactionTakeover && !codexProactiveTakeover && !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
+    const probeForEvidence = !isOverflowRefold && !compactionTakeover && !codexProactiveEligible && !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
     if (probeForEvidence && !wireMeter) {
         // #2490: mathematically-doomed probe guard. The forward-once below bets
         // one request on "the estimator might be wrong about size"; that bet has
@@ -921,6 +923,8 @@ export async function preflightCompressIfNeeded(
         // quotes the same scale as this fit and the pre-fold tokenCount — quoting
         // the raw size there claimed a sub-window number exceeds the window when k̂>1.
         foldedCalibratedSize = rebuiltCalibrated;
+        clearPreflightAbortGuard(session, codexProactiveEligible);
+        preflightGateBlockedLogged.delete(session.id);
         log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s), ~${result.savedTokens} tokens saved (${tokenCount} → ${foldedCalibratedSize}) in ${Date.now() - started}ms`);
         fits = unknownBaseline ? result.fitsWindow : rebuiltCalibrated < limit;
         // #1820: anchor the meter to the rebuilt payload's measured size — the
@@ -950,18 +954,14 @@ export async function preflightCompressIfNeeded(
     const f = result.failure;
     // 重建过程也会让出执行权；所有转发许可都必须在此重新检查取消。
     if (clientAbort.signal.aborted || f?.kind === "aborted") {
-        // One-shot fold gate: a client-disconnected abort is the livelock
-        // shape (2026-11-22 log-32: nine 3.5-4 min self-summaries of the
-        // same payload, each cut at exactly +300.0s, payload never
-        // shrinking). The aborted attempt spent the session's one preflight
-        // shot: the next trigger forwards as-is (overflow recovery stays
-        // with #1195 in-request refold). A FAST failure (summary 429/400/
-        // empty) does NOT spend the shot — the #726/#4079 retry contract
-        // must keep re-running the walk on transient summary outages.
-        session.stats.preflightRuns = (session.stats.preflightRuns ?? 0) + 1;
+        // Record the aborted attempt in the progress-aware abort guard so an
+        // identical-payload retry backs off (killing the 2026-11-22 livelock)
+        // without permanently bricking Codex proactive takeover after a single
+        // user cancel or transient disconnect.
+        const guard = recordPreflightAbort(session, tokenCount);
         markDirty(session);
         const detail = f?.kind === "aborted" ? f.detail : "the client disconnected during preflight compression";
-        log("warn", `[${session.id}] preflight aborted (${detail}); not forwarding`);
+        log("warn", `[${session.id}] preflight aborted (${detail}; abortStreak=${guard.streak}); not forwarding`);
         return { failFast: true, status: 0, message: detail, retryable: false, respond: false };
     }
     if (fits) {

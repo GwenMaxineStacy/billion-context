@@ -58,6 +58,7 @@ import { proxyDispatcher } from "./upstream-proxy.js";
 import { isTlsTrustCode, tlsTrustRemediation, TLS_TRUST_CODES, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
 import { lastCompressSuffix, type Session } from "./session.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
+import { coalescePreflightRanges } from "./preflight-coalesce.js";
 import { deadSkipKeys, filterDeadRanges, parseStructuralEmptyVerdict, recordDeadRange } from "./dead-ranges.js";
 import { safePrefix } from "./text-safe.js";
 import { applyEstimateCalibration, currentCalibrationFactor } from "./util.js";
@@ -2344,8 +2345,23 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // one giant relaxed range eat the active working set before moderate
         // old ranges do.
         const zoneBoundary = relaxed ? recentZoneBoundaryRef(deps, messages, currentTokens) : null;
-        const tierOf = (r: (typeof ranges)[number]): number => (zoneBoundary !== null && refNum(r.endRef) > zoneBoundary ? 2 : 1);
-        const ordered = [...ranges].sort((a, b) =>
+        // Coalesce tightly adjacent fragmented ranges (e.g. multi-image Codex `-i`
+        // turns emitting 20-50 tiny ~2K ranges) into bounded macro-ranges on the
+        // serial preflight lane so preflight compresses them in 1-2 calls instead
+        // of 19+ sequential calls and avoids creating dozens of tiny fragmented
+        // blocks. External-summary lanes already dispatch batches concurrently.
+        const coalesced = !emergencyFold && !deps.externalSummary
+            ? coalescePreflightRanges(ranges, messages, deps.session.state, {
+                zoneBoundaryRefNum: zoneBoundary,
+                maxBatchTokens: Math.min(48_000, Math.max(8_000, Math.floor(limit * 0.35))),
+                maxBatchChars: Math.min(180_000, Math.max(32_000, Math.floor(limit * 1.4))),
+            })
+            : { ranges, mergedCount: 0 };
+        if (coalesced.mergedCount > 0) {
+            deps.log("info", `[preflight] coalesced ${ranges.length} fragmented range(s) into ${coalesced.ranges.length} batch range(s)`);
+        }
+        const tierOf = (r: (typeof coalesced.ranges)[number]): number => (zoneBoundary !== null && refNum(r.endRef) > zoneBoundary ? 2 : 1);
+        const ordered = [...coalesced.ranges].sort((a, b) =>
             tierOf(a) - tierOf(b) ||
             (tierOf(a) === 1 ? b.tokens - a.tokens : 0) ||
             refNum(a.startRef) - refNum(b.startRef));
@@ -2394,10 +2410,19 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 log: (msg) => deps.log("info", msg),
             };
             const creditBefore = deps.session.stats.compressCreditTokens;
+            // Proxy-driven preflight commits fold ranges incrementally on behalf
+            // of the proxy, NOT as a model answer to a T1 nudge. Preserve
+            // `t1HarvestStall` and `lastT1FirePending` across `applyRanges` so a
+            // partial proxy preflight fold never poisons `t1HarvestStall = true`
+            // and starves future T1 compression.
+            const prevHarvestStall = deps.session.state.nudge.t1HarvestStall;
+            const prevLastT1FirePending = deps.session.state.nudge.lastT1FirePending;
             // #2146: internal lane — must not arm the model-facing loop breaker.
             const fold = parseCompressInput({ content: [{ startId: startRef, endId: endRef, summary, topic: deps.compressReason === "growth" ? "preflight auto-fold (growth)" : "preflight overflow compress" }] });
             if (externalFold) for (const range of fold.ranges) range.compressCallId = newExternalCallId();
             const applied = applyRanges(fold, ctx, { loopTracking: false });
+            deps.session.state.nudge.t1HarvestStall = prevHarvestStall;
+            deps.session.state.nudge.lastT1FirePending = prevLastT1FirePending;
             if (applied.outcome === "refused") {
                 deps.log("warn", `[preflight] ${applied.text}`);
                 noteSkip(`${skipKey}: apply failed — ${safePrefix(applied.text.replace(/^\[Compression (?:FAILED|refused)[:\s]*/, ""), 200)}`);

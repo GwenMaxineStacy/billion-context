@@ -660,7 +660,8 @@ interface ShadowClassifyInput {
     clientJoin?: number;
     prefixIds?: ReadonlySet<string>;
     prefixSigs?: ReadonlySet<string>;
-    prev?: { inputDigest?: string; viewDigest?: string };
+    blocksDigest?: string;
+    prev?: { inputDigest?: string; blocksDigest?: string; viewDigest?: string };
 }
 
 interface ShadowClassify {
@@ -725,8 +726,16 @@ export function classifyShadowForTest(x: ShadowClassifyInput): ShadowClassify {
     const duplicateIds = [...idCount.entries()].filter(([, c]) => c > 1).map(([id]) => id);
     const inputDigest = digest(x.clientMsgs);
     const viewDigest = digest(x.view);
+    const blocksUnchanged =
+        x.blocksDigest === undefined ||
+        x.prev?.blocksDigest === undefined ||
+        x.prev.blocksDigest === x.blocksDigest;
     const unstablePrefix =
-        x.prev?.inputDigest !== undefined && x.prev.inputDigest === inputDigest && x.prev.viewDigest !== undefined && x.prev.viewDigest !== viewDigest;
+        blocksUnchanged &&
+        x.prev?.inputDigest !== undefined &&
+        x.prev.inputDigest === inputDigest &&
+        x.prev.viewDigest !== undefined &&
+        x.prev.viewDigest !== viewDigest;
     return { lostTail, duplicateIds, unstablePrefix, suppressed, inputDigest, viewDigest };
 }
 
@@ -737,6 +746,7 @@ interface ShadowBlob {
     lastReason?: string;
     lastErrors?: string[];
     inputDigest?: string;
+    blocksDigest?: string;
     viewDigest?: string;
     lastLogged?: string;
 }
@@ -756,6 +766,7 @@ function noteShadow(session: Session, deps: SnapshotRenderDeps, result: ViewResu
         blob.lastReason = result.reason;
         delete blob.lastErrors;
         delete blob.inputDigest;
+        delete blob.blocksDigest;
         delete blob.viewDigest;
         if (blob.lastLogged !== result.reason) {
             deps.log?.("warn", `[snapshot-shadow] view degraded on ${session.id} (${result.reason}) — legacy outbound kept`);
@@ -780,6 +791,11 @@ function noteShadow(session: Session, deps: SnapshotRenderDeps, result: ViewResu
             }
         }
     }
+    const activeBlocksSig = session.state.blocks
+        .filter((b) => b.active)
+        .map((b) => `${b.blockId}:${b.retired ? "r" : "a"}:${b.effectiveMessageIds.length}:${b.summary.length}`)
+        .join("|");
+    const blocksDigest = createHash("sha256").update(activeBlocksSig).digest("hex").slice(0, 16);
     const c = classifyShadowForTest({
         view: result.view,
         clientMsgs,
@@ -788,9 +804,11 @@ function noteShadow(session: Session, deps: SnapshotRenderDeps, result: ViewResu
         clientJoin: result.clientJoin,
         prefixIds: result.prefixIds,
         prefixSigs: result.prefixSigs,
-        prev: { inputDigest: blob.inputDigest, viewDigest: blob.viewDigest },
+        blocksDigest,
+        prev: { inputDigest: blob.inputDigest, blocksDigest: blob.blocksDigest, viewDigest: blob.viewDigest },
     });
     blob.inputDigest = c.inputDigest;
+    blob.blocksDigest = blocksDigest;
     blob.viewDigest = c.viewDigest;
     const errors: string[] = [];
     if (c.lostTail > 0) errors.push(`lost-tail:${c.lostTail}`);

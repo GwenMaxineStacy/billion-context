@@ -443,9 +443,13 @@ function coalesceLineEntries(entries: unknown[]): unknown[] {
   for (const e of entries) {
     if (typeof e === "string") {
       const nl = e.indexOf("\n");
-      const head = (nl === -1 ? e : e.slice(0, nl)).trim();
+      const head = stripLineHeaderPrefix(
+        (nl === -1 ? e : e.slice(0, nl)).trim(),
+      );
       const hasRef =
-        REF_PAIR_IN_LINE.test(head) || SINGLE_REF_IN_LINE.test(head);
+        REF_PAIR_IN_LINE.test(head) ||
+        BLOCK_LIST_IN_LINE.test(head) ||
+        SINGLE_REF_IN_LINE.test(head);
       if (!hasRef && headerOnlyIdx >= 0) {
         out[headerOnlyIdx] = `${out[headerOnlyIdx] as string}\n${e}`;
         continue;
@@ -487,8 +491,15 @@ type EntryOutcome = { range: CompressRangeSpec } | { reason: string };
 // hard requirement is refs at the START of the first line. Both patterns are
 // anchored (^): summaries cite mNNNNN/bN refs routinely, so an unanchored
 // scan would let a citation inside a headerless entry supply fake bounds.
+const LINE_HEADER_PREFIX_RE = /^(?:source|refs?)\s*[:：]\s*/i;
 const REF_PAIR_IN_LINE =
   /^([mb]\d{1,7})\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*([mb]\d{1,7})\b/i;
+// Distilled summary headers rendered by bili itself use `Source: b5+b6+b7`;
+// models following "start each distilled block with its source header line"
+// routinely echo `Source: b4+b3+b2+b1` or `b1, b2, b3`. Resolve contiguous or
+// unordered block-id lists cleanly to `b<min>..b<max>` without relaxing message
+// ref (`mNNNNN`) separator strictness.
+const BLOCK_LIST_IN_LINE = /^(b\d{1,7}(?:\s*[+,]\s*b\d{1,7})+)\b/i;
 // #5555 audit: ".." joins the accepted separators alongside "..." — pre-fix only the
 // three-dot form parsed while an error message advertised two dots (and a
 // two-dot header was silently swallowed by splitLineEntries instead).
@@ -498,6 +509,10 @@ const SINGLE_REF_IN_LINE = /^([mb]\d{1,7})\b/i;
 // ref would silently compress ONE message of a many-message range.
 const UNRECOGNIZED_REF_SEP_RE =
   /^\s*[^\p{L}\p{N}\s]{1,3}\s*[mb]\d{1,7}\b/iu;
+
+function stripLineHeaderPrefix(head: string): string {
+  return head.replace(LINE_HEADER_PREFIX_RE, "");
+}
 
 function normalizeLineRef(raw: string): string {
   const lower = raw.toLowerCase();
@@ -510,9 +525,11 @@ function parseLineEntry(
   callId: string | undefined,
 ): EntryOutcome {
   const nl = entry.indexOf("\n");
-  const head = (nl === -1 ? entry : entry.slice(0, nl)).trim();
+  const rawHead = (nl === -1 ? entry : entry.slice(0, nl)).trim();
+  const head = stripLineHeaderPrefix(rawHead);
   const summary = (nl === -1 ? "" : entry.slice(nl + 1)).trim();
   const pair = REF_PAIR_IN_LINE.exec(head);
+  const blockList = pair === null ? BLOCK_LIST_IN_LINE.exec(head) : null;
   let startRef: string;
   let endRef: string;
   let afterRefs: number;
@@ -520,6 +537,19 @@ function parseLineEntry(
     startRef = normalizeLineRef(pair[1]!);
     endRef = normalizeLineRef(pair[2]!);
     afterRefs = pair.index + pair[0].length;
+  } else if (blockList !== null) {
+    const nums = blockList[1]!
+      .match(/\d+/g)!
+      .map((d) => Number.parseInt(d, 10));
+    let min = nums[0]!;
+    let max = nums[0]!;
+    for (const n of nums) {
+      if (n < min) min = n;
+      if (n > max) max = n;
+    }
+    startRef = `b${min}`;
+    endRef = `b${max}`;
+    afterRefs = blockList.index + blockList[0].length;
   } else {
     const single = SINGLE_REF_IN_LINE.exec(head);
     if (single === null)
@@ -572,8 +602,10 @@ export function deriveTopicFromSummary(summary: string): string | undefined {
   return text.length > 60 ? clampPrefix(text, 60).trimEnd() : text;
 }
 
+const LINE_ENTRY_PREFIX_RE = /(?:source|refs?)\s*[:：]\s*/iy;
 const LINE_ENTRY_REFS_RE =
   /[mb]\d{1,7}\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*[mb]\d{1,7}\b/iy;
+const LINE_ENTRY_BLOCK_LIST_RE = /b\d{1,7}(?:\s*[+,]\s*b\d{1,7})+\b/iy;
 const WHITESPACE_RE = /\s/;
 
 function skipWhitespace(s: string, i: number): number {
@@ -586,8 +618,14 @@ function isQuote(ch: string | undefined): boolean {
 }
 
 function refsHeaderAt(s: string, i: number): boolean {
-  LINE_ENTRY_REFS_RE.lastIndex = i;
-  return LINE_ENTRY_REFS_RE.test(s);
+  let pos = i;
+  LINE_ENTRY_PREFIX_RE.lastIndex = pos;
+  const pref = LINE_ENTRY_PREFIX_RE.exec(s);
+  if (pref !== null) pos = pref.index + pref[0].length;
+  LINE_ENTRY_REFS_RE.lastIndex = pos;
+  if (LINE_ENTRY_REFS_RE.test(s)) return true;
+  LINE_ENTRY_BLOCK_LIST_RE.lastIndex = pos;
+  return LINE_ENTRY_BLOCK_LIST_RE.test(s);
 }
 
 // Deterministic form of `\s*(?:["']\s*,\s*)?["']?\s*<refs>` at `i`, which

@@ -249,10 +249,15 @@ test("#5220 T4: DIFFERENT failing args every round → no breaker, runs to MAX_L
     }
 });
 
-test("#5220 T5 fallback: visibilityMarkers=false keeps the old contract — break, zero re-requests (no client-visible bytes to anchor the receipt)", async () => {
+test("#5220 T5 decoupled recovery: visibilityMarkers=false strips failed frames, streams zero ❌ markers, sends ephemeral correction hint, and recovers cleanly", async () => {
     let n = 0;
+    const bodies: string[] = [];
     const orig = globalThis.fetch;
-    globalThis.fetch = (async () => { n++; return new Response(COMPLETED, { status: 200, headers: { "content-type": "text/event-stream" } }); }) as typeof fetch;
+    globalThis.fetch = (async (_u: unknown, init?: RequestInit) => {
+        n++;
+        if (init?.body) bodies.push(String(init.body));
+        return new Response(NATURAL_END_ROUND, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
     try {
         const ctx = withRefs(makeCtx([textMsg("u1", "user", "task")]));
         ctx.visibilityMarkers = false;
@@ -262,8 +267,36 @@ test("#5220 T5 fallback: visibilityMarkers=false keeps the old contract — brea
             { model: "gpt-4o", input: [], stream: true },
             { url: "http://mock", headers: {} },
         );
-        assert.equal(n, 0, "markers off → the receipt would be server-invisible bytes upstream (#4186 seam) → old break contract");
-        assert.ok(!out.includes("❌"), "no marker was ever surfaced in this mode");
+        assert.equal(n, 1, "markers off still gives the model one ephemeral recovery round instead of killing the turn with 0 chars");
+        assert.ok(!out.includes("❌"), "no marker was ever surfaced to the client in visibilityMarkers=false mode");
+        assert.ok(out.includes("DONE-NATURAL-5220"), "user still receives the model's real answer");
+        assert.ok(/event: response\.completed/.test(out), "graceful completion present");
+        const body = bodies[0]!;
+        assert.ok(!body.includes("function_call"), "failed tool-call frame stays off the wire (#1548/#4186)");
+        assert.ok(!ctx.messages.some((m) => m.id.includes("_rcpt") || m.id.includes("_ephemeral_err")), "ephemeral hint never pollutes persisted coreMessages");
+    } finally {
+        globalThis.fetch = orig;
+    }
+});
+
+test("#5220 T5b: visibilityMarkers=false still trips #156 signature breaker on identical repeat", async () => {
+    let n = 0;
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async () => {
+        n++;
+        return new Response(failingRound(0), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+    try {
+        const ctx = withRefs(makeCtx([textMsg("u1", "user", "task")]));
+        ctx.visibilityMarkers = false;
+        const out = await drain(
+            new Response(failingRound(0), { status: 200 }).body!,
+            ctx,
+            { model: "gpt-4o", input: [], stream: true },
+            { url: "http://mock", headers: {} },
+        );
+        assert.equal(n, 1, "identical failing repeat trips signature breaker after 1 recovery round");
+        assert.ok(!out.includes("❌"), "no marker surfaced");
         assert.ok(/event: response\.completed/.test(out), "graceful completion present");
     } finally {
         globalThis.fetch = orig;

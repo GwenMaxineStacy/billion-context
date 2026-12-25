@@ -1714,14 +1714,14 @@ export async function* runCompressLoop(
                 }
             }
 
+            let ephemeralRetryExtra: CoreMessage[] = [];
             if (reRequest && failedMutating.length > 0 && failedMutating.length === proxyResults.length) {
                 const sigs = failedMutating.map((pr) => failedCallSignature(pr.name, pr.arguments));
                 const stuck = sigs.every((s) => failedSigs.has(s));
-                const receiptable = !stuck && ctx.visibilityMarkers !== false && !threadContinue;
-                if (!receiptable) {
+                if (stuck || threadContinue) {
                     const why = stuck
                         ? "every failing signature already failed in an earlier round"
-                        : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, ctx.visibilityMarkers === false ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
+                        : "receipt channel unavailable (threads-delta)";
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round (${why}); completing after ${round} round(s) instead of re-requesting (#156/#4186/#5220)`);
                     loggerLog("warn", `[acp-loop] failed compress/decompress round at round ${round}; breaking early (${why}) (#156/#4186/#5220)`);
                     yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
@@ -1729,12 +1729,7 @@ export async function* runCompressLoop(
                 }
                 sigs.forEach((s) => failedSigs.add(s));
                 // Splice the retry body: strip THIS round's ephemeral failure
-                // frames (they must never reach upstream — #1548/#4186) and
-                // append the recovery receipt as a plain assistant message —
-                // bytes identical to what emitMarker already streamed to the
-                // client this round (same order, same dedup: seenMarkers holds
-                // exactly what went out). Falls through to the normal
-                // re-request path below.
+                // frames (they must never reach upstream — #1548/#4186).
                 const dropIds = new Set<string>();
                 for (const pr of failedMutating) {
                     dropIds.add(`acp_loop_r${round}_asst_tc_${pr.callId}`);
@@ -1745,7 +1740,24 @@ export async function* runCompressLoop(
                     if (!dropIds.has(message.id)) coreMessages[kept++] = message;
                 });
                 coreMessages.length = kept;
-                if (streamedMarkers.length > 0) {
+                if (ctx.visibilityMarkers === false) {
+                    // User-facing visibility markers are OFF: stream nothing to
+                    // the client and keep `coreMessages` free of server-invisible
+                    // assistant text (#4186), but still deliver a 1-round
+                    // ephemeral correction hint to the model (same mechanism as
+                    // DEGENERATE_RETRY_NUDGE) so a bad compress call never kills
+                    // the user's turn with 0 chars of output.
+                    const reasons = failedMutating
+                        .map((pr) => `${pr.name}: ${safePrefix(pr.result.replace(/\s+/g, " ").trim(), 240)}`)
+                        .join("; ");
+                    ctx.log(`[acp-loop] round ${round}: failed-only mutating round (visibility markers off); re-requesting with ephemeral correction hint`);
+                    ephemeralRetryExtra = [{
+                        id: `acp_loop_r${round}_ephemeral_err`,
+                        role: "user",
+                        contentType: "text",
+                        text: `[billion-context] Your previous compression tool call was rejected (${reasons}). Do not repeat the same arguments. Either retry once with valid mNNNNN–mMMMMM / bN–bM headers or skip compressing and answer the user's request directly.`,
+                    }];
+                } else if (streamedMarkers.length > 0) {
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round; feeding the model a recovery receipt (${streamedMarkers.length} marker line(s)) and re-requesting (#5220)`);
                     coreMessages.push({ id: `acp_loop_r${round}_rcpt`, role: "assistant", contentType: "text", text: streamedMarkers.join("") });
                 } else {
@@ -1765,7 +1777,7 @@ export async function* runCompressLoop(
 
             // #2701: threads-continue turns build the delta-shaped body (see
             // buildLoopRequestBody); legacy full-rebuild otherwise.
-            let newBody = await buildLoopRequestBody();
+            let newBody = await buildLoopRequestBody(ephemeralRetryExtra);
             if (knobBodyDumpEnabled()) {
                 try {
                     const fs = await import("node:fs");

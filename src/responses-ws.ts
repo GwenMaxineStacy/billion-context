@@ -1086,6 +1086,17 @@ function errorFrame(code: string, message: string, status = 400): string {
 const SKIP_SSE_KEEPALIVE_PROP = Symbol.for("bili.skipSseKeepalive");
 const WS_SSE_BUFFER_CAP = 64 * 1024 * 1024;
 
+const WS_CLIENT_PING_INTERVAL_MS = 15_000;
+
+function resolveWsClientPingIntervalMs(): number {
+    const raw = process.env.BILI_WS_PING_INTERVAL_MS;
+    if (raw !== undefined) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+    }
+    return WS_CLIENT_PING_INTERVAL_MS;
+}
+
 class ResponsesWsResponse extends http.ServerResponse {
     private ended = false;
     private sent = false;
@@ -1094,23 +1105,53 @@ class ResponsesWsResponse extends http.ServerResponse {
     private readonly decoder = new TextDecoder();
     private readonly limitBytes = Math.min(limitsReceiveBytes(), WS_SSE_BUFFER_CAP);
     private readonly output = new ResponsesWsOutput();
+    private lastClientActivityAt = Date.now();
+    private keepAliveTimer?: ReturnType<typeof setInterval>;
     response?: JsonObject;
     restoredOutputItems = 0;
     terminal = false;
     interrupted = false;
 
-    constructor(req: http.IncomingMessage, private readonly peer: WebSocket) {
+    constructor(req: http.IncomingMessage, private readonly peer: WebSocket, pingIntervalMs = resolveWsClientPingIntervalMs()) {
         super(req);
         (this as unknown as Record<symbol, unknown>)[SKIP_SSE_KEEPALIVE_PROP] = true;
         Object.defineProperty(this, "headersSent", { get: () => this.sent });
         Object.defineProperty(this, "writableEnded", { get: () => this.ended });
         Object.defineProperty(this, "socket", { get: () => req.socket });
+        // RFC 6455 protocol-level ping keep-alive: replaces the disabled HTTP
+        // SSE `: keepalive` comments on the Responses WebSocket lane so clients
+        // with a 300s idle-read timeout (e.g. Codex) do not disconnect mid-turn
+        // during slow upstream prefill or multi-round preflight compression.
+        if (pingIntervalMs > 0) {
+            this.keepAliveTimer = setInterval(() => {
+                if (this.ended || this.destroyed || this.peer.readyState !== WebSocket.OPEN) {
+                    this.stopKeepAlive();
+                    return;
+                }
+                if (Date.now() - this.lastClientActivityAt < pingIntervalMs) return;
+                try {
+                    this.peer.ping();
+                    this.lastClientActivityAt = Date.now();
+                } catch {
+                    this.stopKeepAlive();
+                }
+            }, pingIntervalMs);
+            this.keepAliveTimer.unref?.();
+        }
+    }
+
+    private stopKeepAlive(): void {
+        if (this.keepAliveTimer !== undefined) {
+            clearInterval(this.keepAliveTimer);
+            this.keepAliveTimer = undefined;
+        }
     }
 
     // Socket-death semantics, as in InlineRes.destroy(): OutgoingMessage.destroy()
     // emits 'close' only through its own socket slot (not the `socket` getter
     // above), and the relay aborts the upstream only on 'close' while !writableEnded.
     override destroy(error?: Error): this {
+        this.stopKeepAlive();
         if (this.destroyed) return this;
         super.destroy(error);
         if (!this.ended) this.emit("close");
@@ -1215,7 +1256,10 @@ class ResponsesWsResponse extends http.ServerResponse {
                         : "Responses upstream error";
                 outbound = JSON.stringify({ ...frame, type: "error", status, error: { type: "server_error", code, message } });
             }
-            if (this.peer.readyState === WebSocket.OPEN) this.peer.send(outbound, { binary: false });
+            if (this.peer.readyState === WebSocket.OPEN) {
+                this.peer.send(outbound, { binary: false });
+                this.lastClientActivityAt = Date.now();
+            }
         }
         if (this.readOffset > 0 && (this.readOffset >= this.buffer.length || this.readOffset >= 64 * 1024)) {
             this.buffer = this.buffer.slice(this.readOffset);
@@ -1267,6 +1311,7 @@ class ResponsesWsResponse extends http.ServerResponse {
                 this.peer.send(JSON.stringify({ ...details, error, type: "error", status }));
             }
         }
+        this.stopKeepAlive();
         this.ended = true;
         this.buffer = "";
         this.emit("finish");

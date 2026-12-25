@@ -386,3 +386,69 @@ test("#5698 (G): tier-3 condense escalates ahead of T1/T2 while stalled", () => 
   assert.equal(unstalled.nudge.tier, 1, `reason: ${unstalled.nudge.reason}`);
   assert.doesNotMatch(unstalled.nudge.reason ?? "", /\[T1 harvest stall\]/);
 });
+
+test("#5698 (H) first-principles overflow invariant: huge T1 backlog under EMERGENCY is NEVER starved by tiny sub-threshold T2", () => {
+  const core = createCore();
+  const config = buildConfig({
+    modelContextLimit: 300_000,
+    nudge: {
+      maxContextLimitPct: 0.9,
+      minContextLimitPct: 0.45,
+      frequency: 1,
+      iterationThreshold: 15,
+      force: "soft",
+      growthRatio: 0.05,
+      growthFloor: 6000,
+      growthCap: 50000,
+      minGrowthFloor: 5000,
+      minGrowthRatio: 0.45,
+      emergencyThresholdPct: 0.95,
+    },
+  });
+  // Reproduce live 01a2ac9a failure: 300k window, t2Pen ~ 15k (tiny), t1Eff ~ 500k+ (massive),
+  // usage = 166% (EMERGENCY), t1HarvestStall = true.
+  const messages = Array.from({ length: 40 }, (_, i) =>
+    textMessage(i % 2 === 0 ? "user" : "assistant", `m${i}`, `payload ${i} `.repeat(4500)),
+  );
+  const tinyBlocks = t1Blocks([["m0"], ["m1"], ["m2"]], 18_000); // ~13.5k tok total (< 10% of 300k & < tier2Threshold)
+  const stalled = {
+    ...createInitialState(),
+    blocks: tinyBlocks,
+    nudge: { ...createInitialState().nudge, t1HarvestStall: true },
+  };
+  const turn = core.processTurn({
+    messages,
+    state: stalled,
+    config,
+    tokenCount: 498_000,
+  });
+  assert.equal(turn.nudge.shouldInject, true, `reason: ${turn.nudge.reason}`);
+  assert.equal(turn.nudge.tier, 1, `EMERGENCY must pick massive T1 instead of starving on tiny T2: ${turn.nudge.reason}`);
+  assert.match(turn.nudge.reason ?? "", /EMERGENCY T1/);
+});
+
+test("pressureDeferredNoSample: never defers EMERGENCY at >=200% estimate while preserving <200% #5865 hold", () => {
+  const core = createCore();
+  const config = buildConfig({ modelContextLimit: 300_000 });
+  const messages = makeMessages(30);
+  const state = createInitialState();
+
+  const extreme = core.processTurn({
+    messages,
+    state,
+    config,
+    tokenCount: 650_000,
+    tokenCountSource: "estimate",
+  });
+  assert.equal(extreme.nudge.shouldInject, true, `>=200% estimate must not defer: ${extreme.nudge.reason}`);
+  assert.equal(extreme.nudge.tier, 1);
+
+  const moderate = core.processTurn({
+    messages,
+    state,
+    config,
+    tokenCount: 295_000,
+    tokenCountSource: "estimate",
+  });
+  assert.equal(moderate.nudge.shouldInject, false, `<200% estimate keeps #5865 hold: ${moderate.nudge.reason}`);
+});
