@@ -81,6 +81,31 @@ export function createSseFramer(): {
     return { push, finish };
 }
 
+/** Read complete SSE frames from a response body stream.
+ *
+ *  Transport failures surface as thrown errors instead of clean EOF, so a
+ *  broken stream cannot masquerade as a normal completion. Frames already
+ *  yielded stay observable, and the reader lock is released on every exit. */
+export async function* readSseFrames(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    const framer = createSseFramer();
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            for (const raw of framer.push(decoder.decode(value, { stream: true }))) {
+                if (raw.trim().length > 0) yield raw;
+            }
+        }
+        for (const raw of framer.finish()) {
+            if (raw.trim().length > 0) yield raw;
+        }
+    } finally {
+        reader.releaseLock();
+    }
+}
+
 /** Data fields of one already-framed, LF-normalized SSE event form ONE
  * payload, joined by LF. Remove only the optional first space after `:`;
  * indentation and empty fields are part of the payload. */

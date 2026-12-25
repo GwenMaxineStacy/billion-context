@@ -13,6 +13,20 @@ async function collect(round: number, body: string): Promise<ParsedStreamEvent[]
     return events;
 }
 
+function erroringStream(firstChunk: string): ReadableStream<Uint8Array> {
+    let calls = 0;
+    return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            calls++;
+            if (calls === 1) {
+                controller.enqueue(new TextEncoder().encode(firstChunk));
+                return;
+            }
+            throw new Error("simulated network drop on second read");
+        },
+    });
+}
+
 test("parseStream: basic event sequence maps to text/reasoning/usage/done", async () => {
     const events = await collect(1, [
         '{"type":"text-delta","text":"hel"}',
@@ -29,6 +43,19 @@ test("parseStream: basic event sequence maps to text/reasoning/usage/done", asyn
     assert.equal((events[4] as any).finishReason, "stop");
     assert.equal((events[4] as any).thinking, true);
     assert.ok(!(events[4] as any).suppressCompletion);
+});
+
+test("parseStream: upstream read() errors propagate after yielding prior text", async () => {
+    const adapter = createCommandcodeAdapter({ model: "m", messages: [], stream: true });
+    const firstChunk = '{"type":"text-delta","text":"before-drop"}\n';
+    const events: ParsedStreamEvent[] = [];
+    await assert.rejects(async () => {
+        for await (const ev of adapter.parseStream(erroringStream(firstChunk), 1)) {
+            events.push(ev);
+        }
+    }, /simulated network drop/);
+    const text = events.find((e) => e.kind === "text");
+    assert.ok(text && text.kind === "text" && text.delta === "before-drop", "pre-drop text yielded before the read error propagated");
 });
 
 test("parseStream: every raw byte stays a bare JSONL line (no SSE framing)", async () => {

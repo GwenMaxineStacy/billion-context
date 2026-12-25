@@ -110,7 +110,16 @@ for (const pretty of [false, true]) {
 for (const interrupted of [false, true]) {
     test(`Google array retains complete-prefix output before an ${interrupted ? "interrupted" : "incomplete"} element`, async () => {
         const wire = `[${JSON.stringify(first)},${JSON.stringify(middle)},{"candidates":[{"content":{"parts":[{"text":"unfinished`;
-        const events = await collect(wire, 19, interrupted);
+        const events: ParsedStreamEvent[] = [];
+        if (interrupted) {
+            await assert.rejects(async () => {
+                for await (const event of createGoogleAdapter({}).parseStream(arrayStream(Buffer.from(wire), 19, true), 1)) {
+                    events.push(event);
+                }
+            }, /Synthetic stream interruption/);
+        } else {
+            events.push(...await collect(wire, 19, false));
+        }
         assert.deepEqual(forwarded(events), [first, middle]);
         assert.equal(events.filter(event => event.kind === "done").length, 0);
         assert.ok(!JSON.stringify(events).includes("unfinished"));

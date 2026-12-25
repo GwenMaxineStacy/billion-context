@@ -30,13 +30,7 @@ async function* iterJsonlLines(stream: ReadableStream<Uint8Array>): AsyncGenerat
     let buf = "";
     try {
         while (true) {
-            let done: boolean;
-            let value: Uint8Array | undefined;
-            try {
-                ({ done, value } = await reader.read());
-            } catch {
-                break;
-            }
+            const { done, value } = await reader.read();
             if (done) break;
             buf += decoder.decode(value, { stream: true });
             buf = buf.replace(/\r\n|\r/g, "\n");

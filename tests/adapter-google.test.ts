@@ -17,6 +17,20 @@ async function collect(adapter: CompressLoopAdapter, body: string): Promise<Pars
     return events;
 }
 
+function erroringStream(firstChunk: string): ReadableStream<Uint8Array> {
+    let calls = 0;
+    return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            calls++;
+            if (calls === 1) {
+                controller.enqueue(new TextEncoder().encode(firstChunk));
+                return;
+            }
+            throw new Error("simulated network drop on second read");
+        },
+    });
+}
+
 function frameJson(buf: Buffer | undefined): Record<string, unknown> {
     assert.ok(buf, "frame buffer present");
     const m = /^data: ([\s\S]*)\n\n$/.exec(buf.toString("utf8"));
@@ -252,6 +266,30 @@ test("google parseStream: the JSON-array streaming form yields the same events",
     assert.ok(text && text.kind === "text" && text.delta === "array form", "text came through the array form");
     const done = events.find((e) => e.kind === "done");
     assert.ok(done && done.kind === "done" && done.finishReason === "STOP", "finish reason came through the array form");
+});
+
+test("google parseStream: SSE upstream read() errors propagate after yielding prior text", async () => {
+    const firstChunk = sse({ candidates: [{ content: { role: "model", parts: [{ text: "before-drop" }] }, index: 0 }] });
+    const events: ParsedStreamEvent[] = [];
+    await assert.rejects(async () => {
+        for await (const ev of createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview").parseStream(erroringStream(firstChunk), 1)) {
+            events.push(ev);
+        }
+    }, /simulated network drop/);
+    const text = events.find((e) => e.kind === "text");
+    assert.ok(text && text.kind === "text" && text.delta === "before-drop", "pre-drop text yielded before the read error propagated");
+});
+
+test("google parseStream: JSON-array upstream read() errors propagate after yielding prior text", async () => {
+    const firstChunk = `[${JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "before-drop" }] }, index: 0 }] })},`;
+    const events: ParsedStreamEvent[] = [];
+    await assert.rejects(async () => {
+        for await (const ev of createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview").parseStream(erroringStream(firstChunk), 1)) {
+            events.push(ev);
+        }
+    }, /simulated network drop/);
+    const text = events.find((e) => e.kind === "text");
+    assert.ok(text && text.kind === "text" && text.delta === "before-drop", "pre-drop text yielded before the read error propagated");
 });
 
 test("google emit*: text, tool call and completion frames carry the documented shape", () => {

@@ -757,7 +757,7 @@ test("F4 (network drop): responses parseStream propagates upstream read() errors
     assert.ok(textEv, "pre-drop text yielded before the read error propagated to core");
 });
 
-test("F4 (network drop): openai parseStream completes normally when upstream read() throws", async () => {
+test("F4 (network drop): openai parseStream propagates upstream read() errors after yielding prior text", async () => {
     const firstChunk = `data: ${JSON.stringify({
         id: "c1",
         object: "chat.completion.chunk",
@@ -765,20 +765,57 @@ test("F4 (network drop): openai parseStream completes normally when upstream rea
         model: "gpt",
         choices: [{ index: 0, delta: { content: "before-drop" }, finish_reason: null }],
     })}\n\n`;
-    const events = await collectParseEvents(createOpenaiAdapter({ model: "gpt" }), erroringStream(firstChunk), 1);
+    const events: ParsedStreamEvent[] = [];
+    await assert.rejects(async () => {
+        for await (const ev of createOpenaiAdapter({ model: "gpt" }).parseStream(erroringStream(firstChunk), 1)) {
+            events.push(ev);
+        }
+    }, /simulated network drop/);
     const textEv = events.find((e) => e.kind === "text");
-    assert.ok(textEv, "pre-drop text yielded; iterator completed normally without rethrowing the read() error");
+    assert.ok(textEv, "pre-drop text yielded before the read error propagated to core");
 });
 
-test("F4 (network drop): anthropic parseStream completes normally when upstream read() throws", async () => {
+test("F4 (network drop): anthropic parseStream propagates upstream read() errors after yielding prior text", async () => {
     const firstChunk = sseLf("content_block_delta", {
         type: "content_block_delta",
         index: 0,
         delta: { type: "text_delta", text: "before-drop" },
     });
-    const events = await collectParseEvents(createAnthropicAdapter({ model: "claude" }), erroringStream(firstChunk), 1);
+    const events: ParsedStreamEvent[] = [];
+    await assert.rejects(async () => {
+        for await (const ev of createAnthropicAdapter({ model: "claude" }).parseStream(erroringStream(firstChunk), 1)) {
+            events.push(ev);
+        }
+    }, /simulated network drop/);
     const textEv = events.find((e) => e.kind === "text");
-    assert.ok(textEv, "pre-drop text yielded; iterator completed normally without rethrowing the read() error");
+    assert.ok(textEv, "pre-drop text yielded before the read error propagated to core");
+});
+
+test("F4 (network drop): runCompressLoop surfaces upstream read() errors after yielding prior output", async () => {
+    const firstChunk = `data: ${JSON.stringify({
+        id: "c1",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "gpt",
+        choices: [{ index: 0, delta: { content: "before-drop" }, finish_reason: null }],
+    })}\n\n`;
+    const chunks: Buffer[] = [];
+    await assert.rejects(async () => {
+        for await (const chunk of runCompressLoop(
+            erroringStream(firstChunk),
+            makeCtx("openai-drop"),
+            { model: "gpt", messages: [], stream: true },
+            { url: "http://mock", headers: {} },
+            createOpenaiAdapter({ model: "gpt" }),
+            buildCompressSystemPrompt(),
+        )) {
+            chunks.push(chunk);
+        }
+    }, /simulated network drop/);
+    assert.ok(
+        Buffer.concat(chunks).toString("utf8").includes("before-drop"),
+        "pre-drop output stayed observable before the error surfaced to the loop consumer",
+    );
 });
 
 test("F5: responses empty upstream → emitCompletion produces response.failed (not fabricated completed)", async () => {
