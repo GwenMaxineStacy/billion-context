@@ -149,6 +149,7 @@ export function withoutDshClientExtensions(parsed: unknown): unknown {
 // #5243: warn-once per model when the live codex model table is unavailable and
 // window sizing falls back to config.toml model_context_window.
 const codexConfigWindowWarned = new Set<string>();
+const CODEX_WINDOW_WARN_CAP = 512;
 
 // #6220: BILI_PLUGIN_BYPASS forces the bypass decision for EVERY request, and
 // both forced states carry an approved risk that must not be silent (decision
@@ -175,6 +176,7 @@ const WEAK_ADOPT_MIN_PREFIX_RATIO = 0.8;
 // session silently never compresses. Keyed by the base id so `|sub:` forks of
 // the same conversation do not repeat the line.
 const messageThreadsWarned = new Set<string>();
+const MESSAGE_THREADS_WARN_CAP = 2048;
 
 // #2986: the derivedFromSessionId link is what keeps a kind child session
 // reachable along its parent chain after a restart — without it the shared
@@ -1344,6 +1346,10 @@ async function handleRequest(
                 : codexAlignedWindow(reqConfig.modelContextLimit, model, req.headers, pluginWindow ?? runtimeWindow ?? launcherWindow, nativeFromFallback);
             if (!operatorWindowTuned && aligned.source === "codex-config-window" && !codexConfigWindowWarned.has(model)) {
                 codexConfigWindowWarned.add(model);
+                if (codexConfigWindowWarned.size > CODEX_WINDOW_WARN_CAP) {
+                    const oldest = codexConfigWindowWarned.values().next().value;
+                    if (oldest !== undefined) codexConfigWindowWarned.delete(oldest);
+                }
                 log("warn", `[codex] model=${model}: no live model table readable under ${process.env.CODEX_HOME || "~/.codex"} (model_catalog_json / models_cache.json missing or invalid) — aligning against config.toml model_context_window; copy your catalog into $CODEX_HOME/models_cache.json for exact sizing`);
             }
             if (aligned.clamped) {
@@ -2077,6 +2083,10 @@ async function handleRequest(
             const baseId = sessionId.split("|sub:")[0];
             if (!messageThreadsWarned.has(baseId)) {
                 messageThreadsWarned.add(baseId);
+                if (messageThreadsWarned.size > MESSAGE_THREADS_WARN_CAP) {
+                    const oldest = messageThreadsWarned.values().next().value;
+                    if (oldest !== undefined) messageThreadsWarned.delete(oldest);
+                }
                 loggerLog("warn", `[${baseId}] Anthropic message threads are on (anthropic-beta message-threads-*): the upstream holds the history and each request carries only the newest message(s), so bili cannot compress this session; for OMP set PI_ANTHROPIC_MESSAGE_THREADS=0 (#6088)`);
             }
         }

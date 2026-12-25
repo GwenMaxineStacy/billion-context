@@ -256,7 +256,7 @@ export async function compressLoopResponsesJson(
             headers: requestOptions.headers,
             body: roundBody,
             ...(ctx.proxyUrl ? { dispatcher: proxyDispatcher(ctx.proxyUrl) } : {}),
-        }, undefined, undefined, (info) => {
+        }, undefined, ctx.signal, (info) => {
             // #189: correlate the rejection with the rewrite that preceded it.
             const lc = lastCompressSuffix(ctx.session.lastCompress);
             ctx.log(`[acp-proxy: responses upstream rejected replay (HTTP ${info.status}: ${info.detail.slice(0, 120)}); likely provider risk-control — retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}]`);

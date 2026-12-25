@@ -355,6 +355,60 @@ export function restampRefsToLedger(
 
   state.messageRefs = { byRaw, byRef };
   state.refLedgerAligned = true;
+  // Atomically remap every ref-keyed structure on CompressionState whenever
+  // restamp moved an existing ref to a new seat so view latches, emergency
+  // clips, deferred renders, token snapshots, dead/orphan refs, and block
+  // bounds never silently detach mid-prefix.
+  if (out.superseded.size > 0) {
+    const oldToNew = new Map<string, string>();
+    for (const [oldRef, rawId] of out.superseded) {
+      const newRef = byRaw[rawId];
+      if (newRef !== undefined && newRef !== oldRef) {
+        oldToNew.set(oldRef, newRef);
+      }
+    }
+    if (oldToNew.size > 0) {
+      const mapRef = (r: string): string => oldToNew.get(r) ?? r;
+      if (state.tokenSnapshot && Object.keys(state.tokenSnapshot).length > 0) {
+        const nextSnap: Record<string, number> = {};
+        for (const [k, v] of Object.entries(state.tokenSnapshot)) {
+          nextSnap[mapRef(k)] = v;
+        }
+        state.tokenSnapshot = nextSnap;
+      }
+      if (state.viewLatches && Object.keys(state.viewLatches).length > 0) {
+        const nextLatches: NonNullable<CompressionState["viewLatches"]> = {};
+        for (const [k, v] of Object.entries(state.viewLatches)) {
+          nextLatches[mapRef(k)] = v;
+        }
+        state.viewLatches = nextLatches;
+      }
+      if (state.emergencyTruncateLatch && state.emergencyTruncateLatch.length > 0) {
+        state.emergencyTruncateLatch = state.emergencyTruncateLatch.map((e) => ({
+          ...e,
+          ref: mapRef(e.ref),
+        }));
+      }
+      if (state.renderDeferredRefs && state.renderDeferredRefs.length > 0) {
+        state.renderDeferredRefs = [...new Set(state.renderDeferredRefs.map(mapRef))];
+      }
+      if (state.deadRefs && state.deadRefs.length > 0) {
+        state.deadRefs = [...new Set(state.deadRefs.map(mapRef))];
+      }
+      if (state.hiddenOrphanRefs && state.hiddenOrphanRefs.length > 0) {
+        state.hiddenOrphanRefs = [...new Set(state.hiddenOrphanRefs.map(mapRef))];
+      }
+      if (state.blocks && state.blocks.length > 0) {
+        state.blocks = state.blocks.map((b) => {
+          const nextStart = b.startRef !== undefined ? (oldToNew.get(b.startRef) ?? b.startRef) : undefined;
+          const nextEnd = b.endRef !== undefined ? (oldToNew.get(b.endRef) ?? b.endRef) : undefined;
+          return nextStart !== b.startRef || nextEnd !== b.endRef
+            ? { ...b, ...(nextStart !== undefined ? { startRef: nextStart } : {}), ...(nextEnd !== undefined ? { endRef: nextEnd } : {}) }
+            : b;
+        });
+      }
+    }
+  }
   // #5608-C: alignment moves OLD refs up onto higher ledger seats (seq+1);
   // raise the visibility mark so none of them suddenly gains a time attribute
   // without a real fold (that would rewrite cached prefix bytes — exactly the

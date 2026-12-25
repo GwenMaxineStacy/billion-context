@@ -74,8 +74,12 @@ class ResponseSink {
     private v1Buf = "";
 
     private constructor(private readonly res: http.ServerResponse) {
-        this.rawWrite = res.write.bind(res);
-        this.rawEnd = res.end.bind(res);
+        this.rawWrite = typeof res.write === "function"
+            ? res.write.bind(res)
+            : ((() => true) as unknown as typeof http.ServerResponse.prototype.write);
+        this.rawEnd = typeof res.end === "function"
+            ? res.end.bind(res)
+            : ((() => res) as unknown as typeof http.ServerResponse.prototype.end);
 
         res.write = ((chunk?: unknown, a?: unknown, b?: unknown): boolean => {
             if (this.watchdogRearm) {
@@ -199,6 +203,7 @@ class ResponseSink {
         // Stop any earlier keepalive interval before re-arming.
         this.keepaliveStop?.();
         let baseline = sock.bytesWritten;
+        let lastActivityAt = Date.now();
         let warned = false;
         let stopped = false;
         const stop = (): void => {
@@ -214,13 +219,18 @@ class ResponseSink {
                     stop();
                     return;
                 }
+                const now = Date.now();
                 const written = this.res.socket.bytesWritten;
                 if (written > baseline) {
                     baseline = written;
+                    lastActivityAt = now;
                     return;
                 }
+                if (now - lastActivityAt < idleMs) return;
                 if (!this.atLineBoundary) return;
                 this.writeKeepalive(": bili-keepalive\n\n");
+                lastActivityAt = now;
+                baseline = this.res.socket.bytesWritten;
                 if (!warned) {
                     warned = true;
                     log("info", `[${sid}] stream silent ${idleMs}ms — holding client with SSE keep-alive comments past its undici body timeout (#1647)`);
@@ -234,6 +244,7 @@ class ResponseSink {
 
     beginPreflightHold(stream: boolean, sid: string, log: (level: string, msg: string) => void): (() => void) | undefined {
         if (this.res.headersSent || this.res.destroyed || this.res.writableEnded) return undefined;
+        if ((this.res as unknown as Record<symbol, unknown>)[SKIP_SSE_KEEPALIVE_PROP] === true) return undefined;
         const keepAlive = stream ? ": bili-preflight\n\n" : " ";
         try {
             if (stream) {
@@ -251,11 +262,15 @@ class ResponseSink {
         }
         log("info", `[${sid}] preflight still running after ${knobPreflightHoldGraceMs()}ms grace — committed early ${stream ? "SSE" : "JSON"} headers + keep-alive to hold the client (#568)`);
         try {
-            this.res.write(keepAlive);
+            this.writeKeepalive(keepAlive);
         } catch { /* client gone */ }
         const iv = setInterval(() => {
             try {
-                this.res.write(keepAlive);
+                if (this.res.destroyed || this.res.writableEnded) {
+                    clearInterval(iv);
+                    return;
+                }
+                this.writeKeepalive(keepAlive);
             } catch {
                 clearInterval(iv);
             }

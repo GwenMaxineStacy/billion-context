@@ -1641,6 +1641,11 @@ const nudgeNode: PipelineNode = {
     });
 
     let stamped = { ...io.state.nudge };
+    const nextHoldStreak =
+      ctx.tokenCountSource === "estimate"
+        ? (io.state.nudge.estimateHoldStreak ?? 0) + 1
+        : 0;
+    stamped.estimateHoldStreak = nextHoldStreak > 0 ? nextHoldStreak : undefined;
 
     // #3674: every nudge reference is a LOW-WATER mark — it may only ride
     // DOWN with the observed token count, never up. Growth therefore always
@@ -2422,7 +2427,6 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     input.tokenCountSource === "estimate"
       ? (state.nudge.estimateHoldStreak ?? 0) + 1
       : 0;
-  state.nudge.estimateHoldStreak = estimateHoldStreak > 0 ? estimateHoldStreak : undefined;
   const maxEstimateHoldRounds = Math.max(
     0,
     Math.floor(config.nudge.maxEstimateHoldRounds ?? 2),

@@ -1165,7 +1165,7 @@ export function resolveSnapshotShadow(env: NodeJS.ProcessEnv = process.env, file
     const raw = env.BILI_SNAPSHOT_SHADOW?.trim().toLowerCase();
     if (raw === "1" || raw === "true" || raw === "on") return true;
     if (raw === "0" || raw === "false" || raw === "off") return false;
-    return typeof fileShadow === "boolean" ? fileShadow : true;
+    return typeof fileShadow === "boolean" ? fileShadow : false;
 }
 
 /** SQLite engine self-download switch (#2833): env BILI_SQLITE_AUTO_DOWNLOAD

@@ -207,7 +207,7 @@ function sentMessages(h: Harness, i: number): { role: string; content: unknown }
 
 /** stake 1 — knob resolution matrix. */
 test("snapshot shadow knob: env > file > default-on, garbage never throws", () => {
-    assert.equal(resolveSnapshotShadow({} as NodeJS.ProcessEnv, undefined), true, "default on");
+    assert.equal(resolveSnapshotShadow({} as NodeJS.ProcessEnv, undefined), false, "default off (avoids wasted per-turn shadow render+hash)");
     assert.equal(resolveSnapshotShadow({} as NodeJS.ProcessEnv, false), false, "file false honored");
     assert.equal(resolveSnapshotShadow({} as NodeJS.ProcessEnv, true), true, "file true honored");
     assert.equal(resolveSnapshotShadow({ BILI_SNAPSHOT_SHADOW: "0" } as NodeJS.ProcessEnv, true), false, "env off wins over file on");
@@ -277,7 +277,7 @@ test("snapshot shadow: observes armed folds, outbound identical to baseline, sur
     assert.ok(baseline.length >= 3, "baseline captured both requests");
 
     await withHarness(async (h) => {
-        delete process.env.BILI_SNAPSHOT_SHADOW; // default ON
+        process.env.BILI_SNAPSHOT_SHADOW = "1"; // explicitly opt-in to test shadow observation
         const history = conversation();
         await turn(h, "s-obs", history.map((m) => ({ ...m })));
         await turn(h, "s-obs", [...history.map((m) => ({ ...m })), { role: "user", content: "TAIL_A follow up question about the work" }]);
@@ -312,6 +312,7 @@ test("snapshot shadow: observes armed folds, outbound identical to baseline, sur
 
 /** stake 4 — degrade accounting: known costs never light the error bar. */
 test("snapshot shadow: epoch-rewrite degrades without error-class entries", async () => {
+    process.env.BILI_SNAPSHOT_SHADOW = "1";
     await withHarness(async (h) => {
         const history = conversation();
         await turn(h, "s-seam", history.map((m) => ({ ...m })));
@@ -338,6 +339,7 @@ test("snapshot shadow: epoch-rewrite degrades without error-class entries", asyn
 
 /** stake 6 — status/errors: an erroring session drives the aggregate up. */
 test("snapshot shadow: error sessions drive the status aggregate and diagnostics", async () => {
+    process.env.BILI_SNAPSHOT_SHADOW = "1";
     await withHarness(async (h) => {
         const history = conversation();
         await turn(h, "s-ok", history.map((m) => ({ ...m })));

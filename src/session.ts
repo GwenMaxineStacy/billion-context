@@ -96,6 +96,8 @@ export class LazyBlockContents extends Map<string, BlockContent> {
         }
         for (const [id, content] of Object.entries(record)) super.set(id, content);
         this.dropped = false;
+        const resident = sessions.get(this.sessionId);
+        if (resident) residentWeights.delete(resident);
     }
 
     override get(key: string): BlockContent | undefined {
@@ -185,6 +187,8 @@ export function lazyMetadata(
         Object.assign(target, record);
         dropped = false;
         droppedMetadataProxies.delete(proxy);
+        const resident = sessions.get(sessionId);
+        if (resident) residentWeights.delete(resident);
     };
     const proxy = new Proxy(target, {
         get(t, prop, receiver) {
@@ -261,6 +265,8 @@ export function lazyContentStore(
         dropped = false;
         droppedContentStoreProxies.delete(proxy);
         droppedContentStoreKnownRefs.delete(proxy);
+        const resident = sessions.get(sessionId);
+        if (resident) residentWeights.delete(resident);
     };
     const proxy = new Proxy(target, {
         get(t, prop, receiver) {
@@ -1566,6 +1572,11 @@ function stampExisting(existing: Session, meta?: SessionMeta): void {
 /** Shared tail of getSession / getSessionAsync: adopt the reloaded session
  *  into the resident pool, or create a fresh one under the cap guard. */
 function adoptOrCreate(id: string, meta: SessionMeta | undefined, reloaded: Session | null): Session {
+    const raced = sessions.get(id);
+    if (raced) {
+        stampExisting(raced, meta);
+        return raced;
+    }
     if (reloaded) {
         // A memory-miss reload is triggered by a real request: stamp fresh
         // activity, not the restored-from-disk state (#404).
@@ -1704,16 +1715,33 @@ export function totalInFlight(): number {
  *
  *  For single-agent workflows (the common case) there is no contention and
  *  the chain resolves immediately. The cost is one Promise allocation. */
+/** Invalidate cached resident-weight estimate after spilling or re-materializing
+ *  droppable session fields so pool budgeting sees live heap size immediately. */
+export function invalidateSessionWeight(session: Session): void {
+    residentWeights.delete(session);
+}
+
+/** Module-level mutex registry keyed by session id (not per-object) so even
+ *  across eviction/reload boundaries two handles to the same session id cannot
+ *  interleave critical sections. */
+const sessionLockChains = new Map<string, Promise<void>>();
+
 export async function withSessionLock<T>(session: Session, fn: () => T | Promise<T>): Promise<T> {
-    const prev = session.lockChain ?? Promise.resolve();
+    const id = session.id;
+    const prev = sessionLockChains.get(id) ?? Promise.resolve();
     let release!: () => void;
     const done = new Promise<void>((resolve) => { release = resolve; });
-    session.lockChain = prev.then(() => done);
+    const next = prev.then(() => done);
+    sessionLockChains.set(id, next);
+    session.lockChain = next;
     await prev;
     try {
         return await fn();
     } finally {
         release();
+        if (sessionLockChains.get(id) === next) {
+            sessionLockChains.delete(id);
+        }
     }
 }
 
@@ -2312,6 +2340,7 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
     if (!oldestId) return false;
     const s = sessions.get(oldestId)!;
     const graceOverride = isColdLoadGraced(s);
+    const preFlushWeight = sessionWeight(s);
     const ok = getStore().flushSync(s);
     if (!ok) {
         // A prior save does not contain the latest mutations. Keep newer
@@ -2320,12 +2349,12 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
     }
     sessions.delete(oldestId);
     getStore().forgetSessionTracking(oldestId);
-    stampEvictedWeight(oldestId, sessionWeight(s));
+    stampEvictedWeight(oldestId, preFlushWeight);
     // #3126: eviction is the trigger for the empty-view compress window (the
     // session's message bytes live only here; state reloads from disk but the
     // view self-heals only on the next model request). Log it so operators can
     // correlate ctx=0 receipts with the exact moment a session left memory.
-    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${sessionWeight(s)} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", cold-load grace overridden for count-cap admission" : ""})`);
+    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${preFlushWeight} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", cold-load grace overridden for count-cap admission" : ""})`);
     return true;
 }
 

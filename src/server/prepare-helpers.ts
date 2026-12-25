@@ -184,9 +184,21 @@ export function imageReserveFor(
     return learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap, prior) ?? prior;
 }
 
-export const headroomFallbackLogged = new Set<string>();
-export const headroomEffectiveLogged = new Set<string>();
-export const armJudgingWallLogged = new Set<string>();
+class BoundedWarnSet extends Set<string> {
+    constructor(private readonly cap = 2048) { super(); }
+    override add(value: string): this {
+        super.add(value);
+        if (this.size > this.cap) {
+            const oldest = this.values().next().value;
+            if (oldest !== undefined) super.delete(oldest);
+        }
+        return this;
+    }
+}
+
+export const headroomFallbackLogged: Set<string> = new BoundedWarnSet();
+export const headroomEffectiveLogged: Set<string> = new BoundedWarnSet();
+export const armJudgingWallLogged: Set<string> = new BoundedWarnSet();
 
 export function resolveKnownOutputCeiling(
     headers: Record<string, string | string[] | undefined>,

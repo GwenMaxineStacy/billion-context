@@ -159,27 +159,70 @@ function hasNonOpaqueAlpha(data: Uint8Array | Buffer): boolean {
     return false;
 }
 
+interface PendingNativeRescale {
+    mime: RescaledMime;
+    data: Buffer;
+    maxDim: number;
+    resolve: (res: RescaledImage | null) => void;
+    reject: (err: unknown) => void;
+}
+
+let pendingNativeRescales: PendingNativeRescale[] = [];
+let nativeBatchScheduled = false;
+
+function scheduleNativeBatchRescale(
+    native: NonNullable<ReturnType<typeof loadNativeCore>>,
+    mime: RescaledMime,
+    data: Buffer,
+    maxDim: number,
+): Promise<RescaledImage | null> {
+    return new Promise((resolve, reject) => {
+        pendingNativeRescales.push({ mime, data, maxDim, resolve, reject });
+        if (!nativeBatchScheduled) {
+            nativeBatchScheduled = true;
+            queueMicrotask(() => {
+                const batch = pendingNativeRescales;
+                pendingNativeRescales = [];
+                nativeBatchScheduled = false;
+                native
+                    .rescaleImagesBatchAsync(batch.map((b) => ({ mime: b.mime, data: b.data, maxDim: b.maxDim })))
+                    .then((outputs) => {
+                        for (let i = 0; i < batch.length; i++) {
+                            const r = outputs[i];
+                            if (!r) {
+                                batch[i]!.resolve(null);
+                            } else {
+                                batch[i]!.resolve({
+                                    base64: r.data.toString("base64"),
+                                    width: r.width,
+                                    height: r.height,
+                                    origWidth: r.origWidth,
+                                    origHeight: r.origHeight,
+                                    origBytes: r.origBytes,
+                                    newBytes: r.newBytes,
+                                    mime: r.mime,
+                                    fresh: true,
+                                });
+                            }
+                        }
+                    })
+                    .catch((err) => {
+                        for (const item of batch) item.reject(err);
+                    });
+            });
+        }
+    });
+}
+
 async function doRescale(mime: RescaledMime, b64: string, origBytes: number, maxDim: number): Promise<RescaledImage | null> {
     try {
         const rawBytes = Buffer.from(b64, "base64");
-        // Prefer Rust SIMD rescaler (fast_image_resize + image on worker thread
-        // pool — 30-60x faster than JS jimp and keeps event loop free).
+        // Prefer Rust SIMD rescaler (fast_image_resize + Rayon worker pool).
+        // Microtask batching coalesces every image in a turn into ONE N-API
+        // call so multi-screenshot turns run across all CPU cores in parallel.
         const native = loadNativeCore();
         if (native !== null) {
-            const batch = await native.rescaleImagesBatchAsync([{ mime, data: rawBytes, maxDim }]);
-            const r = batch[0];
-            if (!r) return null;
-            return {
-                base64: r.data.toString("base64"),
-                width: r.width,
-                height: r.height,
-                origWidth: r.origWidth,
-                origHeight: r.origHeight,
-                origBytes: r.origBytes,
-                newBytes: r.newBytes,
-                mime: r.mime,
-                fresh: true,
-            };
+            return await scheduleNativeBatchRescale(native, mime, rawBytes, maxDim);
         }
         const mod = await loadJimp();
         if (mod === null) return null;
@@ -666,67 +709,68 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
             nameByCallId.set(i.call_id, i.name);
         }
     }
-    const out: unknown[] = [];
-    for (const item of items) {
-        const i = asPart(item);
-        // Structural loop guard, item form: an output answering a
-        // acp_read_original_image call carries the original image by design.
-        if (i && (i.type === "function_call_output" || i.type === "custom_tool_call_output")
-            && typeof i.call_id === "string"
-            && nameByCallId.get(i.call_id) === READ_ORIGINAL_IMAGE_TOOL_NAME) {
-            out.push(item);
-            continue;
-        }
-        // Loop carrier message for acp_read_original_image: the original image
-        // rides an ephemeral user message (no call_id); exempt it structurally
-        // by its text marker so a re-request never shrinks the original again.
-        if (i?.type === "message" && Array.isArray(i.content)
-            && i.content.some((part) => {
-                const p = asPart(part);
-                return p?.type === "input_text" && typeof p.text === "string" && p.text.startsWith("[bili] 原图");
-            })) {
-            out.push(item);
-            continue;
-        }
-        // Image-bearing shapes on the Responses wire: user/message items
-        // (content array) and tool outputs (output array — see
-        // responsesToolImageParts, which models both).
-        const partsKey = i?.type === "message" ? "content" : i?.type === "function_call_output" || i?.type === "custom_tool_call_output" ? "output" : undefined;
-        if (partsKey !== undefined && i !== undefined && Array.isArray(i[partsKey])) {
-            const parts = i[partsKey] as unknown[];
-            const changed: unknown[] = [];
-            let any = false;
-            for (let index = 0; index < parts.length; index++) {
-                const part = parts[index];
-                const p = asPart(part);
-                const next = asPart(parts[index + 1]);
-                const alreadyAnnotated = next?.type === "input_text"
-                    && typeof next.text === "string"
-                    && next.text.startsWith("[bili][resized]");
-                if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
-                    const d = parseDataUrl(p.image_url);
-                    if (d && !alreadyAnnotated && !(partsKey === "output" && matchesOriginalImageReceipt(d.base64, parts))) {
-                        const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
-                        if (r) {
-                            any = true;
-                            const ref = await refForItemBytes(ctx.session, d.mediaType, d.base64);
-                            logCompression(ctx, ref, r);
-                            changed.push({ ...p, image_url: `data:${r.mime};base64,${r.base64}` });
-                            changed.push({ type: "input_text", text: noteFor(ctx, ref, r) });
-                            continue;
+    return await Promise.all(
+        items.map(async (item) => {
+            const i = asPart(item);
+            // Structural loop guard, item form: an output answering a
+            // acp_read_original_image call carries the original image by design.
+            if (i && (i.type === "function_call_output" || i.type === "custom_tool_call_output")
+                && typeof i.call_id === "string"
+                && nameByCallId.get(i.call_id) === READ_ORIGINAL_IMAGE_TOOL_NAME) {
+                return item;
+            }
+            // Loop carrier message for acp_read_original_image: the original image
+            // rides an ephemeral user message (no call_id); exempt it structurally
+            // by its text marker so a re-request never shrinks the original again.
+            if (i?.type === "message" && Array.isArray(i.content)
+                && i.content.some((part) => {
+                    const p = asPart(part);
+                    return p?.type === "input_text" && typeof p.text === "string" && p.text.startsWith("[bili] 原图");
+                })) {
+                return item;
+            }
+            // Image-bearing shapes on the Responses wire: user/message items
+            // (content array) and tool outputs (output array — see
+            // responsesToolImageParts, which models both).
+            const partsKey = i?.type === "message" ? "content" : i?.type === "function_call_output" || i?.type === "custom_tool_call_output" ? "output" : undefined;
+            if (partsKey !== undefined && i !== undefined && Array.isArray(i[partsKey])) {
+                const parts = i[partsKey] as unknown[];
+                const partResults = await Promise.all(
+                    parts.map(async (part, index) => {
+                        const p = asPart(part);
+                        const next = asPart(parts[index + 1]);
+                        const alreadyAnnotated = next?.type === "input_text"
+                            && typeof next.text === "string"
+                            && next.text.startsWith("[bili][resized]");
+                        if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
+                            const d = parseDataUrl(p.image_url);
+                            if (d && !alreadyAnnotated && !(partsKey === "output" && matchesOriginalImageReceipt(d.base64, parts))) {
+                                const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
+                                if (r) {
+                                    const ref = await refForItemBytes(ctx.session, d.mediaType, d.base64);
+                                    logCompression(ctx, ref, r);
+                                    return [
+                                        { ...p, image_url: `data:${r.mime};base64,${r.base64}` },
+                                        { type: "input_text", text: noteFor(ctx, ref, r) },
+                                    ];
+                                }
+                            }
                         }
-                    }
+                        return [part];
+                    }),
+                );
+                let any = false;
+                const changed: unknown[] = [];
+                for (let index = 0; index < partResults.length; index++) {
+                    const group = partResults[index]!;
+                    if (group.length > 1 || group[0] !== parts[index]) any = true;
+                    changed.push(...group);
                 }
-                changed.push(part);
+                if (any) return { ...i, [partsKey]: changed };
             }
-            if (any) {
-                out.push({ ...i, [partsKey]: changed });
-                continue;
-            }
-        }
-        out.push(item);
-    }
-    return out;
+            return item;
+        }),
+    );
 }
 
 // ---------------------------------------------------------------------------

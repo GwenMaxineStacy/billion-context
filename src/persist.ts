@@ -38,7 +38,7 @@ import { registerSessionStoreHooks } from "./session-store-hook.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
 import { restampRefsToLedger, restampContentStore } from "acp-kernel";
-import { LazyBlockContents, droppedContentStoreRefs, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
+import { LazyBlockContents, droppedContentStoreRefs, invalidateSessionWeight, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
@@ -4072,6 +4072,7 @@ export class SessionStore {
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
         this.dropResidentContentStore(session);
+        invalidateSessionWeight(session);
     }
 
     /** #4788 D2/D1-A: stamp that the disk copy of id now covers the given
@@ -4121,6 +4122,7 @@ export class SessionStore {
             // #3133: drop the armed microtask (token mismatch below) — this
             // sync build subsumes it; later mutations re-arm on their own.
             this.writerOffPending.delete(session.id);
+            this.durabilityArms.delete(session.id);
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
             const rec = this.guardedBuild(session)();
             this.maybeCutForkBase(session);
@@ -4132,17 +4134,11 @@ export class SessionStore {
                 this.dropResidentBlockContents(session);
                 this.dropResidentMetadata(session);
                 this.dropResidentContentStore(session);
+                invalidateSessionWeight(session);
             } else {
-                // #7474 P2 (ruling 7439): the build above deliberately did NOT
-                // land in the unified store (the op log is the transcript
-                // authority), so the droppable-field discharge — which
-                // reconstructs thinned fields FROM that store — must not run:
-                // a thinned resident metadata/block-content would 502 on the
-                // next turn's re-materialization (#4788 D2). The session keeps
-                // its full residency for its lifetime; the flow table already
-                // holds the same bytes on disk.
                 this.lastSaveLanded.set(session.id, true);
             }
+            this.drainFlushWaiters(session.id, true);
             return;
         }
         // #6793-review: full-build path (store.writeNow) never consults the
@@ -4419,6 +4415,15 @@ export class SessionStore {
         this.writerOffPending.delete(id);
         this.durabilityArms.delete(id);
         this.egressFrozenIds.delete(id);
+        this.ownCommit.delete(id);
+        this.staleWarnAt.delete(id);
+        this.frozenNoticeAt.delete(id);
+        this.capWarnAt.delete(id);
+        this.forkBaseCut.delete(id);
+        this.sourceFiles.delete(id);
+        this.legacyAliases.delete(id);
+        this.preoomPending.delete(id);
+        this.deferredPostSnapshot.delete(id);
     }
 
     /** Active session IDs currently persisted in the unified SQLite index
@@ -4593,6 +4598,7 @@ export class SessionStore {
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
         this.dropResidentContentStore(session);
+        invalidateSessionWeight(session);
     }
 
     async recoverCompletedFork(id: string): Promise<void> {

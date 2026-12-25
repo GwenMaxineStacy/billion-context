@@ -69,7 +69,6 @@ import { integrityCachePath } from "./storage/integrity-check.js";
 import { StorageEngine } from "./storage/engine.js";
 import { migrateV1ToV2 } from "./storage/migrate-v2.js";
 import { nativeCoreStatus } from "./native/loader.js";
-import { NativeSessionEngine } from "./native/session-arena.js";
 
 interface CmdResult {
     code: number;
@@ -937,12 +936,11 @@ export async function runStorageV2StatsCommand(opts: { dir?: string; json?: bool
     try {
         const stats = engine.stats();
         const native = nativeCoreStatus();
-        const arenaReady = native.loaded ? NativeSessionEngine.create() !== null : false;
-        const payload = { ...stats, nativeCore: { ...native, arenaReady } };
+        const payload = { ...stats, nativeCore: native };
         if (opts.json) return { code: 0, text: `${JSON.stringify(payload, null, 2)}\n` };
         const lines = [
             `storage v2: ${stats.dbPath} (engine=${stats.engine}, schema=v${stats.schemaVersion})`,
-            `  native core:    ${native.loaded ? `loaded (${native.path}, arena=${arenaReady})` : "pure-ts fallback"}`,
+            `  native core:    ${native.loaded ? `loaded (${native.path})` : "pure-ts fallback"}`,
             `  sessions:       ${stats.sessions}`,
             `  messages:       ${stats.messages}`,
             `  blocks:         ${stats.blocks}`,

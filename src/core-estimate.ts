@@ -1,5 +1,4 @@
-import { countMessageTokens, type CoreMessage } from "acp-kernel";
-import { fastCountTokensCjk } from "./native/session-arena.js";
+import { countMessageTokens, defaultCountTokens, type CoreMessage } from "acp-kernel";
 
 // CJK-aware: the fast chars/4 estimator undercounts CJK ~4x (CJK is ~1
 // token/char), which made the fit check believe an oversized CJK payload
@@ -11,13 +10,23 @@ import { fastCountTokensCjk } from "./native/session-arena.js";
 // #5116/#5130: reuse counts across repeated history and within one turn instead
 // of repeating the CJK-aware token scan. Only `h_` digest ids are cached —
 // test fixtures and reserved ids (`acp_summary_*`) bypass it.
+// Strong-ref bounded LRU keyed by (digest id + length + thinkingTokens) with
+// compact head/tail edge witnesses so entries survive GC without pinning
+// multi-MiB strings in memory.
 interface MessageTokenEstimate {
-    text: string | undefined;
+    head: string;
+    tail: string;
     tokens: number;
 }
-const messageTokenMemo = new Map<string, WeakRef<MessageTokenEstimate>>();
-const MESSAGE_TOKEN_MEMO_CAP = 200_000;
+const messageTokenMemo = new Map<string, MessageTokenEstimate>();
+const MESSAGE_TOKEN_MEMO_CAP = 32_768;
 const KERNEL_MINTED_ID = /^h_[0-9a-f]{16}(?:_\d+)?$/;
+
+function edgeWitness(text: string | undefined): { head: string; tail: string } {
+    if (text === undefined || text.length === 0) return { head: "", tail: "" };
+    if (text.length <= 64) return { head: text, tail: text };
+    return { head: text.slice(0, 32), tail: text.slice(-32) };
+}
 
 export function estimateCoreMessages(messages: CoreMessage[]): number {
     let tokens = 0;
@@ -26,18 +35,21 @@ export function estimateCoreMessages(messages: CoreMessage[]): number {
         if (KERNEL_MINTED_ID.test(id)) {
             const textLength = m.text === undefined ? -1 : m.text.length;
             const key = `${id}|${textLength}|${m.thinkingTokens ?? ""}`;
-            const cached = messageTokenMemo.get(key)?.deref();
-            if (cached !== undefined && cached.text === m.text) {
+            const cached = messageTokenMemo.get(key);
+            const w = edgeWitness(m.text);
+            if (cached !== undefined && cached.head === w.head && cached.tail === w.tail) {
                 tokens += cached.tokens;
                 continue;
             }
-            const counted = countMessageTokens(m, fastCountTokensCjk);
-            if (messageTokenMemo.size >= MESSAGE_TOKEN_MEMO_CAP) messageTokenMemo.clear();
-            const entry = { text: m.text, tokens: counted };
-            messageTokenMemo.set(key, new WeakRef(entry));
+            const counted = countMessageTokens(m, defaultCountTokens);
+            if (messageTokenMemo.size >= MESSAGE_TOKEN_MEMO_CAP) {
+                const oldest = messageTokenMemo.keys().next().value;
+                if (oldest !== undefined) messageTokenMemo.delete(oldest);
+            }
+            messageTokenMemo.set(key, { head: w.head, tail: w.tail, tokens: counted });
             tokens += counted;
         } else {
-            tokens += countMessageTokens(m, fastCountTokensCjk);
+            tokens += countMessageTokens(m, defaultCountTokens);
         }
     }
     return tokens;
@@ -95,7 +107,7 @@ export function estimateRawBodyTokens(parsed: unknown): number {
     while (pending.length > 0) {
         const [value, key] = pending.pop()!;
         if (typeof value === "string") {
-            if (!key || !NON_TEXT_BODY_KEYS.has(key)) tokens += fastCountTokensCjk(value);
+            if (!key || !NON_TEXT_BODY_KEYS.has(key)) tokens += defaultCountTokens(value);
             continue;
         }
         if (Array.isArray(value)) {
@@ -132,7 +144,7 @@ export function estimateRawBodyBreakdown(parsed: unknown): RawBodyBreakdown {
     while (pending.length > 0) {
         const [value, key, bucket] = pending.pop()!;
         if (typeof value === "string") {
-            if (!key || !NON_TEXT_BODY_KEYS.has(key)) buckets[bucket] += fastCountTokensCjk(value);
+            if (!key || !NON_TEXT_BODY_KEYS.has(key)) buckets[bucket] += defaultCountTokens(value);
             continue;
         }
         if (Array.isArray(value)) {

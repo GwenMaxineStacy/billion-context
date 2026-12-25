@@ -1169,6 +1169,24 @@ export function _resetPiDeclaredWindowForTest(): void {
  *  was swapped by maybeIncrementalTurn → restore the stashed original
  *  (or refuse when the stash aged out); any other body is a standalone
  *  full-resend request → as-is. */
+function isMinimalEnvelopeBody(parsed: unknown): boolean {
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const b = parsed as Record<string, unknown>;
+    return b.x_bili_env !== undefined && b.messages === undefined && b.input === undefined && b.contents === undefined;
+}
+
+function headerSessionId(input: string | URL | Request, init: RequestInit | undefined): string | undefined {
+    try {
+        const src = (init?.headers ?? (input instanceof Request ? input.headers : undefined)) as ConstructorParameters<typeof Headers>[0] | undefined;
+        if (src === undefined) return undefined;
+        const h = new Headers(src);
+        const sid = h.get("x-acp-session") ?? h.get("x-bili-session") ?? h.get("x-session-id");
+        return sid && sid.length > 0 ? sid : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
 export function createPiDirectSendGuard(): (url: string, input: string | URL | Request, init: RequestInit | undefined) => Promise<DirectSendPrep> {
     return async (_url, input, init) => {
         let text: string | undefined;
@@ -1188,8 +1206,10 @@ export function createPiDirectSendGuard(): (url: string, input: string | URL | R
         } catch {
             return { outcome: "as-is" };
         }
-        const sid = incrementalEnvelopeConversationId(parsed);
-        if (sid === undefined) return { outcome: "as-is" };
+        const sid = incrementalEnvelopeConversationId(parsed) ?? (isMinimalEnvelopeBody(parsed) ? headerSessionId(input, init) : undefined);
+        if (sid === undefined) {
+            return isMinimalEnvelopeBody(parsed) ? { outcome: "unrestorable" } : { outcome: "as-is" };
+        }
         const body = takePiIncrementalOriginal(sid);
         return body === null ? { outcome: "unrestorable" } : { outcome: "restored", body };
     };
@@ -2073,17 +2093,25 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // the request byte-identical when the envelope can't be stamped.
             const pck = stampPromptCacheKey(event, ctx, agent);
             const out = stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
-            // Plugin envelope (discussions/7978): ride the same outgoing
-            // body the msgid stamp chose — the server strips the field
-            // unconditionally and acts on it only under its egress gate.
-            // Minimal body: when the envelope attaches, the whole vendor
-            // body is replaced by {model, scalars, x_bili_system, x_bili_env}
-            // (owner ruling 2026-11-30 — no messages, no tools; triage is
-            // URL-path driven, the ledger owns the conversation).
-            if (out !== null && typeof out === "object" && !Array.isArray(out)) {
+            // Plugin envelope (discussions/7978): attach even on steady-state
+            // turns where stampMsgIdEnvelope suppressed full msgIds (so `out`
+            // is undefined on pi), falling back to the raw payload object.
+            // Stash the pre-envelope full payload so direct-send fallback on
+            // proxy death can restore it instead of leaking minimal x_bili_env.
+            const rawPayload = (event as { payload?: unknown } | undefined)?.payload;
+            const envelopeCandidate = (out !== null && typeof out === "object" && !Array.isArray(out))
+                ? out
+                : (rawPayload !== null && typeof rawPayload === "object" && !Array.isArray(rawPayload)
+                    ? rawPayload
+                    : undefined);
+            if (envelopeCandidate !== undefined) {
                 try {
-                    const replaced = attachEnvelope(out as Record<string, unknown>, ctx);
-                    if (replaced !== undefined) return replaced;
+                    const replaced = attachEnvelope(envelopeCandidate as Record<string, unknown>, ctx);
+                    if (replaced !== undefined) {
+                        const envSid = sessionIdOf(ctx);
+                        if (envSid && envSid.length > 0) stashPiIncrementalOriginal(envSid, envelopeCandidate);
+                        return replaced;
+                    }
                 } catch {
                     // envelope is best-effort — a throw keeps the legacy path
                 }

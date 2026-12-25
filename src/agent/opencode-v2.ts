@@ -61,7 +61,7 @@ import { logHostEvent } from "./host-log.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
-import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
+import { INCREMENTAL_TURN_ID_HEADER, INCREMENTAL_TURN_MARKER_HEADER, rememberOriginalBody } from "./incremental-client.js";
 import { replaceRequestPayload } from "./native-intercept.js";
 
 // OpenCode V2 TUI renders a synthetic message as a visible Notice row from its description with no
@@ -466,6 +466,12 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             // preserves it) but is INERT: the server pins from the envelope
             // (envPinHandoff overwrites the legacy ids). One line per session,
             // never per turn.
+            // Stash the pre-envelope full body under a turn id so direct-send
+            // fallback on proxy death restores the full request instead of
+            // shipping lane-only `{model, x_bili_env}` upstream (guaranteed 400).
+            const envTurnId = `env-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+            rememberOriginalBody(envTurnId, text);
+            try { req.headers.set(INCREMENTAL_TURN_ID_HEADER, envTurnId); } catch { /* immutable headers -> fail-closed guard still refuses raw x_bili_env */ }
             replaceRequestPayload(e, JSON.stringify(env));
             if (!envelopeStampedSids.has(sid)) {
                 envelopeStampedSids.add(sid);

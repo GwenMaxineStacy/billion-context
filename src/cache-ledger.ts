@@ -20,6 +20,7 @@ import { METADATA_CANONICAL_SYS_FP, METADATA_FOLD_COVERAGE, METADATA_LAST_RESPON
 import { clearPostRebuildAnchor, markDirty, type Session } from "./session.js";
 import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
+import { loadNativeCore } from "./native/loader.js";
 import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCalibrationFactor, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
@@ -1033,10 +1034,10 @@ function seamLcp(a: Buffer, b: Buffer): { lcpBytes: number; msgIndex: number | n
 function byteLcp(a: Buffer, b: Buffer): number {
     const n = Math.min(a.length, b.length);
     if (n === 0 || a[0] !== b[0]) return 0;
-    // Same integer as the naive per-byte walk ("first k bytes equal" is
-    // monotone in k), but binary search over k with native Buffer.compare
-    // views (memcmp, no copies) — consecutive turns share the whole history
-    // as prefix, so the walk was O(body) of interpreter steps every turn.
+    if (n >= 4096) {
+        const native = loadNativeCore();
+        if (native !== null) return native.byteLcpLen(a, b);
+    }
     let lo = 1;
     let hi = n;
     while (lo < hi) {
@@ -2248,6 +2249,10 @@ export function settleUsageReport(
         // local estimator's calibre never self-corrects and the same "fits"
         // verdict re-forwards the same doomed body forever.
         ingestCalibrationPair(session, contextTotal, s.upstream);
+        // #1843 L1: gate vision EMA learning behind !isForeignMembership and
+        // pass contextTotal (never advisor-summed s.total) so colliding foreign
+        // payloads and multi-iteration advisor replies cannot poison image costs.
+        settleImageLearning(session, contextTotal, s.upstream);
         // #1820: a real usage-grade sample supersedes the post-rebuild meter
         // anchor immediately — no need to wait out its prepare budget.
         clearPostRebuildAnchor(session);
@@ -2374,10 +2379,6 @@ export function settleUsageReport(
             }
         }
     }
-    // #1843 L1: the usage total is ground truth for what the route's vision
-    // encoder actually billed — fold any captured image facts into the learned
-    // per-route cost (no-op when the request carried no images or no capture).
-    settleImageLearning(session, s.total, s.upstream);
     // #1592-family seam forensics: pair this settle with the body that was
     // actually sent (noteForwardedBody), then keep it as the next pair's
     // baseline. Lanes without body capture still get the aggregate flag.

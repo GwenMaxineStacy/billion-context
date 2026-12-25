@@ -199,8 +199,7 @@ billion-context/
 │   ├── summarization/            # Decoupled background summarization coordinator
 │   │   └── coordinator.ts        #   Unlocked single-flight background summarization with revisionEpoch CAS commit
 │   ├── native/                   # Optional Rust N-API native core (crates/bili-core + crates/bili-napi) with pure-TS fallback
-│   │   ├── loader.ts             #   Opaque createRequire loader for native/bili-core.<platform>.node (KDD #1 compliant)
-│   │   └── session-arena.ts      #   NativeSessionEngine + fastCountTokensCjk adapter over Rust SessionArena
+│   │   └── loader.ts             #   Opaque createRequire loader for native/bili-core.<platform>.node (KDD #1 compliant)
 │   ├── encrypt.ts                # At-rest encoding: AES-256-GCM (#708) + zstd (#1080), independent
 │   ├── export.ts                 # Session export (block summaries + originals)
 │   ├── preflight.ts              # Preflight compression gate (hold grace, dead-end cooldown)

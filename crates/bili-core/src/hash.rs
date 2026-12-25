@@ -32,6 +32,25 @@ pub fn sha256_batch_hex(items: &[&[u8]]) -> Vec<String> {
     }
 }
 
+/// Fast word-chunked longest common prefix byte length across two byte slices.
+pub fn byte_lcp_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    let chunks = n / 8;
+    for _ in 0..chunks {
+        let wa = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
+        let wb = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+        if wa != wb {
+            break;
+        }
+        i += 8;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,5 +65,13 @@ mod tests {
             sha256_hex(b"hello"),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn lcp_handles_exact_partial_and_empty() {
+        assert_eq!(byte_lcp_len(b"", b"abc"), 0);
+        assert_eq!(byte_lcp_len(b"abcdefgh1234", b"abcdefgh9999"), 8);
+        assert_eq!(byte_lcp_len(b"0123456789abcdef_x", b"0123456789abcdef_y"), 17);
+        assert_eq!(byte_lcp_len(b"same", b"same"), 4);
     }
 }

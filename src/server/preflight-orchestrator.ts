@@ -44,6 +44,15 @@ import {
 type V1InternalMeta = PreflightDeps["v1Meta"];
 
 const preflightGateBlockedLogged = new Set<string>();
+const PREFLIGHT_GATE_LOG_CAP = 2048;
+
+function markPreflightGateBlockedLogged(sessionId: string): void {
+    preflightGateBlockedLogged.add(sessionId);
+    if (preflightGateBlockedLogged.size > PREFLIGHT_GATE_LOG_CAP) {
+        const oldest = preflightGateBlockedLogged.values().next().value;
+        if (oldest !== undefined) preflightGateBlockedLogged.delete(oldest);
+    }
+}
 
 function preflightHoldGraceMs(): number {
     return knobPreflightHoldGraceMs();
@@ -453,7 +462,7 @@ export async function preflightCompressIfNeeded(
     });
     if (!admission.allow) {
         if (!preflightGateBlockedLogged.has(session.id) || admission.blockReason === "abort-cooldown") {
-            preflightGateBlockedLogged.add(session.id);
+            markPreflightGateBlockedLogged(session.id);
             const detail = admission.blockReason === "abort-cooldown"
                 ? `abort-livelock cooldown active (${Math.max(1, Math.ceil((admission.retryAfterMs ?? 0) / 1000))}s remaining)`
                 : admission.blockReason === "compression-managed"
@@ -541,19 +550,6 @@ export async function preflightCompressIfNeeded(
         // would block cannot acquire upstream evidence: use the normal fold
         // path instead, without recording a persistent route refusal.
         const coreTextBytes = estimateCoreMessagesUpperBytes(prepared.processedMessages);
-        if (coreTextBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
-            // #7537 (owner ruling 2026-11-22): NO estimate-based refusal. The
-            // doom math is a local guess multiplied by a window value that is
-            // itself often wrong (fallback windows, #7205) — refusing on their
-            // product killed requests that would have succeeded (#7167/#7382/
-            // #2490/#2847 family). Forward the probe and let the UPSTREAM
-            // answer with its own real numbers; bili logs the local
-            // measurement as evidence next to the passthrough (see the
-            // upstream size-error annotation in relay.ts, same issue).
-            log("warn", `[${session.id}] preflight size profile: core text alone ~${coreTextBytes} bytes (≥ ~${Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
-            log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(prepared.processedMessages)}`);
-            return prepared;
-        }
         const declaredWindow = typeof session.metadata.effectiveContextLimit === "number" && session.metadata.effectiveContextLimit > 0
             ? session.metadata.effectiveContextLimit : 0;
         const probeMeasurement = declaredWindow > 0 && !prepared.sidePassthrough && req.method !== "GET" && req.method !== "HEAD"
@@ -566,6 +562,13 @@ export async function preflightCompressIfNeeded(
             log("warn", `[${session.id}] preflight trigger fired on estimate only (~${Math.round(textChannel)} text + ~${imageTokens} image vs window ${limit}) but this origin/model was locally refused (413) at an equal or wider window — NOT re-forwarding for evidence; falling through to fold/fail-fast (#3846)`);
         } else if (probeBlockedByEgress) {
             log("info", `[${session.id}] estimate-only probe would be refused by the local egress window fuse (~${Math.round(probeMeasurement!.tokens)} tokens); folding before forwarding instead of probing (#2313/#4079)`);
+        } else if (coreTextBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
+            // #7537 (owner ruling 2026-11-22): NO estimate-based refusal. Forward the
+            // probe and let the UPSTREAM answer with its own real numbers; bili logs
+            // the local measurement as evidence next to the passthrough.
+            log("warn", `[${session.id}] preflight size profile: core text alone ~${coreTextBytes} bytes (≥ ~${Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+            log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(prepared.processedMessages)}`);
+            return prepared;
         } else {
             log("info", `[${session.id}] preflight trigger fired on estimate only (~${Math.round(textChannel)} text + ~${imageTokens} image vs window ${limit}); baseline ${session.stats.lastInputTokens} (${session.stats.lastInputTokensSource ?? "unprovenanced"}) carries no current-route upstream evidence — forwarding once to acquire usage/overflow evidence before compressing (#2313)`);
             return prepared;

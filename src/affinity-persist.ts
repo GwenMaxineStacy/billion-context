@@ -38,6 +38,7 @@ let kvWarned = false;
 
 function kvWarnOnce(tag: string, err: unknown): void {
     if (kvWarned) return;
+    kvWarned = true;
     loggerLog("warn", `[prefix-affinity] ${tag} failed — chains stay on the legacy file path for this process (${err instanceof Error ? err.message : String(err)})`);
 }
 

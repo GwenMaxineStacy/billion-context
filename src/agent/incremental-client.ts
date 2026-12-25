@@ -94,9 +94,31 @@ export function createPrepareDirectSend(): (url: string, input: string | URL | R
         } catch {
             turnId = null;
         }
-        if (turnId === null) return { outcome: "as-is" };
-        const body = originalBodyForTurn(turnId);
-        return body === null ? { outcome: "unrestorable" } : { outcome: "restored", body };
+        if (turnId !== null) {
+            const body = originalBodyForTurn(turnId);
+            return body === null ? { outcome: "unrestorable" } : { outcome: "restored", body };
+        }
+        // Fail-closed guard for minimal `x_bili_env` bodies (no messages/input/contents):
+        // even if a lane forgot to stamp x-bili-turn-id, never leak a lane-only
+        // envelope payload straight to the upstream provider for a guaranteed 400.
+        let text: string | undefined;
+        try {
+            if (typeof init?.body === "string") text = init.body;
+            else if (input instanceof Request) text = await input.clone().text();
+        } catch {
+            text = undefined;
+        }
+        if (text && text.includes('"x_bili_env"')) {
+            try {
+                const parsed = JSON.parse(text) as Record<string, unknown>;
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)
+                    && parsed.x_bili_env !== undefined
+                    && parsed.messages === undefined && parsed.input === undefined && parsed.contents === undefined) {
+                    return { outcome: "unrestorable" };
+                }
+            } catch { /* unreadable JSON -> leave as-is */ }
+        }
+        return { outcome: "as-is" };
     };
 }
 

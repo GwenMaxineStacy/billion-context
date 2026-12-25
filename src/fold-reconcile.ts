@@ -1937,8 +1937,8 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             if (session.metadata[METADATA_CLEAN_PASS] !== true) clean = false;
         }
         if (clean) {
-            let nextIds = oldOrder.slice(appended);
-            let nextCanon = positions.canon.slice(appended);
+            let nextIds = oldOrder.slice();
+            let nextCanon = positions.canon.slice();
             for (let i = wireIds.length - appended; i < wireIds.length; i++) {
                 const m = wireById.get(wireIds[i]);
                 if (m === undefined) { clean = false; break; }
@@ -1952,13 +1952,32 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                 }
                 session.metadata[METADATA_POSITIONS] = { ids: nextIds, canon: nextCanon };
                 session.metadata[METADATA_ORDER] = nextIds;
+                // Backfill FoldAnchors for newly folded covered IDs so later
+                // drift passes (1/1.5/2/3/4/SimHash) still have anchors even
+                // after consecutive clean-resend fast-path turns.
+                let anchorCount = Object.keys(anchors).length;
+                let anchorsDirty = false;
+                for (const id of covered) {
+                    if (anchors[id] !== undefined) continue;
+                    const m = wireById.get(id);
+                    if (m === undefined) continue;
+                    if (anchorCount < MAX_ANCHORS) {
+                        anchors[id] = anchorFrom(m);
+                        anchorCount++;
+                        anchorsDirty = true;
+                    } else if (m.toolCallId !== undefined && m.toolCallId !== "") {
+                        anchors[id] = liteToolAnchorFrom(m);
+                        anchorsDirty = true;
+                    }
+                }
                 if (Object.keys(anchors).length > MAX_ORDER) {
                     const keep = new Set(nextIds);
                     for (const id of Object.keys(anchors)) {
                         if (!keep.has(id)) delete anchors[id];
                     }
-                    session.metadata[METADATA_ANCHORS] = anchors;
+                    anchorsDirty = true;
                 }
+                if (anchorsDirty) session.metadata[METADATA_ANCHORS] = anchors;
                 if (((session.metadata[METADATA_DRIFT_STREAK] as number | undefined) ?? 0) !== 0) resetFoldDriftState(session);
                 return { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 };
             }

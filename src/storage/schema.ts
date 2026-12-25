@@ -934,6 +934,7 @@ export function migrateSchema(db: {
     if (sessionCols.length > 0 && !sessionCols.includes("fork_egress_watermark")) {
         db.exec("ALTER TABLE sessions ADD COLUMN fork_egress_watermark INTEGER");
     }
+    ensureProbeIndexes(db);
     if (from >= STORAGE_SCHEMA_VERSION) return { from, to: from };
     let needV8Backfill = false;
     db.transaction(() => {
@@ -1073,13 +1074,17 @@ export function migrateSchema(db: {
     });
     if (needV8Backfill) migrateV8Identities(db);
     db.exec(`PRAGMA user_version = ${STORAGE_SCHEMA_VERSION}`);
+    ensureProbeIndexes(db);
+    return { from, to: STORAGE_SCHEMA_VERSION };
+}
+
+function ensureProbeIndexes(db: {
+    exec(sql: string): void;
+    prepare(sql: string): { get(...args: unknown[]): unknown };
+}): void {
     // #7574: idx_conversations_session ships inside STORAGE_DDL_V1, so only
-    // a database BORN on a current build ever had it — a library that
-    // climbed to its user_version from an earlier release took the versioned
-    // steps above and never the v1 DDL, so every conversations(session_id)
-    // lookup stayed a full scan. Probe the index itself and create it on the
-    // first open that misses it (the table exists on every path: v1 DDL on a
-    // fresh file, the `from < 3` step, or already).
+    // a database BORN on a current build ever had it — probe-first ensures
+    // pre-existing user_version=12 DBs receive it as well.
     const hasConversations = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversations'")
         .get();
@@ -1089,9 +1094,6 @@ export function migrateSchema(db: {
     if (hasConversations && hasConversationsIndex === undefined) {
         db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_session ON conversations(session_id)");
     }
-    // Covering egress indexes (probe-first for pre-existing DBs): eliminates
-    // temp B-tree sorts on `egress_state`/`egress_block_state` `ORDER BY pos`
-    // and full per-session scans inside `assertStateTwinOfFlow`.
     const hasEgressStateTable = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_state'")
         .get();
@@ -1105,7 +1107,6 @@ export function migrateSchema(db: {
     if (hasEgressBlockStateTable) {
         db.exec("CREATE INDEX IF NOT EXISTS idx_egress_block_state_pos ON egress_block_state (session_id, pos)");
     }
-    return { from, to: STORAGE_SCHEMA_VERSION };
 }
 
 /** Same v7 shape as the wireIndex-split generations the polluted formula

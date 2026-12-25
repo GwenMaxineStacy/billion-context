@@ -56,7 +56,7 @@ export function registerMcodeIdentitySource(): void {
                 if (!exists) continue;
                 let opened;
                 try {
-                    opened = openSqliteDatabase(file);
+                    opened = openSqliteDatabase(file, undefined, { readOnly: true });
                 } catch {
                     return null; // engine unavailable or file locked → degrade
                 }

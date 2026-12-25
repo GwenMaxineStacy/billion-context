@@ -2303,22 +2303,16 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // leaked a live idle timer. (#721/#2563: the SSE pipes themselves no
         // longer rethrow an upstream cut — they emit an in-band truncation
         // signal, or end raw for permitlist hosts that own the handling.)
-        let clearFakeRetryTimer: (() => void) | undefined;
+        let pluginFakeRetryTimer: (() => void) | undefined;
         try {
             let pluginBody = clearTimerOnStreamEnd(upstream.body as ReadableStream<Uint8Array>, clearUpstreamTimer);
             // #1295: the JSONL wire has no fake-completion shape to detect —
             // its finish event IS the terminal frame.
             if (prepared.stream && !prepared.commandcode && maxFakeCompletionRetries() > 0) {
-                // #1900: retry from wireBody — the exact bytes this request's main
-                // attempt shipped (post wireTransform and any same-request re-send),
-                // never the raw client body: upstream may have rejected those raw
-                // bytes earlier in this session, and a 400'd hint would present the
-                // fake completion. The agent owning compression does not change this:
-                // the retry is a proxy→upstream HTTP call whose base must be what
-                // upstream just accepted (aligned with the proxy lane below).
                 const resolved = await resolveFakeCompletion(pluginBody, {
                     protocol: prepared.protocol,
                     wireBody,
+                    wrapBody: v1Active ? v1Wrap : undefined,
                     upstreamUrl,
                     reqHeaders: buildForwardHeaders(headers), resign: applyResign,
                     proxyUrl,
@@ -2328,7 +2322,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     model: prepared.model ?? prepared.google?.model,
                 });
                 pluginBody = resolved.clearTimer ? clearTimerOnStreamEnd(resolved.body, resolved.clearTimer) : resolved.body;
-                clearFakeRetryTimer = resolved.clearTimer;
+                pluginFakeRetryTimer = resolved.clearTimer;
             }
             // #2347: raw-dump twin of the tee below — this branch returns
             // before reaching it, so plugin-mode turns need their own.
@@ -2336,6 +2330,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 const [a, b] = pluginBody.tee();
                 pluginBody = a;
                 dumpRaw = dumpStreamToFile(b, opts.dumpSse, `${Date.now()}-${safeSessionId(prepared.session.id)}-raw.sse`);
+            }
+            // #3129: ensure v1internal framing applies to plugin-mode turns too.
+            if (v1Active) {
+                installV1ResponseFramer(res);
+                if (pluginBody) pluginBody = v1UnwrapStream(pluginBody);
             }
             if (prepared.stream) {
                 // #2328: what the pipes know about the upstream HTTP response —
@@ -2450,7 +2449,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // #2347: finish the dump before the turn closes — its value is the
             // full upstream tail, which the client may have stopped reading early.
             try { if (dumpRaw) await dumpRaw; }
-            finally { clearFakeRetryTimer?.(); }
+            finally { pluginFakeRetryTimer?.(); }
         }
         return;
     }

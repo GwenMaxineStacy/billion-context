@@ -848,25 +848,21 @@ export async function main(): Promise<void> {
         runMcpStdio();
         return;
     }
+    // Apply CLI flag overrides (`-c/--config`, `-F`, `--origin`, etc.) ONCE
+    // for all non-launcher subcommands so early-returning commands (`plugin`,
+    // `pack`, `pin/unpin`, `install`, `export`, `sessions`, `storage`,
+    // `doctor`, `update`) share identical override semantics without 6x copy-paste.
+    if (command !== "launch" && command !== "test") {
+        for (const [k, v] of Object.entries(overrides)) {
+            if (v !== undefined) process.env[k] = v;
+        }
+    }
     if (command === "plugin") {
-        // Installers read resolveProxyOrigin() (env first) at dispatch time.
-        // Apply --origin BEFORE handling the subcommand: the generic env
-        // merge further down runs only on the server path, which this
-        // branch returns ahead of — without this, a stale ~/.bili/
-        // proxy-origin discovery file would silently win over the flag.
-        if (overrides.BILI_MCP_PROXY !== undefined) process.env.BILI_MCP_PROXY = overrides.BILI_MCP_PROXY;
         if (pluginAction === "list") {
             process.stdout.write(renderPluginList(pluginStatusAll()));
             return;
         }
         if (pluginAction === "update") {
-            // Same updater egress/channel wiring as `bili update` (#609): the
-            // dsh lane resolves the latest registry version and the global
-            // check downloads through the same proxy decision as model
-            // traffic.
-            for (const [k, v] of Object.entries(overrides)) {
-                if (v !== undefined) process.env[k] = v;
-            }
             let updaterResolveProxy: ((url: string) => string | undefined) | undefined;
             let updateTag: string | undefined;
             try {
@@ -957,13 +953,6 @@ export async function main(): Promise<void> {
         return;
     }
     if (command === "export") {
-        // The store lives where `sessionsDir()` points — which reads the config
-        // file via BILI_CONFIG_FILE. Apply the -c/--config override BEFORE the
-        // command (same as doctor/update below); without it `-c <name> export`
-        // silently exports from the default store.
-        for (const [k, v] of Object.entries(overrides)) {
-            if (v !== undefined) process.env[k] = v;
-        }
         try {
             const text = await exportSession(exportSelector, { output: exportOutput, full: exportFull, jsonl: exportJsonl });
             process.stdout.write(text + "\n");
@@ -974,17 +963,6 @@ export async function main(): Promise<void> {
         return;
     }
     if (command === "sessions" || command === "storage") {
-        // Storage maintenance (#3928): standalone, no proxy needed — same
-        // shape as export/doctor. The module owns all store access; failures
-        // carry their own exit codes (1 = operation failed, 2 = usage).
-        // Apply -c/--config (and friends) BEFORE the command: runSessionsCommand
-        // opens the store at sessionsDir(), which resolves sessions.dir from the
-        // config file named by BILI_CONFIG_FILE — this branch used to return
-        // before the generic override loop below, so `-c <name> sessions ls`
-        // silently listed the DEFAULT store (#7858).
-        for (const [k, v] of Object.entries(overrides)) {
-            if (v !== undefined) process.env[k] = v;
-        }
         try {
             const r = command === "sessions"
                 ? await runSessionsCommand({ sub: sessionsSub!, target: sessionsTarget, json: jsonOutput, noVacuum: sessionsNoVacuum, apply: sessionsApply, restoreTarget: sessionsRestoreTarget })
@@ -1006,11 +984,6 @@ export async function main(): Promise<void> {
         return;
     }
     if (command === "doctor") {
-        // Read-only lane audit (#1235). Same egress/channel wiring as `bili
-        // update` so the registry freshness check honors -F and updateTag.
-        for (const [k, v] of Object.entries(overrides)) {
-            if (v !== undefined) process.env[k] = v;
-        }
         let updaterResolveProxy: ((url: string) => string | undefined) | undefined;
         let updateTag: string | undefined;
         let advisoryUrl: string | undefined;
@@ -1042,15 +1015,6 @@ export async function main(): Promise<void> {
         return;
     }
     if (command === "update") {
-        // Manual one-shot update — bypasses the throttle. Apply flag
-        // overrides first so `-F <proxy>` reaches loadOptions; the registry
-        // and tarball egress then honor the same upstream-proxy decision as
-        // model traffic (#609), and the configured channel (updateTag) so
-        // `bili update` follows the same dist-tag as the background
-        // auto-updater.
-        for (const [k, v] of Object.entries(overrides)) {
-            if (v !== undefined) process.env[k] = v;
-        }
         let updaterResolveProxy: ((url: string) => string | undefined) | undefined;
         let updateTag: string | undefined;
         try {

@@ -518,17 +518,19 @@ export function responsesToCore(
                 });
               } else if (
                 part.type === "input_image" &&
-                typeof part.image_url === "string"
+                (typeof part.image_url === "string" || typeof part.file_id === "string")
               ) {
-                const image = parseDataUrl(part.image_url);
+                const rawUrl = typeof part.image_url === "string" ? part.image_url : undefined;
+                const rawFileId = typeof part.file_id === "string" ? part.file_id : undefined;
+                const image = rawUrl ? parseDataUrl(rawUrl) : null;
                 const base = deriveCanonicalMessageId(
                   "user",
                   "text",
                   CANONICAL_IMAGE_TEXT,
                   {
-                    // #3751: payload-addressed ids — base64 payload when present, else URL.
+                    // #3751: payload-addressed ids — base64 payload when present, else URL or file_id.
                     mediaFingerprint: imageMediaFingerprint(
-                      image ? image.base64 : part.image_url,
+                      image ? image.base64 : (rawUrl ?? rawFileId!),
                     ),
                   },
                 );
@@ -546,8 +548,9 @@ export function responsesToCore(
                   rawResponseImagePart: {
                     ...(part as object),
                     type: "input_image",
-                    image_url: part.image_url,
-                  } as { type: "input_image"; image_url: string; [key: string]: unknown },
+                    ...(rawUrl !== undefined ? { image_url: rawUrl } : {}),
+                    ...(rawFileId !== undefined ? { file_id: rawFileId } : {}),
+                  } as { type: "input_image"; image_url?: string; file_id?: string; [key: string]: unknown },
                 });
               }
             }
@@ -1179,9 +1182,24 @@ export function coreToResponses(
       }
     }
     const fullCover =
-      rawMessage &&
+      rawMessage !== undefined &&
       Array.isArray(rawMessage.content) &&
-      rawMessage.content.length === run.length;
+      rawMessage.content.length === run.length &&
+      run.every((m, idx) => {
+        const bm = m as BiliMessage;
+        if (bm.rawResponsesItem !== undefined && bm.rawResponsesItem !== rawMessage) {
+          return false;
+        }
+        const rawPart = rawMessage.content[idx];
+        if (typeof rawPart !== "object" || rawPart === null) return false;
+        if (rawPart.type === "input_image") {
+          return bm.imagePart === true || bm.rawResponseImagePart !== undefined || bm.rawResponsesItem === rawMessage;
+        }
+        if (rawPart.type === "input_text" || rawPart.type === "output_text") {
+          return bm.rawResponsesItem === rawMessage && bm.text === rawPart.text;
+        }
+        return bm.rawResponsesItem === rawMessage;
+      });
     if (fullCover && rawMessage) {
       out.push(rawMessage);
       return;
@@ -1539,7 +1557,7 @@ export interface SubagentNamespaces {
  * need namespaces to survive restarts: a fresh instance re-anchors on the
  * first request it sees, which after a restart may be a subagent request,
  * orphaning the main conversation's stored compression state). */
-export function createSubagentNamespaces(): SubagentNamespaces {
+export function createSubagentNamespaces(maxEntries = 4096): SubagentNamespaces {
   const anchors = new Map<string, string>();
   return {
     namespaceFor(identityValue: string, instructions: unknown): string {
@@ -1548,6 +1566,10 @@ export function createSubagentNamespaces(): SubagentNamespaces {
       const fp = hashId(instructions);
       const anchor = anchors.get(identityValue);
       if (anchor === undefined) {
+        if (anchors.size >= maxEntries) {
+          const oldest = anchors.keys().next().value;
+          if (oldest !== undefined) anchors.delete(oldest);
+        }
         anchors.set(identityValue, fp);
         return identityValue;
       }

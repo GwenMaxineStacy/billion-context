@@ -275,6 +275,7 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
                 if (part.type === "input_image") {
                     const url = urlOf(part.image_url);
                     if (url) total += costForUrl(url, billing, configuredCap);
+                    else if (typeof part.file_id === "string" && part.file_id.length > 0) total += applyCap(REMOTE_IMAGE_TOKENS, configuredCap);
                     continue;
                 }
                 // #3398: custom content parts on USER items ride the verbatim

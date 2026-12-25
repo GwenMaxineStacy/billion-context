@@ -3937,9 +3937,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             busy(copyBtn, false);
         }
     }
-    function refRangeOf(b) {
-        return b.startRef ? (b.endRef && b.endRef !== b.startRef ? b.startRef + "–" + b.endRef : b.startRef) : null;
-    }
     function buildBlockMd(b) {
         const rr = refRangeOf(b);
         const L = [];

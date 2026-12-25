@@ -1014,42 +1014,71 @@ export async function tryAcquireLock(): Promise<{ release: () => Promise<void> }
             loggerLog("info", `[update] lock held by live pid=${existing.pid} (age=${Math.round((now - existing.ts) / 1000)}s), skipping update`);
             return null;
         }
-        // Holder is dead, or alive-but-fossilized (crashed and its pid got
-        // reused by an unrelated process — kill(pid,0) can't tell the
-        // difference — or wedged for hours) — steal the lock. MUST delete the
-        // stale lock file first: writeFile({flag:"wx"}) below requires the path
-        // to NOT exist, and the stale file is still there. Without this unlink
-        // the wx write always fails → update returns null forever → a single
-        // crash during update permanently blocks all future auto-updates.
-        loggerLog("info", `[update] stealing lock from pid=${existing.pid} (alive=${holderAlive}, age=${Math.round((now - existing.ts) / 1000)}s)`);
+        // Holder is dead or fossilized — serialize the steal via an atomic
+        // lock-directory (`mkdir` without recursive) so two concurrent stealers
+        // cannot unlink each other's freshly written lockfile (TOCTOU race).
+        const stealGuard = `${LOCK_FILE}.steal`;
+        await mkdir(path.dirname(LOCK_FILE), { recursive: true }).catch(() => {});
         try {
-            await unlink(LOCK_FILE);
+            await mkdir(stealGuard);
         } catch (e) {
             const code = (e as NodeJS.ErrnoException).code;
-            // ENOENT is fine (someone else already cleaned it). Anything else
-            // (EACCES, EBUSY on Windows) means we can't steal — bail out
-            // rather than hammering wx writes that will all fail.
-            if (code !== "ENOENT") {
-                loggerLog("warn", `[update] could not remove stale lock: ${(e as Error).message}`);
+            if (code === "EEXIST") {
+                // Another stealer is actively rotating the stale lock — skip cleanly
+                // unless the steal guard itself is fossilized (>60s old).
+                try {
+                    const st = await stat(stealGuard);
+                    if (Date.now() - st.mtimeMs > 60_000) {
+                        await rm(stealGuard, { recursive: true, force: true }).catch(() => {});
+                    }
+                } catch { /* disappeared */ }
+                loggerLog("info", `[update] concurrent lock steal in progress, skipping update`);
                 return null;
             }
-        }
-    }
-
-    // Write our lock. Use flag "wx" to fail if file already exists.
-    // The cache dir may not exist yet on a fresh install (writeLastCheck
-    // normally creates it, but the lock must not depend on that side
-    // effect) — create it first, keeping EACCES/ERO failures surfacing via
-    // the wx write below exactly as before.
-    await mkdir(path.dirname(LOCK_FILE), { recursive: true }).catch(() => {});
-    try {
-        await writeFile(LOCK_FILE, JSON.stringify({ pid, ts: now }), { flag: "wx" });
-    } catch {
-        // Lost the race — another process created the lock file first.
-        const winner = await readLock();
-        if (winner && winner.pid !== pid) {
-            loggerLog("info", `[update] lost lock race to pid=${winner.pid}, skipping update`);
+            loggerLog("warn", `[update] could not create steal guard: ${(e as Error).message}`);
             return null;
+        }
+        try {
+            // Re-verify under the steal guard that the holder didn't change.
+            const rechecked = await readLock();
+            if (rechecked && (rechecked.pid !== existing.pid || rechecked.ts !== existing.ts)) {
+                if (!shouldStealLock(isAlive(rechecked.pid), now - rechecked.ts)) {
+                    loggerLog("info", `[update] lock replaced by live pid=${rechecked.pid}, skipping update`);
+                    return null;
+                }
+            }
+            loggerLog("info", `[update] stealing lock from pid=${existing.pid} (alive=${holderAlive}, age=${Math.round((now - existing.ts) / 1000)}s)`);
+            try {
+                await unlink(LOCK_FILE);
+            } catch (e) {
+                const code = (e as NodeJS.ErrnoException).code;
+                if (code !== "ENOENT") {
+                    loggerLog("warn", `[update] could not remove stale lock: ${(e as Error).message}`);
+                    return null;
+                }
+            }
+            try {
+                await writeFile(LOCK_FILE, JSON.stringify({ pid, ts: now }), { flag: "wx" });
+            } catch {
+                const winner = await readLock();
+                if (winner && winner.pid !== pid) {
+                    loggerLog("info", `[update] lost lock race to pid=${winner.pid}, skipping update`);
+                    return null;
+                }
+            }
+        } finally {
+            await rm(stealGuard, { recursive: true, force: true }).catch(() => {});
+        }
+    } else {
+        await mkdir(path.dirname(LOCK_FILE), { recursive: true }).catch(() => {});
+        try {
+            await writeFile(LOCK_FILE, JSON.stringify({ pid, ts: now }), { flag: "wx" });
+        } catch {
+            const winner = await readLock();
+            if (winner && winner.pid !== pid) {
+                loggerLog("info", `[update] lost lock race to pid=${winner.pid}, skipping update`);
+                return null;
+            }
         }
     }
 
@@ -1246,7 +1275,7 @@ export async function refreshDshProfileCopy(
     }
     try {
         await runProfileBundlesRefresh(target, log, env);
-        await refreshDshDesktopCopy(target, log, env);
+        await refreshDshDesktopCopy(target, log, env, opts.resolveProxy);
     } finally {
         await lock.release();
     }
@@ -1428,6 +1457,7 @@ export async function convergeDshProfileBundles(
     globalVersion: string | undefined,
     env: NodeJS.ProcessEnv = process.env,
     log: Logger = loggerLog,
+    resolveProxy?: (url: string) => string | undefined,
 ): Promise<void> {
     if (!installDir || !globalVersion) return;
     let stale: string[];
@@ -1445,7 +1475,7 @@ export async function convergeDshProfileBundles(
     }
     try {
         await runProfileBundlesRefresh(globalVersion, log, env);
-        await refreshDshDesktopCopy(globalVersion, log, env);
+        await refreshDshDesktopCopy(globalVersion, log, env, resolveProxy);
     } finally {
         await lock.release();
     }
@@ -1691,7 +1721,7 @@ export async function checkForUpdate(opts: UpdateOptions, force = false, checkOn
             // #1803: converge dsh profile copies left behind this global
             // version — dsh reads the yml from here but the entry module from
             // each profile, so a stale copy hard-crashes dsh at boot.
-            await convergeDshProfileBundles(installDir, diskVersion, process.env);
+            await convergeDshProfileBundles(installDir, diskVersion, process.env, loggerLog, opts.resolveProxy);
             return;
         }
 
@@ -2136,7 +2166,9 @@ export async function installViaTarball(
     // into a fresh destination. A pre-existing non-empty backup both kills
     // the atomic path and makes the re-copy over it trip libuv's self-copy
     // guard on npm's relative node_modules/.bin symlinks (gate Lane X, 2026-11-14).
-    const backupDir = path.join(workDir, "backup");
+    // Place the backup sibling NEXT TO installDir on the same volume so
+    // `rename(installDir, backupDir)` is atomic and never hits cross-volume EXDEV.
+    const backupDir = `${installDir}.update-bak-${Date.now()}`;
 
     const restoreFromBackup = async (): Promise<string | null> => {
         try {

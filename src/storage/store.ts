@@ -1418,10 +1418,32 @@ export class UnifiedStore {
             const dv = typeof row?.data_version === "number" ? row.data_version : -1;
             if (dv !== this.stateFieldCacheDataVersion) {
                 this.stateFieldCache.clear();
+                this.refsSyncMemo.clear();
+                this.retiredCountMemo.clear();
                 this.stateFieldCacheDataVersion = dv;
             }
         } catch {
             this.stateFieldCache.clear();
+            this.refsSyncMemo.clear();
+            this.retiredCountMemo.clear();
+        }
+    }
+
+    private setBoundedStateFields(sessionId: string, fields: Record<string, string>): void {
+        this.stateFieldCache.delete(sessionId);
+        this.stateFieldCache.set(sessionId, fields);
+        if (this.stateFieldCache.size > 64) {
+            const oldest = this.stateFieldCache.keys().next();
+            if (!oldest.done) this.stateFieldCache.delete(oldest.value);
+        }
+    }
+
+    private setBoundedRetiredCount(sessionId: string, count: number): void {
+        this.retiredCountMemo.delete(sessionId);
+        this.retiredCountMemo.set(sessionId, count);
+        if (this.retiredCountMemo.size > 128) {
+            const oldest = this.retiredCountMemo.keys().next();
+            if (!oldest.done) this.retiredCountMemo.delete(oldest.value);
         }
     }
 
@@ -1441,7 +1463,7 @@ export class UnifiedStore {
             if (existing[field] === valueJson) continue;
             upsert.run(sessionId, field, valueJson);
         }
-        this.stateFieldCache.set(sessionId, { ...fields });
+        this.setBoundedStateFields(sessionId, { ...fields });
     }
 
     private readStateFieldRows(sessionId: string): Record<string, string> {
@@ -1461,7 +1483,7 @@ export class UnifiedStore {
         const out = this.readStateFieldRows(sessionId);
         const keys = Object.keys(out);
         if (keys.length === 0) return null;
-        this.stateFieldCache.set(sessionId, { ...out });
+        this.setBoundedStateFields(sessionId, { ...out });
         return out;
     }
 
@@ -2260,7 +2282,7 @@ export class UnifiedStore {
                     .get(s.sessionId) as { c: number };
                 const retiredCount = Number(retiredRow.c);
                 if (this.retiredCountMemo.get(s.sessionId) !== retiredCount) blocksUnchanged = false;
-                this.retiredCountMemo.set(s.sessionId, retiredCount);
+                this.setBoundedRetiredCount(s.sessionId, retiredCount);
             }
             // The span map is read ONLY by boundsForCovered — the
             // non-egress path. An egress-on session binds its bounds to the
@@ -2641,6 +2663,7 @@ export class UnifiedStore {
                 .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(ord), -1) AS m FROM refs WHERE session_id = ?")
                 .get(s.sessionId) as { c: number; m: number };
             const refsStamp = Number(refsStampRow.c) + ":" + Number(refsStampRow.m);
+            this.syncStateFieldCacheVersion();
             const refsMemo = this.refsSyncMemo.get(s.sessionId);
             const refsUnchanged =
                 refsMemo !== undefined && refsMemo.digest === refsDigest && refsMemo.stamp === refsStamp;
@@ -2762,17 +2785,23 @@ export class UnifiedStore {
         try {
             ok = runIngest();
         } finally {
-            // A throw rolls the transaction back but skips the explicit
-            // `ok === false` cleanup, leaving the cache holding values the
-            // database no longer has; the next successful save would then
-            // skip writing them.
-            if (!ok) this.stateFieldCache.delete(s.sessionId);
+            // A throw rolls the transaction back: clear ALL per-session caches
+            // mutated inside the transaction so the next save cannot skip writes.
+            if (!ok) {
+                this.stateFieldCache.delete(s.sessionId);
+                this.refsSyncMemo.delete(s.sessionId);
+                this.retiredCountMemo.delete(s.sessionId);
+            }
         }
         if (ok) {
             // A successful ingest writes this process's own watermark; mark the
             // session trusted so a delete+re-import cycle resumes the delta path
             // without treating the freshly written prefix as foreign.
             this.ingestTouchedThisProcess.add(s.sessionId);
+            if (this.ingestTouchedThisProcess.size > 512) {
+                const oldest = this.ingestTouchedThisProcess.values().next().value;
+                if (oldest !== undefined) this.ingestTouchedThisProcess.delete(oldest);
+            }
             this.maybeCheckpointWal();
         }
         return ok;

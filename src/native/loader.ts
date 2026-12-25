@@ -20,44 +20,17 @@ interface NativeRescaleOutput {
     mime: string;
 }
 
-export interface NativeTurnOutput {
-    body: Buffer;
-    inputMessages: number;
-    outputMessages: number;
-    newlyAssignedRefs: number;
-    prunedMessages: number;
-    activeBlocks: number;
-    totalTokens: number;
-    invariantOk: boolean;
-}
-
-export interface NativeSessionArenaInstance {
-    seedFromJson(jsonBuf: Buffer): void;
-    processOpenaiTurnBuffer(bodyBuf: Buffer, cfgJson?: string): NativeTurnOutput;
-    applyBlockJson(blockJson: Buffer): string;
-    refCount(): number;
-    blockCount(): number;
-    maxRefIndex(): number;
-}
-
 interface NativeCoreBindings {
     nativeAbiVersion(): number;
-    countTokensCjk(text: string): number;
-    countTokensCjkBuffer(buf: Buffer): number;
     sha256Hex(buf: Buffer): string;
     sha256Raw(buf: Buffer): Buffer;
     sha256BatchHexNative(items: Buffer[]): string[];
-    refToIndex(raw: string): number | null;
-    stripOwnAcpTagNative(text: string, ownRef: string): string;
-    stripEchoedAcpTagsNative(text: string): string;
-    jsonEscapedUtf8Len(buf: Buffer): number;
-    compactJsonBuffer(buf: Buffer): Buffer;
-    projectResponsesBuffer(buf: Buffer): Buffer;
+    byteLcpLen(a: Buffer, b: Buffer): number;
     rescaleImage(mime: string, data: Buffer, maxDim: number): NativeRescaleOutput | null;
     rescaleImagesBatchAsync(items: NativeRescaleRequest[]): Promise<Array<NativeRescaleOutput | null>>;
-    egressReplayJson(baseJson: Buffer, opsJson: Buffer): Buffer;
-    NativeSessionArena: new () => NativeSessionArenaInstance;
 }
+
+const EXPECTED_NATIVE_ABI_VERSION = 2;
 
 function platformBinaryName(): string {
     const plat = process.platform;
@@ -90,8 +63,8 @@ let lastLoadError: string | null = null;
 /** Lazily load the optional Rust N-API native core (`bili-core.<platform>.node`).
  *  Uses opaque runtime `createRequire` indirection so `dist/` stays 100%
  *  self-contained (KDD #1, passes `check-dist-external.mjs`) and transparently
- *  falls back to pure TypeScript whenever the native binary is absent or
- *  `BILI_DISABLE_NATIVE_CORE=1` is set. */
+ *  falls back to pure TypeScript whenever the native binary is absent, ABI
+ *  mismatches, or `BILI_DISABLE_NATIVE_CORE=1` is set. */
 export function loadNativeCore(): NativeCoreBindings | null {
     if (process.env.BILI_DISABLE_NATIVE_CORE === "1") return null;
     if (resolved !== undefined) return resolved;
@@ -100,9 +73,8 @@ export function loadNativeCore(): NativeCoreBindings | null {
     for (const candidate of candidateBinaryPaths()) {
         if (!existsSync(candidate)) continue;
         try {
-            // Opaque runtime path keeps native addon invisible to static bundlers.
             const mod = req(candidate) as NativeCoreBindings;
-            if (typeof mod?.nativeAbiVersion === "function" && mod.nativeAbiVersion() === 1) {
+            if (typeof mod?.nativeAbiVersion === "function" && mod.nativeAbiVersion() === EXPECTED_NATIVE_ABI_VERSION) {
                 resolved = mod;
                 resolvedPath = candidate;
                 lastLoadError = null;

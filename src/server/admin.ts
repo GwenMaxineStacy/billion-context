@@ -415,30 +415,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "POST" && req.url === "/__bili/update/pin/clear") return handleUpdatePinClear(res, log);
     if (req.method === "PUT" && req.url === "/__bili/config") {
         return handleConfigPut(req, res, () => {
-            const fresh = loadOptions();
-            if (fresh.passthrough !== opts.passthrough) {
-                log(
-                    fresh.passthrough ? "warn" : "info",
-                    `[passthrough] ${fresh.passthrough ? "compression turned OFF via web config — forwarding verbatim" : "compression re-enabled via web config"}`,
-                );
-            }
-            opts.passthrough = fresh.passthrough;
-            opts.passthroughSource = fresh.passthroughSource;
-            opts.proxy = fresh.proxy;
-            opts.proxyMode = fresh.proxyMode;
-            opts.proxySource = fresh.proxySource;
-            opts.proxyFallback = fresh.proxyFallback;
-            opts.auxProxyFallback = fresh.auxProxyFallback;
-            opts.compress = fresh.compress;
-            opts.compat = fresh.compat;
-            // #5079: routing must hot-apply too — the web switch changes it live.
-            opts.promptCache = fresh.promptCache;
-            resetProxyCache();
-            for (const k of Object.keys(opts.routes)) delete opts.routes[k];
-            Object.assign(opts.routes, loadRoutes());
-            opts.namedProviders ??= {};
-            for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
-            Object.assign(opts.namedProviders, loadNamedProviders());
+            reloadRuntimeOptions(opts, log, "web config");
         }, opts.port);
     }
     if (req.method === "POST" && req.url === "/__bili/config/reload") return handleConfigReload(opts, res, log);
@@ -1074,35 +1051,43 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     }
 }
 
-function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (level: string, msg: string) => void): void {
-    // Hot-reload routes from the config file into the running process — no
-    // restart needed. Routes and the global compress block are re-read;
-    // port/host/upstream stay as-is (the listen socket is already bound).
-    // Mutates opts.routes in place so all in-flight handle() closures that
-    // captured `opts` see the new routes.
-    const fresh = loadRoutes();
-    // Clear and refill the SAME object reference so resolveUpstream/resolveContextLimit
-    // (which read opts.routes) pick up the new entries without needing reassignment.
+function reloadRuntimeOptions(opts: ProxyOptions, log: (level: string, msg: string) => void, source: string): string[] {
+    const fresh = loadOptions();
+    if (fresh.passthrough !== opts.passthrough) {
+        log(
+            fresh.passthrough ? "warn" : "info",
+            `[passthrough] ${fresh.passthrough ? `compression turned OFF via ${source} — forwarding verbatim` : `compression re-enabled via ${source}`}`,
+        );
+    }
+    opts.passthrough = fresh.passthrough;
+    opts.passthroughSource = fresh.passthroughSource;
+    opts.proxy = fresh.proxy;
+    opts.proxyMode = fresh.proxyMode;
+    opts.proxySource = fresh.proxySource;
+    opts.proxyFallback = fresh.proxyFallback;
+    opts.auxProxyFallback = fresh.auxProxyFallback;
+    opts.compress = fresh.compress;
+    opts.compat = fresh.compat;
+    opts.promptCache = fresh.promptCache;
+    opts.imageBilling = fresh.imageBilling;
+    opts.imageTokenCap = fresh.imageTokenCap;
+    opts.streamErrorShape = fresh.streamErrorShape;
+    opts.degenerateTurn = fresh.degenerateTurn;
+    opts.modelEndpoints = fresh.modelEndpoints;
+    opts.egressTransforms = fresh.egressTransforms;
+    resetEgressModuleCache();
+    resetProxyCache();
+    const freshRoutes = loadRoutes();
     for (const k of Object.keys(opts.routes)) delete opts.routes[k];
-    Object.assign(opts.routes, fresh);
+    Object.assign(opts.routes, freshRoutes);
     opts.namedProviders ??= {};
     for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
     Object.assign(opts.namedProviders, loadNamedProviders());
-    const reloaded = loadOptions();
-    opts.compress = reloaded.compress;
-    opts.compat = reloaded.compat;
-    opts.imageBilling = reloaded.imageBilling;
-    opts.imageTokenCap = reloaded.imageTokenCap;
-    // #6003 phase 2: egress transforms are file-only, so pull them off the fresh
-    // loadOptions() result (already parsed/validated) and drop the loaded-module
-    // cache so a plugin's code + any added/removed entry take effect next request.
-    opts.egressTransforms = reloaded.egressTransforms;
-    resetEgressModuleCache();
-    // Release cached ProxyAgents so agents for proxy URLs that were
-    // removed/changed don't leak for the process lifetime. The next request
-    // re-creates the needed agent lazily via proxyDispatcher().
-    resetProxyCache();
-    const names = Object.keys(fresh);
+    return Object.keys(freshRoutes);
+}
+
+function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (level: string, msg: string) => void): void {
+    const names = reloadRuntimeOptions(opts, log, "config reload");
     log("info", `[acp-web] routes hot-reloaded (${names.length} providers): ${names.join(", ") || "(none)"}`);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, count: names.length, routes: names }));
