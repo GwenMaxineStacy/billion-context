@@ -191,7 +191,8 @@ billion-context/
 │   │   ├── migrate-v2.ts         #   Atomic zero-data-loss read-only v1 index.db → v2 bili.db + blobs/ migrator
 │   │   ├── runtime-status.ts     #   Runtime storage degradation status for status surfaces (#3040)
 │   │   ├── schema.ts             #   Unified storage schema DDL + migrations (v12)
-│   │   ├── schema-v2.ts          #   Pure-SQLite v2 10-table STRICT schema DDL + optimal PRAGMAs
+│   │   ├── schema-v2.ts          #   Pure-SQLite v2 12-table STRICT schema DDL + 7 FK child indexes + optimal PRAGMAs
+│   │   ├── session-repository.ts #   Deep Session persistence repository over SQLite v2 (auto v1->v2 migration, native AES-256-GCM, single-query LEFT JOIN hydration, per-row affinity)
 │   │   ├── shadow.ts             #   Unified-storage sidecar: shadow double-write / full read flip
 │   │   ├── slim.ts               #   Slim CCR envelope (envelope-only column, CAS-served originals) + row-backed kstate split (#6785 steps 6/8)
 │   │   ├── snap.ts               #   Snapshot-plane storage primitives: l1_world stage-0 ledger, fold_journal rows, egress_snapshot cache (#5874 v2)

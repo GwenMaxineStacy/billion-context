@@ -108,6 +108,39 @@ interface StorageCodecOptions {
     compress?: boolean;
 }
 
+/** Encrypt raw bytes into a self-describing `BILIENC1` envelope using
+ *  AES-256-GCM with a fresh 12-byte random nonce per write (optionally
+ *  zstd-compressing before encryption when it shrinks the payload). */
+export function encryptBytes(plain: Buffer, key: Buffer, compress = false): Buffer {
+    const useZstd = compress && zstdAvailable();
+    let body = plain;
+    let mode = MODE_RAW;
+    if (useZstd) {
+        const z = zlib.zstdCompressSync(plain);
+        if (z.length < plain.length) {
+            body = z;
+            mode = MODE_ZSTD;
+        }
+    }
+    const header = Buffer.from([FORMAT_VERSION, mode]);
+    const nonce = randomBytes(NONCE_LEN);
+    const cipher = createCipheriv("aes-256-gcm", key, nonce);
+    const ct = Buffer.concat([cipher.update(body), cipher.final()]);
+    return Buffer.concat([ENCRYPT_MAGIC, header, nonce, ct, cipher.getAuthTag()]);
+}
+
+/** Decode a raw buffer that may be `BILIENC1`-encrypted, `BILIZSTD1`-compressed,
+ *  or unframed plaintext. Returns the decoded raw bytes. */
+export function decryptBytes(buf: Buffer, key: Buffer | null): Buffer {
+    if (buf.length >= ENCRYPT_MAGIC.length && buf.subarray(0, ENCRYPT_MAGIC.length).equals(ENCRYPT_MAGIC)) {
+        return decryptEnvelopeBytes(buf, key);
+    }
+    if (buf.length >= ZSTD_MAGIC.length && buf.subarray(0, ZSTD_MAGIC.length).equals(ZSTD_MAGIC)) {
+        return decompressEnvelopeBytes(buf);
+    }
+    return buf;
+}
+
 /** Build the StateStore codec for session files, or undefined when neither
  *  encryption nor compression applies (plain JSON on disk). decode()
  *  dispatches on magic — BILIENC1 → AES-256-GCM, BILIZSTD1 → zstd/raw,
@@ -122,47 +155,27 @@ export function createStorageCodec(opts: StorageCodecOptions = {}): StateStoreCo
     return {
         encode(data: string): Buffer {
             const plain = Buffer.from(data, "utf8");
+            if (key) return encryptBytes(plain, key, compress);
             // Size guard (#1080 review): only frame-and-compress when it
-            // actually shrinks the payload. Tiny sessions would otherwise
-            // grow by the magic+header overhead, and — more important — an
-            // uncompressed MODE_RAW body has no reason to be framed at all
-            // when no key is set: unframed plain JSON maximizes backward
-            // compatibility (a downgrade reads it natively).
+            // actually shrinks the payload.
             const useZstd = compress && zstdAvailable();
-            let body = plain;
-            let mode = MODE_RAW;
             if (useZstd) {
                 const z = zlib.zstdCompressSync(plain);
                 if (z.length < plain.length) {
-                    body = z;
-                    mode = MODE_ZSTD;
+                    return Buffer.concat([ZSTD_MAGIC, Buffer.from([FORMAT_VERSION, MODE_ZSTD]), z]);
                 }
             }
-            if (!key && mode === MODE_RAW) return plain;
-            const header = Buffer.from([FORMAT_VERSION, mode]);
-            if (!key) {
-                return Buffer.concat([ZSTD_MAGIC, header, body]);
-            }
-            const nonce = randomBytes(NONCE_LEN);
-            const cipher = createCipheriv("aes-256-gcm", key, nonce);
-            const ct = Buffer.concat([cipher.update(body), cipher.final()]);
-            return Buffer.concat([ENCRYPT_MAGIC, header, nonce, ct, cipher.getAuthTag()]);
+            return plain;
         },
         decode(buf: Buffer): string {
-            if (buf.length >= ENCRYPT_MAGIC.length && buf.subarray(0, ENCRYPT_MAGIC.length).equals(ENCRYPT_MAGIC)) {
-                return decryptEnvelope(buf, key);
-            }
-            if (buf.length >= ZSTD_MAGIC.length && buf.subarray(0, ZSTD_MAGIC.length).equals(ZSTD_MAGIC)) {
-                return decompressEnvelope(buf);
-            }
-            return buf.toString("utf8");
+            return decryptBytes(buf, key).toString("utf8");
         },
     };
 }
 
-function decryptEnvelope(buf: Buffer, key: Buffer | null): string {
+function decryptEnvelopeBytes(buf: Buffer, key: Buffer | null): Buffer {
     if (!key) {
-        throw new Error("[storage] session file is BILIENC1-encrypted but no BILI_ENCRYPTION_KEY is set — cannot read it");
+        throw new Error("[storage] session data is BILIENC1-encrypted but no BILI_ENCRYPTION_KEY is set — cannot read it");
     }
     if (buf.length < MIN_ENCRYPTED_LEN || buf[ENCRYPT_MAGIC.length] !== FORMAT_VERSION) {
         throw new Error(`[encrypt] unsupported session file format version ${buf[ENCRYPT_MAGIC.length]}`);
@@ -174,16 +187,14 @@ function decryptEnvelope(buf: Buffer, key: Buffer | null): string {
     const decipher = createDecipheriv("aes-256-gcm", key, nonce);
     decipher.setAuthTag(tag);
     const body = Buffer.concat([decipher.update(ct), decipher.final()]);
-    const plain = mode === MODE_ZSTD ? inflateZstd(body) : body;
-    return plain.toString("utf8");
+    return mode === MODE_ZSTD ? inflateZstd(body) : body;
 }
 
-function decompressEnvelope(buf: Buffer): string {
+function decompressEnvelopeBytes(buf: Buffer): Buffer {
     if (buf.length < PLAIN_HEADER_LEN || buf[ZSTD_MAGIC.length] !== FORMAT_VERSION) {
         throw new Error(`[storage] unsupported session file format version ${buf[ZSTD_MAGIC.length]}`);
     }
     const mode = buf[ZSTD_MAGIC.length + 1];
     const body = buf.subarray(PLAIN_HEADER_LEN);
-    const plain = mode === MODE_ZSTD ? inflateZstd(body) : body;
-    return plain.toString("utf8");
+    return mode === MODE_ZSTD ? inflateZstd(body) : body;
 }

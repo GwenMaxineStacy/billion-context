@@ -1085,15 +1085,24 @@ export function resolveArchiveAfterDays(env: NodeJS.ProcessEnv = process.env, fi
 export function resolveStorageMode(env: NodeJS.ProcessEnv = process.env, fileUnified?: string): StorageMode {
     const raw = env.BILI_STORAGE_UNIFIED?.trim().toLowerCase();
     if (raw) {
-        if (raw === "full" || raw === "unified" || raw === "sqlite") return "full";
+        if (raw === "full" || raw === "unified" || raw === "sqlite" || raw === "v2") return "full";
         if (raw === "1" || raw === "true" || raw === "shadow") return "shadow";
         return "legacy";
     }
     const file = fileUnified?.trim().toLowerCase();
-    if (file === "full" || file === "sqlite") return "full";
+    if (file === "full" || file === "sqlite" || file === "v2") return "full";
     if (file === "shadow") return "shadow";
     if (file) return "legacy";
     return "full";
+}
+
+/** Whether the raw unified selection explicitly requests the hardened 12-table
+ *  SQLite v2 engine (`storage.unified=v2` or `BILI_STORAGE_UNIFIED=v2`). */
+export function unifiedSelectionIsV2(env: NodeJS.ProcessEnv = process.env, fileUnified?: string): boolean {
+    const raw = env.BILI_STORAGE_UNIFIED?.trim().toLowerCase();
+    if (raw) return raw === "v2";
+    const file = fileUnified?.trim().toLowerCase();
+    return file === "v2";
 }
 
 /** Whether the RAW unified selection is the pure-sqlite posture: the spelling
@@ -1104,9 +1113,9 @@ export function resolveStorageMode(env: NodeJS.ProcessEnv = process.env, fileUni
  *  both resolve to the same store machinery. */
 export function unifiedSelectionIsSqlite(env: NodeJS.ProcessEnv = process.env, fileUnified?: string): boolean {
     const raw = env.BILI_STORAGE_UNIFIED?.trim().toLowerCase();
-    if (raw) return raw === "sqlite";
+    if (raw) return raw === "sqlite" || raw === "v2";
     const file = fileUnified?.trim().toLowerCase();
-    return file === undefined || file === "" || file === "sqlite";
+    return file === undefined || file === "" || file === "sqlite" || file === "v2";
 }
 
 /** Phase 3 JSON-envelope switch (#2960), tri-state: was the JSON envelope

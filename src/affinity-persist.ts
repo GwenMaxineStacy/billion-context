@@ -171,6 +171,29 @@ function persistUnifiedNow(): Promise<void> {
     const store = kvStore();
     if (!store) return kvChain;
     kvChain = kvChain.then(async () => {
+        const v2 = typeof store.v2Repository === "function" ? store.v2Repository() : null;
+        if (v2) {
+            const mine = prefixAffinity.exportSnapshot();
+            const existing = v2.listAffinities(MAX_TRACKED_SESSIONS)
+                .map((r) => r.payload)
+                .filter((e): e is AffinitySnapshotEntry => !!e && typeof e === "object" && typeof (e as AffinitySnapshotEntry).sessionId === "string");
+            const merged = mergeWithDisk(mine, existing);
+            const entries = normalizeForWrite(merged.entries);
+            v2.batchPutAffinities(
+                entries.map((e) => ({
+                    key: e.sessionId,
+                    sessionId: e.sessionId,
+                    depth: e.depth,
+                    payload: e,
+                    updatedAt: e.lastSeen,
+                })),
+            );
+            v2.pruneAffinities(MAX_TRACKED_SESSIONS);
+            if (merged.forks > 0) {
+                loggerLog("info", `[prefix-affinity] v2 per-row write resolved ${merged.forks} same-depth fork(s) across instances (#1724)`);
+            }
+            return;
+        }
         // A failed read is not an absent snapshot: leave the durable row
         // untouched and let the outer handler select the legacy fallback.
         const live = parseStoreDoc(await store.getKvAsync(AFF_NS, AFF_KEY));
@@ -197,6 +220,38 @@ export async function hydrateAffinityUnified(): Promise<void> {
     const store = kvStore();
     if (kvReady || !store) return;
     try {
+        const v2 = typeof store.v2Repository === "function" ? store.v2Repository() : null;
+        if (v2) {
+            const v2Entries = v2.listAffinities(MAX_TRACKED_SESSIONS)
+                .map((r) => r.payload)
+                .filter((e): e is AffinitySnapshotEntry => !!e && typeof e === "object" && typeof (e as AffinitySnapshotEntry).sessionId === "string");
+            const fileEntries = readDiskEntries() ?? [];
+            const merged = fileEntries.length === 0
+                ? { entries: v2Entries, forks: 0 }
+                : v2Entries.length === 0
+                    ? { entries: fileEntries, forks: 0 }
+                    : mergeWithDisk(fileEntries, v2Entries);
+            if (merged.entries.length > 0) {
+                const imported = prefixAffinity.importSnapshot(merged.entries);
+                if (imported > 0) loggerLog("info", `[prefix-affinity] hydrated ${imported} chain(s) from SQLite v2 prefix_affinity table`);
+            }
+            const v2Ids = new Set(v2Entries.map((e) => e.sessionId));
+            if (fileEntries.some((e) => !v2Ids.has(e.sessionId))) {
+                const normalized = normalizeForWrite(merged.entries);
+                v2.batchPutAffinities(
+                    normalized.map((e) => ({
+                        key: e.sessionId,
+                        sessionId: e.sessionId,
+                        depth: e.depth,
+                        payload: e,
+                        updatedAt: e.lastSeen,
+                    })),
+                );
+                v2.pruneAffinities(MAX_TRACKED_SESSIONS);
+            }
+            kvReady = true;
+            return;
+        }
         // Read content and presence together. A read failure must leave
         // hydration retryable, without publishing a partial legacy view.
         const raw = await store.getKvAsync(AFF_NS, AFF_KEY);

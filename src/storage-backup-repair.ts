@@ -68,6 +68,7 @@ import { migrateSchema, STORAGE_SCHEMA_VERSION } from "./storage/schema.js";
 import { integrityCachePath } from "./storage/integrity-check.js";
 import { StorageEngine } from "./storage/engine.js";
 import { migrateV1ToV2 } from "./storage/migrate-v2.js";
+import { parseEncryptionKey } from "./encrypt.js";
 import { nativeCoreStatus } from "./native/loader.js";
 
 interface CmdResult {
@@ -903,23 +904,28 @@ export async function runStorageRepairCommand(opts: { from?: string; dir?: strin
 }
 
 /** `bili storage migrate-v2` — atomic read-only migration from legacy v1
- *  index.db + JSON sidecars into the 10-table STRICT pure-SQLite v2 engine. */
+ *  index.db + JSON sidecars into the 12-table STRICT pure-SQLite v2 engine. */
 export async function runStorageMigrateV2Command(opts: { dir?: string; stateDir?: string; json?: boolean }): Promise<CmdResult> {
     const dir = opts.dir ?? sessionsDir();
     const legacyDb = indexDbPath(dir);
     if (!existsSync(legacyDb)) return fail(`no legacy index.db at ${legacyDb} — nothing to migrate`);
+    const keyEnv = process.env.BILI_ENCRYPTION_KEY;
+    const encryptionKey = keyEnv ? parseEncryptionKey(keyEnv) : null;
     const report = migrateV1ToV2({
         legacyIndexPath: legacyDb,
         legacyStateDir: opts.stateDir ?? stateDir(),
         targetDir: dir,
         keepBackup: true,
+        encryptionKey,
     });
     if (opts.json) return { code: 0, text: `${JSON.stringify(report, null, 2)}\n` };
     const lines = [
-        `migrated ${legacyDb} -> ${report.targetDbPath} (${report.durationMs} ms)`,
+        `migrated ${legacyDb} -> ${report.targetDbPath} (${report.durationMs} ms)${encryptionKey ? " [AES-256-GCM]" : ""}`,
         `  sessions:       ${report.sessionsMigrated}`,
         `  messages:       ${report.messagesMigrated}`,
         `  blocks:         ${report.blocksMigrated}`,
+        `  refs:           ${report.refsMigrated}`,
+        `  checkpoints:    ${report.checkpointsMigrated}`,
         `  ccr entries:    ${report.ccrMigrated}`,
         `  conversations:  ${report.conversationsMigrated}`,
         `  affinities:     ${report.affinitiesMigrated}`,
@@ -929,21 +935,25 @@ export async function runStorageMigrateV2Command(opts: { dir?: string; stateDir?
     return { code: 0, text: `${lines.join("\n")}\n` };
 }
 
-/** `bili storage v2-stats` — inspect the 10-table pure-SQLite v2 store. */
+/** `bili storage v2-stats` — inspect the 12-table pure-SQLite v2 store. */
 export async function runStorageV2StatsCommand(opts: { dir?: string; json?: boolean }): Promise<CmdResult> {
     const dir = opts.dir ?? sessionsDir();
-    const engine = StorageEngine.open(dir);
+    const keyEnv = process.env.BILI_ENCRYPTION_KEY;
+    const encryptionKey = keyEnv ? parseEncryptionKey(keyEnv) : null;
+    const engine = StorageEngine.open(dir, { encryptionKey });
     try {
         const stats = engine.stats();
         const native = nativeCoreStatus();
         const payload = { ...stats, nativeCore: native };
         if (opts.json) return { code: 0, text: `${JSON.stringify(payload, null, 2)}\n` };
         const lines = [
-            `storage v2: ${stats.dbPath} (engine=${stats.engine}, schema=v${stats.schemaVersion})`,
+            `storage v2: ${stats.dbPath} (engine=${stats.engine}, schema=v${stats.schemaVersion}, encrypted=${stats.encrypted})`,
             `  native core:    ${native.loaded ? `loaded (${native.path})` : "pure-ts fallback"}`,
             `  sessions:       ${stats.sessions}`,
             `  messages:       ${stats.messages}`,
             `  blocks:         ${stats.blocks}`,
+            `  refs:           ${stats.refs}`,
+            `  checkpoints:    ${stats.checkpoints}`,
             `  blobs:          ${stats.blobs} (inline=${stats.inlineBlobs}, external=${stats.externalBlobs}, total=${fmtBytes(stats.totalBlobBytes)})`,
             `  affinities:     ${stats.affinities}`,
             `  conversations:  ${stats.conversations}`,

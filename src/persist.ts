@@ -26,6 +26,7 @@ import {
     fileStorageWalJournalSizeLimit,
     fileStorageBackend,
     egressPlaneGateOn,
+    unifiedSelectionIsV2,
 } from "./knobs.js";
 import { log as loggerLog } from "./logger.js";
 import { recordRequestedMode } from "./storage/runtime-status.js";
@@ -41,6 +42,7 @@ import { restampRefsToLedger, restampContentStore } from "acp-kernel";
 import { LazyBlockContents, droppedContentStoreRefs, invalidateSessionWeight, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
+import { SessionRepository } from "./storage/session-repository.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
@@ -524,6 +526,9 @@ export class SessionStore {
     // #3931 step 3: assigned asynchronously for network backends (mysql) —
     // see the constructor and ready().
     private shadow?: UnifiedShadow;
+    /** Hardened 12-table pure-SQLite v2 repository (`bili.db` + `blobs/`),
+     *  supporting native AES-256-GCM encryption and automatic v1->v2 migration. */
+    private v2Repo?: SessionRepository;
     /** Only alive while one synchronous record build hydrates both lazy fields. */
     private residentFieldsForBuild?: {
         id: string;
@@ -641,7 +646,7 @@ export class SessionStore {
     private readonly egressFrozenIds = new Set<string>();
     private readonly debounceMs: number;
 
-    constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow }) {
+    constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow; v2?: boolean }) {
         const debounceMs = opts?.debounceMs ?? defaultDebounce();
         this.enabled = (opts?.enabled ?? true) && debounceMs >= 0;
         this.debounceMs = Math.max(0, debounceMs);
@@ -679,7 +684,31 @@ export class SessionStore {
         // cleartext, so the sidecar refuses to open while BILI_ENCRYPTION_KEY
         // is active and the store stays legacy-only.
         const storageMode = resolveStorageModeSafe();
-        const unifiedBlockedByEncryption = storageMode !== "legacy" && key !== null;
+        const wantV2 =
+            this.enabled &&
+            opts?.shadow === undefined &&
+            storageMode !== "legacy" &&
+            (opts?.v2 === true ||
+                unifiedSelectionIsV2(process.env, fileStorageUnified()) ||
+                existsSync(join(this.sessionsDir, "bili.db")));
+        if (wantV2) {
+            try {
+                this.v2Repo = SessionRepository.open(this.sessionsDir, {
+                    encryptionKey: key,
+                    compress: persistZstdEnabled(),
+                    autoMigrateFromV1: true,
+                    log: baseLog,
+                });
+                baseLog(
+                    "info",
+                    `[storage-v2] active pure-sqlite v2 repository at ${this.v2Repo.engine.dbPath}${key ? " (native AES-256-GCM)" : ""}`,
+                );
+            } catch (err) {
+                baseLog("warn", `[storage-v2] open failed (${err instanceof Error ? err.message : String(err)}); falling back to v1 storage`);
+                this.v2Repo = undefined;
+            }
+        }
+        const unifiedBlockedByEncryption = storageMode !== "legacy" && key !== null && this.v2Repo === undefined;
         if (unifiedBlockedByEncryption) {
             baseLog("warn", "[storage] unified sidecar DISABLED: BILI_ENCRYPTION_KEY is active and index.db would hold cleartext ingest payloads — staying legacy-only");
         }
@@ -717,6 +746,9 @@ export class SessionStore {
             // #4942 test seam: a pre-built sidecar skips the env-driven open.
             this.shadow = opts.shadow;
             this.networkFullExpected = !!(opts.shadow.readsUnified && opts.shadow.isAsyncBackend);
+        } else if (this.v2Repo !== undefined) {
+            // Hardened pure-SQLite v2 is live; no v1 UnifiedShadow sidecar needed.
+            this.shadow = undefined;
         } else {
             if (this.enabled && !unifiedBlockedByEncryption) {
                 // #5188: remember the open args when this sync attempt actually
@@ -1828,12 +1860,25 @@ export class SessionStore {
         noteColdLoad(id, source, savedAt);
     }
 
+    /** Access the live pure-SQLite v2 repository when active (null on v1/legacy). */
+    v2Repository(): SessionRepository | null {
+        return this.v2Repo ?? null;
+    }
+
     loadSync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Session | null {
         if (!this.enabled) return null;
         // #4788 D2: retire any durable-revision stamp belonging to a PREVIOUS
         // object generation of this id — a fresh cold load re-proves its own
         // copy below (stamps must never vouch across generations).
         this.durableRevision.delete(id);
+        if (this.v2Repo !== undefined) {
+            const loaded = this.v2Repo.loadSession(id);
+            if (loaded) {
+                this.noteDurable(id, loaded.revisionEpoch);
+                return loaded;
+            }
+            return null;
+        }
         if (this.shadow?.readsUnified) {
             // #3135 ④/#3818: the last sampled verify drifted for this
             // session — the envelope is the fresher/authoritative copy while
@@ -2882,18 +2927,32 @@ export class SessionStore {
     }
 
     setKv(namespace: string, key: string, value: unknown): void {
+        if (this.v2Repo !== undefined) {
+            this.v2Repo.setKv(namespace, key, value);
+            return;
+        }
         this.liveShadow().setKv(namespace, key, value);
     }
 
     getKv(namespace: string, key: string): unknown {
+        if (this.v2Repo !== undefined) {
+            const val = this.v2Repo.getKv(namespace, key);
+            return val === null ? undefined : val;
+        }
         return this.liveShadow().getKv(namespace, key);
     }
 
     listKv(namespace?: string, keyPrefix?: string): { namespace: string; key: string; value: unknown; updatedAt: number }[] {
+        if (this.v2Repo !== undefined) {
+            return this.v2Repo.listKv(namespace, keyPrefix);
+        }
         return this.liveShadow().listKv(namespace, keyPrefix);
     }
 
     deleteKv(namespace: string, key?: string): number {
+        if (this.v2Repo !== undefined) {
+            return this.v2Repo.deleteKv(namespace, key);
+        }
         return this.liveShadow().deleteKv(namespace, key);
     }
 
@@ -2901,18 +2960,32 @@ export class SessionStore {
      *  these — the sync facades above miss-noop there (sync handle absent).
      *  On sqlite they wrap the very same synchronous calls in one microtask. */
     setKvAsync(namespace: string, key: string, value: unknown): Promise<void> {
+        if (this.v2Repo !== undefined) {
+            this.v2Repo.setKv(namespace, key, value);
+            return Promise.resolve();
+        }
         return this.liveShadow().setKvAsync(namespace, key, value);
     }
 
     getKvAsync(namespace: string, key: string): Promise<unknown> {
+        if (this.v2Repo !== undefined) {
+            const val = this.v2Repo.getKv(namespace, key);
+            return Promise.resolve(val === null ? undefined : val);
+        }
         return this.liveShadow().getKvAsync(namespace, key);
     }
 
     listKvAsync(namespace?: string, keyPrefix?: string): Promise<{ namespace: string; key: string; value: unknown; updatedAt: number }[]> {
+        if (this.v2Repo !== undefined) {
+            return Promise.resolve(this.v2Repo.listKv(namespace, keyPrefix));
+        }
         return this.liveShadow().listKvAsync(namespace, keyPrefix);
     }
 
     deleteKvAsync(namespace: string, key?: string): Promise<number> {
+        if (this.v2Repo !== undefined) {
+            return Promise.resolve(this.v2Repo.deleteKv(namespace, key));
+        }
         return this.liveShadow().deleteKvAsync(namespace, key);
     }
 
@@ -3742,6 +3815,35 @@ export class SessionStore {
         // anything (the content-store re-key happens inside and must land in
         // the same write). Cold-load alignment retired: see loadSync note.
         this.consumePendingLedgerAlign(session);
+        if (this.v2Repo !== undefined) {
+            if (!this.enabled) return;
+            if (session.inFlight > 0 && session.lastMessagesFolded === true) {
+                this.deferredPostSnapshot.add(session.id);
+                return;
+            }
+            if (this.writerOffPending.has(session.id)) return;
+            const repo = this.v2Repo;
+            const run = (): void => {
+                this.writerOffPending.delete(session.id);
+                const proofRevision = session.revisionEpoch;
+                try {
+                    repo.saveSession(session);
+                    this.noteDurable(session.id, proofRevision);
+                    this.lastSaveLanded.set(session.id, true);
+                    this.sessionCommitListener?.(session.id);
+                    this.drainFlushWaiters(session.id, true);
+                } catch (err) {
+                    this.log("warn", `[storage-v2] save failed for ${session.id}: ${err instanceof Error ? err.message : String(err)}`);
+                    this.lastSaveLanded.set(session.id, false);
+                    this.drainFlushWaiters(session.id, false);
+                }
+            };
+            this.writerOffPending.set(session.id, run);
+            queueMicrotask(() => {
+                if (this.writerOffPending.get(session.id) === run) run();
+            });
+            return;
+        }
         if (!this.saveContentStore(session)) {
             // #6793-review: this save will not run — drop the #6780 arm so it
             // cannot pin this session's lastMessages + metadata fingerprint
@@ -4101,6 +4203,17 @@ export class SessionStore {
      *  either. Do NOT regress this by eager-snapshotting the record here. */
     async writeNow(session: Session): Promise<void> {
         this.consumePendingLedgerAlign(session); // #5608-D: before any serialization
+        if (this.v2Repo !== undefined) {
+            if (!this.enabled) return;
+            this.writerOffPending.delete(session.id);
+            const proofRevision = session.revisionEpoch;
+            this.v2Repo.saveSession(session);
+            this.noteDurable(session.id, proofRevision);
+            this.lastSaveLanded.set(session.id, true);
+            this.sessionCommitListener?.(session.id);
+            this.drainFlushWaiters(session.id, true);
+            return;
+        }
         if (!this.saveContentStore(session)) {
             // #6793-review: see scheduleSave — the arm is useless without a
             // writer-off coalesced run; clear it before propagating.
@@ -4673,6 +4786,7 @@ export class SessionStore {
      *  disabled, sidecar never opened, or the sidecar 3-strike-disabled). */
     get liveStorageStamp(): "legacy" | "shadow" | "full" {
         if (!this.enabled) return "legacy";
+        if (this.v2Repo !== undefined) return "full";
         if (!this.shadow || this.shadow.stats.disabled) return "legacy";
         return this.storageMode;
     }
@@ -4685,6 +4799,7 @@ export class SessionStore {
     closeQuietly(): void {
         this.cancelAll();
         this.rehydrateDroppedResidentSessions();
+        this.v2Repo?.close();
         this.shadow?.close();
     }
 
@@ -4697,6 +4812,7 @@ export class SessionStore {
         await this.ready();
         this.cancelAll();
         this.rehydrateDroppedResidentSessions();
+        this.v2Repo?.close();
         await this.shadow?.closeAsync();
     }
 

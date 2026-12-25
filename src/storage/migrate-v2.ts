@@ -16,6 +16,10 @@ interface MigrateV1ToV2Options {
     keepBackup?: boolean;
     /** Optional SQLite engine override. */
     engine?: SqliteEngineName;
+    /** Optional 32-byte AES-256-GCM key to write the migrated v2 store encrypted at rest. */
+    encryptionKey?: Buffer | null;
+    /** Optional zstd pre-compression when encryption is enabled. */
+    compress?: boolean;
 }
 
 interface MigrationReport {
@@ -26,6 +30,8 @@ interface MigrationReport {
     sessionsMigrated: number;
     messagesMigrated: number;
     blocksMigrated: number;
+    refsMigrated: number;
+    checkpointsMigrated: number;
     ccrMigrated: number;
     conversationsMigrated: number;
     kvMigrated: number;
@@ -44,15 +50,21 @@ function tableExists(db: SqliteDatabase, name: string): boolean {
     return row !== undefined;
 }
 
-function legacyBlockStatus(active: number, payloadJson: string | null): BlockStatus {
-    if (payloadJson) {
-        try {
-            const parsed = JSON.parse(payloadJson) as { expanded?: boolean; retired?: boolean };
-            if (parsed.expanded) return "expanded";
-            if (parsed.retired) return "retired";
-        } catch {
-            // Fall through to active flag
-        }
+function parseJsonSafe(raw: unknown): Record<string, unknown> | null {
+    if (typeof raw !== "string" || raw.length === 0) return null;
+    try {
+        const v = JSON.parse(raw);
+        return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+    } catch {
+        return null;
+    }
+}
+
+function legacyBlockStatus(active: number, payload: Record<string, unknown> | null): BlockStatus {
+    if (payload) {
+        if (payload.status === "consumed") return "consumed";
+        if (payload.expanded === true) return "expanded";
+        if (payload.retired === true) return "retired";
     }
     return active ? "active" : "orphaned";
 }
@@ -68,8 +80,19 @@ function inferMediaType(filePath: string): string {
     return "application/octet-stream";
 }
 
+function sniffMediaType(bytes: Buffer): string {
+    if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+    if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+    if (bytes.length >= 6 && bytes.subarray(0, 4).toString("ascii") === "GIF8") return "image/gif";
+    return "application/octet-stream";
+}
+
 /** Atomic, zero-data-loss v1 → v2 pure-SQLite migrator.
- *  Never mutates `legacyIndexPath`: opens it strictly read-only, builds
+ *  Reads EVERY real v1 schema column and table (`sessions`, `messages`,
+ *  `message_media`, `blocks`, `orphan_blocks`, `refs`, `dead_refs`,
+ *  `checkpoints`, `ccr_entries`, `state_fields`, `session_ext`,
+ *  `conversations`, `kv_store`, `content`) strictly read-only, builds
  *  `<targetDir>/bili.v2.db.migrating`, verifies row counts + foreign keys +
  *  `PRAGMA quick_check`, and atomically promotes to `<targetDir>/bili.db`. */
 export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
@@ -83,11 +106,18 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
     const finalPath = path.join(opts.targetDir, "bili.db");
 
     const legacy = openSqliteDatabase(opts.legacyIndexPath, opts.engine, { readOnly: true });
-    const v2 = StorageEngine.open(opts.targetDir, { dbFilename: stagingName, engine: opts.engine });
+    const v2 = StorageEngine.open(opts.targetDir, {
+        dbFilename: stagingName,
+        engine: opts.engine,
+        encryptionKey: opts.encryptionKey ?? null,
+        compress: opts.compress ?? false,
+    });
 
     let sessionsMigrated = 0;
     let messagesMigrated = 0;
     let blocksMigrated = 0;
+    let refsMigrated = 0;
+    let checkpointsMigrated = 0;
     let ccrMigrated = 0;
     let conversationsMigrated = 0;
     let kvMigrated = 0;
@@ -99,8 +129,14 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
         const src = legacy.db;
         const hasContent = tableExists(src, "content");
         const hasMessages = tableExists(src, "messages");
+        const hasMessageMedia = tableExists(src, "message_media");
         const hasBlocks = tableExists(src, "blocks");
+        const hasOrphanBlocks = tableExists(src, "orphan_blocks");
+        const hasRefs = tableExists(src, "refs");
+        const hasDeadRefs = tableExists(src, "dead_refs");
+        const hasCheckpoints = tableExists(src, "checkpoints");
         const hasCcr = tableExists(src, "ccr_entries");
+        const hasStateFields = tableExists(src, "state_fields");
         const hasConversations = tableExists(src, "conversations");
         const hasKv = tableExists(src, "kv_store");
         const hasSessionExt = tableExists(src, "session_ext");
@@ -129,7 +165,38 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
 
         for (const s of sessionRows) {
             const sid = String(s.session_id);
+            const createdAt = Number(s.created_at ?? s.updated_at ?? t0);
             const updatedAt = Number(s.updated_at ?? s.saved_at ?? t0);
+            const statsObj = parseJsonSafe(s.stats_json);
+            const kstateObj = parseJsonSafe(s.kstate_json);
+            const requestsFromStats =
+                statsObj && typeof statsObj.requests === "number" && Number.isFinite(statsObj.requests)
+                    ? Math.floor(statsObj.requests)
+                    : Number(s.requests ?? 0);
+            const nextRuleId =
+                kstateObj && typeof kstateObj.nextRuleId === "number" && Number.isFinite(kstateObj.nextRuleId)
+                    ? Math.floor(kstateObj.nextRuleId)
+                    : 1;
+            const archivedAt =
+                s.archived_at !== null && s.archived_at !== undefined
+                    ? Number(s.archived_at)
+                    : s.status === "archived"
+                        ? updatedAt
+                        : null;
+
+            // Load message_media rows for this session keyed by seq
+            const mediaBySeq = new Map<number, Buffer>();
+            if (hasMessageMedia) {
+                const mRows = src
+                    .prepare("SELECT seq, media_hash FROM message_media WHERE session_id = ?")
+                    .all(sid) as Array<{ seq: number; media_hash: string }>;
+                for (const mr of mRows) {
+                    if (!mediaBySeq.has(mr.seq)) {
+                        const bytes = readLegacyContent(mr.media_hash);
+                        if (bytes.length > 0) mediaBySeq.set(mr.seq, bytes);
+                    }
+                }
+            }
 
             const msgInputs = hasMessages
                 ? (src
@@ -138,6 +205,7 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                       .map((m, idx) => {
                           const seq = Number(m.seq ?? idx);
                           const body = readLegacyContent(typeof m.content_hash === "string" ? m.content_hash : null);
+                          const mediaBytes = mediaBySeq.get(seq);
                           return {
                               rid: seq,
                               pos: (seq + 1) * 1024,
@@ -146,8 +214,9 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                               contentType: String(m.kind ?? m.content_type ?? "text"),
                               tokens: Number(m.tokens ?? 0),
                               body,
+                              media: mediaBytes ? { data: mediaBytes, mediaType: sniffMediaType(mediaBytes) } : null,
                               retiredAt: m.retired_at === null || m.retired_at === undefined ? null : Number(m.retired_at),
-                              createdAt: Number(m.created_at ?? m.ts ?? updatedAt),
+                              createdAt: Number(m.ts ?? m.created_at ?? updatedAt),
                           };
                       })
                 : [];
@@ -164,41 +233,105 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                                   ? Buffer.from(rawSummary).toString("utf8")
                                   : readLegacyContent(typeof b.summary_hash === "string" ? b.summary_hash : null).toString("utf8");
                           const payloadJson = typeof b.payload_json === "string" ? b.payload_json : null;
+                          const payload = parseJsonSafe(payloadJson);
+                          // Preserve v1 `one_hash` content + block relational metadata inside detail JSON
+                          const oneContent =
+                              typeof b.one_hash === "string" && b.one_hash.length > 0
+                                  ? readLegacyContent(b.one_hash).toString("utf8")
+                                  : null;
+                          const detailObj: Record<string, unknown> = {
+                              ...(payload ? { payload } : {}),
+                              ord: Number(b.ord ?? 0),
+                              ...(b.start_ref !== null && b.start_ref !== undefined ? { startRef: Number(b.start_ref) } : {}),
+                              ...(b.end_ref !== null && b.end_ref !== undefined ? { endRef: Number(b.end_ref) } : {}),
+                              ...(typeof b.supersedes_block_id === "string" ? { supersedesBlockId: b.supersedes_block_id } : {}),
+                              ...(typeof b.covered_hash === "string" ? { coveredHash: b.covered_hash } : {}),
+                              ...(typeof b.start_msgid === "string" ? { startMsgId: b.start_msgid } : {}),
+                              ...(typeof b.end_msgid === "string" ? { endMsgId: b.end_msgid } : {}),
+                              ...(oneContent !== null && oneContent.length > 0 ? { one: oneContent } : {}),
+                          };
+                          const runId =
+                              payload && typeof payload.runId === "string"
+                                  ? payload.runId
+                                  : typeof b.run_id === "string"
+                                      ? b.run_id
+                                      : "r1";
+                          const compressedTokens =
+                              payload && typeof payload.compressedTokens === "number"
+                                  ? Math.floor(payload.compressedTokens)
+                                  : Number(b.compressed_tokens ?? 0);
+                          const survivedCount =
+                              payload && typeof payload.survivedCount === "number"
+                                  ? Math.floor(payload.survivedCount)
+                                  : Number(b.survived_count ?? 0);
                           return {
                               blockId: String(b.block_id),
-                              runId: String(b.run_id ?? "r1"),
+                              runId,
                               tier: Number(b.tier ?? 1),
-                              status: legacyBlockStatus(Number(b.active ?? 0), payloadJson),
+                              status: legacyBlockStatus(Number(b.active ?? 0), payload),
                               startSeq: b.start_seq === null || b.start_seq === undefined ? null : Number(b.start_seq),
                               endSeq: b.end_seq === null || b.end_seq === undefined ? null : Number(b.end_seq),
                               summary: summaryText,
-                              detail: payloadJson,
-                              compressedTokens: Number(b.compressed_tokens ?? 0),
-                              survivedCount: Number(b.survived_count ?? 0),
+                              detail: Object.keys(detailObj).length > 0 ? JSON.stringify(detailObj) : payloadJson,
+                              compressedTokens,
+                              survivedCount,
                               createdAt: Number(b.created_at ?? updatedAt),
                           };
                       })
                 : [];
 
+            // Migrate real v1 `ccr_entries` (content_hash JSON envelope + orig_hash original text)
             const ccrInputs = hasCcr
                 ? (src
-                      .prepare("SELECT * FROM ccr_entries WHERE session_id = ?")
+                      .prepare("SELECT * FROM ccr_entries WHERE session_id = ? ORDER BY ord ASC")
                       .all(sid) as Array<Record<string, unknown>>)
                       .map((c) => {
-                          const origHash = typeof c.orig_hash === "string" ? c.orig_hash : (typeof c.content_hash === "string" ? c.content_hash : null);
-                          const content = readLegacyContent(origHash).toString("utf8");
+                          const envBuf = readLegacyContent(typeof c.content_hash === "string" ? c.content_hash : null);
+                          const envObj = parseJsonSafe(envBuf.toString("utf8"));
+                          const origBuf = typeof c.orig_hash === "string" ? readLegacyContent(c.orig_hash) : Buffer.alloc(0);
+                          const content = origBuf.length > 0
+                              ? origBuf.toString("utf8")
+                              : typeof envObj?.content === "string"
+                                  ? envObj.content
+                                  : envBuf.toString("utf8");
                           return {
                               ref: String(c.ccr_key ?? c.ref ?? c.entry_key ?? ""),
-                              kind: String(c.kind ?? "text"),
-                              tokens: Number(c.tokens ?? 0),
-                              chars: Number(c.chars ?? content.length),
-                              head: String(c.head ?? content.slice(0, 120)),
+                              kind: String(envObj?.kind ?? c.kind ?? "text"),
+                              tokens: Number(envObj?.tokens ?? c.tokens ?? 0),
+                              chars: Number(envObj?.chars ?? c.chars ?? content.length),
+                              head: String(envObj?.head ?? c.head ?? content.slice(0, 120)),
                               content,
-                              createdAt: Number(c.created_at ?? updatedAt),
+                              createdAt: Number(envObj?.createdAt ?? c.created_at ?? updatedAt),
                           };
                       })
                       .filter((c) => c.ref.length > 0)
                 : [];
+
+            // Migrate real v1 `refs` + `dead_refs` into `session_refs`
+            const deadByRef = new Map<string, number>();
+            if (hasDeadRefs) {
+                const deadRows = src
+                    .prepare("SELECT ref, recorded_at FROM dead_refs WHERE session_id = ?")
+                    .all(sid) as Array<{ ref: string; recorded_at: number }>;
+                for (const dr of deadRows) {
+                    deadByRef.set(dr.ref, Number(dr.recorded_at ?? updatedAt));
+                }
+            }
+            const refInputs: Array<{ ord: number; rawId: string; ref: string; refNum: number | null; deadAt: number | null }> = [];
+            if (hasRefs) {
+                const rRows = src
+                    .prepare("SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ? ORDER BY ord ASC")
+                    .all(sid) as Array<{ ord: number; raw_id: string; ref: string; ref_num: number | null }>;
+                for (const r of rRows) {
+                    refInputs.push({
+                        ord: Number(r.ord),
+                        rawId: String(r.raw_id),
+                        ref: String(r.ref),
+                        refNum: r.ref_num === null || r.ref_num === undefined ? null : Number(r.ref_num),
+                        deadAt: deadByRef.get(String(r.ref)) ?? null,
+                    });
+                }
+            }
 
             const stateDomains: Record<string, unknown> = {};
             for (const [col, domain] of [
@@ -206,10 +339,49 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                 ["stats_json", "stats"],
                 ["metadata_json", "metadata"],
                 ["kstate_json", "kstate"],
+                ["tail_json", "tail"],
+                ["ccr_json", "ccrEnvelope"],
+                ["orphans_json", "legacyOrphans"],
             ] as const) {
                 const raw = s[col];
                 if (typeof raw === "string" && raw.length > 0) {
                     try { stateDomains[domain] = JSON.parse(raw); } catch { stateDomains[domain] = raw; }
+                }
+            }
+            // Preserve lineage & namespace provenance from v1 `sessions`
+            if (s.parent_session_id || s.fork_point_seq !== null || s.namespace || s.r3_latched_at) {
+                stateDomains.lineage = {
+                    ...(typeof s.parent_session_id === "string" ? { parentSessionId: s.parent_session_id } : {}),
+                    ...(s.fork_point_seq !== null && s.fork_point_seq !== undefined ? { forkPointSeq: Number(s.fork_point_seq) } : {}),
+                    ...(typeof s.namespace === "string" ? { namespace: s.namespace } : {}),
+                    ...(s.r3_latched_at !== null && s.r3_latched_at !== undefined ? { r3LatchedAt: Number(s.r3_latched_at) } : {}),
+                };
+            }
+            if (hasStateFields) {
+                const sfRows = src
+                    .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
+                    .all(sid) as Array<{ field: string; value_json: string }>;
+                if (sfRows.length > 0) {
+                    const sfObj: Record<string, unknown> = {};
+                    for (const row of sfRows) {
+                        try { sfObj[row.field] = JSON.parse(row.value_json); } catch { sfObj[row.field] = row.value_json; }
+                    }
+                    stateDomains.stateFields = sfObj;
+                }
+            }
+            if (hasOrphanBlocks) {
+                const obRows = src
+                    .prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?")
+                    .all(sid) as Array<{ block_id: string; one_json: string | null; full_json: string }>;
+                if (obRows.length > 0) {
+                    const obObj: Record<string, unknown> = {};
+                    for (const row of obRows) {
+                        obObj[row.block_id] = {
+                            ...(row.one_json ? { one: parseJsonSafe(row.one_json) ?? row.one_json } : {}),
+                            full: parseJsonSafe(row.full_json) ?? row.full_json,
+                        };
+                    }
+                    stateDomains.orphanBlocks = obObj;
                 }
             }
             if (hasSessionExt) {
@@ -233,22 +405,49 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                     label: typeof s.label === "string" ? s.label : null,
                     title: typeof s.title === "string" ? s.title : null,
                     hostTitle: typeof s.host_title === "string" ? s.host_title : null,
-                    requests: Number(s.requests ?? 0),
+                    createdAt,
+                    requests: requestsFromStats,
                     nextBlockId: Number(s.next_block_id ?? 1),
-                    archivedAt: s.archived_at === null || s.archived_at === undefined ? null : Number(s.archived_at),
+                    nextRunId: Number(s.next_run_id ?? 1),
+                    nextRuleId,
+                    archivedAt,
                 },
                 now: updatedAt,
                 opKind: "migrate-v1",
                 upsertMessages: msgInputs,
                 upsertBlocks: blkInputs,
                 upsertCcr: ccrInputs,
+                upsertRefs: refInputs,
                 stateDomains,
             });
 
             sessionsMigrated++;
             messagesMigrated += msgInputs.length;
             blocksMigrated += blkInputs.length;
+            refsMigrated += refInputs.length;
             ccrMigrated += ccrInputs.length;
+        }
+
+        // Migrate frozen checkpoints (may even outlive deleted sessions if pinned!)
+        if (hasCheckpoints) {
+            const cpRows = src
+                .prepare("SELECT cp_id, session_id, seq_at, block_set_hash, kind, created_at, pinned, label, state_hash FROM checkpoints")
+                .all() as Array<Record<string, unknown>>;
+            for (const cp of cpRows) {
+                const stateBytes = readLegacyContent(typeof cp.state_hash === "string" ? cp.state_hash : null);
+                v2.saveCheckpoint({
+                    cpId: String(cp.cp_id),
+                    sessionId: String(cp.session_id),
+                    seqAt: Number(cp.seq_at ?? 0),
+                    blockSetHash: String(cp.block_set_hash ?? ""),
+                    kind: String(cp.kind ?? "checkpoint"),
+                    createdAt: Number(cp.created_at ?? t0),
+                    pinned: Number(cp.pinned ?? 0) !== 0,
+                    label: typeof cp.label === "string" ? cp.label : null,
+                    statePayload: stateBytes,
+                });
+                checkpointsMigrated++;
+            }
         }
 
         if (hasConversations) {
@@ -289,8 +488,8 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                                 ? Object.entries(parsed as Record<string, unknown>)
                                 : [];
                     for (const [key, item] of entries) {
-                        const obj = (item && typeof item === "object" ? item : {}) as { sessionId?: string; depth?: number; updatedAt?: number };
-                        v2.putAffinity(key, String(obj.sessionId ?? key), Number(obj.depth ?? 0), item, Number(obj.updatedAt ?? t0));
+                        const obj = (item && typeof item === "object" ? item : {}) as { sessionId?: string; depth?: number; updatedAt?: number; lastSeen?: number };
+                        v2.putAffinity(key, String(obj.sessionId ?? key), Number(obj.depth ?? 0), item, Number(obj.updatedAt ?? obj.lastSeen ?? t0));
                         affinitiesMigrated++;
                     }
                 } catch {
@@ -338,9 +537,15 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
 
         // Strict pre-promotion verification (row counts + FK + quick_check)
         const v2Stats = v2.stats();
-        if (v2Stats.sessions !== sessionsMigrated || v2Stats.messages !== messagesMigrated || v2Stats.blocks !== blocksMigrated) {
+        if (
+            v2Stats.sessions !== sessionsMigrated ||
+            v2Stats.messages !== messagesMigrated ||
+            v2Stats.blocks !== blocksMigrated ||
+            v2Stats.refs !== refsMigrated ||
+            v2Stats.checkpoints !== checkpointsMigrated
+        ) {
             throw new Error(
-                `[migrate-v2] row-count verification failed: expected (${sessionsMigrated}, ${messagesMigrated}, ${blocksMigrated}), got (${v2Stats.sessions}, ${v2Stats.messages}, ${v2Stats.blocks})`,
+                `[migrate-v2] row-count verification failed: expected (${sessionsMigrated}, ${messagesMigrated}, ${blocksMigrated}, ${refsMigrated}, ${checkpointsMigrated}), got (${v2Stats.sessions}, ${v2Stats.messages}, ${v2Stats.blocks}, ${v2Stats.refs}, ${v2Stats.checkpoints})`,
             );
         }
         const fkViolations = v2.db.prepare("PRAGMA foreign_key_check").all();
@@ -380,6 +585,8 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
             sessionsMigrated,
             messagesMigrated,
             blocksMigrated,
+            refsMigrated,
+            checkpointsMigrated,
             ccrMigrated,
             conversationsMigrated,
             kvMigrated,

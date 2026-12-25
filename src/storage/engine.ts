@@ -1,9 +1,12 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { BlockStatus } from "acp-kernel";
+import { decryptBytes, encryptBytes } from "../encrypt.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName } from "./driver.js";
 import { applyV2Schema, STORAGE_V2_SCHEMA_VERSION } from "./schema-v2.js";
 import { BlobCasStore, INLINE_BLOB_THRESHOLD_BYTES } from "./blob-cas.js";
+
+const ENC_JSON_PREFIX = "BILIENC1:";
 
 interface V2SessionHeader {
     id: string;
@@ -102,6 +105,47 @@ interface V2CcrRecord {
     createdAt: number;
 }
 
+interface V2RefInput {
+    ord: number;
+    rawId: string;
+    ref: string;
+    refNum?: number | null;
+    deadAt?: number | null;
+}
+
+interface V2RefRecord {
+    ord: number;
+    rawId: string;
+    ref: string;
+    refNum: number | null;
+    deadAt: number | null;
+}
+
+interface V2CheckpointInput {
+    cpId: string;
+    sessionId: string;
+    seqAt: number;
+    blockSetHash: string;
+    kind: string;
+    createdAt?: number;
+    pinned?: boolean;
+    label?: string | null;
+    statePayload: Buffer | Uint8Array | string;
+}
+
+interface V2CheckpointRecord {
+    cpId: string;
+    sessionId: string;
+    seqAt: number;
+    blockSetHash: string;
+    kind: string;
+    createdAt: number;
+    pinned: boolean;
+    label: string | null;
+    stateHash: Buffer;
+    statePayload: Buffer;
+}
+
 interface CommitTurnInput {
     session: {
         id: string;
@@ -110,6 +154,7 @@ interface CommitTurnInput {
         label?: string | null;
         title?: string | null;
         hostTitle?: string | null;
+        createdAt?: number;
         requests?: number;
         nextBlockId?: number;
         nextRunId?: number;
@@ -125,6 +170,7 @@ interface CommitTurnInput {
     retireRids?: readonly number[];
     upsertBlocks?: readonly V2BlockInput[];
     upsertCcr?: readonly V2CcrInput[];
+    upsertRefs?: readonly V2RefInput[];
     stateDomains?: Readonly<Record<string, unknown>>;
     conversationBinding?: { namespace: string; conversationId: string } | null;
 }
@@ -134,6 +180,7 @@ interface LoadedV2Session {
     messages: V2MessageRecord[];
     blocks: V2BlockRecord[];
     ccr: V2CcrRecord[];
+    refs: V2RefRecord[];
     stateDomains: Record<string, unknown>;
 }
 
@@ -142,9 +189,12 @@ interface StorageEngineStats {
     dbPath: string;
     blobsDir: string;
     engine: SqliteEngineName;
+    encrypted: boolean;
     sessions: number;
     messages: number;
     blocks: number;
+    refs: number;
+    checkpoints: number;
     blobs: number;
     inlineBlobs: number;
     externalBlobs: number;
@@ -154,11 +204,15 @@ interface StorageEngineStats {
     kv: number;
 }
 
-/** First-principles pure-SQLite storage engine (10 STRICT tables + binary CAS).
- *  Single synchronous persistence seam with atomic turn commits, crash-proof
- *  mark-and-sweep GC, and incremental per-row prefix-affinity updates. */
+/** First-principles pure-SQLite storage engine (12 STRICT tables + binary CAS +
+ *  complete FK child indexes + native AES-256-GCM at-rest encryption).
+ *  Single synchronous persistence seam with atomic turn commits, single-query
+ *  LEFT JOIN hydration, crash-proof mark-and-sweep GC (including orphan files),
+ *  and incremental per-row prefix-affinity updates. */
 export class StorageEngine {
     readonly blobs: BlobCasStore;
+    private readonly encryptionKey: Buffer | null;
+    private readonly compress: boolean;
 
     private constructor(
         readonly db: SqliteDatabase,
@@ -166,8 +220,20 @@ export class StorageEngine {
         readonly blobsDir: string,
         readonly engineName: SqliteEngineName,
         inlineThreshold: number,
+        encryptionKey: Buffer | null,
+        compress: boolean,
     ) {
-        this.blobs = new BlobCasStore(db, blobsDir, inlineThreshold);
+        this.encryptionKey = encryptionKey;
+        this.compress = compress;
+        this.blobs = new BlobCasStore(db, blobsDir, {
+            inlineThreshold,
+            encryptionKey,
+            compress,
+        });
+    }
+
+    get encrypted(): boolean {
+        return this.encryptionKey !== null;
     }
 
     static open(
@@ -176,6 +242,8 @@ export class StorageEngine {
             dbFilename?: string;
             engine?: SqliteEngineName;
             inlineThresholdBytes?: number;
+            encryptionKey?: Buffer | null;
+            compress?: boolean;
         },
     ): StorageEngine {
         mkdirSync(dataDir, { recursive: true });
@@ -189,11 +257,33 @@ export class StorageEngine {
             blobsDir,
             opened.engine,
             opts?.inlineThresholdBytes ?? INLINE_BLOB_THRESHOLD_BYTES,
+            opts?.encryptionKey ?? null,
+            opts?.compress ?? false,
         );
     }
 
+    private encodeJsonField(value: unknown): string {
+        const raw = JSON.stringify(value);
+        if (!this.encryptionKey) return raw;
+        const enc = encryptBytes(Buffer.from(raw, "utf8"), this.encryptionKey, this.compress);
+        return `${ENC_JSON_PREFIX}${enc.toString("base64")}`;
+    }
+
+    private decodeJsonField<T = unknown>(raw: string): T {
+        let jsonStr = raw;
+        if (raw.startsWith(ENC_JSON_PREFIX)) {
+            const buf = Buffer.from(raw.slice(ENC_JSON_PREFIX.length), "base64");
+            jsonStr = decryptBytes(buf, this.encryptionKey).toString("utf8");
+        }
+        try {
+            return JSON.parse(jsonStr) as T;
+        } catch {
+            return jsonStr as unknown as T;
+        }
+    }
+
     /** Atomically commit a session turn (header, op log, messages, blocks, CCR,
-     *  state domains, conversation binding) in one SQLite transaction. */
+     *  ref ledger, state domains, conversation binding) in one SQLite transaction. */
     commitTurn(input: CommitTurnInput): { opSeq: number } {
         const now = input.now ?? Date.now();
         return this.db.transaction(() => {
@@ -202,7 +292,7 @@ export class StorageEngine {
                 .prepare("SELECT tip_op_seq, created_at FROM sessions WHERE id = ?")
                 .get(s.id) as { tip_op_seq: number; created_at: number } | undefined;
             const nextOpSeq = (existing?.tip_op_seq ?? 0) + 1;
-            const createdAt = existing?.created_at ?? now;
+            const createdAt = existing?.created_at ?? s.createdAt ?? now;
 
             this.db
                 .prepare(`
@@ -358,6 +448,20 @@ export class StorageEngine {
                 }
             }
 
+            if (input.upsertRefs && input.upsertRefs.length > 0) {
+                const refStmt = this.db.prepare(`
+                    INSERT INTO session_refs (session_id, ord, raw_id, ref, ref_num, dead_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id, raw_id) DO UPDATE SET
+                        ref     = excluded.ref,
+                        ref_num = COALESCE(excluded.ref_num, session_refs.ref_num),
+                        dead_at = COALESCE(excluded.dead_at, session_refs.dead_at)
+                `);
+                for (const r of input.upsertRefs) {
+                    refStmt.run(s.id, r.ord, r.rawId, r.ref, r.refNum ?? null, r.deadAt ?? null);
+                }
+            }
+
             if (input.stateDomains) {
                 const stStmt = this.db.prepare(`
                     INSERT INTO session_state (session_id, domain, data_json, updated_at)
@@ -367,7 +471,7 @@ export class StorageEngine {
                         updated_at = excluded.updated_at
                 `);
                 for (const [domain, value] of Object.entries(input.stateDomains)) {
-                    stStmt.run(s.id, domain, JSON.stringify(value), now);
+                    stStmt.run(s.id, domain, this.encodeJsonField(value), now);
                 }
             }
 
@@ -387,8 +491,8 @@ export class StorageEngine {
         });
     }
 
-    /** Single consistent read snapshot of a session (header, ordered live
-     *  messages, blocks, CCR entries, and state domains). */
+    /** Single consistent read snapshot of a session using LEFT JOIN blobs to
+     *  eliminate N+1 blob lookup round-trips on inline payloads (<64 KiB). */
     loadSession(sessionId: string, opts?: { includeRetired?: boolean }): LoadedV2Session | null {
         return this.db.readTransaction(() => {
             const h = this.db
@@ -396,27 +500,23 @@ export class StorageEngine {
                 .get(sessionId) as Record<string, unknown> | undefined;
             if (!h) return null;
 
-            const header: V2SessionHeader = {
-                id: String(h.id),
-                protocol: (h.protocol as string | null) ?? null,
-                upstreamOrigin: (h.upstream_origin as string | null) ?? null,
-                label: (h.label as string | null) ?? null,
-                title: (h.title as string | null) ?? null,
-                hostTitle: (h.host_title as string | null) ?? null,
-                createdAt: Number(h.created_at),
-                updatedAt: Number(h.updated_at),
-                requests: Number(h.requests),
-                nextBlockId: Number(h.next_block_id),
-                nextRunId: Number(h.next_run_id),
-                nextRuleId: Number(h.next_rule_id),
-                tipOpSeq: Number(h.tip_op_seq),
-                archivedAt: h.archived_at === null ? null : Number(h.archived_at),
-                flags: Number(h.flags),
-            };
+            const header = mapHeader(h);
 
             const msgSql = opts?.includeRetired
-                ? "SELECT rid, pos, msgid, role, content_type, tokens, body_hash, media_hash, retired_at, created_at FROM session_messages WHERE session_id = ? ORDER BY pos ASC, rid ASC"
-                : "SELECT rid, pos, msgid, role, content_type, tokens, body_hash, media_hash, retired_at, created_at FROM session_messages WHERE session_id = ? AND retired_at IS NULL ORDER BY pos ASC, rid ASC";
+                ? `SELECT m.rid, m.pos, m.msgid, m.role, m.content_type, m.tokens,
+                          m.body_hash, m.media_hash, m.retired_at, m.created_at,
+                          b.storage_kind AS body_kind, b.inline_data AS body_inline, b.file_relpath AS body_path
+                   FROM session_messages m
+                   LEFT JOIN blobs b ON b.hash = m.body_hash
+                   WHERE m.session_id = ?
+                   ORDER BY m.pos ASC, m.rid ASC`
+                : `SELECT m.rid, m.pos, m.msgid, m.role, m.content_type, m.tokens,
+                          m.body_hash, m.media_hash, m.retired_at, m.created_at,
+                          b.storage_kind AS body_kind, b.inline_data AS body_inline, b.file_relpath AS body_path
+                   FROM session_messages m
+                   LEFT JOIN blobs b ON b.hash = m.body_hash
+                   WHERE m.session_id = ? AND m.retired_at IS NULL
+                   ORDER BY m.pos ASC, m.rid ASC`;
             const msgRows = this.db.prepare(msgSql).all(sessionId) as Array<Record<string, unknown>>;
             const messages: V2MessageRecord[] = msgRows.map((r) => {
                 const bodyHash = Buffer.from(r.body_hash as Uint8Array);
@@ -429,7 +529,11 @@ export class StorageEngine {
                     contentType: String(r.content_type),
                     tokens: Number(r.tokens),
                     bodyHash,
-                    body: this.blobs.get(bodyHash) ?? Buffer.alloc(0),
+                    body: this.blobs.decodeJoinedRow(
+                        r.body_kind as string | null,
+                        r.body_inline as Uint8Array | Buffer | null,
+                        r.body_path as string | null,
+                    ),
                     mediaHash,
                     retiredAt: r.retired_at === null ? null : Number(r.retired_at),
                     createdAt: Number(r.created_at),
@@ -437,7 +541,17 @@ export class StorageEngine {
             });
 
             const blkRows = this.db
-                .prepare("SELECT block_id, run_id, tier, status, start_seq, end_seq, summary_hash, detail_hash, compressed_tokens, survived_count, created_at FROM session_blocks WHERE session_id = ? ORDER BY created_at ASC, block_id ASC")
+                .prepare(`
+                    SELECT k.block_id, k.run_id, k.tier, k.status, k.start_seq, k.end_seq,
+                           k.summary_hash, k.detail_hash, k.compressed_tokens, k.survived_count, k.created_at,
+                           bs.storage_kind AS sum_kind, bs.inline_data AS sum_inline, bs.file_relpath AS sum_path,
+                           bd.storage_kind AS det_kind, bd.inline_data AS det_inline, bd.file_relpath AS det_path
+                    FROM session_blocks k
+                    LEFT JOIN blobs bs ON bs.hash = k.summary_hash
+                    LEFT JOIN blobs bd ON bd.hash = k.detail_hash
+                    WHERE k.session_id = ?
+                    ORDER BY k.created_at ASC, k.block_id ASC
+                `)
                 .all(sessionId) as Array<Record<string, unknown>>;
             const blocks: V2BlockRecord[] = blkRows.map((r) => {
                 const summaryHash = Buffer.from(r.summary_hash as Uint8Array);
@@ -450,9 +564,23 @@ export class StorageEngine {
                     startSeq: r.start_seq === null ? null : Number(r.start_seq),
                     endSeq: r.end_seq === null ? null : Number(r.end_seq),
                     summaryHash,
-                    summary: (this.blobs.get(summaryHash) ?? Buffer.alloc(0)).toString("utf8"),
+                    summary: this.blobs
+                        .decodeJoinedRow(
+                            r.sum_kind as string | null,
+                            r.sum_inline as Uint8Array | Buffer | null,
+                            r.sum_path as string | null,
+                        )
+                        .toString("utf8"),
                     detailHash,
-                    detail: detailHash ? (this.blobs.get(detailHash)?.toString("utf8") ?? null) : null,
+                    detail: detailHash
+                        ? this.blobs
+                              .decodeJoinedRow(
+                                  r.det_kind as string | null,
+                                  r.det_inline as Uint8Array | Buffer | null,
+                                  r.det_path as string | null,
+                              )
+                              .toString("utf8")
+                        : null,
                     compressedTokens: Number(r.compressed_tokens),
                     survivedCount: Number(r.survived_count),
                     createdAt: Number(r.created_at),
@@ -460,7 +588,14 @@ export class StorageEngine {
             });
 
             const ccrRows = this.db
-                .prepare("SELECT ref, kind, tokens, chars, head, content_hash, created_at FROM session_ccr WHERE session_id = ? ORDER BY ref ASC")
+                .prepare(`
+                    SELECT c.ref, c.kind, c.tokens, c.chars, c.head, c.content_hash, c.created_at,
+                           b.storage_kind AS c_kind, b.inline_data AS c_inline, b.file_relpath AS c_path
+                    FROM session_ccr c
+                    LEFT JOIN blobs b ON b.hash = c.content_hash
+                    WHERE c.session_id = ?
+                    ORDER BY c.ref ASC
+                `)
                 .all(sessionId) as Array<Record<string, unknown>>;
             const ccr: V2CcrRecord[] = ccrRows.map((r) => {
                 const contentHash = Buffer.from(r.content_hash as Uint8Array);
@@ -471,29 +606,59 @@ export class StorageEngine {
                     chars: Number(r.chars),
                     head: String(r.head),
                     contentHash,
-                    content: (this.blobs.get(contentHash) ?? Buffer.alloc(0)).toString("utf8"),
+                    content: this.blobs
+                        .decodeJoinedRow(
+                            r.c_kind as string | null,
+                            r.c_inline as Uint8Array | Buffer | null,
+                            r.c_path as string | null,
+                        )
+                        .toString("utf8"),
                     createdAt: Number(r.created_at),
                 };
             });
+
+            const refRows = this.db
+                .prepare("SELECT ord, raw_id, ref, ref_num, dead_at FROM session_refs WHERE session_id = ? ORDER BY ord ASC")
+                .all(sessionId) as Array<Record<string, unknown>>;
+            const refs: V2RefRecord[] = refRows.map((r) => ({
+                ord: Number(r.ord),
+                rawId: String(r.raw_id),
+                ref: String(r.ref),
+                refNum: r.ref_num === null ? null : Number(r.ref_num),
+                deadAt: r.dead_at === null ? null : Number(r.dead_at),
+            }));
 
             const stateRows = this.db
                 .prepare("SELECT domain, data_json FROM session_state WHERE session_id = ?")
                 .all(sessionId) as Array<{ domain: string; data_json: string }>;
             const stateDomains: Record<string, unknown> = {};
             for (const row of stateRows) {
-                try {
-                    stateDomains[row.domain] = JSON.parse(row.data_json);
-                } catch {
-                    stateDomains[row.domain] = row.data_json;
-                }
+                stateDomains[row.domain] = this.decodeJsonField(row.data_json);
             }
 
-            return { header, messages, blocks, ccr, stateDomains };
+            return { header, messages, blocks, ccr, refs, stateDomains };
         });
     }
 
-    /** Zero-copy fork: clones session rows up to `throughRid` while sharing all
-     *  content-addressed `blobs` hashes in one atomic transaction. */
+    hasSession(sessionId: string): boolean {
+        return this.db.prepare("SELECT 1 AS ok FROM sessions WHERE id = ?").get(sessionId) !== undefined;
+    }
+
+    getSessionHeader(sessionId: string): V2SessionHeader | null {
+        const h = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId) as Record<string, unknown> | undefined;
+        return h ? mapHeader(h) : null;
+    }
+
+    getStateDomain<T = unknown>(sessionId: string, domain: string): T | null {
+        const row = this.db
+            .prepare("SELECT data_json FROM session_state WHERE session_id = ? AND domain = ?")
+            .get(sessionId, domain) as { data_json: string } | undefined;
+        return row ? this.decodeJsonField<T>(row.data_json) : null;
+    }
+
+    /** Zero-copy fork: clones session rows (including ref ledger) up to
+     *  `throughRid` while sharing all content-addressed `blobs` hashes in one
+     *  atomic transaction. */
     forkSession(parentId: string, childId: string, throughRid?: number, now = Date.now()): boolean {
         return this.db.transaction(() => {
             const parent = this.db
@@ -568,6 +733,15 @@ export class StorageEngine {
 
             this.db
                 .prepare(`
+                    INSERT INTO session_refs (session_id, ord, raw_id, ref, ref_num, dead_at)
+                    SELECT ?, ord, raw_id, ref, ref_num, dead_at
+                    FROM session_refs
+                    WHERE session_id = ?
+                `)
+                .run(childId, parentId);
+
+            this.db
+                .prepare(`
                     INSERT INTO session_state (session_id, domain, data_json, updated_at)
                     SELECT ?, domain, data_json, ?
                     FROM session_state
@@ -583,6 +757,91 @@ export class StorageEngine {
         });
     }
 
+    // --- Checkpoints ---
+
+    saveCheckpoint(input: V2CheckpointInput): Buffer {
+        const now = input.createdAt ?? Date.now();
+        return this.db.transaction(() => {
+            const stateHash = this.blobs.put(input.statePayload, "application/json", now);
+            this.db
+                .prepare(`
+                    INSERT INTO session_checkpoints (
+                        cp_id, session_id, seq_at, block_set_hash, kind, created_at, pinned, label, state_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cp_id) DO UPDATE SET
+                        seq_at         = excluded.seq_at,
+                        block_set_hash = excluded.block_set_hash,
+                        kind           = excluded.kind,
+                        pinned         = excluded.pinned,
+                        label          = excluded.label,
+                        state_hash     = excluded.state_hash
+                `)
+                .run(
+                    input.cpId,
+                    input.sessionId,
+                    input.seqAt,
+                    input.blockSetHash,
+                    input.kind,
+                    now,
+                    input.pinned ? 1 : 0,
+                    input.label ?? null,
+                    stateHash,
+                );
+            return stateHash;
+        });
+    }
+
+    loadCheckpoint(cpId: string): V2CheckpointRecord | null {
+        const r = this.db
+            .prepare(`
+                SELECT cp.cp_id, cp.session_id, cp.seq_at, cp.block_set_hash, cp.kind,
+                       cp.created_at, cp.pinned, cp.label, cp.state_hash,
+                       b.storage_kind AS s_kind, b.inline_data AS s_inline, b.file_relpath AS s_path
+                FROM session_checkpoints cp
+                LEFT JOIN blobs b ON b.hash = cp.state_hash
+                WHERE cp.cp_id = ?
+            `)
+            .get(cpId) as Record<string, unknown> | undefined;
+        if (!r) return null;
+        return {
+            cpId: String(r.cp_id),
+            sessionId: String(r.session_id),
+            seqAt: Number(r.seq_at),
+            blockSetHash: String(r.block_set_hash),
+            kind: String(r.kind),
+            createdAt: Number(r.created_at),
+            pinned: Number(r.pinned) !== 0,
+            label: (r.label as string | null) ?? null,
+            stateHash: Buffer.from(r.state_hash as Uint8Array),
+            statePayload: this.blobs.decodeJoinedRow(
+                r.s_kind as string | null,
+                r.s_inline as Uint8Array | Buffer | null,
+                r.s_path as string | null,
+            ),
+        };
+    }
+
+    listCheckpoints(sessionId: string): Array<Omit<V2CheckpointRecord, "statePayload">> {
+        const rows = this.db
+            .prepare("SELECT cp_id, session_id, seq_at, block_set_hash, kind, created_at, pinned, label, state_hash FROM session_checkpoints WHERE session_id = ? ORDER BY created_at DESC")
+            .all(sessionId) as Array<Record<string, unknown>>;
+        return rows.map((r) => ({
+            cpId: String(r.cp_id),
+            sessionId: String(r.session_id),
+            seqAt: Number(r.seq_at),
+            blockSetHash: String(r.block_set_hash),
+            kind: String(r.kind),
+            createdAt: Number(r.created_at),
+            pinned: Number(r.pinned) !== 0,
+            label: (r.label as string | null) ?? null,
+            stateHash: Buffer.from(r.state_hash as Uint8Array),
+        }));
+    }
+
+    deleteCheckpoint(cpId: string): boolean {
+        return this.db.prepare("DELETE FROM session_checkpoints WHERE cp_id = ?").run(cpId).changes > 0;
+    }
+
     deleteSession(sessionId: string): boolean {
         const res = this.db.prepare("DELETE FROM sessions WHERE id = ?").run(sessionId);
         return res.changes > 0;
@@ -594,23 +853,7 @@ export class StorageEngine {
         const rows = this.db
             .prepare(`SELECT * FROM sessions ${where} ORDER BY updated_at DESC ${limitClause}`)
             .all() as Array<Record<string, unknown>>;
-        return rows.map((h) => ({
-            id: String(h.id),
-            protocol: (h.protocol as string | null) ?? null,
-            upstreamOrigin: (h.upstream_origin as string | null) ?? null,
-            label: (h.label as string | null) ?? null,
-            title: (h.title as string | null) ?? null,
-            hostTitle: (h.host_title as string | null) ?? null,
-            createdAt: Number(h.created_at),
-            updatedAt: Number(h.updated_at),
-            requests: Number(h.requests),
-            nextBlockId: Number(h.next_block_id),
-            nextRunId: Number(h.next_run_id),
-            nextRuleId: Number(h.next_rule_id),
-            tipOpSeq: Number(h.tip_op_seq),
-            archivedAt: h.archived_at === null ? null : Number(h.archived_at),
-            flags: Number(h.flags),
-        }));
+        return rows.map(mapHeader);
     }
 
     // --- Direct CAS access ---
@@ -640,7 +883,28 @@ export class StorageEngine {
                     payload_json = excluded.payload_json,
                     updated_at   = excluded.updated_at
             `)
-            .run(key, sessionId, depth, JSON.stringify(payload), now);
+            .run(key, sessionId, depth, this.encodeJsonField(payload), now);
+    }
+
+    batchPutAffinities(
+        entries: readonly { key: string; sessionId: string; depth: number; payload: unknown; updatedAt?: number }[],
+    ): void {
+        if (entries.length === 0) return;
+        const now = Date.now();
+        this.db.transaction(() => {
+            const stmt = this.db.prepare(`
+                INSERT INTO prefix_affinity (affinity_key, session_id, depth, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(affinity_key) DO UPDATE SET
+                    session_id   = excluded.session_id,
+                    depth        = excluded.depth,
+                    payload_json = excluded.payload_json,
+                    updated_at   = excluded.updated_at
+            `);
+            for (const e of entries) {
+                stmt.run(e.key, e.sessionId, e.depth, this.encodeJsonField(e.payload), e.updatedAt ?? now);
+            }
+        });
     }
 
     getAffinity(key: string): { affinityKey: string; sessionId: string; depth: number; payload: unknown; updatedAt: number } | null {
@@ -652,7 +916,7 @@ export class StorageEngine {
             affinityKey: row.affinity_key,
             sessionId: row.session_id,
             depth: row.depth,
-            payload: JSON.parse(row.payload_json),
+            payload: this.decodeJsonField(row.payload_json),
             updatedAt: row.updated_at,
         };
     }
@@ -665,7 +929,7 @@ export class StorageEngine {
             affinityKey: r.affinity_key,
             sessionId: r.session_id,
             depth: r.depth,
-            payload: JSON.parse(r.payload_json),
+            payload: this.decodeJsonField(r.payload_json),
             updatedAt: r.updated_at,
         }));
     }
@@ -713,23 +977,49 @@ export class StorageEngine {
                     value_json = excluded.value_json,
                     updated_at = excluded.updated_at
             `)
-            .run(namespace, key, JSON.stringify(value), now);
+            .run(namespace, key, this.encodeJsonField(value), now);
     }
 
     getKv<T = unknown>(namespace: string, key: string): T | null {
         const row = this.db
             .prepare("SELECT value_json FROM kv WHERE namespace = ? AND key = ?")
             .get(namespace, key) as { value_json: string } | undefined;
-        return row ? (JSON.parse(row.value_json) as T) : null;
+        return row ? this.decodeJsonField<T>(row.value_json) : null;
     }
 
-    deleteKv(namespace: string, key: string): boolean {
-        return this.db.prepare("DELETE FROM kv WHERE namespace = ? AND key = ?").run(namespace, key).changes > 0;
+    deleteKv(namespace: string, key?: string): number {
+        if (key === undefined) {
+            return this.db.prepare("DELETE FROM kv WHERE namespace = ?").run(namespace).changes;
+        }
+        return this.db.prepare("DELETE FROM kv WHERE namespace = ? AND key = ?").run(namespace, key).changes;
+    }
+
+    listKv(namespace?: string, keyPrefix?: string): Array<{ namespace: string; key: string; value: unknown; updatedAt: number }> {
+        let rows: Array<{ namespace: string; key: string; value_json: string; updated_at: number }>;
+        if (namespace !== undefined && keyPrefix !== undefined) {
+            rows = this.db
+                .prepare("SELECT namespace, key, value_json, updated_at FROM kv WHERE namespace = ? AND key LIKE ? ORDER BY namespace ASC, key ASC")
+                .all(namespace, `${keyPrefix}%`) as typeof rows;
+        } else if (namespace !== undefined) {
+            rows = this.db
+                .prepare("SELECT namespace, key, value_json, updated_at FROM kv WHERE namespace = ? ORDER BY key ASC")
+                .all(namespace) as typeof rows;
+        } else {
+            rows = this.db
+                .prepare("SELECT namespace, key, value_json, updated_at FROM kv ORDER BY namespace ASC, key ASC")
+                .all() as typeof rows;
+        }
+        return rows.map((r) => ({
+            namespace: r.namespace,
+            key: r.key,
+            value: this.decodeJsonField(r.value_json),
+            updatedAt: r.updated_at,
+        }));
     }
 
     // --- Maintenance & Introspection ---
 
-    maintain(opts?: { checkpoint?: boolean }): { deletedRows: number; deletedFiles: number; reclaimedBytes: number } {
+    maintain(opts?: { checkpoint?: boolean }): { deletedRows: number; deletedFiles: number; orphanFilesDeleted: number; reclaimedBytes: number } {
         const sweep = this.blobs.sweepUnreferenced();
         this.db.exec("PRAGMA optimize");
         if (opts?.checkpoint) {
@@ -756,9 +1046,12 @@ export class StorageEngine {
             dbPath: this.dbPath,
             blobsDir: this.blobsDir,
             engine: this.engineName,
+            encrypted: this.encrypted,
             sessions: countOf("sessions"),
             messages: countOf("session_messages"),
             blocks: countOf("session_blocks"),
+            refs: countOf("session_refs"),
+            checkpoints: countOf("session_checkpoints"),
             blobs: Number(blobAgg.total),
             inlineBlobs: Number(blobAgg.inline_n ?? 0),
             externalBlobs: Number(blobAgg.file_n ?? 0),
@@ -775,4 +1068,24 @@ export class StorageEngine {
             this.db.close();
         }
     }
+}
+
+function mapHeader(h: Record<string, unknown>): V2SessionHeader {
+    return {
+        id: String(h.id),
+        protocol: (h.protocol as string | null) ?? null,
+        upstreamOrigin: (h.upstream_origin as string | null) ?? null,
+        label: (h.label as string | null) ?? null,
+        title: (h.title as string | null) ?? null,
+        hostTitle: (h.host_title as string | null) ?? null,
+        createdAt: Number(h.created_at),
+        updatedAt: Number(h.updated_at),
+        requests: Number(h.requests),
+        nextBlockId: Number(h.next_block_id),
+        nextRunId: Number(h.next_run_id),
+        nextRuleId: Number(h.next_rule_id),
+        tipOpSeq: Number(h.tip_op_seq),
+        archivedAt: h.archived_at === null ? null : Number(h.archived_at),
+        flags: Number(h.flags),
+    };
 }

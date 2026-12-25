@@ -1,8 +1,9 @@
 import type { SqliteDatabase } from "./driver.js";
 
-/** Pure-SQLite v2 storage schema (10 STRICT tables + external binary CAS).
- *  First-principles consolidation replacing legacy 12-table dual-write,
- *  MySQL, shadow reconciliation, and monolithic JSON sidecars. */
+/** Pure-SQLite v2 storage schema (12 STRICT tables + external binary CAS +
+ *  complete FK child index coverage preventing #5539 GC full-table scans).
+ *  First-principles consolidation replacing legacy dual-write, shadow
+ *  reconciliation, and monolithic JSON sidecars. */
 export const STORAGE_V2_SCHEMA_VERSION = 2;
 
 export const V2_TABLE_NAMES = [
@@ -12,6 +13,8 @@ export const V2_TABLE_NAMES = [
     "session_messages",
     "session_blocks",
     "session_ccr",
+    "session_refs",
+    "session_checkpoints",
     "session_state",
     "conversations",
     "prefix_affinity",
@@ -115,6 +118,33 @@ CREATE TABLE IF NOT EXISTS session_ccr (
     PRIMARY KEY (session_id, ref)
 ) STRICT;
 
+-- Kernel ref ledger (#2362/#2370): monotonic ref allocation + dead tombstones.
+-- Numbers are never reused and death never drops a raw_id -> ref mapping.
+CREATE TABLE IF NOT EXISTS session_refs (
+    session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    ord             INTEGER NOT NULL,
+    raw_id          TEXT NOT NULL,
+    ref             TEXT NOT NULL,
+    ref_num         INTEGER,
+    dead_at         INTEGER,
+    PRIMARY KEY (session_id, ord),
+    UNIQUE (session_id, raw_id)
+) STRICT;
+
+-- Frozen session checkpoints (#2671): pinned checkpoints keep their state_hash
+-- blob alive across GC even after the originating session is pruned.
+CREATE TABLE IF NOT EXISTS session_checkpoints (
+    cp_id           TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    seq_at          INTEGER NOT NULL,
+    block_set_hash  TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    pinned          INTEGER NOT NULL DEFAULT 0,
+    label           TEXT,
+    state_hash      BLOB NOT NULL REFERENCES blobs(hash)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS session_state (
     session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     domain          TEXT NOT NULL,
@@ -147,6 +177,7 @@ CREATE TABLE IF NOT EXISTS kv (
     PRIMARY KEY (namespace, key)
 ) STRICT;
 
+-- Query indexes
 CREATE INDEX IF NOT EXISTS idx_sessions_updated
     ON sessions(updated_at DESC);
 
@@ -160,11 +191,44 @@ CREATE INDEX IF NOT EXISTS idx_session_messages_msgid
 CREATE INDEX IF NOT EXISTS idx_session_blocks_status
     ON session_blocks(session_id, status);
 
+CREATE INDEX IF NOT EXISTS idx_session_refs_raw
+    ON session_refs(session_id, raw_id);
+
+CREATE INDEX IF NOT EXISTS idx_session_checkpoints_session
+    ON session_checkpoints(session_id, created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_conversations_session
     ON conversations(session_id);
 
 CREATE INDEX IF NOT EXISTS idx_prefix_affinity_updated
     ON prefix_affinity(updated_at DESC);
+
+-- Complete FK child indexes on blobs(hash) (#5539): with foreign_keys = ON,
+-- every DELETE FROM blobs must prove no child row references the hash.
+-- Without every single child index below, GC pays full table scans per blob.
+CREATE INDEX IF NOT EXISTS idx_session_ops_payload_hash
+    ON session_ops(payload_hash)
+    WHERE payload_hash IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_session_messages_body_hash
+    ON session_messages(body_hash);
+
+CREATE INDEX IF NOT EXISTS idx_session_messages_media_hash
+    ON session_messages(media_hash)
+    WHERE media_hash IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_session_blocks_summary_hash
+    ON session_blocks(summary_hash);
+
+CREATE INDEX IF NOT EXISTS idx_session_blocks_detail_hash
+    ON session_blocks(detail_hash)
+    WHERE detail_hash IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_session_ccr_content_hash
+    ON session_ccr(content_hash);
+
+CREATE INDEX IF NOT EXISTS idx_session_checkpoints_state_hash
+    ON session_checkpoints(state_hash);
 `;
 
 export function applyV2Schema(db: SqliteDatabase): void {
