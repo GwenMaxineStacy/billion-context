@@ -5,7 +5,6 @@ import { join } from "node:path";
 import test from "node:test";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
-import { MysqlBackend, type Mysql2Module } from "../src/storage/mysql.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_STORAGE_UNIFIED = "full";
@@ -70,40 +69,6 @@ test("SQLite block restore skips null before the requested block without throwin
         assert.deepEqual(store.restoreBlock("absent", "b1", { archiveDir }), { ok: false, reason: "not-found" });
     } finally {
         store.close();
-        rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-test("MySQL archive scanner reaches a valid later record and commits through the driver contract", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "archive-scalar-mysql-"));
-    const source = UnifiedStore.open(join(dir, "source.db"));
-    try {
-        const archiveDir = join(dir, "archive");
-        source.ingestSession(planIngest(session("wanted")));
-        assert.ok(source.archiveSession("wanted", { archiveDir }).ok);
-        const file = join(archiveDir, MysqlBackend.ARCHIVE_LOG_NAME);
-        writeFileSync(file, unrelated + readFileSync(file, "utf8"));
-        const calls: string[] = [];
-        const conn = {
-            async beginTransaction() { calls.push("begin"); },
-            async commit() { calls.push("commit"); },
-            async rollback() { calls.push("rollback"); },
-            release() { calls.push("release"); },
-            async query(sql: string) { calls.push(sql); return [{ affectedRows: 1 }]; },
-        };
-        const driver = { createPool: () => ({ getConnection: async () => conn }) } as unknown as Mysql2Module;
-        const backend = new MysqlBackend("unused", driver);
-        assert.deepEqual(await backend.restoreArchived("wanted", { archiveDir }), { ok: true });
-        assert.equal(calls[0], "begin");
-        assert.ok(calls.some((sql) => sql.startsWith("INSERT INTO messages")));
-        assert.deepEqual(calls.slice(-2), ["commit", "release"]);
-        assert.ok(!readFileSync(file, "utf8").includes('"sessionId":"wanted"'));
-        writeFileSync(file, unrelated);
-        const count = calls.length;
-        assert.deepEqual(await backend.restoreArchived("absent", { archiveDir }), { ok: false, reason: "export-missing" });
-        assert.equal(calls.length, count);
-    } finally {
-        source.close();
         rmSync(dir, { recursive: true, force: true });
     }
 });

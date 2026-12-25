@@ -62,7 +62,6 @@
     "url": "https://github.com/ranxianglei/billion-context/issues"
   },
   "dependencies": {
-    "mysql2": "^3.15.3",
     "zod": "4.6.7"
   },
   "optionalDependencies": {

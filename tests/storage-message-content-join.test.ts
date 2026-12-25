@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { splitMediaContent } from "../src/storage/identity.ts";
-import { MysqlBackend, type Mysql2Module } from "../src/storage/mysql.ts";
 import { UnifiedStore, sha256Hex, type IngestSessionInput } from "../src/storage/store.ts";
 
 function input(count = 8, sessionId = "target"): IngestSessionInput {
@@ -141,60 +140,3 @@ for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
         assert.deepEqual(store.getMessages("target").map((row) => row.content), value.messages.map((row) => row.content));
     });
 }
-
-function mysqlWithSqlite(t: TestContext, count = 8) {
-    const fixture = setup(t, "node:sqlite", count)!;
-    const calls: { source: string; sql: string; payloadRows?: number }[] = [];
-    const query = (source: string) => async (sql: string, params: unknown[] = []) => {
-        calls.push({ source, sql });
-        if (sql.startsWith("SET TRANSACTION") || sql.startsWith("START TRANSACTION")) return [[]];
-        const rows = fixture.writer.prepare(sql).all(...params) as Record<string, unknown>[];
-        calls.at(-1)!.payloadRows = rows.filter((row) => "bytes" in row || "content_bytes" in row).length;
-        return [rows.map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, value instanceof Uint8Array ? Buffer.from(value) : value])))];
-    };
-    const conn = { query: query("connection"), rollback: async () => {}, release: () => {} };
-    const driver = { createPool: () => ({ query: query("pool"), getConnection: async () => conn, end: async () => {} }) } as unknown as Mysql2Module;
-    const backend = new MysqlBackend("mysql://query-contract", driver);
-    t.after(() => backend.close());
-    return { ...fixture, backend, calls };
-}
-
-test("mysql all readers execute SQL against SQLite without per-message CAS queries", async (t) => {
-    const { backend, calls } = mysqlWithSqlite(t, 1003);
-    const rows = await backend.getMessages("target");
-    assert.equal(rows.length, 1003);
-    assert.equal(calls.filter((call) => /FROM messages\b|FROM content\b/.test(call.sql)).length, 4);
-    assert.ok(calls.every((call) => (call.payloadRows ?? 0) <= 500), "body batches must stay bounded on the SQL backend");
-});
-
-test("mysql joined reads preserve row shapes, filters, media and the snapshot connection", async (t) => {
-    const { store, writer, backend, calls } = mysqlWithSqlite(t);
-    writer.prepare("UPDATE messages SET retired_at = 5000 WHERE session_id = ? AND seq = 2").run("target");
-    for (const opts of [undefined, { includeRetired: true }, { seqs: [7, 2, 1, 99, 7] }, { seqs: [] }]) {
-        assert.deepEqual(await backend.getMessages("target", opts), store.getMessages("target", opts));
-    }
-    const value = input(1, "media");
-    const payload = "YWJj".repeat(600);
-    const original = JSON.stringify({ imageBase64: payload, text: "kept", rawOpenaiContent: { url: `data:image/png;base64,${payload}` } });
-    const split = splitMediaContent(original);
-    value.messages[0] = { ...value.messages[0]!, content: split.content, contentHash: split.hash, media: split.media };
-    store.ingestSession(value);
-    calls.length = 0;
-    await backend.readSnapshot(async (reader) => {
-        assert.equal((await reader.getMessages("media"))[0]!.content, original);
-    });
-    assert.ok(calls.length > 2);
-    assert.ok(calls.every((call) => call.source === "connection"));
-    assert.deepEqual(await backend.getMessages("missing"), []);
-});
-
-test("mysql message reads keep missing/empty CAS fallbacks and Buffer decoding", async (t) => {
-    const { store, writer, backend } = mysqlWithSqlite(t);
-    const hashes = input().messages.map((row) => sha256Hex(row.content));
-    writer.exec("PRAGMA foreign_keys=OFF");
-    writer.prepare("DELETE FROM content WHERE hash = ?").run(hashes[0]);
-    writer.prepare("UPDATE content SET bytes = ?, byte_len = 0 WHERE hash = ?").run(Buffer.alloc(0), hashes[1]);
-    const invalid = Buffer.from([0x66, 0x80, 0x00, 0x6f]);
-    writer.prepare("UPDATE content SET bytes = ?, byte_len = ? WHERE hash = ?").run(invalid, invalid.length, hashes[2]);
-    assert.deepEqual(await backend.getMessages("target"), store.getMessages("target"));
-});

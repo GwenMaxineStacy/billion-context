@@ -118,7 +118,7 @@ const GC_ZERO_REF_BATCH_SIZE = 2000;
  *  the loop simply continues with the next chunk. */
 const ZERO_REF_SWEEP_CHUNK = 500;
 
-export function rewriteArchiveLog(file: string, text: string): void {
+function rewriteArchiveLog(file: string, text: string): void {
     const target = realpathSync(file);
     const tmp = `${target}.${randomUUID()}.tmp`;
     let fd: number | undefined;
@@ -142,9 +142,8 @@ export function rewriteArchiveLog(file: string, text: string): void {
  *  historical log. */
 export const messageRowReads = { count: 0 };
 
-export function sha256Hex(bytes: string | Buffer): string {
-    return createHash("sha256").update(bytes).digest("hex");
-}
+import { sha256Hex } from "./hash.js";
+export { sha256Hex };
 
 export interface SessionRow {
     sessionId: string;
@@ -464,7 +463,7 @@ export interface IngestSessionInput {
 const EXT_KEY_MAX = 256;
 const EXT_VALUE_MAX_BYTES = 4 * 1024 * 1024;
 
-export function validateExtKey(value: string, what: string): void {
+function validateExtKey(value: string, what: string): void {
     if (typeof value !== "string" || value.length === 0 || value.length > EXT_KEY_MAX) {
         throw new Error(`[storage] extension ${what} must be a non-empty string of at most ${EXT_KEY_MAX} characters`);
     }
@@ -476,7 +475,7 @@ export function validateExtKey(value: string, what: string): void {
     }
 }
 
-export function serializeExtValue(value: unknown): string {
+function serializeExtValue(value: unknown): string {
     const json = JSON.stringify(value);
     if (json === undefined) {
         throw new Error("[storage] extension values must be JSON-serializable (undefined/functions are not)");
@@ -498,7 +497,7 @@ export function serializeExtValue(value: unknown): string {
 export const KV_VALUE_MAX_CHARS = 256;
 export const KV_VALUE_WHITELIST = new Set(["prefix-affinity|v1", "plugin-conversations|table"]);
 
-export function assertKvValueSize(namespace: string, key: string, value: unknown): void {
+function assertKvValueSize(namespace: string, key: string, value: unknown): void {
     if (KV_VALUE_WHITELIST.has(`${namespace}|${key}`)) return;
     const json = JSON.stringify(value);
     const size = json === undefined ? 0 : json.length;
@@ -507,7 +506,8 @@ export function assertKvValueSize(namespace: string, key: string, value: unknown
     }
 }
 
-/** Archive JSON round-trips BLOBs as {type:"Buffer",data:[…]}; revive them for sqlite. */
+/** Archive JSON round-trips BLOBs as {type:"Buffer",data:[…]} and UTF-8
+ *  summary_bytes strings verbatim; revive them losslessly for sqlite. */
 function reviveArchivedBlob(value: unknown): Buffer | null {
     if (value === null || value === undefined) return null;
     if (Buffer.isBuffer(value)) return value;
@@ -515,7 +515,7 @@ function reviveArchivedBlob(value: unknown): Buffer | null {
     if (typeof value === "object" && (value as { type?: unknown }).type === "Buffer" && Array.isArray((value as { data?: unknown }).data)) {
         return Buffer.from((value as { data: number[] }).data);
     }
-    if (typeof value === "string") return Buffer.from(value, "base64");
+    if (typeof value === "string") return Buffer.from(value, "utf8");
     return null;
 }
 

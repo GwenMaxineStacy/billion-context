@@ -3,8 +3,8 @@ import path from "node:path";
 import { indexToRef, matchSession as matchSessionKernel, parseStoredPlaceholder, refForRaw, renderHandoff as renderHandoffKernel, renderMessage, type CompressionBlock, type MessageContentStore, type CoreMessage } from "acp-kernel";
 import { blockContentSnapshot, type Session } from "./session.js";
 import { SessionStore } from "./persist.js";
-import { SqliteBackend, backendSelectionNotice, listBackendNames, openBackend, resolveBackendName, resolveMysqlDsn, selectedBackendRaw, type StorageBackend } from "./storage/backend.js";
-import { fileStorageBackend, fileStorageMysqlDsn } from "./knobs.js";
+import { SqliteBackend, backendSelectionNotice, listBackendNames, openBackend, selectedBackendRaw, type StorageBackend } from "./storage/backend.js";
+import { fileStorageBackend } from "./knobs.js";
 import { UnifiedStore } from "./storage/store.js";
 import { displaySessionTitle, firstBlockTopicLead, topicLeadFrom } from "./session-title.js";
 
@@ -426,48 +426,13 @@ export function renderSessionJsonlFromSession(s: Session, full: boolean, content
 }
 
 async function renderSelectedSessionJsonl(store: SessionStore, session: Session, full: boolean): Promise<string> {
-    // Backend-aware open (#3388 step 2): storage.backend="mysql" + a DSN
-    // exports straight from MySQL; everything else (and every fallback)
-    // stays on the local sqlite index. A mysql failure degrades to the
-    // legacy-tail renderer exactly like a corrupt index does.
-    const backendName = resolveBackendName(process.env, fileStorageBackend());
-    if (backendName === "mysql") {
-        const dsn = resolveMysqlDsn(process.env, fileStorageMysqlDsn());
-        if (dsn.length > 0) {
-            try {
-                const backend = await openBackend("mysql", dsn);
-                try {
-                    await backend.init?.();
-                    if (await backend.getSessionRow(session.id)) {
-                        return await renderSessionJsonlFromTables(backend, session.id, full);
-                    }
-                } finally {
-                    await backend.close();
-                }
-            } catch (err) {
-                process.stderr.write(`[export] mysql backend unreadable (${String(err)}) — falling back to the local index
-`);
-            }
-        }
-    }
     const index = path.join(store.dir, "index.db");
     const encrypted = process.env.BILI_ENCRYPTION_KEY !== undefined && process.env.BILI_ENCRYPTION_KEY !== "";
     if (existsSync(index) && !encrypted) {
-        // #3931: the selection is enforced at open time, mirroring the lane-boot
-        // split — a registered-but-unshipped choice (mysql, step 2) fails here
-        // with its documented backend error before any file access, so a deliberate
-        // selection never silently reads sqlite; a typo'd name warns once and reads sqlite.
         const selected = selectedBackendRaw(process.env, fileStorageBackend());
         if (selected && selected !== "sqlite") {
             if (listBackendNames().includes(selected)) {
-                // #3931 step 2: open is async now. The contract from the
-                // #3932 review holds — a deliberate selection never
-                // silently reads sqlite: without a DSN the open rejects
-                // with the documented error (bubbles out of the export);
-                // with a DSN the probe opens + closes cleanly (the real
-                // mysql export above already ran; if it degraded, its
-                // stderr notice announced the sqlite fallback).
-                const probe = await openBackend(selected, selected === "mysql" ? resolveMysqlDsn(process.env, fileStorageMysqlDsn()) : index);
+                const probe = await openBackend(selected, index);
                 await probe.close();
             } else {
                 const notice = backendSelectionNotice(selected);

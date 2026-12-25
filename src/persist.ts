@@ -25,7 +25,6 @@ import {
     fileStorageArchiveAfterDays,
     fileStorageWalJournalSizeLimit,
     fileStorageBackend,
-    fileStorageMysqlDsn,
     egressPlaneGateOn,
 } from "./knobs.js";
 import { log as loggerLog } from "./logger.js";
@@ -714,32 +713,10 @@ export class SessionStore {
         // this.shadow stays undefined and every surface keeps its documented
         // no-sidecar posture (envelope reads/writes, banner, replicas off).
         // `ready()` gates the async consumers (saves, boot, admin).
-        const backendName = resolveBackendName(process.env, fileStorageBackend());
         if (opts?.shadow !== undefined) {
             // #4942 test seam: a pre-built sidecar skips the env-driven open.
             this.shadow = opts.shadow;
             this.networkFullExpected = !!(opts.shadow.readsUnified && opts.shadow.isAsyncBackend);
-        } else if (this.enabled && !unifiedBlockedByEncryption && backendName === "mysql") {
-            this.mysqlReady = UnifiedShadow.openAsync(
-                this.sessionsDir,
-                process.env,
-                legacyLoad,
-                fileStorageUnified(),
-                fileStorageWalJournalSizeLimit(),
-                fileStorageBackend(),
-                fileStorageMysqlDsn(),
-                fileStorageJsonWriter(),
-            ).then((sh) => {
-                this.shadow = sh ?? undefined;
-            });
-            // #5046 chain (2026-10-30): openAsync now REJECTS on backend failure
-            // (no degradation in any case). Boot awaits ready() and exits
-            // deterministically; the .catch here keeps every OTHER construct-
-            // then-later-await path from dying via unhandled rejection instead
-            // of the caller seeing the rejection on await.
-            this.mysqlReady.catch(() => {});
-            this.shadow = undefined;
-            this.networkFullExpected = storageMode === "full";
         } else {
             if (this.enabled && !unifiedBlockedByEncryption) {
                 // #5188: remember the open args when this sync attempt actually

@@ -61,7 +61,7 @@ import { applyProfileHome, materializeGitCopy, materializeVersionCopy, opencodeS
 import { runLaunch, runTestPi, isLaunchClient, type ClientName } from "./launcher.js";
 import { exportSession } from "./export.js";
 import { runSessionsCommand, runStorageGcCommand } from "./storage-maintenance.js";
-import { runStorageBackupCommand, runStorageRepairCommand } from "./storage-backup-repair.js";
+import { runStorageBackupCommand, runStorageMigrateV2Command, runStorageRepairCommand, runStorageV2StatsCommand } from "./storage-backup-repair.js";
 import { installPackFromNpm, removePackFile } from "./pack-install.js";
 import { listResolvedPacks } from "./compress-settings.js";
 import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
@@ -304,7 +304,7 @@ type Parsed = {
     storageDays?: number;
     storageVacuum?: "full" | "incremental";
     storageDryRun?: boolean;
-    storageSub?: "gc" | "backup" | "repair";
+    storageSub?: "gc" | "backup" | "repair" | "migrate-v2" | "v2-stats";
     storageKeep?: number;
     storageFrom?: string;
     jsonOutput?: boolean;
@@ -735,8 +735,8 @@ export function parseArgs(argv: string[]): Parsed {
             // A bare `bili storage` stays an error (the existing contract,
             // pinned by cli-parseargs): gc archives real sessions, so no
             // action may be the silent default.
-            if (sub !== "gc" && sub !== "backup" && sub !== "repair") {
-                console.error(`bili storage: unknown action "${sub ?? ""}" (try "bili storage gc|backup|repair")`);
+            if (sub !== "gc" && sub !== "backup" && sub !== "repair" && sub !== "migrate-v2" && sub !== "v2-stats") {
+                console.error(`bili storage: unknown action "${sub ?? ""}" (try "bili storage gc|backup|repair|migrate-v2|v2-stats")`);
                 process.exit(2);
             }
             storageSub = sub as Parsed["storageSub"];
@@ -992,7 +992,11 @@ export async function main(): Promise<void> {
                     ? await runStorageBackupCommand({ keep: storageKeep, json: jsonOutput })
                     : storageSub === "repair"
                         ? await runStorageRepairCommand({ from: storageFrom, json: jsonOutput })
-                        : await runStorageGcCommand({ days: storageDays, vacuum: storageVacuum, dryRun: storageDryRun, json: jsonOutput });
+                        : storageSub === "migrate-v2"
+                            ? await runStorageMigrateV2Command({ json: jsonOutput })
+                            : storageSub === "v2-stats"
+                                ? await runStorageV2StatsCommand({ json: jsonOutput })
+                                : await runStorageGcCommand({ days: storageDays, vacuum: storageVacuum, dryRun: storageDryRun, json: jsonOutput });
             process.stdout.write(r.text);
             if (r.code !== 0) process.exit(r.code);
         } catch (error) {

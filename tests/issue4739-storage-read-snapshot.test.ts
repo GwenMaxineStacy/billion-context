@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { UnifiedStore, sha256Hex, type IngestSessionInput } from "../src/storage/store.ts";
 import { SqliteBackend } from "../src/storage/backend.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import { MysqlBackend, type Mysql2Module } from "../src/storage/mysql.ts";
 
 function fixture(requests = 1): IngestSessionInput {
     return {
@@ -142,55 +141,4 @@ test("async sqlite snapshot isolates normal writes across await and closes on ca
         await backend.close();
         rmSync(dir, { recursive: true, force: true });
     }
-});
-
-test("mysql snapshot pins SQL, CAS and media hydration to its read-only connection and releases on error", async () => {
-    const queries: { sql: string; values?: unknown[] }[] = [];
-    let releases = 0;
-    let rollbacks = 0;
-    const mediaHash = "a".repeat(64);
-    const conn = {
-        async query(sql: string, values?: unknown[]) {
-            queries.push({ sql, values });
-            if (sql.includes("FROM messages")) return [[{ seq: 2, msg_id: "m2", role: "user", kind: "message", content_hash: "msg" }]];
-            if (sql.includes("FROM blocks")) return [[{ block_id: "b1", summary_hash: "summary", one_hash: "one", active: 1 }]];
-            if (sql.includes("FROM content")) {
-                const bytes = values?.[0] === "msg" ? JSON.stringify({ imageBase64: { $media: mediaHash } })
-                    : values?.[0] === mediaHash ? "image-bytes" : '{"text":"summary","count":1}';
-                return [[{ hash: values?.[0], bytes }]];
-            }
-            return [[]];
-        },
-        async rollback() { rollbacks++; },
-        release() { releases++; },
-    };
-    const driver = { createPool: () => ({
-        getConnection: async () => conn,
-        query: async () => { throw new Error("snapshot escaped to pool"); },
-        end: async () => {},
-    }) } as unknown as Mysql2Module;
-    const backend = new MysqlBackend("mysql://snapshot-test", driver);
-    await backend.readSnapshot(async (reader) => {
-        const before = queries.length;
-        assert.deepEqual(await reader.getMessages("snapshot", { seqs: [] }), []);
-        assert.equal(queries.length, before);
-        const rows = await reader.getMessages("snapshot", { seqs: [2] });
-        assert.equal(JSON.parse(rows[0]!.content).imageBase64, "image-bytes");
-        assert.equal((await reader.getBlocks("snapshot", { limit: 1, offset: 2 }))[0]!.blockId, "b1");
-        await reader.getSessionRow("snapshot");
-        await reader.getRefs("snapshot");
-        await reader.getDeadRefs("snapshot");
-    });
-    assert.equal(queries[0]!.sql, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-    assert.equal(queries[1]!.sql, "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
-    const selected = queries.find((query) => query.sql.includes("FROM messages"))!;
-    assert.match(selected.sql, /retired_at IS NULL AND seq IN \(\?\)/);
-    assert.deepEqual(selected.values, ["snapshot", 2]);
-    const paged = queries.find((query) => query.sql.includes("FROM blocks"))!;
-    assert.match(paged.sql, /ORDER BY ord, block_id LIMIT \? OFFSET \?/);
-    assert.deepEqual(paged.values, ["snapshot", 1, 2]);
-    await assert.rejects(backend.readSnapshot(async () => { throw new Error("mysql reader failed"); }), /mysql reader failed/);
-    assert.equal(rollbacks, 2);
-    assert.equal(releases, 2);
-    await backend.close();
 });

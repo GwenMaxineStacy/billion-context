@@ -6,7 +6,6 @@ import * as path from "node:path";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import { MysqlBackend, type Mysql2Module } from "../src/storage/mysql.ts";
 
 /**
  * archiveSession used to append the session's export line to archive.jsonl
@@ -118,98 +117,6 @@ test("sqlite: with several lines for one session in the log, restore takes the n
         assert.deepEqual(logLines(file), [otherLine], "every line of the restored session is removed, nothing else");
     } finally {
         store.close();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-/** A mysql2 stand-in: the pool answers the archive reads from fixed rows,
- *  the transaction connection records what it is asked and can be told to
- *  fail one statement. */
-function fakeMysql(opts: { messages: Record<string, unknown>[]; failOn?: () => RegExp | null }) {
-    const calls: Array<{ sql: string; params: unknown[] }> = [];
-    const sessionRow = {
-        session_id: "sess-A", status: "active", namespace: "proxy", created_at: 1_000, updated_at: 2_000, next_block_id: 1, next_run_id: 1,
-        meta_json: "{}", stats_json: "{}", metadata_json: "{}", kstate_json: "{}", tail_json: "{}",
-    };
-    const pool = {
-        async query(sql: string, params: unknown[] = []) {
-            if (/FROM sessions WHERE session_id = \?/.test(sql)) return [[sessionRow]];
-            if (/FROM messages WHERE session_id = \?/.test(sql)) return [opts.messages];
-            if (/SELECT bytes FROM content WHERE hash = \?/.test(sql)) return [[{ bytes: `body of ${String(params[0])}` }]];
-            return [[]];
-        },
-        async getConnection() {
-            return {
-                async beginTransaction() { calls.push({ sql: "begin", params: [] }); },
-                async commit() { calls.push({ sql: "commit", params: [] }); },
-                async rollback() { calls.push({ sql: "rollback", params: [] }); },
-                release() { /* nothing to free */ },
-                async query(sql: string, params: unknown[] = []) {
-                    calls.push({ sql, params });
-                    const fail = opts.failOn?.() ?? null;
-                    if (fail !== null && fail.test(sql)) throw new Error("injected sweep failure");
-                    return [{ affectedRows: 1 }];
-                },
-            };
-        },
-    };
-    const driver = { createPool: () => pool } as unknown as Mysql2Module;
-    return { backend: new MysqlBackend("unused", driver), calls };
-}
-
-test("mysql: a failed sweep leaves no archive line; a committed one writes it before COMMIT", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "archive-failed-sweep-mysql-"));
-    const archiveDir = path.join(dir, "archive");
-    const file = path.join(archiveDir, MysqlBackend.ARCHIVE_LOG_NAME);
-    try {
-        let fail: RegExp | null = /^UPDATE sessions SET status = 'archived'/;
-        const { backend, calls } = fakeMysql({
-            messages: [{ seq: 1, msg_id: "m1", ref: null, ref_num: null, role: "user", kind: "message", content_hash: "h1", identity: "i1", retired_at: null, ts: null }],
-            failOn: () => fail,
-        });
-        await assert.rejects(backend.archiveSession("sess-A", { archiveDir }), /injected sweep failure/);
-        assert.equal(calls[calls.length - 1].sql, "rollback");
-        assert.equal(linesOf(file, "sess-A"), 0, "a failed sweep leaves no line behind");
-
-        fail = null;
-        calls.length = 0;
-        let linesAtCommit = -1;
-        const realPush = calls.push.bind(calls);
-        calls.push = (...items) => {
-            for (const it of items) if (it.sql === "commit") linesAtCommit = linesOf(file, "sess-A");
-            return realPush(...items);
-        };
-        assert.equal((await backend.archiveSession("sess-A", { archiveDir })).ok, true);
-        assert.equal(linesAtCommit, 1, "the export line is on disk before the sweep commits");
-        assert.equal(linesOf(file, "sess-A"), 1);
-    } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-test("mysql: with several lines for one session in the log, restore takes the newest", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "archive-newest-line-mysql-"));
-    const archiveDir = path.join(dir, "archive");
-    const file = path.join(archiveDir, MysqlBackend.ARCHIVE_LOG_NAME);
-    const source = UnifiedStore.open(path.join(dir, "source.db"));
-    try {
-        // Build the two exports with the sqlite twin (same line format).
-        source.ingestSession(planIngest(mkSession("sess-A", two)));
-        assert.ok(source.archiveSession("sess-A", { archiveDir }).ok);
-        const staleLine = logLines(file)[0];
-        assert.deepEqual(source.restoreArchived("sess-A", { archiveDir }), { ok: true });
-        source.ingestSession(planIngest(mkSession("sess-A", five, 3_000)));
-        assert.ok(source.archiveSession("sess-A", { archiveDir }).ok);
-        const newestLine = logLines(file)[0];
-        fs.writeFileSync(file, [staleLine, newestLine].join("\n") + "\n");
-
-        const { backend, calls } = fakeMysql({ messages: [] });
-        assert.deepEqual(await backend.restoreArchived("sess-A", { archiveDir }), { ok: true });
-        const restored = calls.filter((c) => c.sql.startsWith("INSERT INTO messages")).map((c) => c.params[2]);
-        assert.deepEqual(restored, ["m1", "m2", "m3", "m4", "m5"], "restored from the newest line, not the first");
-        assert.deepEqual(logLines(file), [], "every line of the restored session is removed");
-    } finally {
-        source.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

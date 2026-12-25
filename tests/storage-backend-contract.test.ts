@@ -9,30 +9,12 @@ import { planIngest, planIngestDelta, type LegacySessionLike } from "../src/stor
 // backend lands (#3388 step 2) this same file runs against it unchanged.
 import { openBackend, listBackendNames, type StorageBackend } from "../src/storage/backend.ts";
 
-const MYSQL_DSN = process.env.BILI_MYSQL_TEST_DSN ?? "";
-// KDD #25: the contract suite exercises the legacy ingest path on fresh
-// databases; force the full table set so a host config with egressPlane
-// forced on cannot make openBackend skip the legacy group.
+// KDD #25: force full DDL for legacy ingest contract assertions.
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 
-/** The suite runs against every backend it can reach: sqlite always, mysql
- *  when BILI_MYSQL_TEST_DSN is exported (CI runs a mysql:8.0 service). The
- *  mysql backend needs init() (DDL + schema stamp) once per fresh database. */
 const lanes: { name: string; open: (scratchDir: string) => Promise<StorageBackend> }[] = [
     { name: "sqlite", open: async (dir) => openBackend("sqlite", path.join(dir, "index.db")) },
 ];
-if (MYSQL_DSN.length > 0) {
-    lanes.push({
-        name: "mysql",
-        open: async () => {
-            const be = await openBackend("mysql", MYSQL_DSN);
-            const { MysqlBackend } = await import("../src/storage/mysql.ts");
-            assert.ok(be instanceof MysqlBackend, "mysql lane opens the real backend");
-            await be.init();
-            return be;
-        },
-    });
-}
 
 /**
  * #3931 (step 1 of the #3388 pluggable-storage plan): the operation-level
@@ -72,7 +54,7 @@ function scratch(): string {
 test("registry: sqlite resolves through the registry; names are advertised", async () => {
     const names = listBackendNames();
     assert.ok(names.includes("sqlite"), "sqlite is a registered backend");
-    assert.ok(names.includes("mysql"), "mysql is registered as a step-2 stub so config validation recognizes it");
+    assert.deepEqual(names, ["sqlite"], "pure local SQLite backend only");
     const dir = scratch();
     try {
         const backend = await openBackend("sqlite", path.join(dir, "index.db"));
@@ -278,131 +260,6 @@ test("contract: fork clone copies rows, records lineage, replays idempotently (#
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
-});
-
-// ---------------------------------------------------------------------------
-// MySQL lane (#3388 step 2): the same contract surface against MySQL 8.0.
-// Runs only when BILI_MYSQL_TEST_DSN is exported (CI starts a mysql:8.0
-// service; locally `docker run -e MYSQL_ROOT_PASSWORD=… -p 3307:3306 mysql:8.0`).
-// Session ids are suffixed so the shared database stays isolated per run.
-// ---------------------------------------------------------------------------
-
-test("mysql lane: contract surface against MySQL 8.0", { skip: MYSQL_DSN.length === 0 ? "set BILI_MYSQL_TEST_DSN to run" : false }, async (t) => {
-    const backend = await openBackend("mysql", MYSQL_DSN);
-    await backend.init?.();
-    t.after(async () => {
-        await backend.close();
-    });
-    const run = String(Date.now());
-
-    // ingest → reads round-trip
-    const sid = `sess-mysql-${run}`;
-    const msgs = [mkMsg("m1", "hello " + "x".repeat(200)), mkMsg("m2", "world " + "y".repeat(200))];
-    assert.ok(await backend.ingestSession(planIngest(mkSession(sid, msgs))), "ingest ok");
-    const row = await backend.getSessionRow(sid);
-    assert.ok(row && row.sessionId === sid && row.label === `label-${sid}`, "session row + label");
-    const rows = await backend.getMessages(sid);
-    assert.equal(rows.length, 2, "both messages landed");
-    assert.equal((JSON.parse(rows[1]!.content) as { id?: string }).id, "m2", "verbatim core JSON");
-    assert.ok(typeof rows[1]!.contentHash === "string" && rows[1]!.contentHash.length > 0, "content hashes ride the rows");
-    const counters = await backend.sessionCounters(sid);
-    assert.ok(counters && counters.nextBlockId >= 1, "counters readable");
-    assert.equal(await backend.lastLiveSeq(sid), 1, "#4730: last live seq = newest live row");
-    assert.equal(await backend.lastLiveSeq(`${sid}-absent`), null, "#4730: no live rows → null");
-    assert.ok((await backend.listSessionIds()).includes(sid), "enumerated");
-
-    // ext / watermark / tailSeqs
-    await backend.setSessionExt(sid, "inc:canonical-ptrs", [0, 1]);
-    assert.deepEqual(await backend.getSessionExt(sid, "inc:canonical-ptrs"), [0, 1]);
-    const wm = await backend.ingestWatermark(sid);
-    assert.ok(wm && typeof wm.seq === "number", "watermark readable");
-    assert.ok(Array.isArray(await backend.tailSeqs(sid)), "tailSeqs readable");
-    await backend.clearIngestWatermark(sid);
-    assert.equal(await backend.ingestWatermark(sid), null);
-
-    // re-ingest the same identity is stable (seq preservation via remap)
-    assert.ok(await backend.ingestSession(planIngest(mkSession(sid, msgs))), "re-ingest ok");
-    const rows2 = await backend.getMessages(sid);
-    assert.equal(rows2.length, 2, "no duplicate rows on identical re-ingest");
-    await backend.readSnapshot(async (reader) => {
-        assert.equal((await reader.getSessionRow(sid))!.sessionId, sid);
-        assert.deepEqual(await reader.getMessages(sid, { seqs: [] }), []);
-        const selected = await reader.getMessages(sid, { seqs: [rows2[1]!.seq] });
-        assert.equal(selected.length, 1);
-        assert.equal(selected[0]!.content, rows2[1]!.content);
-        assert.deepEqual(await reader.getBlocks(sid, { limit: 1 }), []);
-    });
-
-    // fork clone (#4316 PR3/3, #4911): the same contract surface the shadow
-    // async twins route into on the real fork lane — semantics must match
-    // the sqlite lane's dedicated test line for line.
-    const cpSid = `sess-mysql-clone-parent-${run}`;
-    const chSid = `sess-mysql-clone-child-${run}`;
-    const cmsgs = [mkMsg("cm1", "c-alpha ".repeat(80)), mkMsg("cm2", "c-beta ".repeat(80)), mkMsg("cm3", "c-gamma ".repeat(80))];
-    assert.ok(await backend.ingestSession(planIngest(mkSession(cpSid, cmsgs))), "clone parent ingested");
-    const cParentRows = await backend.getMessages(cpSid);
-    assert.equal(cParentRows.length, 3, "parent rows landed");
-    const cRefBefore = await backend.contentRefCountOfBody("c-alpha ");
-    assert.ok(await backend.cloneSessionRows(cpSid, chSid, 1), "clone ok");
-    const cChildRows = await backend.getMessages(chSid);
-    assert.equal(cChildRows.length, 2, "throughSeq is inclusive");
-    for (let i = 0; i < cChildRows.length; i++) {
-        assert.equal(cChildRows[i]!.seq, cParentRows[i]!.seq, "child keeps the parent's seq values");
-        assert.equal(cChildRows[i]!.msgId, cParentRows[i]!.msgId);
-        assert.equal(cChildRows[i]!.contentHash, cParentRows[i]!.contentHash);
-    }
-    const cChildRow = await backend.getSessionRow(chSid);
-    assert.ok(cChildRow, "child session row created");
-    assert.equal(cChildRow!.parentSessionId, cpSid, "lineage recorded");
-    assert.equal(cChildRow!.forkPointSeq, 1, "fork point recorded");
-    assert.equal(await backend.contentRefCountOfBody("c-alpha "), cRefBefore + 1, "one refcount bump per copied row");
-    assert.ok(await backend.cloneSessionRows(cpSid, chSid, 1), "idempotent replay ok");
-    assert.equal((await backend.getMessages(chSid)).length, 2, "replay is a no-op");
-    assert.equal(await backend.cloneSessionRows(`sess-mysql-absent-${run}`, `${chSid}-orphan`, 5), false, "absent parent → false");
-
-    // reap journal
-    await backend.reapBlocks(sid, new Set(["b2"]), new Map([["b2", { one: null, full: { text: "orphaned", count: 0 } }]]));
-    await backend.reapBlocks(sid, new Set(["b2"]), new Map(), );
-
-    // archive → restore + gc
-    const archiveDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-backend-mysql-archive-"));
-    try {
-        const archived = await backend.archiveSession(sid, { archiveDir });
-        assert.ok(archived.ok && archived.exportPath, `archive ok (${archived.reason ?? ""})`);
-        assert.ok(fs.existsSync(archived.exportPath!), "export landed on disk (local JSONL even for mysql)");
-        assert.equal((await backend.getSessionRow(sid))!.status, "archived", "tombstone keeps the row");
-        const restored = await backend.restoreArchived(sid, { archiveDir });
-        assert.ok(restored.ok, `restore ok (${restored.reason ?? ""})`);
-        assert.equal((await backend.getSessionRow(sid))!.status, "active", "restore reactivates");
-        const gc = await backend.gc({ archiveAfterDays: 365, archiveDir, now: 9_000_000_000_000 });
-        assert.ok(gc.archived >= 0 && gc.contentRowsDeleted >= 0, "gc returns counters");
-    } finally {
-        fs.rmSync(archiveDir, { recursive: true, force: true });
-    }
-
-    // conversation lookup + refcounted delete
-    const sharedA = `sess-mysql-del-a-${run}`;
-    const sharedB = `sess-mysql-del-b-${run}`;
-    const shared = mkMsg("m-shared", "shared body ".repeat(50));
-    assert.ok(await backend.ingestSession(planIngest(mkSession(sharedA, [shared]))));
-    assert.ok(await backend.ingestSession(planIngest(mkSession(sharedB, [shared]))));
-    const before = await backend.contentRefCountOfBody("shared body ");
-    assert.ok(before >= 2, "shared content refcounted across sessions");
-    await backend.deleteSession(sharedA);
-    const after = await backend.contentRefCountOfBody("shared body ");
-    assert.equal(after, before - 1, "delete releases exactly this session's refs");
-    assert.equal(await backend.getSessionRow(sharedA), null, "row gone");
-    await backend.deleteSession(sharedB);
-    await backend.deleteSession(chSid);
-    await backend.deleteSession(cpSid);
-    await backend.deleteSession(sid);
-
-    // verifyProjections on a fresh session
-    const vSid = `sess-mysql-verify-${run}`;
-    assert.ok(await backend.ingestSession(planIngest(mkSession(vSid, [mkMsg("m1", "verify ".repeat(40))]))));
-    const verified = await backend.verifyProjections(vSid);
-    assert.ok(verified.ok, `projections verified (${verified.ok ? verified.checks : verified.error})`);
-    await backend.deleteSession(vSid);
 });
 
 for (const lane of lanes) {

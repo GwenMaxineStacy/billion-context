@@ -1,4 +1,4 @@
-import { sha256Hex } from "./store.js";
+import { sha256Hex } from "./hash.js";
 import type { MessageContentStore, StoredEntry } from "acp-kernel";
 
 /**

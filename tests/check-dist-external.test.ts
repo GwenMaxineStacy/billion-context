@@ -20,19 +20,22 @@ test("the #4008 shape: minified static mysql2 import is a violation", () => {
     assert.deepEqual({ spec: refs[0].spec, kind: refs[0].kind }, { spec: "mysql2/promise", kind: "static" });
 });
 
-test("dynamic (lazy) loads of allowlisted externals pass the checker", async () => {
+test("dynamic (lazy) loads of allowlisted externals pass the checker (and removed mysql2 stays blocked)", async () => {
     const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const path = await import("node:path");
     const dir = path.join(tmpdir(), `bili-ext-guard-${process.pid}-${Date.now()}`);
     mkdirSync(dir, { recursive: true });
     try {
-        const text = 'const d=await import("mysql2/promise");const j=await import("jimp").catch(()=>null);\n';
+        const text = 'const j=await import("jimp").catch(()=>null);\n';
         writeFileSync(path.join(dir, "index.js"), text, "utf8");
         const refs = findExternalRefs(text);
-        assert.equal(refs.length, 2, "both dynamic refs are found...");
-        assert.ok(refs.every((r) => r.kind === "dynamic"));
-        assert.equal(checkDistExternal(dir).length, 0, "...and neither violates (dynamic-only allowlist entries)");
+        assert.equal(refs.length, 1);
+        assert.equal(refs[0]!.kind, "dynamic");
+        assert.equal(checkDistExternal(dir).length, 0, "jimp dynamic load passes allowlist");
+
+        writeFileSync(path.join(dir, "index.js"), 'const d=await import("mysql2/promise");\n', "utf8");
+        assert.equal(checkDistExternal(dir).length, 1, "removed mysql2/promise is now blocked");
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

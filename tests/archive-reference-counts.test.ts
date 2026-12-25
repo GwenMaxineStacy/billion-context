@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedStore, sha256Hex } from "../src/storage/store.ts";
-import { MysqlBackend, type Mysql2Module } from "../src/storage/mysql.ts";
 
 function fixture() {
     const dir = mkdtempSync(join(tmpdir(), "archive-refs-"));
@@ -79,35 +78,5 @@ for (const wholeSession of [true, false]) test(`block summary and one-line body 
         assert.equal(f.store.contentRefCountOfBody("shared-block-body"), 2);
         f.store.deleteSession("session");
         assert.equal(f.store.contentRefCountOfBody("shared-block-body"), 0);
-    } finally { f.close(); }
-});
-
-test("MySQL restore charges each new checkpoint and preserves an existing pinned owner", async () => {
-    const f = fixture();
-    try {
-        for (const id of ["pinned", "first", "second"]) f.store.insertCheckpoint({
-            cpId: id, sessionId: "session", seqAt: 0, blockSetHash: "", kind: "manual",
-            pinned: id === "pinned", createdAt: 1, stateJson: '{"mysql-shared":true}',
-        });
-        assert.equal(f.store.archiveSession("session", f).ok, true);
-        let references = 1;
-        let committed = false;
-        const connection = {
-            async query(sql: string, args: unknown[]) {
-                if (sql.startsWith("SELECT 1 FROM checkpoints")) return [args[0] === "pinned" ? [{}] : []];
-                if (sql.startsWith("SELECT")) return [[]];
-                if (sql.startsWith("INSERT INTO content")) references++;
-                if (sql.startsWith("UPDATE content SET refcount = refcount + ?")) references += Number(args[0]);
-                return [{ affectedRows: 1 }];
-            },
-            async beginTransaction() {}, async commit() { committed = true; },
-            async rollback() {}, release() {},
-        };
-        const backend = new MysqlBackend({}, {
-            createPool: () => ({ async getConnection() { return connection; } }),
-        } as unknown as Mysql2Module);
-        assert.equal((await backend.restoreArchived("session", f)).ok, true);
-        assert.equal(committed, true);
-        assert.equal(references, 3);
     } finally { f.close(); }
 });

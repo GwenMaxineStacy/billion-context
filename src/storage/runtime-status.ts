@@ -25,12 +25,22 @@
 
 import type { BootstrapOutcome, CooldownMarker } from "./engine-bootstrap.js";
 import { bootstrapFailureMarkerPath, COOLDOWN_MS, nodeSqliteUpgradeHint, readBootstrapFailureMarker } from "./engine-bootstrap.js";
-import { fileStorageAutoDownload, fileStorageJsonWriter, fileStorageUnified, fileStorageWalJournalSizeLimit, resolveStorageMode } from "../knobs.js";
+import { fileStorageAutoDownload, fileStorageJsonWriter, fileStorageUnified, fileStorageWalJournalSizeLimit, resolveStorageMode, type StorageMode } from "../knobs.js";
 import { log as loggerLog } from "../logger.js";
 import { safePrefix, safeSuffix } from "../text-safe.js";
 import { isBunRuntime, resolvedSqliteEngineInfo } from "./driver.js";
-import { sqliteOpenFailureHint, type UnifiedShadow } from "./shadow.js";
-import type { StorageMode } from "./shadow.js";
+import { sqliteOpenFailureHint } from "./sqlite-errors.js";
+
+/** Narrow structural projection of the live storage sidecar consumed by
+ *  runtime status reporting (keeps runtime-status.ts free of shadow.ts). */
+interface SidecarStatusHandle {
+    readonly engineInfo: { name: string; source: string };
+    readonly stats: { readonly lastError: string | null; readonly verifyDrift: number };
+    readonly driftedSessions: ReadonlySet<string>;
+    readonly frozenEnvelopeIds: ReadonlySet<string>;
+    frozenEnvelopeDetails(): { id: string; sinceMs: number }[];
+    readonly ingestFailures: number;
+}
 
 /** The driver's no-engine error text — one predicate, used wherever the
  *  "is this actually an engine problem?" distinction matters (#5108). */
@@ -44,7 +54,7 @@ interface RuntimeState {
     encryptionBlocked: boolean;
     /** #3135 ②/#3818: persistence disabled (BILI_PERSIST=0 / enabled:false) — intentional legacy-only, never warns. */
     persistDisabled: boolean;
-    sidecar: UnifiedShadow | null;
+    sidecar: SidecarStatusHandle | null;
     sidecarOpenError: string | null;
     bootstrap: BootstrapOutcome | null;
     /** #4175 durability trio facts. integrity/backup are null until the first
@@ -82,7 +92,7 @@ export function recordSidecarOpenFailure(error: string): void {
     state.sidecarOpenError = error;
 }
 
-export function recordSidecarInstance(shadow: UnifiedShadow): void {
+export function recordSidecarInstance(shadow: SidecarStatusHandle): void {
     state.sidecar = shadow;
     state.sidecarOpenError = null;
 }

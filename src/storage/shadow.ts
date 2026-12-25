@@ -37,12 +37,12 @@ import { identityOfStoredContent, splitMediaContent, stripVolatileWireItemMetada
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
-import { dataDirName } from "../paths.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
-import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
+import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
-import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
+import { sqliteCorruptionDetail, sqliteOpenFailureHint } from "./sqlite-errors.ts";
+export { sqliteOpenFailureHint };
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
@@ -202,17 +202,6 @@ export const INGEST_FAILURE_ESCALATION_STEPS: readonly number[] = [100, 1000, 10
  * #5103: also applied to INGEST-time failures (noteIngestFailure) — the same
  * OS-refusal class surfaces after a successful open, so those warnings carry
  * this hint too. */
-export function sqliteOpenFailureHint(err: string): string {
-    if (process.platform !== "win32") return "";
-    if (/unable to open database file/i.test(err)) {
-        return ` (win32: the OS refused to open the file — check the Node runtime's integrity label FIRST (icacls "<path-to-node.exe>"; a Low label is refused by Windows integrity control even with correct ACLs, #5154), then antivirus/Defender locking the sessions dir, OneDrive placeholder files under the profile dir, or a path over 260 chars; if the label is clean, exclude %USERPROFILE%\\.local\\share\\${dataDirName()}\\ from antivirus real-time scanning; deleting the file will not clear a lock)`;
-    }
-    if (/attempt to write a readonly database/i.test(err)) {
-        return " (win32: 'attempt to write a readonly database' on an EXISTING index.db = the file opened read-only and the first write was refused by the OS — most often Windows integrity control (a process running at Low integrity cannot write Medium-labeled files, and a DSH-spawned node.exe can itself carry a Low label, e.g. after a stray 'icacls /setintegritylevel Low' — #5154), less often antivirus/Defender or another bili/dsh process holding the files; check the PROCESS side first — run icacls on your node.exe and if it reports a Low label restore it with 'icacls <path-to-node.exe> /setintegritylevel Medium' — do NOT relabel the sessions dir Low to match (that cements the mislabel and drags every file down with it); do NOT delete the file — in unified-full mode it may hold the only copy of recent session state)";
-    }
-    return "";
-}
-
 /** #5627: single-line forensic form of a record() failure — the error, the
  *  failing PHASE, the session id, and the top stack frames. String(err)
  *  alone is worthless for engine-level failures (a RangeError says "Maximum
@@ -606,11 +595,7 @@ export class UnifiedShadow {
         return shadow;
     }
 
-    /** #3931 step 3: async open for network backends. sqlite resolves
-     *  synchronously through maybeOpen (same instance, zero behavior
-     *  change); mysql opens the pool + runs DDL via backend.init() and can
-     *  only be awaited — SessionStore assigns this.shadow when it resolves
-     *  and `ready()` gates the async consumers (saves/boot/admin). */
+    /** Async open wrapper — pure local SQLite only (MySQL network backend removed). */
     static async openAsync(
         dir: string,
         env: NodeJS.ProcessEnv = process.env,
@@ -618,33 +603,17 @@ export class UnifiedShadow {
         fileUnified?: string,
         fileWalLimit?: number,
         fileBackend?: string,
-        fileMysqlDsn?: string,
+        _fileMysqlDsn?: string,
         fileJsonWriter?: string,
     ): Promise<UnifiedShadow | null> {
-        const backendName = resolveBackendName(env, fileBackend);
-        if (backendName !== "mysql") return UnifiedShadow.maybeOpen(dir, env, legacyLoad, fileUnified, fileWalLimit, fileBackend, fileJsonWriter);
-        const mode = resolveStorageMode(env, fileUnified);
-        if (mode === "legacy") return null;
-        const dsn = (env.BILI_MYSQL_DSN ?? fileMysqlDsn ?? "").trim();
-        if (!dsn) {
-            const msg = "[storage] storage.backend=mysql selected but no DSN is configured (BILI_MYSQL_DSN or storage.mysql.dsn) — REFUSING TO START; configure the DSN or unset storage.backend (see the CONFIGURATION storage section)";
+        const selected = selectedBackendRaw(env, fileBackend);
+        if (selected && selected !== "sqlite") {
+            const msg = `[storage] storage.backend="${selected}" is no longer supported — billion-context uses pure local SQLite ("sqlite")`;
             loggerLog("error", msg);
-            recordSidecarOpenFailure("mysql backend selected without a DSN");
+            recordSidecarOpenFailure(msg);
             throw new Error(msg);
         }
-        try {
-            const backend = await openBackend("mysql", dsn);
-            await backend.init?.();
-            const shadow = new UnifiedShadow(mode, null, legacyLoad ?? (() => null), backend);
-            recordSidecarInstance(shadow);
-            loggerLog("info", `[storage] unified ${mode === "full" ? "FULL" : "shadow"} mode on the MYSQL backend (dsn host ${dsn.replace(/:[^:@/]*@/, ":***@")}) — async shadow facade; JSON envelopes keep being written (writerOff is sqlite-only)`);
-            return shadow;
-        } catch (err) {
-            const errStr = String(err);
-            loggerLog("error", `[storage] mysql backend failed to open (${errStr}) — REFUSING TO START (no degradation in any case, 2026-10-30 owner policy); fix the connection or unset storage.backend`);
-            recordSidecarOpenFailure(errStr);
-            throw err;
-        }
+        return UnifiedShadow.maybeOpen(dir, env, legacyLoad, fileUnified, fileWalLimit, fileBackend, fileJsonWriter);
     }
 
     /** #4942 test seam: build a shadow directly on an async backend without

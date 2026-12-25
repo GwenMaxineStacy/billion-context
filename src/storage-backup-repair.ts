@@ -62,10 +62,12 @@
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
-import { sessionsDir } from "./paths.js";
+import { sessionsDir, stateDir } from "./paths.js";
 import { openSqliteDatabase } from "./storage/driver.js";
 import { migrateSchema, STORAGE_SCHEMA_VERSION } from "./storage/schema.js";
 import { integrityCachePath } from "./storage/integrity-check.js";
+import { StorageEngine } from "./storage/engine.js";
+import { migrateV1ToV2 } from "./storage/migrate-v2.js";
 
 interface CmdResult {
     code: number;
@@ -897,4 +899,54 @@ export async function runStorageRepairCommand(opts: { from?: string; dir?: strin
     }
     if (opts.from) return repairWithBackup(dir, dbPath, opts.from, !!opts.json, ts);
     return salvageNoBackup(dir, dbPath, !!opts.json, ts);
+}
+
+/** `bili storage migrate-v2` — atomic read-only migration from legacy v1
+ *  index.db + JSON sidecars into the 10-table STRICT pure-SQLite v2 engine. */
+export async function runStorageMigrateV2Command(opts: { dir?: string; stateDir?: string; json?: boolean }): Promise<CmdResult> {
+    const dir = opts.dir ?? sessionsDir();
+    const legacyDb = indexDbPath(dir);
+    if (!existsSync(legacyDb)) return fail(`no legacy index.db at ${legacyDb} — nothing to migrate`);
+    const report = migrateV1ToV2({
+        legacyIndexPath: legacyDb,
+        legacyStateDir: opts.stateDir ?? stateDir(),
+        targetDir: dir,
+        keepBackup: true,
+    });
+    if (opts.json) return { code: 0, text: `${JSON.stringify(report, null, 2)}\n` };
+    const lines = [
+        `migrated ${legacyDb} -> ${report.targetDbPath} (${report.durationMs} ms)`,
+        `  sessions:       ${report.sessionsMigrated}`,
+        `  messages:       ${report.messagesMigrated}`,
+        `  blocks:         ${report.blocksMigrated}`,
+        `  ccr entries:    ${report.ccrMigrated}`,
+        `  conversations:  ${report.conversationsMigrated}`,
+        `  affinities:     ${report.affinitiesMigrated}`,
+        `  media blobs:    ${report.mediaFilesMigrated} (skipped ${report.mediaDirsSkipped} test dir(s))`,
+        ...(report.backupPath ? [`  backup copy:    ${report.backupPath}`] : []),
+    ];
+    return { code: 0, text: `${lines.join("\n")}\n` };
+}
+
+/** `bili storage v2-stats` — inspect the 10-table pure-SQLite v2 store. */
+export async function runStorageV2StatsCommand(opts: { dir?: string; json?: boolean }): Promise<CmdResult> {
+    const dir = opts.dir ?? sessionsDir();
+    const engine = StorageEngine.open(dir);
+    try {
+        const stats = engine.stats();
+        if (opts.json) return { code: 0, text: `${JSON.stringify(stats, null, 2)}\n` };
+        const lines = [
+            `storage v2: ${stats.dbPath} (engine=${stats.engine}, schema=v${stats.schemaVersion})`,
+            `  sessions:       ${stats.sessions}`,
+            `  messages:       ${stats.messages}`,
+            `  blocks:         ${stats.blocks}`,
+            `  blobs:          ${stats.blobs} (inline=${stats.inlineBlobs}, external=${stats.externalBlobs}, total=${fmtBytes(stats.totalBlobBytes)})`,
+            `  affinities:     ${stats.affinities}`,
+            `  conversations:  ${stats.conversations}`,
+            `  kv rows:        ${stats.kv}`,
+        ];
+        return { code: 0, text: `${lines.join("\n")}\n` };
+    } finally {
+        engine.close();
+    }
 }

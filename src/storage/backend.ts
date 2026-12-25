@@ -1,6 +1,5 @@
 import type { SqliteEngineName } from "./driver.ts";
 import type { MessageContentStore } from "acp-kernel";
-import type { Mysql2Module } from "./mysql.js";
 import { UnifiedStore } from "./store.ts";
 
 /** #3931 / #3388 step 1 — the storage backend contract.
@@ -343,45 +342,17 @@ export class SqliteBackend implements StorageBackend {
     }
 }
 
-/** Names that validate in configuration. `mysql` validates but does not
- *  open — see openBackend. */
-const REGISTERED_BACKENDS = ["sqlite", "mysql"] as const;
+/** Names that validate in configuration. Pure local SQLite only. */
+const REGISTERED_BACKENDS = ["sqlite"] as const;
 
 export function listBackendNames(): string[] {
     return [...REGISTERED_BACKENDS];
 }
 
-/** Opens a backend by name. `mysql` resolves to MysqlBackend: `indexPath`
- *  is the DSN (mysql://user:pass@host:port/db), the pool connects lazily,
- *  and `init()` (DDL + schema stamp) must run once before first use — the
- *  contract suite does this in `before`. Unknown names throw with the valid
- *  list. Async because the mysql driver + module are dynamically imported at
- *  open time (#3388 step-2 decision; #4008: the driver stays external to the
- *  bundle and must never be statically imported). */
+/** Opens the local SQLite storage backend. Non-sqlite names throw explicitly. */
 export async function openBackend(name: string, indexPath: string, engine?: SqliteEngineName): Promise<StorageBackend> {
     if (name === "sqlite") return SqliteBackend.open(indexPath, engine);
-    if (name === "mysql") {
-        if (typeof indexPath !== "string" || indexPath.trim().length === 0) {
-            throw new Error(
-                `[storage] backend "mysql" needs a DSN — set BILI_MYSQL_DSN or storage.mysql.dsn (mysql://user:pass@host:3306/db); runs on "sqlite" until then (#3388/#3931)`,
-            );
-        }
-        // #4008: literal dynamic import of an EXTERNAL specifier — it survives
-        // the single-file bundle as a real runtime import and resolves only
-        // now, never at module load. The pool itself still opens lazily; this
-        // only moves driver resolution from boot time to open time.
-        let driver: Mysql2Module;
-        try {
-            driver = await import("mysql2/promise");
-        } catch (err) {
-            throw new Error(
-                `[storage] mysql backend selected but the mysql2 driver cannot be loaded (${err instanceof Error ? err.message : String(err)}) — installs without a node_modules tree cannot run the mysql backend; set storage.backend="sqlite" or install with dependencies (#4008)`,
-            );
-        }
-        const { MysqlBackend } = await import("./mysql.js");
-        return new MysqlBackend(indexPath, driver);
-    }
-    throw new Error(`[storage] unknown backend "${name}" — valid names: ${REGISTERED_BACKENDS.join(", ")}`);
+    throw new Error(`[storage] unknown backend "${name}" — valid names: ${REGISTERED_BACKENDS.join(", ")} (MySQL backend removed; pure local SQLite only)`);
 }
 
 /** The winning tier's raw value before validation ("" when neither tier set
@@ -393,15 +364,6 @@ export function selectedBackendRaw(env: { BILI_STORAGE_BACKEND?: string | undefi
     const fromEnv = typeof envRaw === "string" ? envRaw.trim().toLowerCase() : "";
     if (fromEnv.length > 0) return fromEnv;
     return typeof file === "string" ? file.trim().toLowerCase() : "";
-}
-
-/** env BILI_MYSQL_DSN > file storage.mysql.dsn > "" (empty = mysql cannot
- *  open; the documented error above names both knobs). */
-export function resolveMysqlDsn(env: { BILI_MYSQL_DSN?: string | undefined } | undefined, file: string | undefined): string {
-    const fromEnv = env?.BILI_MYSQL_DSN;
-    if (typeof fromEnv === "string" && fromEnv.trim().length > 0) return fromEnv.trim();
-    if (typeof file === "string" && file.trim().length > 0) return file.trim();
-    return "";
 }
 
 /** env BILI_STORAGE_BACKEND > file storage.backend > "sqlite". Unknown
@@ -417,11 +379,5 @@ export function resolveBackendName(env: { BILI_STORAGE_BACKEND?: string | undefi
  *  log; undefined when the selection needs no comment). */
 export function backendSelectionNotice(name: string): string | undefined {
     if (!name || name === "sqlite") return undefined;
-    if ((REGISTERED_BACKENDS as readonly string[]).includes(name)) {
-        if (name === "mysql") {
-            return `[storage] storage.backend="mysql" rides the StorageBackend contract (#3388/#3931) — saves ingest through the async shadow queue; replicas/ext/GC/export/fork speak the async twins; SYNC reads ride the JSON envelope (sync facades miss by design); writerOff stays sqlite-only`;
-        }
-        return `[storage] storage.backend="${name}" is registered but not implemented — the unified store stays on "sqlite"`;
-    }
     return `[storage] storage.backend="${name}" is not a registered backend (valid: ${REGISTERED_BACKENDS.join(", ")}) — using "sqlite"`;
 }
