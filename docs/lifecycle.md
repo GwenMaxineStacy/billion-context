@@ -112,6 +112,8 @@
 | `BILI_RECEIVE_BODY_BYTES` / `BILI_DECODED_BODY_BYTES` | network.receive/decodedBodyBytes，5 GiB / 10 GiB——单请求入站/解码后内存上限（#3128：曾硬编码 100 MiB，多 GB 单请求被 reset） |
 | `BILI_OUTBOUND_BODY_BYTES` | network.outboundBodyBytes，5 GiB——重建后转发上游的硬上限（#3128） |
 | `BILI_INGEST_BODY_BYTES` | network.ingestBodyBytes，0（#7426 起默认对所有车道关闭；重发车道原始入站字节≠上下文）——解码后进入 JSON.parse+归一化清扫的成本带（#5794：51.2 MiB 体每轮吞 5.5–7.2s 事件循环 → 747s FATAL；超带的**文本为主**体即 413，因为任何可解析的 32 MiB+ 文本体 ≥ ~8M token、超过一切真实窗口；带图片的体豁免——像素按设计不进 token 计量，由槽位预算/收件上限治理（#496；过大帧现在直接面对上游字节判定，代理按真实尺寸报告诊断，#3909 / #3701）；0 关闭） |
+| `BILI_LARGE_DECODE_WAIT_MS` | 15000（env-only 运维调优）——超过 32 MiB 解码成本带的请求在 2 个槽位占满时最多等待多久；队列深度固定为 4，超时/超深度立即 503 `DecodedRequestBusyError` |
+| `BILI_WS_CHECKPOINT_BYTES` | 128 MiB（env-only 运维调优，受 receive 上限夹紧）——Responses WebSocket 完成轮次在内存中保留 checkpoint 的字节上限；超过后改用带 `tailSig` 的轻量 anchored checkpoint |
 | `BILI_MAX_MESSAGES` | network.maxMessages，默认 0（关闭）——单上游 messages[] 数组长度硬限（COUNT 维度，任何字节/token 估算都表达不了；#5000：26,903 条消息体清掉所有尺寸闸仍在上游死掉；超限 413 提示 restart/rewind，不做折叠；按上游各自设置） |
 | `BILI_CACHE_KEEPALIVE`（#3376） | unset（false；同 `cacheKeepalive.enabled` 层级 env 覆盖） |
 | `BILI_CACHE_KEEPALIVE_ASSUME_TTL` | unset（从 body cache_control 断点探测） |

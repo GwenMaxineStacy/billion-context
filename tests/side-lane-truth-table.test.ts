@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { demoteGate, DSH_TITLE_SYSTEM_PREFIX, isDshTitleRequest, isSideRequest, resolveSideLane, SIDE_REQUEST_AGENTS, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
+import { demoteGate, DSH_TITLE_SYSTEM_PREFIX, isCodexAuxiliaryRequest, isDshTitleRequest, isSideRequest, resolveSideLane, SIDE_REQUEST_AGENTS, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
 import { PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginPurposeHeader, pluginRequestAgentHeader } from "../src/plugin.ts";
 
 // #2170 measure 1: exhaustive truth-table pin for the two extracted lane
@@ -268,4 +268,27 @@ test("isSideRequest: the pi conversation sentinel declares main — side-shaped 
     // and the main rung is what does the work: an explicit "main" persona
     // header was never demoted (the #1699 rung the sentinel now rides)
     assert.equal(classify({ "x-bili-plugin": "pi", "x-bili-plugin-agent": "main" }, sideShaped), false);
+});
+
+test("isCodexAuxiliaryRequest: Codex additional_tools input marks an interactive review thread as main", () => {
+    const body = {
+        model: "gpt-5",
+        input: [
+            {
+                type: "additional_tools",
+                tools: [{ type: "function", name: "shell" }],
+            },
+            { type: "message", role: "user", content: "Review this change." },
+        ],
+    };
+    assert.equal(
+        isCodexAuxiliaryRequest({ "x-openai-subagent": "review" }, body),
+        false,
+        "action tools delivered through input[].additional_tools must keep the interactive review thread on the main lane",
+    );
+    assert.equal(
+        isCodexAuxiliaryRequest({ "x-openai-subagent": "review" }, { model: "gpt-5", input: [{ type: "additional_tools", tools: [] }] }),
+        true,
+        "an empty additional_tools entry is still a tool-less review sidecar",
+    );
 });

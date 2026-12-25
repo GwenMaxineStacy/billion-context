@@ -1,6 +1,7 @@
 import type { CoreMessage } from "acp-kernel";
 import { coreToResponses, patchResponsesInput, responsesToCore, type BiliMessage, type ResponseContentPart, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import { isRenderedSummaryMessage } from "acp-kernel";
+import { elementOfCore } from "./msgid-pin.js";
 import { systemToUser } from "./util.js";
 
 const responsesPartBinding = Symbol("responsesPartBinding");
@@ -183,9 +184,85 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
     return { ...projection, layout, msgs: [...projection.msgs.filter(message => !replaced.has(message.id)), ...rebound] };
 }
 
+function splitUserGroupKey(message: CoreMessage, next?: CoreMessage): string | undefined {
+    const bili = message as BiliMessage;
+    if (
+        message.role !== "user" ||
+        isRenderedSummaryMessage(message) ||
+        (bili as PartBoundMessage)[responsesPartBinding] ||
+        !(bili.imagePart === true || bili.rawResponsesItem === undefined)
+    ) return undefined;
+    const current = elementOfCore(message.id);
+    const nextBili = next as (BiliMessage & PartBoundMessage) | undefined;
+    const nextIsSplitUser = nextBili !== undefined &&
+        nextBili.role === "user" &&
+        !isRenderedSummaryMessage(nextBili) &&
+        !nextBili[responsesPartBinding] &&
+        (nextBili.imagePart === true || nextBili.rawResponsesItem === undefined);
+    if (current.ordinal > 0 || (nextIsSplitUser && elementOfCore(nextBili.id).element === current.element)) {
+        return `element:${current.element}`;
+    }
+    return typeof bili.wireIndex === "number" ? `wire:${bili.wireIndex}` : undefined;
+}
+
+function responsesUserDisplayText(content: string | ResponseContentPart[]): string {
+    if (typeof content === "string") return content;
+    const text = content.map(part => (part.type === "input_text" || part.type === "output_text") && typeof part.text === "string" ? part.text : "").join("\n");
+    const hasImage = content.some(part => part.type === "input_image");
+    const hasTextPart = content.some(part => part.type === "input_text" || part.type === "output_text");
+    return !text || (hasImage && !hasTextPart) ? "[image]" : text;
+}
+
+// SQLite rehydration drops the in-memory part-binding symbol. Re-group its
+// split user cores before insertion so patchResponsesInput's per-new-message
+// fallback still rebuilds one multipart wire item instead of two user items.
+function groupUnboundSplitUserMessages(projection: ResponsesProjection, messages: CoreMessage[]): CoreMessage[] {
+    const sources = new Set(projection.msgs.map(message => message.id));
+    const out: CoreMessage[] = [];
+    for (let index = 0; index < messages.length; index++) {
+        const first = messages[index]!;
+        const key = splitUserGroupKey(first, messages[index + 1]);
+        if (key === undefined || sources.has(first.id)) {
+            out.push(first);
+            continue;
+        }
+        const group = [first];
+        while (index + 1 < messages.length) {
+            const next = messages[index + 1]!;
+            if (sources.has(next.id) || splitUserGroupKey(next, messages[index + 2]) !== key) break;
+            group.push(next);
+            index++;
+        }
+        if (group.length === 1) {
+            out.push(first);
+            continue;
+        }
+        const rendered = coreToResponses(group, projection.customToolCallIds);
+        const item = rendered[0];
+        const content = item?.content;
+        if (rendered.length !== 1 || !item || item.type !== "message" || item.role !== "user" || (typeof content !== "string" && !Array.isArray(content))) {
+            out.push(...group);
+            continue;
+        }
+        const synthetic: BiliMessage = {
+            ...(first as BiliMessage),
+            id: first.id,
+            contentType: "text",
+            text: responsesUserDisplayText(content),
+            rawResponsesItem: item,
+        };
+        delete synthetic.imagePart;
+        delete synthetic.rawResponseImagePart;
+        delete synthetic.rawResponsesEnvelope;
+        out.push(synthetic);
+    }
+    return out;
+}
+
 export function patchResponsesInputWithToolImages(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
     const voiced = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
-    const input = patchResponsesInput(boundProjection(projection, voiced), voiced);
+    const bound = boundProjection(projection, voiced);
+    const input = patchResponsesInput(bound, groupUnboundSplitUserMessages(bound, voiced));
     if (typeof input === "string") return input;
     const byOriginal = new Map<unknown, ResponseInputItem>();
     const byCall = new Map<string, ResponseInputItem>();

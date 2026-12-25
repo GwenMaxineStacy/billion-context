@@ -33,7 +33,7 @@ import type { BiliMessage } from "acp-kernel/wire";
 import { buildAnchoredView, identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "../src/server/snapshot-render.ts";
 import { responsesToCoreWithToolImages } from "../src/responses-tool-output.ts";
 import { _setStoreForTest, type SessionStore } from "../src/persist.ts";
-import { ResponsesWsHistory, ResponsesWsSession } from "../src/responses-ws.ts";
+import { ResponsesWsHistory, ResponsesWsSession, WS_PRE_PARSED_BODY_PROP } from "../src/responses-ws.ts";
 import type { WsBridgeCodec, WsBridgeContext } from "../src/ws-bridge.ts";
 import type { Session } from "../src/session.ts";
 
@@ -179,6 +179,9 @@ function makeSession(dispatch: (req: http.IncomingMessage, res: Item & StubRes) 
 }
 
 const userItem = (text: string): Item => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+const developerItem = (text: string): Item => ({ type: "message", role: "developer", content: [{ type: "input_text", text }] });
+const additionalTools = (name: string): Item => ({ type: "additional_tools", tools: [{ type: "function", name }] });
+const mcpListTools = (serverLabel: string, name: string): Item => ({ type: "mcp_list_tools", server_label: serverLabel, tools: [{ type: "function", name }] });
 const assistantOut = (text: string): Item => ({ type: "message", id: `om_${Math.random().toString(36).slice(2)}`, role: "assistant", status: "completed", content: [{ type: "output_text", text }] });
 const completedTurn = (id: string, output: Item[]): Item => ({ id, status: "completed", output });
 const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
@@ -271,7 +274,7 @@ test("#4804 session: non-echoable output item takes the turn down the legacy pat
     const turns: Array<{ body: Item; anchored: boolean }> = [];
     const s = makeSession(async (req, res) => {
         turns.push({ body: await readBody(req), anchored: Object.getOwnPropertySymbols(req).includes(WS_ANCHORED_REQ_PROP) });
-        res.response = completedTurn(`cp-${turns.length}`, turns.length === 1 ? [{ type: "file_search_call", id: "fs_1", status: "completed" }] : []);
+        res.response = completedTurn(`cp-${turns.length}`, turns.length === 1 ? [{ type: "mcp_approval_request", id: "apr_1", status: "completed" }] : []);
     });
     try {
         s.session.onMessage(frame({ input: [userItem("first-turn-text")] }), false);
@@ -280,11 +283,265 @@ test("#4804 session: non-echoable output item takes the turn down the legacy pat
         await tick();
         assert.equal(turns.length, 2);
         const { body, anchored } = turns[1];
-        assert.equal(anchored, false, "search-call outputs cannot be echoed as input items");
+        assert.equal(anchored, false, "approval-request outputs cannot be echoed as input items");
         assert.equal((body.input as Item[]).length, 3, "legacy full reconstruction (in + out + tail)");
     } finally {
         s.shutdown();
     }
+});
+
+test("#4804 session: server tool output items stay on the anchored delta path", async () => {
+    const echoableTypes = [
+        "computer_call",
+        "mcp_call",
+        "web_search_call",
+        "file_search_call",
+        "code_interpreter_call",
+        "image_generation_call",
+    ];
+    for (const type of echoableTypes) {
+        const turns: Array<{ body: Item; anchored: boolean }> = [];
+        const s = makeSession(async (req, res) => {
+            turns.push({ body: await readBody(req), anchored: Object.getOwnPropertySymbols(req).includes(WS_ANCHORED_REQ_PROP) });
+            res.response = completedTurn(`cp-${turns.length}`, turns.length === 1 ? [{ type, id: `${type}_1`, status: "completed" }] : []);
+        });
+        try {
+            s.session.onMessage(frame({ input: [userItem("first-turn-text")] }), false);
+            await tick();
+            s.session.onMessage(frame({ previous_response_id: "cp-1", input: [userItem("delta-tail")] }), false);
+            await tick();
+            assert.equal(turns.length, 2, type);
+            const { body, anchored } = turns[1]!;
+            assert.equal(anchored, true, `${type} must stay eligible for anchored delta continuation`);
+            const input = body.input as Item[];
+            assert.equal(input.length, 2, type);
+            assert.equal(input[0]?.type, type, `${type} output is echoed as the first input item`);
+            assert.deepEqual(input[1], userItem("delta-tail"), type);
+        } finally {
+            s.shutdown();
+        }
+    }
+});
+
+test("#4804 session: multi-MCP refresh replaces only its server_label in place", async () => {
+    const turns: Item[] = [];
+    let assistant: Item | undefined;
+    const s = makeSession(async (req, res) => {
+        turns.push(await readBody(req));
+        if (turns.length === 1) {
+            assistant = assistantOut("ok");
+            res.response = completedTurn(`cp-${turns.length}`, [assistant]);
+        } else {
+            res.response = completedTurn(`cp-${turns.length}`, []);
+        }
+    });
+    try {
+        const seed = additionalTools("seed");
+        const developer = developerItem("base prompt");
+        const githubOld = mcpListTools("github", "gh_old");
+        const slack = mcpListTools("slack", "sl_old");
+        s.session.onMessage(frame({ input: [seed, developer, githubOld, slack, userItem("hello")] }), false);
+        await tick();
+        const githubNew = mcpListTools("github", "gh_new");
+        s.session.onMessage(frame({ previous_response_id: "cp-1", input: [githubNew, userItem("next")] }), false);
+        await tick();
+        assert.equal(turns.length, 2);
+        assert.deepEqual((turns[1]!.input as Item[]), [
+            seed,
+            developer,
+            githubNew,
+            slack,
+            assistant!,
+            userItem("next"),
+        ]);
+    } finally {
+        s.shutdown();
+    }
+});
+
+test("#4804 session: warmup continuation does not duplicate head directives or developer prompt", async () => {
+    const turns: Item[] = [];
+    const s = makeSession(async (req, res) => {
+        turns.push(await readBody(req));
+        res.response = completedTurn(`cp-${turns.length}`, []);
+    });
+    try {
+        const tools = additionalTools("warm");
+        const developer = developerItem("base prompt");
+        s.session.onMessage(frame({ input: [tools, developer, userItem("warmup")] }), false);
+        await tick();
+        s.session.onMessage(frame({ previous_response_id: "cp-1", input: [tools, developer, userItem("hi")] }), false);
+        await tick();
+        assert.equal(turns.length, 2);
+        assert.deepEqual((turns[1]!.input as Item[]), [tools, developer, userItem("hi")]);
+    } finally {
+        s.shutdown();
+    }
+});
+
+test("#4804 session: mid-turn developer notification stays after prior output", async () => {
+    const turns: Item[] = [];
+    let assistant: Item | undefined;
+    const s = makeSession(async (req, res) => {
+        turns.push(await readBody(req));
+        if (turns.length === 1) {
+            assistant = assistantOut("ok");
+            res.response = completedTurn(`cp-${turns.length}`, [assistant]);
+        } else {
+            res.response = completedTurn(`cp-${turns.length}`, []);
+        }
+    });
+    try {
+        const tools = additionalTools("tools");
+        const developer = developerItem("base prompt");
+        const notice = developerItem("permission notice");
+        s.session.onMessage(frame({ input: [tools, developer, userItem("hello")] }), false);
+        await tick();
+        s.session.onMessage(frame({ previous_response_id: "cp-1", input: [notice, userItem("next")] }), false);
+        await tick();
+        assert.equal(turns.length, 2);
+        assert.deepEqual((turns[1]!.input as Item[]), [tools, developer, assistant!, notice, userItem("next")]);
+    } finally {
+        s.shutdown();
+    }
+});
+
+test("#4804 session: explicit head refresh replaces leading developer and appends new MCP servers", async () => {
+    const turns: Item[] = [];
+    let assistant: Item | undefined;
+    const s = makeSession(async (req, res) => {
+        turns.push(await readBody(req));
+        if (turns.length === 1) {
+            assistant = assistantOut("ok");
+            res.response = completedTurn(`cp-${turns.length}`, [assistant]);
+        } else {
+            res.response = completedTurn(`cp-${turns.length}`, []);
+        }
+    });
+    try {
+        const toolsOld = additionalTools("old");
+        const toolsNew = additionalTools("new");
+        const developerOld = developerItem("old prompt");
+        const developerNew = developerItem("new prompt");
+        const github = mcpListTools("github", "gh_old");
+        const slack = mcpListTools("slack", "sl_old");
+        s.session.onMessage(frame({ input: [toolsOld, developerOld, github, userItem("hello")] }), false);
+        await tick();
+        s.session.onMessage(frame({ previous_response_id: "cp-1", input: [toolsNew, developerNew, slack, userItem("next")] }), false);
+        await tick();
+        assert.equal(turns.length, 2);
+        assert.deepEqual((turns[1]!.input as Item[]), [
+            toolsNew,
+            developerNew,
+            github,
+            slack,
+            assistant!,
+            userItem("next"),
+        ]);
+    } finally {
+        s.shutdown();
+    }
+});
+
+test("#4804 session: developer/tools order and compaction refresh replace slots in place", async () => {
+    const turns: Item[] = [];
+    let assistant: Item | undefined;
+    const s = makeSession(async (req, res) => {
+        turns.push(await readBody(req));
+        if (turns.length === 1) {
+            assistant = assistantOut("ok");
+            res.response = completedTurn(`cp-${turns.length}`, [assistant]);
+        } else {
+            res.response = completedTurn(`cp-${turns.length}`, []);
+        }
+    });
+    try {
+        const developerOld = developerItem("old prompt");
+        const toolsOld = additionalTools("old");
+        const compactionOld = { type: "compaction", id: "cmp_old", encrypted_content: "gAAAAABold_blob" };
+        const developerNew = developerItem("new prompt");
+        const toolsNew = additionalTools("new");
+        const compactionNew = { type: "compaction", id: "cmp_new", encrypted_content: "gAAAAABnew_blob" };
+        s.session.onMessage(frame({ input: [developerOld, toolsOld, userItem("hello"), compactionOld] }), false);
+        await tick();
+        s.session.onMessage(frame({
+            previous_response_id: "cp-1",
+            input: [developerNew, toolsNew, compactionNew, userItem("next")],
+        }), false);
+        await tick();
+        assert.equal(turns.length, 2);
+        assert.deepEqual((turns[1]!.input as Item[]), [
+            developerNew,
+            toolsNew,
+            compactionNew,
+            assistant!,
+            userItem("next"),
+        ]);
+    } finally {
+        s.shutdown();
+    }
+});
+
+test("#4804 session: checkpoint prefix and output are cloned before dispatch mutation", async () => {
+    const turns: Item[] = [];
+    const s = makeSession(async (req, res) => {
+        const preParsed = (req as unknown as Record<symbol, { parsed?: Item }>)[WS_PRE_PARSED_BODY_PROP];
+        const body = preParsed?.parsed ?? await readBody(req);
+        turns.push(body);
+        if (turns.length === 2) {
+            const input = body.input as Item[];
+            input[0]!.tools = [{ type: "function", name: "mutated" }];
+            input[1]!.content = [{ type: "input_text", text: "mutated prompt" }];
+        }
+        res.response = completedTurn(`cp-${turns.length}`, [assistantOut(`ok-${turns.length}`)]);
+    });
+    try {
+        const tools = additionalTools("original");
+        const developer = developerItem("original prompt");
+        s.session.onMessage(frame({ input: [tools, developer, userItem("hello")] }), false);
+        await tick();
+        s.session.onMessage(frame({ previous_response_id: "cp-1", input: [userItem("second")] }), false);
+        await tick();
+        s.session.onMessage(frame({ previous_response_id: "cp-2", input: [userItem("third")] }), false);
+        await tick();
+        assert.equal(turns.length, 3);
+        const third = turns[2]!.input as Item[];
+        assert.deepEqual(third[0], tools, "dispatch mutation must not corrupt the stored prefix");
+        assert.deepEqual(third[1], developer, "dispatch mutation must not corrupt the stored developer prompt");
+    } finally {
+        s.shutdown();
+    }
+});
+
+test("#4804 history: oversized preservedPrefix drops checkpoint with a warning", () => {
+    const logs: string[] = [];
+    const h = new ResponsesWsHistory(64 * 1024 * 1024, (level, message) => logs.push(`${level}:${message}`));
+    const huge = { type: "additional_tools", tools: [], padding: "x".repeat(4 * 1024 * 1024 + 1024) };
+    h.commit({ model: "m", input: [huge, userItem("hi")] }, completedTurn("resp_big", [assistantOut("ok")]), { tailSig: "sig", anchorOnly: true });
+    assert.equal(h.current(), undefined);
+    assert.match(logs.at(-1) ?? "", /^warn:ws checkpoint dropped responseId=resp_big reason=prefix_exceeds_budget anchorBytes=\d+ limitBytes=4194304$/);
+});
+
+test("#4804 history: anchorOnly checkpoint without tailSig logs missing_tail_sig", () => {
+    const logs: string[] = [];
+    const h = new ResponsesWsHistory(1024, (level, message) => logs.push(`${level}:${message}`));
+    h.commit({ model: "m", input: [userItem("x".repeat(2048))] }, completedTurn("resp_missing", [assistantOut("ok")]));
+    assert.equal(h.current(), undefined);
+    assert.match(logs.at(-1) ?? "", /^warn:ws checkpoint dropped responseId=resp_missing reason=missing_tail_sig anchorBytes=\d+ limitBytes=1024$/);
+});
+
+test("#4804 history: expand() deduplicates warmup head directives and developer prompt", () => {
+    const h = new ResponsesWsHistory();
+    const tools = additionalTools("warm");
+    const developer = developerItem("base prompt");
+    h.commit({ model: "m", generate: false, input: [tools, developer] }, completedTurn("resp_warm", []));
+    const expanded = h.expand({
+        type: "response.create",
+        previous_response_id: "resp_warm",
+        input: [tools, developer, userItem("hi")],
+    });
+    assert.deepEqual(expanded.input, [tools, developer, userItem("hi")]);
+    assert.equal(expanded.generate, undefined);
 });
 
 // The parity argument rests on converter determinism: the checkpoint's tailSig

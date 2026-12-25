@@ -215,8 +215,7 @@ export async function prepareResponses(
         const fastCompactMode = codexCompactMode();
         const fastGate =
             codexCompactIntercepts(fastCompactMode) &&
-            (codexCompactGatePre(session, config.modelContextLimit) ||
-                (fastCompactMode === "takeover" && session.state.blocks.some((b) => b.active)));
+            codexCompactGatePre(session, config.modelContextLimit);
         if (fastGate) {
             const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
             const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
@@ -590,7 +589,7 @@ export async function prepareResponses(
         // On anchored WS delta turns where instructions/system items were
         // omitted from the delta body, keep the session's established system
         // prompt fingerprint intact instead of flapping 18739 -> 2 -> 18739.
-        if (!isCompactionTrigger && !(wsAnchored && responsesClientSystem.trim().length <= 2)) {
+        if (!isCompactionTrigger && !(wsAnchored && responsesClientSystem.trim().length === 0)) {
             noteSystemPromptFingerprint(session, responsesClientSystem, { sessionId, log });
             // #2867: the mode-independent twin — lets the ledger classify a
             // forwarded-system flip as host-side vs proxy-projection-side.
@@ -772,14 +771,10 @@ export async function prepareResponses(
                 config.modelContextLimit > 0 &&
                 uncoveredTextTokens < config.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO &&
                 session.state.blocks.some((b) => b.active);
-            const strictTakeoverWithBlocks =
-                compactMode === "takeover" &&
-                !promptForgeStaleBacklog &&
-                session.state.blocks.some((b) => b.active);
             if (!promptForgeStaleBacklog
                 && compactIntercepts
                 && isCodexHost(req.headers)
-                && (codexCompactGate(session, config.modelContextLimit, true) || promptCaughtUpWithBlocks || strictTakeoverWithBlocks)) {
+                && (codexCompactGate(session, config.modelContextLimit, true) || promptCaughtUpWithBlocks)) {
                 const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
                 const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
                 const captured = mergeForgedSummaries(prevForged, session.state.blocks);
@@ -1253,8 +1248,10 @@ export function prepareResponsesCompact(
     // mutation as a side effect of a compact that will not be intercepted).
     // #3686: host policy, not wire profile — declared plugin hosts are exempt.
     const compactMode = codexCompactMode();
+    const gatePre = codexCompactGatePre(session, config.modelContextLimit);
+    const takeoverWithoutBlocks = compactMode === "takeover" && !session.state.blocks.some((b) => b.active);
     if (!codexCompactIntercepts(compactMode) || !isCodexHost(req.headers) || !Array.isArray(parsed.input)
-        || (compactMode !== "takeover" && !codexCompactGatePre(session, config.modelContextLimit))) {
+        || (!gatePre && !takeoverWithoutBlocks)) {
         return base;
     }
     // The state commit below is all-or-nothing: every non-forge path restores
@@ -1289,7 +1286,7 @@ export function prepareResponsesCompact(
                 processedMessages: turn.messages,
             };
         }
-        if (compactMode !== "takeover" && !codexCompactGate(session, config.modelContextLimit, transformOk)) {
+        if (!codexCompactGate(session, config.modelContextLimit, transformOk)) {
             session.state = prevState;
             session.contentStore = prevStore;
             session.contentStoreDirty = prevStoreDirty;

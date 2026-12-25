@@ -84,11 +84,16 @@ test("extractResponsesPreservedPrefix captures additional_tools, mcp_list_tools,
     { type: "compaction", id: "fc_bili_1", encrypted_content: "bili:acp:summary_payload" },
     // One-shot trigger — must NOT be preserved
     { type: "compaction_trigger" },
+    // Mid-history vendor/tool items — must NOT be hoisted ahead of the conversation
+    { type: "local_shell_call", call_id: "shell_1", action: { type: "exec" } },
+    { type: "apply_patch_call", call_id: "patch_1", status: "completed" },
     { type: "message", role: "assistant", content: "done" },
   ];
 
   const prefix = extractResponsesPreservedPrefix(input);
   assert.equal(prefix.length, 4);
+  assert.equal(JSON.stringify(prefix).includes("local_shell_call"), false);
+  assert.equal(JSON.stringify(prefix).includes("apply_patch_call"), false);
   assert.equal(prefix[0]!.type, "additional_tools");
   assert.equal((prefix[1] as { role?: string; content?: string }).content, "HEAD_DEVELOPER_PROMPT");
   assert.equal(prefix[2]!.type, "mcp_list_tools");

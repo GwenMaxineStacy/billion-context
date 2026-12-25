@@ -301,6 +301,24 @@ test("e2e E2 (trigger form): intercept + ACP not keeping up (≥90%) → forward
     });
 });
 
+test("e2e E2 (trigger form): takeover + ACP not keeping up (≥90%) → not forged over stale backlog", async () => {
+    await withHarness({ mode: "takeover", firstTurnTokens: 15000 }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+        const s = listSessions().find((x) => x.meta.label === SESSION)!;
+        assert.ok(s.stats.lastInputTokens >= 9000, "high steady-state usage → gate fails");
+        const r2 = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...bigConversation(), { type: "compaction_trigger" }] }),
+        });
+        assert.equal(r2.status, 200);
+        const text = await r2.text();
+        assert.ok(!text.includes("fc_bili_"), "must not forge a stale summary over unsummarized backlog");
+        assert.ok(!text.includes("resp_bili_"), "must not emit a forged response id");
+        assert.ok(h.bodies.length >= afterSetup + 1, "stale-backlog takeover request reaches upstream instead of fast-path forging");
+    });
+});
+
 test("e2e E2 (trigger form): intercept + nothing compressed yet → forwarded (no summary to hand off)", async () => {
     await withHarness({ mode: "intercept", firstTurnTokens: 1000 }, async (h) => {
         // Fresh session, no setup compression — the compact request is the first.
@@ -550,6 +568,33 @@ test("e2e #332 (endpoint form): intercept + gate preconditions fail → raw body
         assert.equal(h.bodies[h.bodies.length - 1], rawBody, "upstream received the exact bytes sent");
         const after = listSessions().find((x) => x.meta.label === SESSION)!;
         assert.equal(JSON.stringify(after.state), stateBefore, "processTurn skipped when the gate cannot pass");
+    });
+});
+
+test("e2e #332 (endpoint form): takeover + stale unsummarized backlog → raw body forwarded, no stale forge", async () => {
+    await withHarness({ mode: "takeover", firstTurnTokens: 15000 }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+        const before = listSessions().find((x) => x.meta.label === SESSION)!;
+        assert.ok(before.state.blocks.some((b) => b.active), "session has an active block");
+        assert.ok(before.stats.lastInputTokens >= 9000, "high steady-state usage → gate preconditions fail");
+
+        const rawBody = JSON.stringify({
+            model: "gpt-resp",
+            stream: false,
+            session_id: SESSION,
+            instructions: "You are the test coding agent.",
+            input: bigConversation(),
+        });
+        const r2 = await fetch(h.compactUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: rawBody,
+        });
+        assert.equal(r2.status, 200);
+        const text = await r2.text();
+        assert.ok(!text.includes("fc_bili_"), "must not forge a stale summary over unsummarized backlog");
+        assert.equal(h.bodies.length, afterSetup + 1, "endpoint compact forwarded to upstream");
+        assert.equal(h.bodies[h.bodies.length - 1], rawBody, "upstream received the exact bytes sent");
     });
 });
 

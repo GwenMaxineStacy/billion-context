@@ -110,6 +110,37 @@ test("#4767: batching adjacent source carriers must not lose the later carrier's
     assert.deepEqual(rebuilt, body.input, "each adjacent source keeps its own parts without duplication");
 });
 
+test("SQLite-rehydrated multipart user history stays one wire item on anchored delta patch", () => {
+    const historyUser = {
+        type: "message" as const,
+        role: "user" as const,
+        content: [{ type: "input_text", text: "history caption" }, { type: "input_image", image_url: imageUrl }],
+    };
+    const assistant = { type: "message" as const, role: "assistant" as const, content: "earlier reply" };
+    const nextUser = { type: "message" as const, role: "user" as const, content: "follow-up" };
+    const history = responsesToCore({ input: [historyUser, assistant, nextUser] });
+    const rehydrated = JSON.parse(JSON.stringify(history.msgs)) as typeof history.msgs;
+    const deltaProjection = responsesToCore({ input: [assistant, nextUser] });
+    const rebuilt = patchResponsesInput(deltaProjection, rehydrated) as ResponseInputItem[];
+    assert.deepEqual(rebuilt, [historyUser, assistant, nextUser]);
+});
+
+test("anchored delta patch keeps adjacent multipart user carriers separate", () => {
+    const carrier = (caption: string): ResponseInputItem => ({
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: caption }, { type: "input_image", image_url: imageUrl }],
+    });
+    const first = carrier("first carrier");
+    const second = carrier("second carrier");
+    const nextUser = { type: "message" as const, role: "user" as const, content: "follow-up" };
+    const history = responsesToCore({ input: [first, second, nextUser] });
+    const rehydrated = JSON.parse(JSON.stringify(history.msgs)) as typeof history.msgs;
+    const deltaProjection = responsesToCore({ input: [nextUser] });
+    const rebuilt = patchResponsesInput(deltaProjection, rehydrated) as ResponseInputItem[];
+    assert.deepEqual(rebuilt, [first, second, nextUser]);
+});
+
 test("#4767: full encoding preserves empty history and surrounding plain history", () => {
     assert.deepEqual(coreToResponses([]), []);
     const body = { input: [

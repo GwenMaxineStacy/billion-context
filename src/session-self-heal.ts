@@ -230,19 +230,23 @@ export function countNewBiliToolUses(session: Session, messages: CoreMessage[]):
     let fallbackOrdinal = 0;
     for (const m of messages) {
         if (m.toolName === undefined || !isBiliToolName(m.toolName)) continue;
+        if (m.contentType === "tool-result") continue;
         fallbackOrdinal += 1;
         const key = typeof m.toolCallId === "string" && m.toolCallId.length > 0
             ? `tc:${m.toolCallId}`
             : typeof m.id === "string" && m.id.length > 0
               ? `id:${m.id}`
               : `ord:${m.toolName}:${fallbackOrdinal}`;
-        if (!seen.has(key)) {
-            fresh += 1;
+        if (seen.has(key)) {
+            seen.delete(key);
             seen.add(key);
-            if (seen.size > MAX_SEEN_BILI_TOOL_USE_KEYS) {
-                const oldest = seen.values().next().value;
-                if (oldest !== undefined) seen.delete(oldest);
-            }
+            continue;
+        }
+        fresh += 1;
+        seen.add(key);
+        if (seen.size > MAX_SEEN_BILI_TOOL_USE_KEYS) {
+            const oldest = seen.values().next().value;
+            if (oldest !== undefined) seen.delete(oldest);
         }
     }
     return fresh;

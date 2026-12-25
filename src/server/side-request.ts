@@ -615,8 +615,14 @@ const CODEX_UNCONDITIONAL_AUXILIARY_THREAD_SOURCES: ReadonlySet<string> = new Se
 
 function hasActionToolsOnBody(parsed: unknown): boolean {
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    const tools = (parsed as { tools?: unknown }).tools;
-    return Array.isArray(tools) && tools.length > 0;
+    const body = parsed as { tools?: unknown; input?: unknown };
+    if (Array.isArray(body.tools) && body.tools.length > 0) return true;
+    if (!Array.isArray(body.input)) return false;
+    return body.input.some((item) => {
+        if (item === null || typeof item !== "object" || Array.isArray(item)) return false;
+        const entry = item as { type?: unknown; tools?: unknown };
+        return entry.type === "additional_tools" && Array.isArray(entry.tools) && entry.tools.length > 0;
+    });
 }
 
 export function isCodexAuxiliaryRequest(

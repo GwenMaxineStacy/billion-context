@@ -215,43 +215,159 @@ interface Checkpoint {
     cachedBaselineHashes?: string[];
 }
 
+function headDirectiveKey(item: unknown): string | undefined {
+    if (!object(item) || typeof item.type !== "string") return undefined;
+    if (item.type === "additional_tools") return "additional_tools";
+    if (item.type === "mcp_list_tools") {
+        const label = typeof item.server_label === "string" ? item.server_label : "";
+        return `mcp_list_tools:${label}`;
+    }
+    if (item.type === "compaction" || item.type === "compaction_summary") return "compaction";
+    return undefined;
+}
+
+function isHeadDirective(item: unknown): boolean {
+    return headDirectiveKey(item) !== undefined;
+}
+
+function isSysDevMessage(item: unknown): boolean {
+    if (!object(item) || (item.type !== undefined && item.type !== "message")) return false;
+    return item.role === "system" || item.role === "developer";
+}
+
+function cloneCheckpointItems(items: readonly unknown[]): unknown[] {
+    return items.map((item) => structuredClone(item));
+}
+
+/** Split the non-conversational head (`additional_tools`, `mcp_list_tools`,
+ *  leading `system`/`developer`, and compaction blobs) from the conversation. */
+function splitLeadingHead(items: readonly unknown[]): { prefix: unknown[]; body: unknown[] } {
+    let index = 0;
+    while (index < items.length) {
+        const item = items[index];
+        if (!isHeadDirective(item) && !isSysDevMessage(item)) break;
+        index += 1;
+    }
+    return { prefix: items.slice(0, index), body: items.slice(index) };
+}
+
 /** Merge a checkpoint's preserved head/directive items onto a #4804 delta turn
- *  (`[...keptPrefix, ...priorOutput, ...frameInput]`). If the incoming delta
- *  explicitly refreshes a singleton directive category (`additional_tools`,
- *  `mcp_list_tools`, or native `compaction`/`compaction_summary`), drop the
- *  superseded category from `prefix` so it is never duplicated. */
+ *  (`[...keptPrefix, ...priorOutput, ...frameInput]`). Head directives are keyed
+ *  by composite identity and replaced in-place; leading system/developer items
+ *  are refreshed only on warmup or explicit head refresh, never for mid-turn
+ *  developer notifications. */
 function mergePreservedPrefixIntoDelta(
     prefix: readonly unknown[] | undefined,
     priorOutput: readonly unknown[],
     frameInput: readonly unknown[],
 ): unknown[] {
-    if (!prefix || prefix.length === 0) return [...priorOutput, ...frameInput];
-    const replacedTypes = new Set<string>();
-    const frameHeadDirectives: unknown[] = [];
-    const frameRest: unknown[] = [];
-    for (const item of frameInput) {
-        if (object(item) && typeof item.type === "string") {
-            if (item.type === "additional_tools" || item.type === "mcp_list_tools") {
-                replacedTypes.add(item.type);
-                frameHeadDirectives.push(item);
-                continue;
+    const prefixItems = prefix ?? [];
+    const frameDirectiveOrder: string[] = [];
+    const frameDirectives = new Map<string, unknown>();
+    const frameLeadingOrder: unknown[] = [];
+    const leadingSysDevIndices = new Set<number>();
+    let scanningLeading = true;
+    for (let index = 0; index < frameInput.length; index += 1) {
+        const item = frameInput[index];
+        const key = headDirectiveKey(item);
+        if (key !== undefined) {
+            if (!frameDirectives.has(key)) frameDirectiveOrder.push(key);
+            frameDirectives.set(key, item);
+            if (key === "compaction") {
+                if (scanningLeading) scanningLeading = false;
+            } else if (scanningLeading) {
+                frameLeadingOrder.push(item);
             }
-            if (item.type === "compaction" || item.type === "compaction_summary") {
-                replacedTypes.add(item.type);
+            continue;
+        }
+        if (scanningLeading && isSysDevMessage(item)) {
+            leadingSysDevIndices.add(index);
+            frameLeadingOrder.push(item);
+            continue;
+        }
+        scanningLeading = false;
+    }
+    const prefixHasSystem = prefixItems.some((item) => isSysDevMessage(item) && object(item) && item.role === "system");
+    const frameLeadsWithSystem = frameInput.length > 0 && isSysDevMessage(frameInput[0]) && object(frameInput[0]) && frameInput[0].role === "system";
+    const replaceLeadingSysDev =
+        leadingSysDevIndices.size > 0 &&
+        (priorOutput.length === 0 ||
+            frameDirectives.size > 0 ||
+            (frameLeadsWithSystem && prefixHasSystem));
+
+    const merged = cloneCheckpointItems(prefixItems);
+    const replacedKeys = new Set<string>();
+    for (let index = 0; index < merged.length; index += 1) {
+        const key = headDirectiveKey(merged[index]);
+        if (key !== undefined && frameDirectives.has(key)) {
+            merged[index] = frameDirectives.get(key);
+            replacedKeys.add(key);
+        }
+    }
+    const newDirectives = frameDirectiveOrder
+        .filter((key) => !replacedKeys.has(key))
+        .map((key) => frameDirectives.get(key));
+    if (newDirectives.length > 0) {
+        let lastDirectiveIndex = -1;
+        for (let index = 0; index < merged.length; index += 1) {
+            if (isHeadDirective(merged[index])) lastDirectiveIndex = index;
+        }
+        if (lastDirectiveIndex < 0) {
+            for (let index = 0; index < merged.length; index += 1) {
+                if (isSysDevMessage(merged[index])) lastDirectiveIndex = index;
+                else break;
             }
         }
+        merged.splice(lastDirectiveIndex + 1, 0, ...newDirectives);
+    }
+    if (replaceLeadingSysDev) {
+        for (let index = merged.length - 1; index >= 0; index -= 1) {
+            if (isSysDevMessage(merged[index])) merged.splice(index, 1);
+        }
+        let lastFrameIndex = -1;
+        for (const frameItem of frameLeadingOrder) {
+            if (isSysDevMessage(frameItem)) {
+                const insertAt = lastFrameIndex + 1;
+                merged.splice(insertAt, 0, frameItem);
+                lastFrameIndex = insertAt;
+                continue;
+            }
+            const key = headDirectiveKey(frameItem);
+            if (key !== undefined && key !== "compaction") {
+                const index = merged.findIndex((item) => headDirectiveKey(item) === key);
+                if (index >= 0) lastFrameIndex = index;
+            }
+        }
+    }
+
+    const frameRest: unknown[] = [];
+    for (let index = 0; index < frameInput.length; index += 1) {
+        const item = frameInput[index];
+        const key = headDirectiveKey(item);
+        if (key !== undefined) continue;
+        if (replaceLeadingSysDev && leadingSysDevIndices.has(index)) continue;
         frameRest.push(item);
     }
-    const kept = replacedTypes.size === 0
-        ? prefix
-        : prefix.filter((item) => !(object(item) && typeof item.type === "string" && replacedTypes.has(item.type)));
-    return [...frameHeadDirectives, ...kept, ...priorOutput, ...frameRest];
+    return [...merged, ...cloneCheckpointItems(priorOutput), ...frameRest];
 }
 
 /** #4804: output item types that are also LEGAL response.input items — the
  *  only shapes the delta lane may echo into the next body. Anything else
  *  (search calls, image_gen, …) takes that turn down the legacy path. */
-const ECHOABLE_OUTPUT_ITEM_TYPES = new Set(["message", "function_call", "custom_tool_call", "reasoning"]);
+const ECHOABLE_OUTPUT_ITEM_TYPES = new Set([
+    "message",
+    "function_call",
+    "custom_tool_call",
+    "reasoning",
+    "computer_call",
+    "mcp_call",
+    "web_search_call",
+    "file_search_call",
+    "code_interpreter_call",
+    "image_generation_call",
+    "compaction",
+    "compaction_summary",
+]);
 
 /** #4804: identitySig of the LAST core message of a converted body (null when
  *  it converts to nothing or fails — the next delta then takes the legacy
@@ -303,6 +419,7 @@ class ResponsesWsOutput {
 // multi-hundred-MiB media sessions (e.g., 135-556 MiB) from staying pinned in
 // V8 heap across idle WebSocket connections. Overridable via BILI_WS_CHECKPOINT_BYTES.
 const DEFAULT_WS_CHECKPOINT_MAX_BYTES = 128 * 1024 * 1024;
+export const MAX_WS_PRESERVED_PREFIX_BYTES = 4 * 1024 * 1024;
 
 function resolveWsCheckpointLimitBytes(limitBytes: number): number {
     const raw = process.env.BILI_WS_CHECKPOINT_BYTES;
@@ -329,7 +446,10 @@ export interface WsPreParsedBody {
 export class ResponsesWsHistory {
     private checkpoint?: Checkpoint;
     private readonly checkpointLimitBytes: number;
-    constructor(private readonly limitBytes = limitsReceiveBytes()) {
+    constructor(
+        private readonly limitBytes = limitsReceiveBytes(),
+        private readonly log: DiagnosticLog = () => {},
+    ) {
         this.checkpointLimitBytes = resolveWsCheckpointLimitBytes(limitBytes);
     }
 
@@ -365,12 +485,13 @@ export class ResponsesWsHistory {
                 if (Array.isArray(added)) for (const item of added) input.push(item);
                 for (const item of level.output) input.push(item);
             }
-            for (const item of request.input) input.push(item);
+            const { prefix, body } = splitLeadingHead(input);
+            const expandedInput = mergePreservedPrefixIntoDelta(prefix, body, request.input);
             // #2966: generate is a per-request action control, not conversation
             // state — a prewarm's generate:false must not leak into a continuation
             // that omits the field (the upstream would then refuse to generate).
             const { generate: _priorGenerate, ...topRequest } = levels[0].request;
-            return { ...topRequest, ...request, input };
+            return { ...topRequest, ...request, input: expandedInput };
         }
         return request;
     }
@@ -418,31 +539,48 @@ export class ResponsesWsHistory {
                     : chained
                         ? prior?.preservedPrefix
                         : undefined;
-        const preservedPrefix = extractedPrefix && extractedPrefix.length > 0 ? [...extractedPrefix] : undefined;
+        const preservedPrefix = extractedPrefix && extractedPrefix.length > 0 ? cloneCheckpointItems(extractedPrefix) : undefined;
+        const preservedPrefixBytes = preservedPrefix ? estimateJsonBytes(preservedPrefix) : 0;
         const wantsAnchorOnly =
             opts?.anchorOnly === true ||
             (chained && prior?.anchorOnly === true) ||
             estimateJsonBytes(request) + estimateJsonBytes(response.output) > this.checkpointLimitBytes;
 
         if (wantsAnchorOnly) {
+            if (preservedPrefix && preservedPrefixBytes > MAX_WS_PRESERVED_PREFIX_BYTES) {
+                this.drop("prefix_exceeds_budget", {
+                    responseId: response.id,
+                    anchorBytes: preservedPrefixBytes,
+                    limitBytes: MAX_WS_PRESERVED_PREFIX_BYTES,
+                });
+                return;
+            }
             // Preserve #4804 over-budget drop semantics when no transcript anchor
             // (tailSig) is supplied; when tailSig IS available, pin a lightweight
             // (~50 KiB) metadata+preservedPrefix+output+tailSig anchor so >128 MiB
             // Codex sessions continue via anchored WS delta with `additional_tools`
             // and leading `developer` prompts intact instead of losing tools or
             // forcing 400 previous_response_not_found full-history re-uploads.
-            if (!opts?.tailSig) {
-                this.clear();
-                return;
-            }
             const metaOnly: JsonObject = { ...request };
             delete metaOnly.input;
             const anchorBytes =
                 estimateJsonBytes(metaOnly) +
-                (preservedPrefix ? estimateJsonBytes(preservedPrefix) : 0) +
+                preservedPrefixBytes +
                 estimateJsonBytes(response.output);
+            if (!opts?.tailSig) {
+                this.drop("missing_tail_sig", {
+                    responseId: response.id,
+                    anchorBytes,
+                    limitBytes: this.checkpointLimitBytes,
+                });
+                return;
+            }
             if (anchorBytes > this.checkpointLimitBytes) {
-                this.clear();
+                this.drop("anchor_exceeds_budget", {
+                    responseId: response.id,
+                    anchorBytes,
+                    limitBytes: this.checkpointLimitBytes,
+                });
                 return;
             }
             this.checkpoint = {
@@ -472,6 +610,14 @@ export class ResponsesWsHistory {
     clear(): void {
         this.checkpoint = undefined;
     }
+
+    drop(reason: string, opts?: { responseId?: string; anchorBytes?: number; limitBytes?: number }): void {
+        const responseId = opts?.responseId ?? this.checkpoint?.id ?? "unknown";
+        const anchorBytes = opts?.anchorBytes ?? 0;
+        const limitBytes = opts?.limitBytes ?? this.checkpointLimitBytes;
+        this.clear();
+        this.log("warn", `ws checkpoint dropped responseId=${responseId} reason=${reason} anchorBytes=${anchorBytes} limitBytes=${limitBytes}`);
+    }
 }
 
 // The pipeline emits JSON bodies as strings (prepare* re-serialization) or
@@ -494,10 +640,12 @@ export class ResponsesWsUpstream {
     private connectionGeneration = 0;
     private sendSequence = 0;
     private key?: string;
-    private history = new ResponsesWsHistory();
+    private readonly history: ResponsesWsHistory;
     private active?: { fail: (error: Error, reason?: string) => void };
 
-    constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false) {}
+    constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false) {
+        this.history = new ResponsesWsHistory(undefined, log);
+    }
 
     private resetHistory(reason: string): void {
         this.history.clear();
@@ -1036,7 +1184,7 @@ class ResponsesWsResponse extends http.ServerResponse {
 
 export class ResponsesWsSession implements WsBridgeSession {
     private readonly transport: ResponsesWsUpstream;
-    private readonly history = new ResponsesWsHistory();
+    private readonly history: ResponsesWsHistory;
     private readonly budget = limitsReceiveBytes();
     private active?: ResponsesWsResponse;
     private warmupAbort?: AbortController;
@@ -1044,6 +1192,7 @@ export class ResponsesWsSession implements WsBridgeSession {
 
     constructor(private readonly context: WsBridgeContext) {
         this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true);
+        this.history = new ResponsesWsHistory(undefined, context.log);
         context.log("info", "Responses socket connected (ACP request pipeline)");
     }
 
@@ -1269,7 +1418,7 @@ export class ResponsesWsSession implements WsBridgeSession {
         // (`additional_tools`, `mcp_list_tools`, leading `system`/`developer`
         // messages, native `compaction` blobs) BEFORE dispatch or `delete input`
         // so both normal delta and >128 MiB `anchorOnly` checkpoints keep them.
-        const dispatchPreservedPrefix = extractResponsesPreservedPrefix(bodyForDispatch.input);
+        const dispatchPreservedPrefix = cloneCheckpointItems(extractResponsesPreservedPrefix(bodyForDispatch.input));
         let commitBody: JsonObject | undefined = retainForCommit ? bodyForDispatch : undefined;
         // For oversize (>checkpointLimitBytes) turns, retain ONLY lightweight
         // request metadata (without `input[]`) so we can pin a ~50 KiB anchor-only
@@ -1336,7 +1485,15 @@ export class ResponsesWsSession implements WsBridgeSession {
                     } else {
                         // Oversize turn without a verified transcript tailSig:
                         // drop stale checkpoint safely rather than pinning huge RAM.
-                        this.history.clear();
+                        const anchorBytes =
+                            estimateJsonBytes(commitMetaOnly) +
+                            (dispatchPreservedPrefix ? estimateJsonBytes(dispatchPreservedPrefix) : 0) +
+                            estimateJsonBytes(res.response.output);
+                        this.history.drop("missing_tail_sig", {
+                            responseId: typeof res.response.id === "string" ? res.response.id : undefined,
+                            anchorBytes,
+                            limitBytes: this.history.maxCheckpointBytes(),
+                        });
                     }
                     if (res.restoredOutputItems > 0) this.context.log("debug", `checkpoint restored ${res.restoredOutputItems} streamed output item(s) absent from terminal output`);
                 }
@@ -1346,7 +1503,10 @@ export class ResponsesWsSession implements WsBridgeSession {
                     // seam — answer with the client's standard recovery (full
                     // replay) and drop the checkpoint chain so the replay
                     // re-anchors fresh. Never guess a view.
-                    this.history.clear();
+                    this.history.drop("snapshot_anchor_fallback", {
+                        responseId: typeof res.response?.id === "string" ? res.response.id : undefined,
+                        limitBytes: this.history.maxCheckpointBytes(),
+                    });
                     this.context.log("warn", `delta continuation rejected reason=${error.reason} — requesting full replay`);
                     this.active?.destroy();
                     if (peer.readyState === WebSocket.OPEN) peer.send(errorFrame("previous_response_not_found", "Send full input without previous_response_id", 400));

@@ -12,6 +12,7 @@ import {
     DecodedRequestAdmission,
     DecodedRequestBusyError,
     LARGE_DECODED_ADMISSION_BYTES,
+    MAX_LARGE_DECODE_WAITERS,
 } from "../src/request-body-budget.ts";
 
 process.env.NODE_ENV = "test";
@@ -91,6 +92,39 @@ test("DecodedRequestAdmission.waitAndObserve queues behind active slots in FIFO 
         b.release();
         c.release();
         d.release();
+    }
+});
+
+test("DecodedRequestAdmission.waitAndObserve caps the waiter queue and rejects overflow immediately", async () => {
+    const overBand = LARGE_DECODED_ADMISSION_BYTES + 1024;
+    const activeA = new DecodedRequestAdmission();
+    const activeB = new DecodedRequestAdmission();
+    const queued = Array.from({ length: MAX_LARGE_DECODE_WAITERS }, () => new DecodedRequestAdmission());
+    const overflow = new DecodedRequestAdmission();
+    try {
+        activeA.observe(overBand);
+        activeB.observe(overBand);
+        const waiting = queued.map((admission) => admission.waitAndObserve(overBand, { timeoutMs: 5000 }));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await assert.rejects(
+            overflow.waitAndObserve(overBand, { timeoutMs: 5000 }),
+            DecodedRequestBusyError,
+            "a fifth waiter must fail fast instead of growing the queue without bound",
+        );
+
+        activeA.release();
+        await waiting[0];
+        activeB.release();
+        await waiting[1];
+        queued[0]!.release();
+        await waiting[2];
+        queued[1]!.release();
+        await waiting[3];
+    } finally {
+        activeA.release();
+        activeB.release();
+        for (const admission of queued) admission.release();
+        overflow.release();
     }
 });
 

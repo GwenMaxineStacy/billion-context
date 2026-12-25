@@ -3,6 +3,7 @@ import { limitsOutboundBytes, limitsReceiveBytes } from "./knobs.js";
 export const MAX_REQUEST_BYTES = 100 * 1024 * 1024;
 export const MAX_DECODED_REQUEST_BYTES = 2 * MAX_REQUEST_BYTES;
 const MAX_LARGE_DECODED_REQUESTS = 2;
+export const MAX_LARGE_DECODE_WAITERS = 4;
 let largeDecodedRequests = 0;
 
 // #5794: the slot budget above was keyed on limitsReceiveBytes() — whose #3128
@@ -86,6 +87,7 @@ export class DecodedRequestAdmission {
         }
         const waitMs = resolveLargeDecodeWaitMs(opts?.timeoutMs);
         if (waitMs <= 0) throw new DecodedRequestBusyError();
+        if (largeDecodeWaiters.length >= MAX_LARGE_DECODE_WAITERS) throw new DecodedRequestBusyError();
         await new Promise<void>((resolve, reject) => {
             let settled = false;
             const waiter: AdmissionWaiter = {

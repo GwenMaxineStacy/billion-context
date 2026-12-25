@@ -92,6 +92,43 @@ test("WS-C2: historical compress tool-call in processedMessages must NOT prevent
   assert.equal(countNewBiliToolUses(s, foldedPlusNew), 0, "same toolCallId on next turn must return 0");
 });
 
+test("WS-C2b: countNewBiliToolUses skips tool-results and refreshes its 4096-key LRU", () => {
+  const s = getSession(`wsc-selfheal-lru-${Date.now()}`);
+  const toolCall = (callId: string): CoreMessage => ({
+    id: `m_${callId}`,
+    role: "assistant",
+    contentType: "tool-call",
+    toolName: "compress",
+    toolCallId: callId,
+    text: "{}",
+  });
+  const toolResult = (callId: string): CoreMessage => ({
+    id: `r_${callId}`,
+    role: "user",
+    contentType: "tool-result",
+    toolName: "compress",
+    toolCallId: callId,
+    text: "ok",
+  });
+
+  assert.equal(countNewBiliToolUses(s, [toolResult("call_result_only")]), 0, "tool-results must not count as new compress uses");
+
+  const calls = Array.from({ length: 4096 }, (_, index) => toolCall(`call_${index}`));
+  assert.equal(countNewBiliToolUses(s, calls), 4096, "initial 4096 keys are all new");
+  assert.equal(countNewBiliToolUses(s, [toolCall("call_0")]), 0, "existing key is not new");
+  assert.equal(countNewBiliToolUses(s, [toolCall("call_4096")]), 1, "the 4097th key is new");
+  assert.equal(
+    countNewBiliToolUses(s, [toolCall("call_0")]),
+    0,
+    "touching call_0 must protect it from LRU eviction when call_4096 arrives",
+  );
+  assert.equal(
+    countNewBiliToolUses(s, [toolCall("call_1")]),
+    1,
+    "the oldest untouched key is the one evicted by LRU",
+  );
+});
+
 // ---------------------------------------------------------------------------
 // WS-C3: evaluateNudgePolicy must NOT stamp emergencyNudgeGate when delivery
 // is blocked (e.g. nudgeHeldAfterReject or compressSurfaceOn=false)
