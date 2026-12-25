@@ -61,14 +61,25 @@ function classifyType(message: CoreMessage): string {
   return message.contentType;
 }
 
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 const LT = "\x3c";
 const GT = "\x3e";
 const TAG_OPEN = LT + "acp ";
 const TAG_CLOSE = LT + "/acp" + GT;
+
+/** Zero-allocation prefix scanner replacing per-message `new RegExp(...)`:
+ *  strips `^<acp [^>]*>${ref}</acp>\n?` when and only when the tag matches
+ *  this message's own ref (foreign tags survive verbatim). */
+function stripOwnAcpTag(text: string, ref: string): string {
+  if (!text.startsWith(TAG_OPEN)) return text;
+  const gtIdx = text.indexOf(GT, TAG_OPEN.length);
+  if (gtIdx < 0) return text;
+  const afterGt = gtIdx + GT.length;
+  if (!text.startsWith(ref, afterGt)) return text;
+  const afterRef = afterGt + ref.length;
+  if (!text.startsWith(TAG_CLOSE, afterRef)) return text;
+  const end = afterRef + TAG_CLOSE.length;
+  return text.charCodeAt(end) === 10 ? text.slice(end + 1) : text.slice(end);
+}
 
 function acpTag(ref: string, tokens: number, type: string, ts?: number): string {
   return (
@@ -85,12 +96,17 @@ function acpTag(ref: string, tokens: number, type: string, ts?: number): string 
   );
 }
 
+interface SnapshotBox {
+  map: Record<string, number>;
+  cloned: boolean;
+}
+
 function renderMessage(
   message: CoreMessage,
   map: MessageRefMap,
   countTokens: (text: string) => number,
   strategy: RenderStrategy,
-  snapshot: Record<string, number> | null = null,
+  snapshotBox: SnapshotBox | null = null,
   deferred: ReadonlySet<string> | null = null,
   timestamps = false,
 ): CoreMessage {
@@ -122,27 +138,29 @@ function renderMessage(
 
   // Strip own stale tag BEFORE computing tokens (idempotency).
   // Match the message's own ref only — foreign tags survive (content-corruption fix).
-  const ownTagRe = new RegExp(
-    "^" +
-      escapeRegex(TAG_OPEN) +
-      "[^>]*" +
-      GT +
-      escapeRegex(ref) +
-      escapeRegex(TAG_CLOSE) +
-      "\\n?",
-  );
-  const cleanText = (message.text || "").replace(ownTagRe, "");
+  const cleanText = stripOwnAcpTag(message.text || "", ref);
 
   // Snapshot mode: token count is fixed at first render (stable prefix cache).
-  // Live mode (snapshot = null): recompute every render — legacy behavior.
+  // Live mode (snapshotBox = null): recompute every render — legacy behavior.
   // Include initial thinkingTokens INSIDE the snapshot so fluctuating
   // host-projected thinking mass on later turns never mutates historical
   // <acp tokens="..."> tags mid-prefix.
-  const tokens = snapshot
-    ? (snapshot[ref] ??
-      (snapshot[ref] =
-        countTokens(cleanText) + thinkingTokenValue(message.thinkingTokens)))
-    : countTokens(cleanText) + thinkingTokenValue(message.thinkingTokens);
+  let tokens: number;
+  if (snapshotBox !== null) {
+    const cached = snapshotBox.map[ref];
+    if (cached !== undefined) {
+      tokens = cached;
+    } else {
+      tokens = countTokens(cleanText) + thinkingTokenValue(message.thinkingTokens);
+      if (!snapshotBox.cloned) {
+        snapshotBox.map = { ...snapshotBox.map };
+        snapshotBox.cloned = true;
+      }
+      snapshotBox.map[ref] = tokens;
+    }
+  } else {
+    tokens = countTokens(cleanText) + thinkingTokenValue(message.thinkingTokens);
+  }
   const type = classifyType(message);
   // #4313 (toggle, PR #5236): render the message's immutable first-sight
   // timestamp into the tag ONLY when the host opted in (compress.
@@ -162,7 +180,7 @@ export function renderVisibleRefs(
   strategy: RenderStrategy = "all",
   timestamps = false,
 ): CoreMessage[] {
-  // Legacy behavior: recompute tokens every render (snapshot = null).
+  // Legacy behavior: recompute tokens every render (snapshotBox = null).
   const map = state.messageRefs;
   const deferred = state.renderDeferredRefs
     ? new Set(state.renderDeferredRefs)
@@ -178,9 +196,8 @@ export interface RenderWithSnapshotResult {
 }
 
 /** Render with a stable token snapshot: token counts are written on first
- *  render and reused forever (keyed by ref). The snapshot starts as a shallow
- *  copy of the persisted state so old entries survive; new entries are added
- *  during this render. */
+ *  render and reused forever (keyed by ref). Uses copy-on-write so steady-state
+ *  turns with zero cache misses avoid cloning the full snapshot map. */
 export function renderWithSnapshot(
   messages: CoreMessage[],
   state: CompressionState,
@@ -189,14 +206,18 @@ export function renderWithSnapshot(
   timestamps = false,
 ): RenderWithSnapshotResult {
   const map = state.messageRefs;
-  const snapshot = { ...(state.tokenSnapshot ?? {}) };
+  const baseSnapshot = state.tokenSnapshot;
+  const box: SnapshotBox = {
+    map: baseSnapshot ?? {},
+    cloned: !baseSnapshot,
+  };
   const deferred = state.renderDeferredRefs
     ? new Set(state.renderDeferredRefs)
     : null;
   const rendered = messages.map((message) =>
-    renderMessage(message, map, countTokens, strategy, snapshot, deferred, timestamps),
+    renderMessage(message, map, countTokens, strategy, box, deferred, timestamps),
   );
-  return { messages: rendered, tokenSnapshot: snapshot };
+  return { messages: rendered, tokenSnapshot: box.map };
 }
 
 /** Factory: build a render-refs node bound to a specific render strategy and
@@ -210,6 +231,7 @@ export function createRenderRefsNode(
   return {
     name: "render-refs",
     run(io: NodeIO, ctx: PipelineContext): NodeIO {
+      const prev = io.state.tokenSnapshot;
       const { messages, tokenSnapshot } = renderWithSnapshot(
         io.messages,
         io.state,
@@ -217,11 +239,9 @@ export function createRenderRefsNode(
         strategy,
         timestamps,
       );
-      // Write the snapshot back only when it grew: steady-state (all hits)
-      // must not churn the state object and force an adapter save every turn.
-      const prev = io.state.tokenSnapshot;
-      const changed =
-        !prev || Object.keys(tokenSnapshot).length !== Object.keys(prev).length;
+      // Copy-on-write in renderWithSnapshot guarantees reference inequality
+      // iff a new ref was added (or prev was missing) — O(1) check, zero Object.keys.
+      const changed = !prev || tokenSnapshot !== prev;
       return changed
         ? { ...io, messages, state: { ...io.state, tokenSnapshot } }
         : { ...io, messages };

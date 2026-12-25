@@ -16,7 +16,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "./logger.js";
 import { stateDir } from "./paths.js";
-import { getStore } from "./persist.js";
+import { getRegisteredSessionStore } from "./session-store-hook.js";
 import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
 import type { PendingRetrieval, Session } from "./session.js";
@@ -123,8 +123,9 @@ export function contentStoreOf(session: Session): MessageContentStore {
         // in the same persist cycle that ingests the row), and it survives a
         // lost/deleted sidecar. Legacy/shadow modes and rollback keep the
         // file path unchanged.
-        session.contentStore = getStore().unifiedCcrFor(session.id)
-            ?? getStore().loadContentStore(session)
+        const store = getRegisteredSessionStore();
+        session.contentStore = store.unifiedCcrFor(session.id)
+            ?? store.loadContentStore(session)
             ?? createContentStore();
     }
     return session.contentStore;

@@ -142,92 +142,49 @@ import { dshNativeCompactionWitness, recordConflict } from "./conflict-watch.js"
 import { dshCarrierRawMarkers, oneShotCarrierPaths } from "./durable-message-guards.js";
 import { log as loggerLog } from "./logger.js";
 import { foldFastResendDelta, foldMaxOrder } from "./knobs.js";
+import {
+    METADATA_ABSENT_COVERED,
+    METADATA_ANCHORS,
+    METADATA_CANONICAL_SYS_FP,
+    METADATA_CLEAN_PASS,
+    METADATA_DRIFT_DELETION_NOTED,
+    METADATA_DRIFT_ESCALATED,
+    METADATA_DRIFT_MUTATION_NOTED,
+    METADATA_DRIFT_SINCE,
+    METADATA_DRIFT_STREAK,
+    METADATA_EPISODE_ORDER,
+    METADATA_EPOCH_CONFIRM,
+    METADATA_EXPECTED_REBASE,
+    METADATA_EXPECTED_REBASE_NOTED,
+    METADATA_FOLD_COVERAGE,
+    METADATA_LAST_RESPONSES_MODE,
+    METADATA_MAJORITY_LOSS_NOTED,
+    METADATA_MARKER_CHURN_NOTED,
+    METADATA_OFFLOAD_PENDING,
+    METADATA_ORDER,
+    METADATA_POSITIONS,
+    METADATA_REBASE_FETCH_TRIED,
+    METADATA_SHAPE_NOTED,
+    METADATA_SYSTEM_FP,
+    METADATA_TAIL_TRUNC_NOTED,
+    METADATA_TRUNC_NOTED,
+} from "./fold-reconcile-keys.js";
+export {
+    METADATA_ANCHORS,
+    METADATA_CANONICAL_SYS_FP,
+    METADATA_DRIFT_ESCALATED,
+    METADATA_EXPECTED_REBASE,
+    METADATA_FOLD_COVERAGE,
+    METADATA_LAST_RESPONSES_MODE,
+    METADATA_OFFLOAD_PENDING,
+    METADATA_REBASE_FETCH_TRIED,
+    METADATA_SYSTEM_FP,
+};
 
 type FoldReconcileMode = "off" | "warn" | "repair";
 
-export const METADATA_ANCHORS = "foldAnchors";
-const METADATA_ORDER = "foldAnchorOrder";
-/** #2480: positional identity copy — canonical fingerprint per message,
- *  aligned 1:1 with foldAnchorOrder (same rolling window, same cap, written
- *  in the same pass). `foldPositions[i]` is the fingerprint of the message
- *  whose id is `foldAnchorOrder[i]`; same-id-at-same-index reuses the stored
- *  fingerprint (same id = same bytes), so steady state computes nothing. */
-const METADATA_POSITIONS = "foldPositions";
-/** #1921: last-noted system-prompt fingerprint ({fp, size}), consumed by both
- *  the fold-reconcile drift alert and the cache ledger's prompt-rewrite
- *  attribution (#2350). */
-export const METADATA_SYSTEM_FP = "systemFp";
-/** #2867: last-noted CANONICAL incoming system/developer fingerprint ({fp, size}) —
- *  role + text + wire order straight off the inbound body, independent of the
- *  proxy's projection mode (plugin in-place vs proxy hoist). The cache ledger
- *  pairs it with METADATA_SYSTEM_FP (the forwarded-projection fingerprint) to
- *  tell a host rewrite from bili's own mode/projection switch (#2867). */
-export const METADATA_CANONICAL_SYS_FP = "canonicalSysFp";
-/** #2867: compression mode ("plugin" | "proxy") serving the responses lane's
- *  last prepared request — written by prepare-responses, read by the ledger
- *  settle for projection-switch forensics (the `pm` line field). */
-export const METADATA_LAST_RESPONSES_MODE = "lastResponsesMode";
-/** Anchors are only kept for covered ids; 16k covered messages is far beyond
- *  any folded session, the cap only bounds pathological metadata. */
 const MAX_ANCHORS = 16384;
-/** Full-pass id order kept as the alignment backbone (oldest dropped beyond
- *  the cap — alignment is content-addressed, so a trimmed head only shifts
- *  where the exact-prefix run starts). */
-// The order backbone is persisted in session metadata
-// (foldAnchorOrder/foldPositions/foldAnchors) and rewritten wholesale on
-// every save, so its cap is a direct per-save I/O cost (~4.6 MB at 32768 on a
-// 1400-block session). Old entries are historically re-derivable, so the cap
-// is tunable; 32768 stays the default.
 const MAX_ORDER = foldMaxOrder();
-/** Clean-resend memo: the sorted ids that were covered but ABSENT from the
- *  wire on the last full pass (a stable handful of permanently-absent
- *  orphans for a long session), plus whether that pass was clean (no claims,
- *  no reap) — the two facts the fast resend path needs to prove drift-free. */
-const METADATA_ABSENT_COVERED = "foldAbsentCovered";
-const METADATA_CLEAN_PASS = "foldCleanPass";
-const METADATA_DRIFT_STREAK = "foldDriftStreak";
-const METADATA_DRIFT_SINCE = "foldDriftSince";
-// #2815 marker-mint churn acceptance note: one info line per session
-// lifetime (NOT part of resetFoldDriftState — a stateless client churns the
-// same marker-minted ids every pass forever; the episode never "ends").
-const METADATA_MARKER_CHURN_NOTED = "foldMarkerChurnNoted";
-/** Exported so the compress-failure receipt can sharpen its cause label into
- *  the substrate-destruction verdict (#2360 §2.4) without hardcoding a second
- *  copy of the key here. */
-export const METADATA_DRIFT_ESCALATED = "foldDriftEscalated";
-/** #3641: total collapse (nothing on the wire matches the session's fold
- *  substrate anywhere) latches an epoch-confirmation request instead of
- *  silently resetting: new folds are suspended for the session until the
- *  user confirms the new epoch or the original identity returns on the wire
- *  (auto-clear). The old destroy verdict relabeled: the session asks, it
- *  never abandons the snapshot on its own. */
-const METADATA_EPOCH_CONFIRM = "foldEpochConfirmPending";
-/** #3641: one-per-episode info latches for benign verdicts (shape churn /
- *  truncation). Cleared with the rest of the drift state on recovery. */
-const METADATA_SHAPE_NOTED = "foldShapeChurnNoted";
-const METADATA_TRUNC_NOTED = "foldTruncationNoted";
-/** #3724: one-per-episode info latch for TAIL truncation — the mirror of
- *  METADATA_TRUNC_NOTED for host rewind/undo (the newest turns deleted, the
- *  resent wire is a prefix-cut of the pre-rewind wire). Same benign class as
- *  head truncation; a distinct key so the log can name which end moved. */
-const METADATA_TAIL_TRUNC_NOTED = "foldTailTruncationNoted";
-/** #5715: one-per-episode info latch for the surviving-direct-ID-majority
- *  partial-loss verdict (cleared with the rest of the drift state on recovery,
- *  like the #3641/#3724 benign latches). */
-const METADATA_MAJORITY_LOSS_NOTED = "foldMajorityLossNoted";
-/** #8219: one-per-episode latches for the de-hedged :2601 drift warn — the
- *  census (nearDupResidual / absentEverywhere) names the verdict, so the
- *  per-pass "mutation OR deletion" hedge is replaced by a single named line
- *  per episode. MUTATION (word evidence on the wire under churned ids) stays
- *  at warn; DELETION (content off the wire, no replacement evidence) drops to
- *  info. Both clear with the rest of the drift state on recovery, so a later
- *  episode reports fresh (and a case FLIP within an episode — deletion →
- *  mutation — still gets its own line, the two latches are independent). */
-const METADATA_DRIFT_MUTATION_NOTED = "foldDriftMutationNoted";
-const METADATA_DRIFT_DELETION_NOTED = "foldDriftDeletionNoted";
-/** #3641: the wire order frozen at the moment the drift episode began — the
- *  baseline against which truncation-vs-replacement is decided. */
-const METADATA_EPISODE_ORDER = "foldEpisodeOrder";
 /** #3641 helper: true while the session waits for epoch confirmation.
  *  Read through this helper (the preflight fold gate does), never the raw
  *  metadata key. */
@@ -269,9 +226,6 @@ const MAX_RESYNC_GAPS = 8;
  *  re-runs. Bracket-only cells (tier below) catch what formatting churn
  *  cannot explain. */
 const GAP_SIMHASH_MAX_HAMMING = 8;
-/** #2202: per-block coverage evidence, consumed by the cache ledger's
- *  conditional avoided-token accrual (src/cache-ledger.ts). */
-export const METADATA_FOLD_COVERAGE = "foldCoverageByBlock";
 /** #2202: passes carrying fewer inbound messages than this are auxiliary
  *  side-requests (#1075: title-gen / WebSearch refinement "carry only a
  *  handful of brand-new messages") — no drift evidence is taken from them.
@@ -287,34 +241,6 @@ const SIDE_REQUEST_MAX_MSGS = 10;
  *  must project the appended/placeholder-stripped replay as equal. */
 export const USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)";
 
-/** #5142: covered ids whose permanent absence is EXPECTED host behavior,
- *  accounted out of drift so mega sessions stop paying the O(full-history)
- *  alignment tax every turn (#5139: drift count grew monotonically
- *  739→936→1045 while per-turn local cost climbed 1.8s→25s). Value = the
- *  deterministic evidence channel that retired the id: a carrier path
- *  ("durable/…", "oneshot/…" — context carriers the host stops re-sending
- *  after use, KDD #9 evidence-permitlist) or "image-offload" (the cell's
- *  inline image bytes replaced by a plain-text reference at the SAME
- *  position with array count/order intact). Id-level truth, NOT episode
- *  state — resetFoldDriftState deliberately keeps it. Recorded ids exit
- *  `missing` (restoring the near-zero steady state), the coverage
- *  denominators (the separator precedent: sanctioned absence must not hold
- *  the zombie streak hostage), and they never feed the destroy streak. */
-export const METADATA_EXPECTED_REBASE = "foldExpectedRebase";
-/** #5142: one-per-episode info latch for the expected-rebase accounting line
- *  (cleared with the drift state on recovery, like the #3641 benign latches). */
-const METADATA_EXPECTED_REBASE_NOTED = "foldExpectedRebaseNoted";
-/** #5142: stored-row fetch memo — ids whose unified-store row was read and
- *  carried NEITHER carrier NOR image evidence (negative result; stable — the
- *  row of folded-out history does not change later). Same tried-once
- *  discipline as #3301's foldStoredTried; an UNAVAILABLE index is never
- *  marked (it may appear later). */
-export const METADATA_REBASE_FETCH_TRIED = "foldRebaseFetchTried";
-/** #5142: stored rows showed inline image bytes but the same-position
- *  plain-text pairing had not aligned yet (array count/order churn broke the
- *  slot this pass) — retried on later passes until paired or the id returns
- *  verbatim. */
-export const METADATA_OFFLOAD_PENDING = "foldOffloadPending";
 const MAX_REBASE_LOOKUP_PER_PASS = 256;
 const MAX_REBASE_MEMO = 8192;
 

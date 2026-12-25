@@ -64,12 +64,6 @@ export const EXCEPTIONS: readonly SubsetException[] = [
       "#4313: first-sight message ts minted once per id (state.tsStamps, never overwritten). Wall-clock input only — the same stored value renders byte-identically forever, so no verified cache/coverage invariant reads this call's result. Same treatment class as createdAt above.",
   },
   {
-    file: "kernel/src/render-refs.ts",
-    code: "DYNAMIC_REGEX",
-    reason:
-      "ownTagRe = new RegExp(escapeRegex(TAG_OPEN)+...+escapeRegex(ref)+...) — pattern is a concatenation of literal fragments with the message ref escaped in; representable as a symbolic regex concatenation once the translator grows dynamic-pattern support. Tracked until then.",
-  },
-  {
     file: "kernel/src/tokenize.ts",
     code: "UNKNOWN_GLOBAL",
     detail: "createRequire",

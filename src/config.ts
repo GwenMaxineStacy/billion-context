@@ -2767,12 +2767,20 @@ function lineColumnOf(text: string, offset: number): string {
     return `line ${line} column ${column}`;
 }
 
+let lastConfigReadErrorKey: string | null = null;
+let lastConfigReadErrorAt = 0;
+const CONFIG_READ_ERROR_CACHE_MS = 500;
+
 export function loadConfigFile(): FileConfig {
     const path = configFile();
+    if (lastConfigReadErrorKey !== null && lastConfigReadErrorKey.startsWith(path + "|") && Date.now() - lastConfigReadErrorAt < CONFIG_READ_ERROR_CACHE_MS) {
+        return {};
+    }
     let raw: string | undefined;
     let value: FileConfig | undefined;
     try {
         raw = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+        lastConfigReadErrorKey = null;
         const cached = configFileCache;
         if (cached && cached.raw === raw) return cached.value;
         const parsed: unknown = parseBiliConfig(raw);
@@ -2790,11 +2798,16 @@ export function loadConfigFile(): FileConfig {
             value = {};
         }
     } catch (e) {
-        // Same surface as safeReadJson: silent on ENOENT, loud otherwise.
-        // Corrupt-but-present content IS cached (as {}) so one bad save does
-        // not re-log and re-fail-parse on every knob call until it is fixed.
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-            loggerLog("error", `[acp-config] failed to parse ${path}: ${String(e)}`);
+        const code = (e as NodeJS.ErrnoException).code ?? "ERR";
+        if (code !== "ENOENT") {
+            const errKey = `${path}|${code}`;
+            if (lastConfigReadErrorKey !== errKey) {
+                loggerLog("error", `[acp-config] failed to parse ${path}: ${String(e)}`);
+            }
+            if (raw === undefined) {
+                lastConfigReadErrorKey = errKey;
+                lastConfigReadErrorAt = Date.now();
+            }
         }
         if (raw !== undefined) value = {};
     }

@@ -100,6 +100,9 @@ export interface Ports {
 
 export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
+  /** Pure read-only preview of processTurn that never mutates caller state or
+   *  contentStore (eliminates manual save/restore in preflight/diagnostics). */
+  previewTurn(input: ProcessTurnInput): ProcessTurnResult;
   /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
    *  original plus the wire-safe injection pair (see ccr.ts). */
   retrieve(store: MessageContentStore, ref: string): ApplyRetrieveResult;
@@ -1232,8 +1235,16 @@ export function createCore(ports: Ports = {}): CompressionCore {
     return [...base, createRenderRefsNode(strategy, { timestamps: timestampsOn })];
   }
 
+  function previewTurn(input: ProcessTurnInput): ProcessTurnResult {
+    return processTurn({
+      ...input,
+      state: cloneCompressionState(input.state),
+    });
+  }
+
   return {
     processTurn,
+    previewTurn,
     retrieve,
     applyCompression,
     defaultNodes,
@@ -1401,13 +1412,30 @@ const assignRefsNode: PipelineNode = {
             : isMessageProtected(m, ctx.config, failedCompressCallIds)) ||
           (latest ? isMessageLatestProtected(m, latest) : false)
         : false);
-    const refResult = assignRefs(io.messages, {
-      existing: io.state.messageRefs,
-      nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
-      isProtected: protectedFn,
-      // Ephemeral retrieval injections never consume a ref slot.
-      shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
-    });
+    const existingByRaw = io.state.messageRefs.byRaw;
+    let needsRefScan = false;
+    for (const m of io.messages) {
+      if (!m.id || m.id.startsWith(RETRIEVED_ID_PREFIX)) continue;
+      const prev = existingByRaw[m.id];
+      if (!prev || prev === BLOCKED_REF) {
+        needsRefScan = true;
+        break;
+      }
+    }
+    const refResult = needsRefScan
+      ? assignRefs(io.messages, {
+          existing: io.state.messageRefs,
+          nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
+          isProtected: protectedFn,
+          // Ephemeral retrieval injections never consume a ref slot.
+          shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
+        })
+      : {
+          map: io.state.messageRefs,
+          nextIndex: 1,
+          newlyAssigned: 0,
+          migratedIds: [] as string[],
+        };
     // #3939 ②/#3805: a BLOCKED→numeric migration mints the ref NOW but the
     // carrier's <acp> tag render is DEFERRED to the next fold boundary —
     // stamping it this turn would rewrite an old message mid-history on an

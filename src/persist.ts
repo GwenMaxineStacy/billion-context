@@ -35,6 +35,7 @@ import { createStorageCodec, parseEncryptionKey } from "./encrypt.js";
 import { PersistEpermAlert } from "./persist-eperm.js";
 import { createInitialState, defaultCountTokens, prune, type CompressionState, type CoreMessage, type MessageContentStore } from "acp-kernel";
 import { markDirty } from "./session.js";
+import { registerSessionStoreHooks } from "./session-store-hook.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
 import { restampRefsToLedger, restampContentStore } from "acp-kernel";
@@ -5327,6 +5328,8 @@ export function _resetStoreForTest(): void {
     _store?.closeQuietly();
     _store = null;
 }
+
+registerSessionStoreHooks(getStore, effectiveFileStorageMode);
 
 /** #5548: advisory probe for the notice-receipt surface — does the EXISTING
  *  singleton (if any) offer a usable unified KV (shadow/full sidecar)?

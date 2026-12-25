@@ -5,10 +5,19 @@ const require = createRequire(import.meta.url);
 export function defaultCountTokens(text: string): number {
   if (!text) return 0;
   // CJK chars tokenize ~1:1 (chars/4 badly underestimates them). Count them
-  // directly, then estimate the non-CJK remainder with chars/4 so digits,
-  // punctuation, and symbols in code/JSON are not dropped to zero.
-  const cjk = text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g);
-  const cjkCount = cjk?.length ?? 0;
+  // via a zero-allocation charCode loop (replacing text.match(/.../g) array
+  // allocation), then estimate the non-CJK remainder with chars/4.
+  let cjkCount = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (
+      (c >= 0x4e00 && c <= 0x9fff) ||
+      (c >= 0x3040 && c <= 0x30ff) ||
+      (c >= 0xac00 && c <= 0xd7af)
+    ) {
+      cjkCount++;
+    }
+  }
   return cjkCount + Math.ceil((text.length - cjkCount) / 4);
 }
 

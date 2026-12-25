@@ -1,7 +1,8 @@
 import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
-import { getStore, effectiveFileStorageMode } from "./persist.js";
+import { getRegisteredFileStorageMode as effectiveFileStorageMode, getRegisteredSessionStore as getStore } from "./session-store-hook.js";
+import { clearFoldReconcileEpochMetadata } from "./fold-reconcile-keys.js";
 import { VERSION } from "./version.js";
 import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, sessionResidentMaxBytes } from "./knobs.js";
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
@@ -1949,6 +1950,7 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.foldEpochConfirmPending;
     delete session.metadata.codexForgedSummaries;
     delete session.metadata.codexForgedEchoPresent;
+    clearFoldReconcileEpochMetadata(session.metadata);
     session.incomingImageIndex = undefined;
     session.retrieveCountsByRef = undefined;
     session.transient = undefined;

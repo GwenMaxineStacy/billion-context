@@ -1,7 +1,6 @@
 import { COMPRESS_TOOL_NAME } from "./compress-tools.js";
 import { parseCompressArgs } from "./parse-compress-input.js";
 import { baseIdOf, summaryMessageId } from "./prune.js";
-import { cloneCompressionState } from "./state.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
 /** #4316 layer 3: true when any visible message's ledgerSeq stamp falls
@@ -127,23 +126,42 @@ export function syncBlocks(
     messages,
     isCompressTool,
   );
-  const result = cloneCompressionState(state);
+  // Shallow-clone ONLY the fields syncBlocks mutates (blocks and, when stale,
+  // tokenSnapshot) — messageRefs (potentially 30K+ entries), nudge, stats,
+  // absorbed, rules, viewLatches, and tsStamps are untouched by syncBlocks.
+  const nextBlocks = state.blocks.map((block) => ({
+    ...block,
+    directMessageIds: [...block.directMessageIds],
+    effectiveMessageIds: [...block.effectiveMessageIds],
+    directBlockIds: [...block.directBlockIds],
+  }));
 
   // Refs are additive (assignRefs never removes them from messageRefs), so
   // prune the snapshot by currently-present message refs — otherwise it grows
   // unboundedly as messages are compressed/deleted across a long session.
-  const liveRefs = new Set(
-    messages
-      .map((m) => result.messageRefs.byRaw[m.id])
-      .filter((r): r is string => typeof r === "string"),
-  );
-  if (Object.keys(result.tokenSnapshot).length !== liveRefs.size) {
-    const pruned: Record<string, number> = {};
-    for (const [ref, n] of Object.entries(result.tokenSnapshot)) {
-      if (liveRefs.has(ref)) pruned[ref] = n;
-    }
-    result.tokenSnapshot = pruned;
+  const byRaw = state.messageRefs.byRaw;
+  const liveRefs = new Set<string>();
+  for (const m of messages) {
+    const r = byRaw[m.id];
+    if (typeof r === "string") liveRefs.add(r);
   }
+  const prevSnapshot = state.tokenSnapshot ?? {};
+  let nextSnapshot: Record<string, number>;
+  const snapKeys = Object.keys(prevSnapshot);
+  if (snapKeys.length !== liveRefs.size) {
+    const pruned: Record<string, number> = {};
+    for (const ref of snapKeys) {
+      if (liveRefs.has(ref)) pruned[ref] = prevSnapshot[ref]!;
+    }
+    nextSnapshot = pruned;
+  } else {
+    nextSnapshot = { ...prevSnapshot };
+  }
+  const result: CompressionState = {
+    ...state,
+    blocks: nextBlocks,
+    tokenSnapshot: nextSnapshot,
+  };
 
   const consumedBlockIds = new Set<string>();
   for (const block of result.blocks) {

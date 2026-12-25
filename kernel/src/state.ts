@@ -1,8 +1,21 @@
 import type {
+  BlockStatus,
   CompressionBlock,
   CompressionState,
   CoreMessage,
 } from "./types.js";
+
+/** Derive the single unambiguous lifecycle status of a block from its
+ *  persisted flags and tier-consumption set. */
+export function blockStatusOf(
+  block: CompressionBlock,
+  consumedBlockIds?: ReadonlySet<string>,
+): BlockStatus {
+  if (consumedBlockIds?.has(block.blockId)) return "consumed";
+  if (block.expanded) return "expanded";
+  if (block.retired) return "retired";
+  return block.active ? "active" : "orphaned";
+}
 
 export function createInitialState(): CompressionState {
   return {

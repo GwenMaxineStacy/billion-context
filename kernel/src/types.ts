@@ -58,6 +58,15 @@ export type CompressionTier = 1 | 2 | 3;
 
 export type BlockGeneration = "young" | "old";
 
+/** Explicit lifecycle state of a CompressionBlock — replaces ambiguous
+ *  multi-boolean flag interpretation across syncBlocks, orphan GC, and reports. */
+export type BlockStatus =
+  | "active"
+  | "retired"
+  | "expanded"
+  | "consumed"
+  | "orphaned";
+
 /** One #3939 ③ emergency-truncation latch entry: the post-clip text of a
  *  message (keyed by its padded ref). See CompressionState.emergencyTruncateLatch. */
 export interface EmergencyTruncateLatchEntry {

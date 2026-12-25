@@ -12,6 +12,7 @@ export {
   allocateBlockId,
   allocateRunId,
   blockById,
+  blockStatusOf,
   activeBlocks,
   coveredMessageIds,
   highestActiveTier,

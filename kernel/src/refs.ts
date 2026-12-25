@@ -8,7 +8,6 @@ import type { CompressionState,  CoreMessage, MessageRefMap } from "./types.js";
 const REF_WIDTH = 5;
 const MIN_INDEX = 1;
 const MAX_INDEX = 9_999_999;
-const REF_PATTERN = /^m0*(\d{1,7})$/;
 
 export const BLOCKED_REF = "BLOCKED";
 
@@ -25,12 +24,26 @@ export function indexToRef(index: number): string {
   return `m${String(index).padStart(REF_WIDTH, "0")}`;
 }
 
+/** Zero-regex ASCII parser matching `/^m0*(\d{1,7})$/i` after trimming. */
 export function refToIndex(ref: string): number | null {
-  const match = REF_PATTERN.exec(ref.trim().toLowerCase());
-  if (!match) return null;
-  const index = Number(match[1]);
-  if (index < MIN_INDEX || index > MAX_INDEX) return null;
-  return index;
+  const s = ref.trim();
+  const len = s.length;
+  if (len < 2) return null;
+  const c0 = s.charCodeAt(0);
+  if (c0 !== 109 && c0 !== 77) return null; // 'm' or 'M'
+  let i = 1;
+  while (i < len && s.charCodeAt(i) === 48) i++; // skip leading '0'
+  if (i === len) return null; // all zeros ("m0", "m00000")
+  const digits = len - i;
+  if (digits > 7) return null;
+  let value = 0;
+  for (; i < len; i++) {
+    const d = s.charCodeAt(i) - 48;
+    if (d < 0 || d > 9) return null;
+    value = value * 10 + d;
+  }
+  if (value < MIN_INDEX || value > MAX_INDEX) return null;
+  return value;
 }
 
 export function refForRaw(map: MessageRefMap, rawId: string): string | null {
@@ -79,27 +92,45 @@ export function assignRefs(
   messages: CoreMessage[],
   options: AssignRefsOptions,
 ): AssignRefsResult {
-  const map: MessageRefMap = {
-    byRaw: { ...options.existing.byRaw },
-    byRef: { ...options.existing.byRef },
-  };
+  const existingByRaw = options.existing?.byRaw;
+  const existingByRef = options.existing?.byRef;
   let cursor =
     Number.isInteger(options.nextIndex) && options.nextIndex >= MIN_INDEX
       ? options.nextIndex
       : MIN_INDEX;
-  let newlyAssigned = 0;
-  const migratedIds: string[] = [];
 
   // #3945: a BLOCKED binding is keyed by id but SHARED by every message
-  // carrying that id, while protection is decided per message. Migrating the
-  // binding the moment ONE sibling loses protection would re-tag a
-  // still-protected sibling's already-sent bytes. Migration requires that NO
-  // message with that id is protected this pass.
+  // carrying that id, while protection is decided per message.
   const siblingProtected = new Set<string>();
+  let needsMutation = !existingByRaw || !existingByRef;
   for (const message of messages) {
     if (!message.id || options.shouldSkip?.(message)) continue;
-    if (options.isProtected?.(message)) siblingProtected.add(message.id);
+    const isProt = options.isProtected?.(message) ?? false;
+    if (isProt) siblingProtected.add(message.id);
+    const prev = existingByRaw?.[message.id];
+    if (!prev || (prev === BLOCKED_REF && !isProt)) {
+      needsMutation = true;
+    }
   }
+
+  // Copy-on-write fast path: when every live message already holds its stable
+  // ref (common on re-renders, previews, and replay turns), skip cloning the
+  // entire 30K-entry byRaw/byRef dictionaries.
+  if (!needsMutation) {
+    return {
+      map: options.existing,
+      nextIndex: cursor,
+      newlyAssigned: 0,
+      migratedIds: [],
+    };
+  }
+
+  const map: MessageRefMap = {
+    byRaw: { ...(existingByRaw ?? {}) },
+    byRef: { ...(existingByRef ?? {}) },
+  };
+  let newlyAssigned = 0;
+  const migratedIds: string[] = [];
 
   for (const message of messages) {
     if (!message.id || options.shouldSkip?.(message)) continue;
@@ -107,10 +138,6 @@ export function assignRefs(
     const protectedNow = options.isProtected?.(message) ?? false;
     const prev = map.byRaw[message.id];
     if (prev) {
-      // Stale BLOCKED entries migrate to a fresh numeric ref once protection
-      // is lifted (#2607: #1188 pinned all media; archivable images now fold
-      // and must be citable via decompress({ imageRef })). Fresh number only —
-      // the id-never-reused contract holds.
       if (
         prev === BLOCKED_REF &&
         !protectedNow &&
@@ -126,12 +153,6 @@ export function assignRefs(
       continue;
     }
 
-    // #4316 layer 3: store-served views stamp ledgerSeq — the unified
-    // transcript position, assigned once and never re-minted. The ref IS the
-    // ledger number (direct display), so byte churn cannot renumber
-    // citations. Collisions (should be impossible — (session, seq) is a PK)
-    // fall through to the counter path; the cursor advances past the stamp so
-    // later counter-allocated refs never collide with future stamps either.
     const ledgerSeq: number | undefined = message.ledgerSeq;
     if (
       typeof ledgerSeq === "number" &&
