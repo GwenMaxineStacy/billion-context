@@ -80,6 +80,7 @@ export async function prepareResponses(
     visibilityMarkers: boolean,
     billingUpstream?: string,
     decide?: DecideConfig,
+    codexTakeoverArmed = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
@@ -219,7 +220,8 @@ export async function prepareResponses(
         const fastCompactMode = codexCompactMode();
         const fastGate =
             codexCompactIntercepts(fastCompactMode) &&
-            codexCompactGatePre(session, config.modelContextLimit);
+            (codexCompactGatePre(session, config.modelContextLimit) ||
+                (codexTakeoverArmed && session.state.blocks.some((b) => b.active)));
         if (fastGate) {
             const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
             const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
@@ -777,10 +779,16 @@ export async function prepareResponses(
                 config.modelContextLimit > 0 &&
                 uncoveredTextTokens < config.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO &&
                 session.state.blocks.some((b) => b.active);
+            const nativeTakeoverWithBlocks =
+                codexTakeoverArmed &&
+                !promptForgeStaleBacklog &&
+                session.state.blocks.some((b) => b.active);
             if (!promptForgeStaleBacklog
                 && compactIntercepts
                 && isCodexHost(req.headers)
-                && (codexCompactGate(session, config.modelContextLimit, true) || promptCaughtUpWithBlocks)) {
+                && (codexCompactGate(session, config.modelContextLimit, true)
+                    || promptCaughtUpWithBlocks
+                    || nativeTakeoverWithBlocks)) {
                 const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
                 const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
                 const captured = mergeForgedSummaries(prevForged, session.state.blocks);
@@ -1220,6 +1228,7 @@ export function prepareResponsesCompact(
     core: CompressionCore,
     config: Config,
     log: (level: string, msg: string) => void,
+    codexTakeoverArmed = false,
 ): Prepared {
     ++session.stats.requests;
     // #6539 KDD #17: the msgid carriers ride the body on the PLUGIN-lane
@@ -1257,7 +1266,7 @@ export function prepareResponsesCompact(
     const gatePre = codexCompactGatePre(session, config.modelContextLimit);
     const takeoverWithoutBlocks = compactMode === "takeover" && !session.state.blocks.some((b) => b.active);
     if (!codexCompactIntercepts(compactMode) || !isCodexHost(req.headers) || !Array.isArray(parsed.input)
-        || (!gatePre && !takeoverWithoutBlocks)) {
+        || (!gatePre && !takeoverWithoutBlocks && !codexTakeoverArmed)) {
         return base;
     }
     // The state commit below is all-or-nothing: every non-forge path restores
@@ -1282,7 +1291,7 @@ export function prepareResponsesCompact(
         session.state = turn.state;
         adoptContentStore(session, turn.contentStore);
         transformOk = true;
-        if (compactMode === "takeover" && !session.state.blocks.some((b) => b.active)) {
+        if ((compactMode === "takeover" || codexTakeoverArmed) && !session.state.blocks.some((b) => b.active)) {
             // Expose the projected messages & minted refs to handle.ts's
             // catch-up preflight fold so `bili` folds into reversible SQLite
             // blocks first and re-enters prepareResponsesCompact to forge locally.
@@ -1292,7 +1301,7 @@ export function prepareResponsesCompact(
                 processedMessages: turn.messages,
             };
         }
-        if (!codexCompactGate(session, config.modelContextLimit, transformOk)) {
+        if (!codexTakeoverArmed && !codexCompactGate(session, config.modelContextLimit, transformOk)) {
             session.state = prevState;
             session.contentStore = prevStore;
             session.contentStoreDirty = prevStoreDirty;

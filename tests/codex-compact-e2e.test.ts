@@ -98,7 +98,27 @@ type Harness = {
     compactUrl: string;
 };
 
-async function withHarness(opts: { mode?: string; firstTurnTokens: number; strictCompactionIds?: boolean }, fn: (h: Harness) => Promise<void>): Promise<void> {
+function isPreflightSummaryBody(raw: string): boolean {
+    try {
+        const body = JSON.parse(raw) as { store?: unknown };
+        return body.store === false;
+    } catch {
+        return false;
+    }
+}
+
+function summaryEvent(text: string): string {
+    return sse("response.completed", {
+        response: {
+            id: "resp_summary",
+            status: "completed",
+            output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
+            usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+        },
+    });
+}
+
+async function withHarness(opts: { mode?: string; firstTurnTokens: number; strictCompactionIds?: boolean; firstTurnCompresses?: boolean }, fn: (h: Harness) => Promise<void>): Promise<void> {
     const bodies: string[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -106,6 +126,11 @@ async function withHarness(opts: { mode?: string; firstTurnTokens: number; stric
         req.on("end", () => {
             const raw = Buffer.concat(chunks).toString("utf8");
             bodies.push(raw);
+            if (isPreflightSummaryBody(raw)) {
+                res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+                res.end(summaryEvent("CATCHUP-SUMMARY: consolidated earlier working context for native compact takeover without forwarding the compaction request; retaining task state, files, and verification details for later resumption."));
+                return;
+            }
             if (opts.strictCompactionIds) {
                 const input = (JSON.parse(raw) as { input?: { type?: string; id?: string }[] }).input ?? [];
                 const invalid = input.findIndex((item) => item.type === "compaction" && !item.id?.startsWith("cmp"));
@@ -121,7 +146,7 @@ async function withHarness(opts: { mode?: string; firstTurnTokens: number; stric
                 return;
             }
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-            if (bodies.length === 1) {
+            if (opts.firstTurnCompresses !== false && bodies.length === 1) {
                 // First turn: the model compresses the oldest pair → active block.
                 const compressArgs = JSON.stringify({
                     content: [{ startId: "m00001", endId: "m00002", topic: "setup", summary: "MAIN-SUMMARY-SETUP-CONTEXT-FOLDED-BY-COMPRESSION-LONG-ENOUGH-FOR-KERNEL-MIN-LENGTH-CHECK" }],
@@ -209,6 +234,21 @@ async function setupCompressedSession(h: Harness): Promise<number> {
     const s = listSessions().find((x) => x.meta.label === SESSION);
     assert.ok(s, "session exists");
     assert.ok((s!.state.blocks ?? []).some((b) => b.active), "setup created an active block");
+    return h.bodies.length;
+}
+
+async function setupUncompressedHighUsageSession(h: Harness): Promise<number> {
+    const r1 = await fetch(h.url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+        body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: conversation() }),
+    });
+    assert.equal(r1.status, 200);
+    await r1.text();
+    const s = listSessions().find((x) => x.meta.label === SESSION);
+    assert.ok(s, "session exists");
+    assert.equal((s!.state.blocks ?? []).some((b) => b.active), false, "setup left zero active blocks");
+    assert.ok((s!.stats.lastInputTokens ?? 0) >= 13_500, "usage baseline is at the Codex takeover threshold");
     return h.bodies.length;
 }
 
@@ -597,6 +637,57 @@ test("e2e #332 (endpoint form): takeover + stale unsummarized backlog → raw bo
         assert.equal(h.bodies[h.bodies.length - 1], rawBody, "upstream received the exact bytes sent");
     });
 });
+// Audit §2.2.1: a session that reaches Codex's native compact threshold with
+// ZERO active blocks must still be taken over. The pre-turn usage baseline is
+// ≥90% (so codexCompactGatePre fails both preconditions), yet the catch-up
+// preflight folds the history and the native compaction request is forged
+// locally instead of being forwarded to upstream.
+for (const form of ["trigger", "endpoint", "prompt"] as const) {
+    test(`native compact takeover: 0-block ≥90% session (${form} form) folds catch-up and forges locally`, async () => {
+        await withHarness({ mode: "intercept", firstTurnTokens: 15000, firstTurnCompresses: false }, async (h) => {
+            const afterSetup = await setupUncompressedHighUsageSession(h);
+            let response: Response;
+            if (form === "trigger") {
+                response = await fetch(h.url, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+                    body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...conversation(), { type: "compaction_trigger" }] }),
+                });
+            } else if (form === "endpoint") {
+                response = await fetch(h.compactUrl, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+                    body: JSON.stringify({ model: "gpt-resp", stream: false, session_id: SESSION, instructions: "You are the test coding agent.", input: conversation() }),
+                });
+            } else {
+                response = await fetch(h.url, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+                    body: JSON.stringify(promptFormBody(SESSION)),
+                });
+            }
+            assert.equal(response.status, 200);
+            const text = await response.text();
+            if (form === "endpoint") {
+                assert.match(response.headers.get("content-type") ?? "", /application\/json/, "endpoint forge returns JSON");
+                const parsed = JSON.parse(text) as { output?: unknown[] };
+                assert.ok(Array.isArray(parsed.output) && parsed.output.length > 0, "endpoint forge carries the caught-up compaction output");
+            } else if (form === "trigger") {
+                assert.match(text, /fc_bili_/, "trigger forge returns a bili compaction item");
+                assert.match(text, /response\.completed/, "trigger forge terminates cleanly");
+            } else {
+                assert.match(text, /response\.completed/, "prompt forge terminates cleanly");
+            }
+            const forwarded = h.bodies.slice(afterSetup);
+            assert.ok(forwarded.length >= 1, "catch-up summarization ran off the zero-block history");
+            assert.ok(forwarded.every(isPreflightSummaryBody), "only preflight summarization reached upstream — the native compact request was never forwarded");
+            if (form === "trigger") assert.ok(forwarded.every((b) => !b.includes("compaction_trigger")), "trigger request not forwarded");
+            if (form === "prompt") assert.ok(forwarded.every((b) => !b.includes(CODEX_COMPACT_PROMPT_ANCHOR)), "prompt compact request not forwarded");
+            const s = listSessions().find((x) => x.meta.label === SESSION)!;
+            assert.ok((s.state.blocks ?? []).some((b) => b.active), "catch-up fold left an active block for subsequent turns");
+        });
+    });
+}
 
 // The non-intercepted trigger path returns `prepared: null` and forwards the
 // normalized body itself. The passthrough tail then re-tested `!prepared` —

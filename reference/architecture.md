@@ -74,6 +74,7 @@ billion-context/
 │   ├── upstream-proxy.ts         # undici ProxyAgent routing (explicit-direct vs no-preference, SOCKS reject)
 │   ├── fetch-util.ts             # Capped body reads, timeout/replay helpers (knob-resolved)
 │   ├── request-body-budget.ts   # 接收、解压、发送字节预算与大请求名额
+│   ├── request-abort.ts         # Per-request abort/interrupt registry (watchdogs, WS control frames, loops)
 │   ├── fetch-transport.ts        # AsyncLocalStorage fetch-transport override (withFetchTransport)
 │   ├── content-encoding.ts       # gzip/deflate decode + decompression-bomb guard (413)
 │   ├── wire-body.ts              # Trailing-user-turn append on assembled wire bodies
@@ -144,6 +145,7 @@ billion-context/
 │   ├── compat-roles.ts           # Wire-compat role rewrite resolution (learn-on-failure)
 │   ├── compat-drop.ts            # compat.dropFields validation
 │   ├── codex-compact.ts          # Codex compact mode intercept/pass (knob-resolved)
+│   ├── codex-rollout-lineage.ts  # Codex rollout `forked_from_id` parent resolver (fork/resume lineage)
 │   ├── codex-models.ts           # Codex bundled model-table snapshot
 │   ├── codex-models-snapshot.json # Bundled codex model table data (openai/codex main snapshot)
 │   ├── registry.ts               # models.dev context-window registry (live-first, snapshot floor)

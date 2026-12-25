@@ -39,6 +39,7 @@ import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { forkOrderHashOf, tryForkAdoption } from "../src/agent/fork-adopt.ts";
+import { prefixAffinity } from "../src/prefix-affinity.ts";
 
 const MODEL = "claude-test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-7658-fork-"));
@@ -235,6 +236,26 @@ test("#7658 T1: fork-to-now — egress-on parent, child flow is the verbatim who
         assert(childRows !== null, "child unified rows readable in full mode");
         assert.equal(childRows.length, snap.orderedMessages.length, `child projection = the ${snap.orderedMessages.length}-cell prefix (got ${childRows.length})`);
     } finally {
+        await h.close(h.store);
+    }
+});
+
+test("§3.4: egress-armed identified session still updates its in-memory prefix-affinity chain", async () => {
+    const logs: string[] = [];
+    const h = await harness(logs);
+    prefixAffinity.forget("p-chain");
+    try {
+        await seedParent(h.base, "p-chain");
+        await settle(h.store, "p-chain");
+        const parent = peekSession("p-chain");
+        assert(parent, "parent session resident");
+        assert.equal(parent.metadata.egressAuthority, true, "egress plane armed");
+        const chain = prefixAffinity.peekChain("p-chain");
+        assert.ok(chain, "identified egress session must maintain an in-memory chain");
+        assert.equal(chain!.identified, true);
+        assert.ok(chain!.depth >= 4, `chain covers the seeded turns (depth ${chain!.depth})`);
+    } finally {
+        prefixAffinity.forget("p-chain");
         await h.close(h.store);
     }
 });

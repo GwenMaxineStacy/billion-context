@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { prefixAffinity, type AffinitySnapshotEntry, MAX_TRACKED_SESSIONS } from "./prefix-affinity.js";
 import { stateDir } from "./paths.js";
-import { log } from "./logger.js";
+import { log as loggerLog } from "./logger.js";
 import { persistDebounceMs, persistMaxDelayMs, egressPlaneGateOn } from "./knobs.js";
 import { kvStore } from "./persist.js";
+import type { EgressFlowInputRow } from "./storage/egress-state.js";
 
 /**
  * #499 P1a: prefix-affinity persistence. The anonymous affinity chains were
@@ -38,7 +39,7 @@ let kvWarned = false;
 
 function kvWarnOnce(tag: string, err: unknown): void {
     if (kvWarned) return;
-    log("warn", `[prefix-affinity] ${tag} failed — chains stay on the legacy file path for this process (${err instanceof Error ? err.message : String(err)})`);
+    loggerLog("warn", `[prefix-affinity] ${tag} failed — chains stay on the legacy file path for this process (${err instanceof Error ? err.message : String(err)})`);
 }
 
 /** Validate a persisted unified snapshot ({version, entries}); null unusable. */
@@ -65,6 +66,7 @@ function affinityFile(): string {
 let timer: NodeJS.Timeout | null = null;
 let writing = false;
 let pendingSince: number | null = null;
+let egressHydrated = false;
 
 /** Entries another process left on disk since we hydrated; null on read failure
  *  (the caller then writes its own snapshot unchanged). */
@@ -149,11 +151,11 @@ function writeSnapshotLegacy(): void {
             const mineIds = new Set(mine.map((e) => e.sessionId));
             const preserved = entries.filter((e) => !mineIds.has(e.sessionId)).length;
             if (preserved > 0 || merged.forks > 0) {
-                log("info", `[prefix-affinity] write merged ${entries.length} chain(s): kept ${preserved} disk-only, resolved ${merged.forks} same-depth fork(s) across instances (#1724)`);
+                loggerLog("info", `[prefix-affinity] write merged ${entries.length} chain(s): kept ${preserved} disk-only, resolved ${merged.forks} same-depth fork(s) across instances (#1724)`);
             }
         }
     } catch (e) {
-        log("warn", `[prefix-affinity] persist failed (${e instanceof Error ? e.message : String(e)}); affinity survives in memory`);
+        loggerLog("warn", `[prefix-affinity] persist failed (${e instanceof Error ? e.message : String(e)}); affinity survives in memory`);
     } finally {
         writing = false;
         pendingSince = null;
@@ -178,7 +180,7 @@ function persistUnifiedNow(): Promise<void> {
         const entries = normalizeForWrite(merged.entries);
         await store.setKvAsync(AFF_NS, AFF_KEY, { version: 1, entries });
         if (merged.forks > 0) {
-            log("info", `[prefix-affinity] unified write resolved ${merged.forks} same-depth fork(s) across instances (#1724)`);
+            loggerLog("info", `[prefix-affinity] unified write resolved ${merged.forks} same-depth fork(s) across instances (#1724)`);
         }
     }).catch((err) => {
         kvWarnOnce("persist", err);
@@ -187,6 +189,192 @@ function persistUnifiedNow(): Promise<void> {
         kvReady = false;
     });
     return kvChain;
+}
+
+interface EgressCoreRecord {
+    id?: unknown;
+    role?: unknown;
+    originalRole?: unknown;
+    contentType?: unknown;
+    text?: unknown;
+    toolName?: unknown;
+    toolCallId?: unknown;
+    wireIndex?: unknown;
+    imagePart?: unknown;
+    rawResponsesItem?: unknown;
+    rawResponseImagePart?: unknown;
+    rawAnthropicMessage?: unknown;
+    rawAnthropicBlock?: unknown;
+    rawGoogleParts?: unknown;
+    rawOpenaiContent?: unknown;
+    rawOpenaiContentParts?: unknown;
+}
+
+export interface EgressAffinitySource {
+    listEgressSessionIds?(): string[];
+    listSessionIds?(): string[];
+    egressFlowInputs?(sessionId: string): EgressFlowInputRow[];
+}
+
+function egressCoreRole(core: EgressCoreRecord): string {
+    if (typeof core.originalRole === "string") return core.originalRole;
+    if (typeof core.role === "string") return core.role;
+    return "user";
+}
+
+/** Map one wire element's split core(s) back to the neutral wire shape
+ *  `neutralTurns` sees for a live request. Cores in a group share the
+ *  request-relative wireIndex and are contiguous in the accepted flow. */
+function egressGroupToWireMessages(group: readonly EgressCoreRecord[]): unknown[] {
+    const first = group[0];
+    if (!first) return [];
+    const rawResponses = group.find((c) => c.rawResponsesItem !== undefined && c.rawResponsesItem !== null);
+    if (rawResponses) return [rawResponses.rawResponsesItem];
+    const rawAnthropicMessage = group.find((c) => c.rawAnthropicMessage !== undefined && c.rawAnthropicMessage !== null);
+    if (rawAnthropicMessage) return [rawAnthropicMessage.rawAnthropicMessage];
+    const anthropicBlocks = group.flatMap((c) => (c.rawAnthropicBlock !== undefined && c.rawAnthropicBlock !== null ? [c.rawAnthropicBlock] : []));
+    if (anthropicBlocks.length > 0) return [{ role: egressCoreRole(first), content: anthropicBlocks }];
+    const googleParts = group.flatMap((c) => (Array.isArray(c.rawGoogleParts) ? c.rawGoogleParts : []));
+    if (googleParts.length > 0) {
+        const role = egressCoreRole(first);
+        return [{ role: role === "assistant" ? "model" : role, parts: googleParts }];
+    }
+    const responseImages = group.flatMap((c) => (c.rawResponseImagePart !== undefined && c.rawResponseImagePart !== null ? [c.rawResponseImagePart] : []));
+    if (responseImages.length > 0) {
+        const texts = group.
+            filter((c) => c.imagePart !== true && typeof c.text === "string" && c.contentType === "text").
+            map((c) => c.text as string);
+        return [{
+            role: egressCoreRole(first),
+            content: [
+                ...texts.map((text) => ({ type: "input_text", text })),
+                ...responseImages,
+            ],
+        }];
+    }
+    const openaiParts = group.flatMap((c) =>
+        Array.isArray(c.rawOpenaiContentParts)
+            ? c.rawOpenaiContentParts
+            : c.rawOpenaiContent !== undefined && c.rawOpenaiContent !== null
+                ? [c.rawOpenaiContent]
+                : [],
+    );
+    if (openaiParts.length > 0) {
+        const texts = group.
+            filter((c) => typeof c.text === "string" && c.contentType === "text").
+            map((c) => c.text as string);
+        return [{
+            role: egressCoreRole(first),
+            content: [
+                ...texts.map((text) => ({ type: "text", text })),
+                ...openaiParts,
+            ],
+        }];
+    }
+    const toolCalls = group.
+        filter((c) => c.contentType === "tool-call" && typeof c.toolName === "string").
+        map((c) => ({
+            type: "function",
+            function: {
+                name: c.toolName as string,
+                arguments: typeof c.text === "string" ? c.text : "",
+            },
+        }));
+    if (toolCalls.length > 0) {
+        const text = group.
+            filter((c) => typeof c.text === "string" && c.contentType === "text").
+            map((c) => c.text as string).
+            join("");
+        return [{
+            role: egressCoreRole(first),
+            content: text.length > 0 ? text : null,
+            tool_calls: toolCalls,
+        }];
+    }
+    const toolResults = group.filter((c) => c.contentType === "tool-result" || c.role === "tool");
+    if (toolResults.length > 0) {
+        return toolResults.map((c) => ({ role: "tool", content: typeof c.text === "string" ? c.text : "" }));
+    }
+    const text = group.
+        filter((c) => typeof c.text === "string" && c.contentType !== "reasoning").
+        map((c) => c.text as string).
+        join("");
+    return [{ role: egressCoreRole(first), content: text }];
+}
+
+/** Rebuild durable prefix-affinity chains from the existing append-only egress
+ *  flow (KDD #25 keeps the legacy chain table off disk in egressPlane mode, so
+ *  the raw accepted I rows are the only durable copy of the conversation).
+ *  Reads only existing tables and writes nothing to disk. */
+export function reconstructPrefixAffinityFromEgress(source: EgressAffinitySource | null): number {
+    const flowInputs = source?.egressFlowInputs?.bind(source);
+    if (!source || !flowInputs || !egressPlaneGateOn()) return 0;
+    const ids = typeof source.listEgressSessionIds === "function"
+        ? source.listEgressSessionIds()
+        : typeof source.listSessionIds === "function"
+            ? source.listSessionIds()
+            : [];
+    let noted = 0;
+    for (const sessionId of ids) {
+        try {
+            const rows = flowInputs(sessionId);
+            const groups: EgressCoreRecord[][] = [];
+            let lastWireIndex: number | undefined;
+            for (const row of rows) {
+                if (row.msgid === "egress-system" || row.type === "system" || row.type === "acp_summary" || row.msgid.startsWith("acp_summary")) continue;
+                let parsed: unknown;
+                try {
+                    parsed = JSON.parse(row.bytes);
+                } catch {
+                    continue;
+                }
+                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+                const core = parsed as EgressCoreRecord;
+                const wireIndex = typeof core.wireIndex === "number" ? core.wireIndex : undefined;
+                const prev = groups[groups.length - 1];
+                if (wireIndex !== undefined && lastWireIndex === wireIndex && prev) {
+                    const prevRole = egressCoreRole(prev[0] ?? core);
+                    if (prevRole === egressCoreRole(core)) prev.push(core);
+                    else groups.push([core]);
+                } else {
+                    groups.push([core]);
+                }
+                lastWireIndex = wireIndex;
+            }
+            const messages = groups.flatMap(egressGroupToWireMessages);
+            if (messages.length === 0) continue;
+            const fingerprint = prefixAffinity.chainFingerprint(messages);
+            if (!fingerprint) continue;
+            const existing = prefixAffinity.peekChain(sessionId);
+            if (existing && existing.hv === 2 && fingerprint.depth <= existing.depth) continue;
+            prefixAffinity.note(
+                sessionId,
+                fingerprint.depth,
+                fingerprint.tailHash,
+                fingerprint.itemHashes,
+                true,
+                undefined,
+                undefined,
+                fingerprint.normTailHash,
+                fingerprint.tailFrags,
+            );
+            noted++;
+        } catch (err) {
+            loggerLog("warn", `[prefix-affinity] egress reconstruction failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+    return noted;
+}
+
+function hydrateEgressAffinity(): void {
+    if (egressHydrated || !egressPlaneGateOn()) return;
+    const store = kvStore()?.egressOpLogStore();
+    if (!store) return;
+    egressHydrated = true;
+    const imported = reconstructPrefixAffinityFromEgress(store);
+    if (imported > 0) {
+        loggerLog("info", `[prefix-affinity] reconstructed ${imported} chain(s) from the egress flow op log (KDD #25: no chain table written)`);
+    }
 }
 
 /** Once per process (wired at cli start): layer the kv snapshot over what the
@@ -208,7 +396,7 @@ export async function hydrateAffinityUnified(): Promise<void> {
         else merged = mergeWithDisk(fileEntries, kvEntries);
         if (merged.entries.length > 0) {
             const imported = prefixAffinity.importSnapshot(merged.entries);
-            if (imported > 0) log("info", `[prefix-affinity] hydrated ${imported} chain(s) from unified storage (kv_store namespace "${AFF_NS}") (#5753)`);
+            if (imported > 0) loggerLog("info", `[prefix-affinity] hydrated ${imported} chain(s) from unified storage (kv_store namespace "${AFF_NS}") (#5753)`);
         }
         // One-time migration: file rows missing from the store travel up once.
         // KDD #25: an egressPlane instance never materializes the (potentially
@@ -217,8 +405,9 @@ export async function hydrateAffinityUnified(): Promise<void> {
         const kvIds = new Set(kvEntries.map((e) => e.sessionId));
         if (!egressPlaneGateOn() && (!hadRow || fileEntries.some((e) => !kvIds.has(e.sessionId)))) {
             await store.setKvAsync(AFF_NS, AFF_KEY, { version: 1, entries: normalizeForWrite(merged.entries) });
-            if (!hadRow && merged.entries.length > 0) log("info", `[prefix-affinity] migrated ${merged.entries.length} chain(s) from the legacy JSON file into unified storage`);
+            if (!hadRow && merged.entries.length > 0) loggerLog("info", `[prefix-affinity] migrated ${merged.entries.length} chain(s) from the legacy JSON file into unified storage`);
         }
+        hydrateEgressAffinity();
         kvReady = true;
     } catch (err) {
         kvWarnOnce("hydrate", err);
@@ -228,6 +417,7 @@ export async function hydrateAffinityUnified(): Promise<void> {
 /** Test seam: drop the unified caches so the next hydrate re-reads the volume. */
 export function _resetAffinityPersistForTest(): void {
     kvReady = false;
+    egressHydrated = false;
     kvChain = Promise.resolve();
     kvWarned = false;
     writing = false;
@@ -287,11 +477,13 @@ export async function flushPrefixAffinity(): Promise<void> {
 export function hydratePrefixAffinity(): void {
     try {
         const file = affinityFile();
-        if (!fs.existsSync(file)) return;
-        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
-        const imported = prefixAffinity.importSnapshot(parsed.entries);
-        if (imported > 0) log("info", `[prefix-affinity] hydrated ${imported} chain(s) from ${path.basename(file)} — anonymous sessions reattach across restarts`);
+        if (fs.existsSync(file)) {
+            const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+            const imported = prefixAffinity.importSnapshot(parsed.entries);
+            if (imported > 0) loggerLog("info", `[prefix-affinity] hydrated ${imported} chain(s) from ${path.basename(file)} — anonymous sessions reattach across restarts`);
+        }
     } catch (e) {
-        log("warn", `[prefix-affinity] hydrate failed (${e instanceof Error ? e.message : String(e)}); starting with empty affinity`);
+        loggerLog("warn", `[prefix-affinity] hydrate failed (${e instanceof Error ? e.message : String(e)}); starting with empty affinity`);
     }
+    hydrateEgressAffinity();
 }

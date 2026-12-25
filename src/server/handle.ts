@@ -14,7 +14,8 @@ import { resolveProxyDecision } from "../upstream-proxy.js";
 import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile } from "../registry.js";
 import { stampBillingPrice } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
-import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
+import { codexAlignedWindow, codexAutoCompactLimit, codexWindowNetsOutputHeadroom } from "../codex-models.js";
+import { resolveCodexHome } from "../client-config.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError, LARGE_DECODED_ADMISSION_BYTES } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
 import { bodyMightCarryImages, buildIncomingImageIndex, parsedBodyMightCarryImages, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
@@ -33,7 +34,7 @@ import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient
 import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
-import { codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { codexCompactGatePre, codexCompactIntercepts, codexCompactMode, codexNativeCompactTakeover, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { WS_PRE_PARSED_BODY_PROP, type WsPreParsedBody } from "../responses-ws.js";
 import { bodiesEqual, decodeBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import { classifyCompactionRequest } from "./compaction-lifecycle.js";
@@ -2234,14 +2235,7 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined && !sideRequestLike && !isTransientCompactionRequest &&
-            // KDD #25 (discussions/7735): an egress-on session resolves identity
-            // from the op log + its sessions identity row, not from the
-            // content-chain map — skip the #1486 identified-client tracking for
-            // it (the 1.8 MB prefix-affinity kv blob stays out of an eg
-            // database). Anonymous clients keep writing: they have no other
-            // identity source and availability outranks retirement.
-            !(session.metadata?.["egressAuthority"] === true && egressPlaneGateOn())) {
+        } else if (clientProvided && zcodeMemory === undefined && !sideRequestLike && !isTransientCompactionRequest) {
             // #1486: track identified clients' chains too, so a resume that
             // forks a NEW client id (cc --resume) can be matched back to its
             // parent across requests and proxy restarts (the #499 snapshot
@@ -2561,7 +2555,8 @@ async function handleRequest(
                     // chain, divergence only in the recent tail (observed LCP floor
                     // ≈ 632/760 = 0.83; other readings 827/955 ≈ 0.87, 1395/1523 ≈ 0.92).
                     const b = miss.best;
-                    if (b && b.kind === "prefix-break") {
+                    const declaredParentMiss = b !== undefined && derivedParent !== undefined && b.sessionId === derivedParent;
+                    if (b && (b.kind === "prefix-break" || declaredParentMiss)) {
                         // Conservative verified common-prefix: per-item hashes cover the
                         // stored trailing window, so firstDivergence (absolute index of
                         // the first disagreeing cell) lower-bounds the true LCP, and a
@@ -2569,7 +2564,7 @@ async function handleRequest(
                         // that as the whole stored chain sharing.
                         const verifiedPrefix = b.firstDivergence === null ? b.chainDepth : b.firstDivergence;
                         const ratio = verifiedPrefix / Math.max(b.chainDepth, 1);
-                        if (ratio < WEAK_ADOPT_MIN_PREFIX_RATIO) {
+                        if (!declaredParentMiss && ratio < WEAK_ADOPT_MIN_PREFIX_RATIO) {
                                 // #5608-B: no honest-NULL arm on this fallback (see the
                             // decision note at armHonestNull removal above) — strangers
                             // and boilerplate-only overlap start brand-new: their ids
@@ -2588,7 +2583,9 @@ async function handleRequest(
                                         parsed,
                                         upstreamOrigin,
                                         blocksEnabled: true,
-                                        via: "weakly resumed closest chain after byte-exact miss (#5608)",
+                                        via: declaredParentMiss
+                                            ? `declared parent ${best} resumed across ${b.kind} fork shape (#5608)`
+                                            : "weakly resumed closest chain after byte-exact miss (#5608)",
                                         // #5608-B: the miss path is exactly the
                                         // re-rendered-drift shape — uncovered ids
                                         // may be OLD content, so the boundary
@@ -3483,6 +3480,12 @@ async function handleRequest(
             // #2155: self-heal evaluates once per HTTP request — the refold
             // re-runs prepare below but must not double-count a round.
             let selfHealRoundDone = false;
+            // Armed for a native Codex compaction request whose session has
+            // crossed the compaction threshold with no active block to hand
+            // off. Threaded into prepare/prepare-compact so the catch-up fold
+            // (preflight) followed by the rebuilt prepare forges the freshly
+            // folded blocks instead of forwarding the native request.
+            let codexTakeoverArmed = false;
             // #5683: this round's merged three-level compress settings, captured
             // so the post-prepare gate stamp below can read the policy knobs.
             let preparedCs: CompressSettings | undefined;
@@ -3700,13 +3703,13 @@ async function handleRequest(
                         : protocol === "openai"
                           ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred)
                           : pureChainContinuation
-                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log)
+                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed)
                             : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
-                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide);
+                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed)
+                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, codexTakeoverArmed);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
@@ -3751,9 +3754,17 @@ async function handleRequest(
                 if (isCodexCompactTrigger) {
                     const mode = codexCompactMode();
                     const gatePre = codexCompactGatePre(session, reqConfig.modelContextLimit);
-                    if ((mode === "intercept" && gatePre) || mode === "takeover") {
+                    codexTakeoverArmed =
+                        codexCompactIntercepts(mode) &&
+                        isCodexHost(req.headers) &&
+                        codexNativeCompactTakeover(
+                            session,
+                            reqConfig.modelContextLimit,
+                            codexAutoCompactLimit(requestModel, resolveCodexHome(process.env)),
+                        );
+                    if ((mode === "intercept" && gatePre) || mode === "takeover" || codexTakeoverArmed) {
                         prepared = await runPrepare();
-                        if (mode === "takeover" && prepared && !prepared.codexForge) {
+                        if ((mode === "takeover" || codexTakeoverArmed) && prepared && !prepared.codexForge) {
                             const catchup = await preflightCompressIfNeeded(
                                 prepared,
                                 runPrepare,
@@ -3825,6 +3836,15 @@ async function handleRequest(
                     // one-wall-per-request window the preflight folds on.
                     reqConfig = { ...reqConfig, modelContextLimit: overflowWindow, bandBaseLimit: Math.min(reqConfig.bandBaseLimit ?? Number.MAX_SAFE_INTEGER, overflowWindow) };
                 }
+                codexTakeoverArmed =
+                    (isCodexCompactPrompt || responsesCompact) &&
+                    codexCompactIntercepts(codexCompactMode()) &&
+                    isCodexHost(req.headers) &&
+                    codexNativeCompactTakeover(
+                        session,
+                        reqConfig.modelContextLimit,
+                        codexAutoCompactLimit(requestModel, resolveCodexHome(process.env)),
+                    );
                 prepared = await runPrepare();
                 if (isCodexCompactPrompt && !prepared.codexForge) {
                     // Non-intercepted Codex local compaction prompt: schedule native
@@ -3966,7 +3986,7 @@ async function handleRequest(
                     codexCompactIntercepts(compactModeNow) &&
                     isCodexHost(req.headers);
                 const needsStrictCompactTakeover =
-                    compactModeNow === "takeover" &&
+                    (compactModeNow === "takeover" || codexTakeoverArmed) &&
                     !prepared.codexForge &&
                     isCodexHost(req.headers) &&
                     (isCodexCompactPrompt || responsesCompact);

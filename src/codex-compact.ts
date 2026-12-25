@@ -292,6 +292,35 @@ export function codexCompactGate(session: Session, effectiveLimit: number, trans
     return transformOk && codexCompactGatePre(session, effectiveLimit);
 }
 
+/**
+ * Native compaction takeover for a session that has already crossed its
+ * compaction threshold but still has no active block to hand off (for
+ * example after a restart that dropped block state, or when all prior
+ * blocks were reaped). Codex decided to compact on its own — refusing to
+ * forge because `codexCompactGatePre` also requires an active block would
+ * silently forward the native compaction request upstream and lose the
+ * reversible handoff. Existing sessions with an active block keep the #332
+ * passthrough contract at/above the health threshold.
+ *
+ * The threshold honors both the conservative 90% backstop and Codex's own
+ * `auto_compact_token_limit` when the model table/config exposes one.
+ */
+export function codexNativeCompactTakeover(
+    session: Session,
+    effectiveLimit: number,
+    autoCompactLimit?: number,
+): boolean {
+    if (effectiveLimit <= 0) return false;
+    if (session.state.blocks.some((b) => b.active)) return false;
+    const baseline = evidenceInputBaseline(session.stats);
+    if (baseline <= 0) return false;
+    const health = effectiveLimit * CODEX_COMPACT_HEALTH_RATIO;
+    const threshold = autoCompactLimit !== undefined && autoCompactLimit > 0
+        ? Math.min(health, autoCompactLimit)
+        : health;
+    return baseline >= threshold;
+}
+
 // Minimal legal forged reply for the trigger form. Streaming: exactly one
 // compaction output item + response.completed (codex's parser,
 // codex-api/src/sse/responses.rs, ignores every other event kind and requires
