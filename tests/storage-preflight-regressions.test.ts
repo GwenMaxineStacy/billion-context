@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -113,6 +113,9 @@ test("egress-frozen session stays resident through full JSON saves and idle spil
         session.metadata.egressAuthority = true;
         session.metadata.bigBlob = "x".repeat(2048);
         assert.equal(store.flushSync(session), true);
+        // #7474 P2b-ext: egress-on sessions freeze BOTH unified projection and
+        // JSON envelope writes even when jsonWriter=on (no growing envelope rewrite).
+        assert.equal(existsSync(join(dir, "frozen-1.json")), false, "egress-frozen session must not rewrite JSON envelope");
         assert.equal(isDroppedMetadata(session.metadata), false);
         assert.equal((session.metadata.bigBlob as string).length, 2048);
         await store.spillBetweenTurns(session);

@@ -28,6 +28,11 @@ export interface WsBridgeSession {
     onMessage(data: Buffer, binary: boolean): void;
     /** The client socket closed; release session-owned resources. */
     onClose(code: number): void;
+    /** Begin graceful drain for server shutdown. When an exchange is actively in
+     *  flight, refuse new turns, let the active turn finish delivering its
+     *  terminal frame, then clean up and invoke `onDrained` (returning `true`).
+     *  When idle, clean up immediately and return `false`. */
+    drain?(reason: string, onDrained: () => void): boolean;
     /** The server is shutting down; fail in-flight exchanges and drop upstream transports. */
     shutdown(reason: string): void;
 }
@@ -83,6 +88,16 @@ export interface WsBridgeCodec {
     createSession(context: WsBridgeContext): WsBridgeSession;
 }
 
+const forceCloseByServer = new WeakMap<http.Server, () => void>();
+
+/** Immediately terminate all live/draining WebSocket sessions attached to
+ *  `server` (used by hard shutdown backstops after graceful drain expires). */
+export function forceCloseWebSockets(server: http.Server): void {
+    forceCloseByServer.get(server)?.();
+}
+
+const WS_DRAIN_CLOSE_GRACE_MS = 500;
+
 export function installWebSocketBridge(
     server: http.Server,
     dispatch: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>,
@@ -95,6 +110,7 @@ export function installWebSocketBridge(
 ): (req: http.IncomingMessage, socket: Duplex, head: Buffer) => boolean {
     const wss = new WebSocketServer({ noServer: true, maxPayload: limitsReceiveBytes(), perMessageDeflate: false });
     const sessions = new Set<{ session: WsBridgeSession; peer: WebSocket }>();
+    const draining = new Set<{ session: WsBridgeSession; peer: WebSocket }>();
     const pendingUpgrades = new Set<Duplex>();
     let closing = false;
     const stopPendingUpgrades = (): void => {
@@ -102,20 +118,71 @@ export function installWebSocketBridge(
         for (const socket of pendingUpgrades) socket.destroy();
         pendingUpgrades.clear();
     };
+    const closeDrainedPeer = (entry: { session: WsBridgeSession; peer: WebSocket }): void => {
+        draining.delete(entry);
+        sessions.delete(entry);
+        const { peer } = entry;
+        if (peer.readyState === WebSocket.OPEN) {
+            try {
+                peer.close(1001, "server shutting down");
+            } catch {
+                peer.terminate();
+                return;
+            }
+            const timer = setTimeout(() => {
+                if (peer.readyState !== WebSocket.CLOSED) peer.terminate();
+            }, WS_DRAIN_CLOSE_GRACE_MS);
+            timer.unref?.();
+            peer.once("close", () => clearTimeout(timer));
+        } else if (peer.readyState !== WebSocket.CLOSED) {
+            peer.terminate();
+        }
+    };
+    const forceCloseAll = (): void => {
+        stopPendingUpgrades();
+        const all = new Set([...sessions, ...draining]);
+        sessions.clear();
+        draining.clear();
+        for (const { session, peer } of all) {
+            session.shutdown("server-close");
+            peer.terminate();
+        }
+        for (const peer of wss.clients) peer.terminate();
+    };
+    forceCloseByServer.set(server, forceCloseAll);
+    const origCloseAllConnections = server.closeAllConnections?.bind(server);
+    if (origCloseAllConnections !== undefined) {
+        server.closeAllConnections = () => {
+            forceCloseAll();
+            origCloseAllConnections();
+        };
+    }
     let connectionId = 0;
     const close = server.close.bind(server);
     server.close = callback => {
         stopPendingUpgrades();
         const live = [...sessions];
         sessions.clear(); // exactly-once: the 'close' event backstop below must not re-run
-        for (const { session } of live) session.shutdown("server-close");
-        for (const peer of wss.clients) peer.terminate();
+        for (const entry of live) {
+            const { session, peer } = entry;
+            if (typeof session.drain === "function" && session.drain("server-close", () => closeDrainedPeer(entry))) {
+                draining.add(entry);
+            } else {
+                session.shutdown("server-close");
+                peer.terminate();
+            }
+        }
+        for (const peer of wss.clients) {
+            let isDrainingPeer = false;
+            for (const entry of draining) {
+                if (entry.peer === peer) { isDrainingPeer = true; break; }
+            }
+            if (!isDrainingPeer) peer.terminate();
+        }
         return close(callback);
     };
     server.on("close", () => {
-        stopPendingUpgrades();
-        for (const { session } of sessions) session.shutdown("server-close");
-        for (const peer of wss.clients) peer.terminate();
+        forceCloseAll();
         wss.close();
     });
     return (source, socket, head) => {

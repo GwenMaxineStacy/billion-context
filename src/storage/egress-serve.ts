@@ -38,6 +38,13 @@ interface EgressRebuildResult {
 
 const CORE_ROLES = ["system", "developer", "user", "assistant", "tool"] as const;
 
+/** Per-EgressViewRow parsed-message cache. Because `egressStateRead` returns
+ *  shared cached `EgressViewRow` instances across unchanged stamps, caching the
+ *  parsed `BiliMessage` avoids re-parsing 2,000 JSON rows multiple times per
+ *  turn. We return a shallow copy `{ ...cached }` so callers cannot mutate
+ *  cached objects. */
+const parsedRowCache = new WeakMap<EgressViewRow, { bytes: string; msg: BiliMessage }>();
+
 /** Lane-neutral core rebuild: replayed view rows → core BiliMessage[]
  * (system rows excluded — the system block is built live by every lane,
  * never stored in the log). Returns null when ANY row cannot be rebuilt
@@ -48,6 +55,11 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
     for (const r of view) {
         if (r.type === "system") continue;
         if (typeof r.bytes !== "string" || r.bytes.length === 0) return null;
+        const hit = parsedRowCache.get(r);
+        if (hit !== undefined && hit.bytes === r.bytes) {
+            msgs.push({ ...hit.msg });
+            continue;
+        }
         let m: unknown;
         try {
             m = JSON.parse(r.bytes);
@@ -57,7 +69,9 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
         if (typeof m !== "object" || m === null) return null;
         const c = m as { id?: unknown; role?: unknown; [k: string]: unknown };
         if (typeof c.id !== "string" || typeof c.role !== "string" || !(CORE_ROLES as readonly string[]).includes(c.role)) return null;
-        msgs.push(m as BiliMessage);
+        const msg = m as BiliMessage;
+        parsedRowCache.set(r, { bytes: r.bytes, msg });
+        msgs.push({ ...msg });
     }
     return msgs;
 }

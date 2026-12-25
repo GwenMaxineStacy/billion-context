@@ -60,6 +60,10 @@ jobs:
               if: steps.check.outputs.is_release == 'false'
               id: publish
               run: |
+                  if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+                      echo "Skipping npm publish: NPM_TOKEN secret is not configured in ${{ github.repository }}."
+                      exit 0
+                  fi
                   RUN_NUMBER="${{ github.run_number }}"
                   RUN_ATTEMPT="${{ github.run_attempt }}"
                   # Monotonic temp version (#1385): the 0.0.<run_number> base never

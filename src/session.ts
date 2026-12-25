@@ -1367,8 +1367,8 @@ function stampEvictedWeight(id: string, bytes: number): void {
 
 /** Estimate retained objects without serializing a second giant copy. Include
  * originals and last-message caches; counting files alone misses both. */
-function deepSizeOf(value: unknown): number {
-    const seen = new WeakSet<object>();
+function deepSizeOf(value: unknown, seedSeen?: WeakSet<object>): number {
+    const seen = seedSeen ?? new WeakSet<object>();
     const size = (v: unknown): number => {
         if (typeof v === "string") return 32 + v.length * 2;
         if (!v || typeof v !== "object") return 8;
@@ -1386,12 +1386,29 @@ function deepSizeOf(value: unknown): number {
         } else if (Array.isArray(v)) {
             for (const item of v) bytes += size(item) + 8;
         } else {
-            for (const key of Object.keys(v)) bytes += size(key) + size((v as Record<string, unknown>)[key]) + 16;
+            for (const key in v as Record<string, unknown>) {
+                if (!Object.prototype.hasOwnProperty.call(v, key)) continue;
+                const val = (v as Record<string, unknown>)[key];
+                bytes += 48 + key.length * 2 + (typeof val === "string" ? 32 + val.length * 2 : (!val || typeof val !== "object") ? 8 : size(val));
+            }
         }
         return bytes;
     };
     return size(value);
 }
+
+/** Cached measurement of monotonic flat kernel maps (`messageRefs` + `tsStamps`)
+ *  per session so steady-state `releaseInFlight` checks stay O(live window)
+ *  instead of walking 90k dictionary keys on every request. Exact re-measurement
+ *  runs every `LARGE_STATE_DICT_REMEASURE_EVERY` turns OR whenever total weight
+ *  exceeds 50% of `MAX_RESIDENT_BYTES` (so eviction budgets stay exact). */
+const LARGE_STATE_DICT_THRESHOLD_BYTES = 128 * 1024;
+const LARGE_STATE_DICT_REMEASURE_EVERY = 16;
+const cachedStateDictWeights = new WeakMap<Session, {
+    bytes: number;
+    turnsSkipped: number;
+    approxAddedBytes: number;
+}>();
 
 /** #4788 D1-A: exported so SessionStore's per-session hard-cap gate can reuse
  * the SAME estimate as __bili/memory (single source of truth for "how heavy
@@ -1400,7 +1417,44 @@ export function sessionWeight(session: Session): number {
     const revision = session.revisionEpoch ?? 0;
     const cached = residentWeights.get(session);
     if (cached?.revision === revision) return cached.bytes;
-    const bytes = deepSizeOf(session);
+    const refs = session.state?.messageRefs;
+    const tsStamps = (session.state as { tsStamps?: unknown } | undefined)?.tsStamps;
+    const prevDict = cachedStateDictWeights.get(session);
+    const liveCap = MAX_RESIDENT_BYTES;
+    if (
+        prevDict !== undefined &&
+        prevDict.bytes >= LARGE_STATE_DICT_THRESHOLD_BYTES &&
+        prevDict.turnsSkipped < LARGE_STATE_DICT_REMEASURE_EVERY &&
+        prevDict.bytes + prevDict.approxAddedBytes < liveCap * 0.5 &&
+        refs && typeof refs === "object"
+    ) {
+        const skip = new WeakSet<object>();
+        if (refs.byRaw && typeof refs.byRaw === "object") skip.add(refs.byRaw);
+        if (refs.byRef && typeof refs.byRef === "object") skip.add(refs.byRef);
+        if (tsStamps && typeof tsStamps === "object") skip.add(tsStamps);
+        const addedUpper = Math.min(2048, session.lastMessages?.length ?? 0) * 64;
+        const approxDict = prevDict.bytes + prevDict.approxAddedBytes + addedUpper;
+        const rest = deepSizeOf(session, skip);
+        const total = rest + approxDict;
+        if (total < liveCap * 0.75) {
+            prevDict.turnsSkipped += 1;
+            prevDict.approxAddedBytes += addedUpper;
+            residentWeights.set(session, { revision, bytes: total });
+            return total;
+        }
+    }
+    let dictBytes = 0;
+    const skip = new WeakSet<object>();
+    if (refs && typeof refs === "object") {
+        if (refs.byRaw && typeof refs.byRaw === "object") { dictBytes += deepSizeOf(refs.byRaw); skip.add(refs.byRaw); }
+        if (refs.byRef && typeof refs.byRef === "object") { dictBytes += deepSizeOf(refs.byRef); skip.add(refs.byRef); }
+    }
+    if (tsStamps && typeof tsStamps === "object") {
+        dictBytes += deepSizeOf(tsStamps);
+        skip.add(tsStamps);
+    }
+    cachedStateDictWeights.set(session, { bytes: dictBytes, turnsSkipped: 0, approxAddedBytes: 0 });
+    const bytes = deepSizeOf(session, skip) + dictBytes;
     residentWeights.set(session, { revision, bytes });
     return bytes;
 }

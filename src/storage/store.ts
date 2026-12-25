@@ -30,6 +30,7 @@ import {
     egressAppendTurn,
     egressStateAt,
     egressFlowWalkBack,
+    egressStatePinIds,
     egressStateRead,
     egressStateView,
     egressRowHighWater,
@@ -545,21 +546,7 @@ function effectiveIdsOfPayload(payload: string | null): string[] {
  *  pre-Path-A rows IS the per-core id, so old logs keep working unchanged.
  *  Never throws: the pin degrades to a full signal on any mismatch, it must
  *  not reject. */
-function egressRowPinId(row: EgressViewRow): string {
-    const bytes = row.bytes;
-    if (typeof bytes === "string" && bytes.length > 0) {
-        try {
-            const m = JSON.parse(bytes) as { id?: unknown };
-            if (typeof m.id === "string" && m.id.length > 0) return m.id;
-        } catch {
-            // Non-JSON payload (defensive; rows are core JSON) — fall back below.
-        }
-    }
-    return row.msgid;
-}
-
-/**
- * #4175: raised when PRAGMA quick_check fails at open. Migrations must never
+/** #4175: raised when PRAGMA quick_check fails at open. Migrations must never
  * run against a corrupt file, so this fires BEFORE migrateSchema (and from the
  * migration catch for large stores, where the scan was size-skipped); the
  * shadow layer catches it and STARTS WITHOUT THE INDEX — loud alarm, files
@@ -3085,8 +3072,7 @@ export class UnifiedStore {
      *  ledger reads the per-core id back out of `bytes` and falls back to
      *  the stored msgid when the payload has no usable id. */
     snapEgressPinLiveIds(sid: string): string[] {
-        const view = egressStateRead(this.db, sid);
-        return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
+        return egressStatePinIds(this.db, sid);
     }
 
     /** #7474 P2 (ruling 7439): ONE pin-ledger entry for both storage
@@ -3104,10 +3090,8 @@ export class UnifiedStore {
     snapPinLiveIds(sid: string): string[] {
         if (egressPlaneGateOn()) {
             try {
-                const view = egressStateRead(this.db, sid);
-                if (view.length > 0) {
-                    return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
-                }
+                const ids = egressStatePinIds(this.db, sid);
+                if (ids.length > 0) return ids;
             } catch {
                 // EgressStateCorruptError — degrade to the messages ledger below.
             }

@@ -348,7 +348,7 @@ export type EgressOp = InsertOp | DeleteOp | UpdateOp;
  * made the old cited-number collision (and its permanent record
  * deadlock) impossible.
  */
-export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId = "diff"): EgressViewRow[] {
+export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId = "diff", firstOpSeq?: number): EgressViewRow[] {
     const view: EgressViewRow[] = prev.map((r) => ({ ...r }));
     const ridToIdx = new Map<number, number>();
     for (let i = 0; i < view.length; i++) {
@@ -361,7 +361,9 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             if (typeof rid === "number") ridToIdx.set(rid, i);
         }
     };
-    for (const op of ops) {
+    for (let opIdx = 0; opIdx < ops.length; opIdx++) {
+        const op = ops[opIdx];
+        const opSeq = firstOpSeq !== undefined ? firstOpSeq + opIdx : undefined;
         if (op.type === "I") {
             if (!Number.isInteger(op.rid) || op.rid < 0 || (op.msgid !== EGRESS_SYSTEM_MSGID && op.rid < 1)) {
                 throw new EgressStateCorruptError(sessionId, `insert ${op.msgid} has no row id`);
@@ -370,6 +372,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             const at = op.after === null ? -1 : (ridToIdx.get(op.after) ?? -1);
             if (at === -1 && op.after !== null) throw new EgressStateCorruptError(sessionId, `insert anchor rid ${op.after} missing`);
             const entry: EgressViewRow = { rid: op.rid, msgid: op.msgid, tokens: op.tokens, type: op.typeTag, bytes: op.bytes };
+            if (opSeq !== undefined) entry.opSeq = opSeq;
             if (op.role !== undefined) entry.role = op.role;
             if (op.ts !== undefined) entry.ts = op.ts;
             if (op.partNum !== undefined) entry.partNum = op.partNum;
@@ -399,7 +402,13 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             if (i < 0) throw new EgressStateCorruptError(sessionId, `update target rid ${op.rid} missing`);
             const row = view[i];
             if (row.msgid !== op.msgid) throw new EgressStateCorruptError(sessionId, `update rid ${op.rid} points at msgid ${row.msgid}, not ${op.msgid}`);
-            view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}), ...(op.sysIn !== undefined ? { sysIn: op.sysIn } : {}) };
+            view[i] = {
+                ...row,
+                bytes: op.bytes,
+                ...(opSeq !== undefined ? { opSeq } : {}),
+                ...(op.role !== undefined ? { role: op.role } : {}),
+                ...(op.sysIn !== undefined ? { sysIn: op.sysIn } : {}),
+            };
         }
     }
     return view;
@@ -552,34 +561,29 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     return ops;
 }
 
-/** Write one FLOW row (the record). The state table is applied separately
- * (materialized, 7773) — there is no twin-pair copy anymore. */
-function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowType: EgressOpType, rid: number | null, msgid: string | null, partNum: number | null, payload: string, bytes: string | null, nowMs: number): void {
-    db.prepare(INSERT_FLOW).run(sessionId, opSeq, rowType, rid, msgid, partNum, payload, bytes, nowMs);
-}
-
 /** Write a batch of ops to the FLOW. Every op gets the next op_seq (the
  * flow's page number — operation order + the concurrent-write CAS;
  * messages are never numbered here any more, 2026-11-28). The caller has
  * already validated the batch against the log as it is. */
 function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], firstOpSeq: number, nowMs: number): void {
+    const insertFlow = db.prepare(INSERT_FLOW);
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         const opSeq = firstOpSeq + i;
         if (op.type === "I") {
             const payload: Record<string, unknown> = { after: op.after, tokens: op.tokens, type: op.typeTag, role: op.role, ts: op.ts };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
-            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, JSON.stringify(payload), op.bytes, nowMs);
+            insertFlow.run(sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, JSON.stringify(payload), op.bytes, nowMs);
         } else if (op.type === "D") {
             // 2026-11-27: the range endpoints are RIDS (self-issued, never
             // re-issued) — the msgid never indexes the log again.
-            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, JSON.stringify({ start: op.start, end: op.end }), null, nowMs);
+            insertFlow.run(sessionId, opSeq, "D", null, null, null, JSON.stringify({ start: op.start, end: op.end }), null, nowMs);
         } else {
             const payload: Record<string, unknown> = { role: op.role };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
             // U never changes a message's id (kernel ids are one-shot), so
             // the part_num column is written only on I rows.
-            writeFlowRow(db, sessionId, opSeq, "U", op.rid, op.msgid, null, JSON.stringify(payload), op.bytes, nowMs);
+            insertFlow.run(sessionId, opSeq, "U", op.rid, op.msgid, null, JSON.stringify(payload), op.bytes, nowMs);
         }
     }
 }
@@ -735,14 +739,156 @@ export function egressRebuildState(db: SqliteDatabase, sessionId: string): Egres
 const twinVerifiedStamps = new WeakMap<SqliteDatabase, Map<string, string>>();
 const TWIN_STAMP_CACHE_MAX = 256;
 
+interface CachedEgressView {
+    stamp: string;
+    view: EgressViewRow[];
+    pinIds: string[] | null;
+    bytes: number;
+}
+const egressViewCache = new WeakMap<SqliteDatabase, Map<string, CachedEgressView>>();
+const EGRESS_VIEW_CACHE_MAX_SESSIONS = 8;
+const EGRESS_VIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+
+function extractPinIdFromRow(r: EgressViewRow): string {
+    if (typeof r.bytes === "string" && r.bytes.length > 0) {
+        try {
+            const m = JSON.parse(r.bytes) as { id?: unknown };
+            if (typeof m.id === "string" && m.id.length > 0) return m.id;
+        } catch { /* fall back to msgid */ }
+    }
+    return r.msgid;
+}
+
+function getCachedEgressEntry(db: SqliteDatabase, sessionId: string, stamp: string): CachedEgressView | undefined {
+    const entry = egressViewCache.get(db)?.get(sessionId);
+    return entry !== undefined && entry.stamp === stamp ? entry : undefined;
+}
+
+function cacheEgressView(db: SqliteDatabase, sessionId: string, stamp: string, view: EgressViewRow[]): void {
+    let bytes = 0;
+    for (const r of view) bytes += r.bytes.length + r.msgid.length + 64;
+    if (bytes > EGRESS_VIEW_CACHE_MAX_BYTES) {
+        egressViewCache.get(db)?.delete(sessionId);
+        return;
+    }
+    let map = egressViewCache.get(db);
+    if (!map) {
+        map = new Map<string, CachedEgressView>();
+        egressViewCache.set(db, map);
+    }
+    map.delete(sessionId);
+    let totalBytes = bytes;
+    for (const v of map.values()) totalBytes += v.bytes;
+    while (map.size >= EGRESS_VIEW_CACHE_MAX_SESSIONS || totalBytes > EGRESS_VIEW_CACHE_MAX_BYTES) {
+        const oldest = map.entries().next();
+        if (oldest.done) break;
+        totalBytes -= oldest.value[1].bytes;
+        map.delete(oldest.value[0]);
+    }
+    map.set(sessionId, { stamp, view, pinIds: null, bytes });
+}
+
+function invalidateEgressViewCache(db: SqliteDatabase, sessionId: string): void {
+    egressViewCache.get(db)?.delete(sessionId);
+}
+
+/** Stamp of `(egress_state, egress_flow)` state for this session plus
+ *  `PRAGMA data_version` (cross-connection commit detector). Deliberately does
+ *  NOT include global `total_changes()`, so writes to unrelated tables
+ *  (`sessions`, `egress_block_*`) do not bust the verified view cache while
+ *  any direct mutation to `egress_state` or `egress_flow` invalidates it. */
 function currentTwinStamp(db: SqliteDatabase, sessionId: string): string {
+    const dv = db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
     const s = db
         .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(op_seq), -1) AS m, COALESCE(MIN(rid), -1) AS mn, COALESCE(MAX(rid), -1) AS mx FROM egress_state WHERE session_id = ?")
         .get(sessionId) as { c: number; m: number; mn: number; mx: number };
     const f = db
         .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(op_seq), -1) AS m FROM egress_flow WHERE session_id = ?")
         .get(sessionId) as { c: number; m: number };
-    return `${Number(s.c)}:${Number(s.m)}:${Number(s.mn)}:${Number(s.mx)}|${Number(f.c)}:${Number(f.m)}`;
+    return `${Number(dv?.data_version ?? 0)}|${Number(s.c)}:${Number(s.m)}:${Number(s.mn)}:${Number(s.mx)}|${Number(f.c)}:${Number(f.m)}`;
+}
+
+function rememberTwinStamp(db: SqliteDatabase, sessionId: string, stamp: string): void {
+    let stamps = twinVerifiedStamps.get(db);
+    if (!stamps) {
+        stamps = new Map<string, string>();
+        twinVerifiedStamps.set(db, stamps);
+    }
+    if (!stamps.has(sessionId) && stamps.size >= TWIN_STAMP_CACHE_MAX) {
+        const oldest = stamps.keys().next();
+        if (!oldest.done) stamps.delete(oldest.value);
+    }
+    stamps.set(sessionId, stamp);
+}
+
+/** Narrow pin-ledger read (pos-ordered non-system core IDs) without shipping
+ *  full `bytes` payloads across SQLite->JS. Runs the same twin-stamp check and
+ *  falls back to `egressRebuildState` if the materialized state is damaged. */
+export function egressStatePinIds(db: SqliteDatabase, sessionId: string): string[] {
+    let damage: EgressStateCorruptError | null = null;
+    let stamps = twinVerifiedStamps.get(db);
+    if (!stamps) {
+        stamps = new Map<string, string>();
+        twinVerifiedStamps.set(db, stamps);
+    }
+    const ids = db.readTransaction(() => {
+        try {
+            const stamp = currentTwinStamp(db, sessionId);
+            if (stamps!.get(sessionId) === stamp) {
+                const cached = getCachedEgressEntry(db, sessionId, stamp);
+                if (cached) {
+                    if (cached.pinIds === null) {
+                        const out: string[] = [];
+                        for (const r of cached.view) {
+                            if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+                            out.push(extractPinIdFromRow(r));
+                        }
+                        cached.pinIds = out;
+                    }
+                    return cached.pinIds.slice();
+                }
+            }
+            const rows = db
+                .prepare(
+                    `SELECT pos, msgid, CASE WHEN json_valid(bytes) THEN json_extract(bytes, '$.id') ELSE NULL END AS byte_id
+                       FROM egress_state
+                      WHERE session_id = ?
+                      ORDER BY pos ASC`,
+                )
+                .all(sessionId) as unknown as { pos: number; msgid: string; byte_id: unknown }[];
+            const out: string[] = [];
+            for (let i = 0; i < rows.length; i++) {
+                const r = rows[i];
+                if (r.pos !== i) {
+                    throw new EgressStateCorruptError(sessionId, `state pos jumps from ${i} to ${r.pos} (msgid ${r.msgid})`);
+                }
+                if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+                out.push(typeof r.byte_id === "string" && r.byte_id.length > 0 ? r.byte_id : r.msgid);
+            }
+            if (stamps!.get(sessionId) !== stamp) {
+                assertStateTwinOfFlow(db, sessionId);
+                rememberTwinStamp(db, sessionId, stamp);
+            }
+            return out;
+        } catch (err) {
+            if (!(err instanceof EgressStateCorruptError)) throw err;
+            stamps!.delete(sessionId);
+            invalidateEgressViewCache(db, sessionId);
+            damage = err;
+            return null;
+        }
+    });
+    if (ids !== null) return ids;
+    const rebuilt = egressRebuildState(db, sessionId);
+    stamps.delete(sessionId);
+    invalidateEgressViewCache(db, sessionId);
+    loggerLog("warn", `[storage] egress session=${sessionId}: the live view did not match the log (${damage!.reason}) — rebuilt from the full flow history (${rebuilt.length} rows)`);
+    const out: string[] = [];
+    for (const r of rebuilt) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        out.push(extractPinIdFromRow(r));
+    }
+    return out;
 }
 
 export function egressStateRead(db: SqliteDatabase, sessionId: string): EgressViewRow[] {
@@ -754,20 +900,22 @@ export function egressStateRead(db: SqliteDatabase, sessionId: string): EgressVi
     }
     const view = db.readTransaction(() => {
         try {
-            const v = egressStateView(db, sessionId);
             const stamp = currentTwinStamp(db, sessionId);
+            if (stamps!.get(sessionId) === stamp) {
+                const cached = getCachedEgressEntry(db, sessionId, stamp);
+                if (cached) return cached.view.slice();
+            }
+            const v = egressStateView(db, sessionId);
             if (stamps!.get(sessionId) !== stamp) {
                 assertStateTwinOfFlow(db, sessionId);
-                if (stamps!.size >= TWIN_STAMP_CACHE_MAX) {
-                    const oldest = stamps!.keys().next();
-                    if (!oldest.done) stamps!.delete(oldest.value);
-                }
-                stamps!.set(sessionId, stamp);
+                rememberTwinStamp(db, sessionId, stamp);
             }
-            return v;
+            cacheEgressView(db, sessionId, stamp, v);
+            return v.slice();
         } catch (err) {
             if (!(err instanceof EgressStateCorruptError)) throw err;
             stamps!.delete(sessionId);
+            invalidateEgressViewCache(db, sessionId);
             damage = err;
             return null;
         }
@@ -775,15 +923,19 @@ export function egressStateRead(db: SqliteDatabase, sessionId: string): EgressVi
     if (view !== null) return view;
     const rebuilt = egressRebuildState(db, sessionId);
     stamps.delete(sessionId);
+    invalidateEgressViewCache(db, sessionId);
     loggerLog("warn", `[storage] egress session=${sessionId}: the live view did not match the log (${damage!.reason}) — rebuilt from the full flow history (${rebuilt.length} rows)`);
     return rebuilt;
 }
 
-/** rid → pos over the session's materialized rows (the batch apply's
- * working index; a direct read replaces it after every transaction). */
-function posIndex(rows: StateRow[]): Map<number, number> {
+/** rid → pos over the session's materialized rows (built from the already-read
+ *  view inside the write transaction, avoiding a second full-bytes scan). */
+function posIndexFromView(rows: readonly EgressViewRow[]): Map<number, number> {
     const posOf = new Map<number, number>();
-    for (const r of rows) posOf.set(r.rid, r.pos);
+    for (let i = 0; i < rows.length; i++) {
+        const rid = rows[i].rid;
+        if (typeof rid === "number") posOf.set(rid, i);
+    }
     return posOf;
 }
 
@@ -795,8 +947,19 @@ function posIndex(rows: StateRow[]): Map<number, number> {
  * these rows (same transaction, same snapshot), so every anchor/target
  * resolves; a failure here is a programming error and throws. Runs inside
  * the caller's write transaction. */
-function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[], stamped: EgressViewRow[], firstOpSeq: number, nowMs: number): void {
-    const posOf = posIndex(readStateRows(db, sessionId));
+function applyOpsToState(
+    db: SqliteDatabase,
+    sessionId: string,
+    ops: EgressOp[],
+    currentView: readonly EgressViewRow[],
+    firstOpSeq: number,
+    nowMs: number,
+): void {
+    const posOf = posIndexFromView(currentView);
+    const shiftUpStmt = db.prepare("UPDATE egress_state SET pos = pos + 1 WHERE session_id = ? AND pos >= ?");
+    const insertStmt = db.prepare(INSERT_STATE_ROW);
+    const deleteRangeStmt = db.prepare("DELETE FROM egress_state WHERE session_id = ? AND pos BETWEEN ? AND ?");
+    const shiftDownStmt = db.prepare("UPDATE egress_state SET pos = pos - ? WHERE session_id = ? AND pos > ?");
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         // 2026-11-29: state rows carry the op_seq that produced their
@@ -808,12 +971,16 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             const at = op.after === null ? -1 : posOf.get(op.after);
             if (at === undefined && op.after !== null) throw new EgressStateCorruptError(sessionId, `state apply: insert anchor rid ${op.after} missing`);
             const pos = (at ?? -1) + 1;
-            db.prepare("UPDATE egress_state SET pos = pos + 1 WHERE session_id = ? AND pos >= ?").run(sessionId, pos);
-            db.prepare(INSERT_STATE_ROW).run(
+            // Tail append (the 99% case): no existing row sits at >= pos, so
+            // skip both the SQLite range shift and the O(live) posOf rescan.
+            if (pos < posOf.size) {
+                shiftUpStmt.run(sessionId, pos);
+                for (const [k, p] of posOf) if (p >= pos) posOf.set(k, p + 1);
+            }
+            insertStmt.run(
                 sessionId, op.rid, op.msgid, op.partNum ?? null, pos, opSeq, op.tokens, op.typeTag,
                 op.role ?? null, op.ts ?? null, op.sysIn ?? null, op.bytes, nowMs,
             );
-            for (const [k, p] of posOf) if (p >= pos) posOf.set(k, p + 1);
             posOf.set(op.rid, pos);
         } else if (op.type === "D") {
             const s = posOf.get(op.start);
@@ -822,8 +989,10 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             if (e === undefined) throw new EgressStateCorruptError(sessionId, `state apply: delete end rid ${op.end} missing`);
             if (s > e) throw new EgressStateCorruptError(sessionId, "state apply: delete range inverted");
             const span = e - s + 1;
-            db.prepare("DELETE FROM egress_state WHERE session_id = ? AND pos BETWEEN ? AND ?").run(sessionId, s, e);
-            db.prepare("UPDATE egress_state SET pos = pos - ? WHERE session_id = ? AND pos > ?").run(span, sessionId, e);
+            deleteRangeStmt.run(sessionId, s, e);
+            if (e + 1 < posOf.size) {
+                shiftDownStmt.run(span, sessionId, e);
+            }
             for (const [k, p] of posOf) {
                 if (p >= s && p <= e) posOf.delete(k);
                 else if (p > e) posOf.set(k, p - span);
@@ -879,14 +1048,28 @@ export function egressStateAppend(
                 );
             }
         }
-        const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
+        const preStamp = currentTwinStamp(db, sessionId);
+        const preVerified =
+            (seqs.opSeq === 1 && db.prepare("SELECT 1 FROM egress_state WHERE session_id = ? LIMIT 1").get(sessionId) === undefined) ||
+            twinVerifiedStamps.get(db)?.get(sessionId) === preStamp;
+        const cached = preVerified ? getCachedEgressEntry(db, sessionId, preStamp) : undefined;
+        const currentView = cached ? cached.view : egressStateView(db, sessionId);
+        const stamped = egressReplay(currentView, ops, sessionId, seqs.opSeq);
         writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
-        applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
+        applyOpsToState(db, sessionId, ops, currentView, seqs.opSeq, nowMs);
         const n = db
             .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
             .get(sessionId) as { c: number };
         if (Number(n.c) !== stamped.length) {
+            invalidateEgressViewCache(db, sessionId);
             throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
+        }
+        const postStamp = currentTwinStamp(db, sessionId);
+        if (preVerified) {
+            rememberTwinStamp(db, sessionId, postStamp);
+            cacheEgressView(db, sessionId, postStamp, stamped);
+        } else {
+            invalidateEgressViewCache(db, sessionId);
         }
         return Array.from({ length: ops.length }, (_, i) => seqs.opSeq + i);
     });
@@ -925,16 +1108,30 @@ export function egressAppendTurn(
                 );
             }
         }
-        const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
+        const preStamp = currentTwinStamp(db, sessionId);
+        const preVerified =
+            (seqs.opSeq === 1 && db.prepare("SELECT 1 FROM egress_state WHERE session_id = ? LIMIT 1").get(sessionId) === undefined) ||
+            twinVerifiedStamps.get(db)?.get(sessionId) === preStamp;
+        const cached = preVerified ? getCachedEgressEntry(db, sessionId, preStamp) : undefined;
+        const currentView = cached ? cached.view : egressStateView(db, sessionId);
+        const stamped = egressReplay(currentView, ops, sessionId, seqs.opSeq);
         writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
-        applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
+        applyOpsToState(db, sessionId, ops, currentView, seqs.opSeq, nowMs);
         const n = db
             .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
             .get(sessionId) as { c: number };
         if (Number(n.c) !== stamped.length) {
+            invalidateEgressViewCache(db, sessionId);
             throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
         }
-        return stamped;
+        const postStamp = currentTwinStamp(db, sessionId);
+        if (preVerified) {
+            rememberTwinStamp(db, sessionId, postStamp);
+            cacheEgressView(db, sessionId, postStamp, stamped);
+        } else {
+            invalidateEgressViewCache(db, sessionId);
+        }
+        return stamped.slice();
     });
 }
 

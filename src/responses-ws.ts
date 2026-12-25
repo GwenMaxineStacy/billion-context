@@ -1337,6 +1337,7 @@ export class ResponsesWsSession implements WsBridgeSession {
     private active?: ResponsesWsResponse;
     private warmupAbort?: AbortController;
     private busy = false;
+    private draining?: { reason: string; onDrained: () => void };
 
     constructor(private readonly context: WsBridgeContext) {
         this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true);
@@ -1401,6 +1402,13 @@ export class ResponsesWsSession implements WsBridgeSession {
                 } else if (peer.readyState === WebSocket.OPEN) {
                     peer.send(JSON.stringify({ type: "response.failed", response: { status: "failed", error: { code: "interrupted", message: "Response interrupted by client" }, output: [] } }));
                 }
+            }
+            return;
+        }
+        if (this.draining) {
+            this.context.log("info", "client rejected reason=server-shutting-down");
+            if (peer.readyState === WebSocket.OPEN) {
+                peer.send(errorFrame("server_shutting_down", "Proxy is shutting down; reconnect to continue", 503));
             }
             return;
         }
@@ -1568,6 +1576,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                     if (this.warmupAbort === warmupAbort) this.warmupAbort = undefined;
                     this.active = undefined;
                     this.busy = false;
+                    this.finishDrainIfPending();
                 }
             })();
             return;
@@ -1690,11 +1699,34 @@ export class ResponsesWsSession implements WsBridgeSession {
                 delete (req as unknown as Record<symbol, unknown>)[WS_PRE_PARSED_BODY_PROP];
                 this.active = undefined;
                 this.busy = false;
+                this.finishDrainIfPending();
             }
         });
     }
 
+    private finishDrainIfPending(): void {
+        const draining = this.draining;
+        if (!draining || this.busy) return;
+        this.draining = undefined;
+        this.shutdown(draining.reason);
+        draining.onDrained();
+    }
+
+    drain(reason: string, onDrained: () => void): boolean {
+        if (!this.busy) {
+            this.draining = undefined;
+            this.shutdown(reason);
+            return false;
+        }
+        if (!this.draining) {
+            this.draining = { reason, onDrained };
+            this.context.log("info", `graceful shutdown: draining active turn before closing socket (${reason})`);
+        }
+        return true;
+    }
+
     onClose(code: number): void {
+        this.draining = undefined;
         this.context.log("debug", `client closed phase=${this.busy ? "active" : "idle"} close_code=${code}`);
         this.warmupAbort?.abort();
         this.active?.destroy();
@@ -1704,6 +1736,7 @@ export class ResponsesWsSession implements WsBridgeSession {
     }
 
     shutdown(reason: string): void {
+        this.draining = undefined;
         this.warmupAbort?.abort();
         this.transport.close(reason);
         this.history.clear();

@@ -164,7 +164,7 @@ import {
 } from "./knobs.js";
 import { BILI_HOP_HEADER, anthropicBetaContextWindow, capRegistryWindowByStandard, expandedContextSuffixWindow, LAUNCHER_MODEL_WINDOWS, LAUNCHER_MODEL_MAX_OUTPUTS, launcherContextWindow, launcherMaxOutput, parseLauncherModelWindows, windowSourceLogged } from "./server/context-window.js";
 import { connectionNamedHeaders, NO_IDENTITY_MESSAGE, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
-import { installWebSocketBridge } from "./ws-bridge.js";
+import { forceCloseWebSockets, installWebSocketBridge } from "./ws-bridge.js";
 import { codexResponsesCodec, responsesCodec } from "./responses-ws.js";
 import { demoteGate, hasLeakedBiliToolsOnly, isSideRequest, outputBudgetField, resolveSideLane, restoreOutputBudget, SIDE_REQUEST_MAX_TOKENS, sideRequestGuard, stripLeakedBiliTools } from "./server/side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, dshCompactionRefusal, isDshCompactionCall } from "./server/dsh-compaction-guard.js";
@@ -1771,6 +1771,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     return;
                 }
                 log("warn", `shutdown grace window elapsed; forcing exit (liveConns=${connRecords.size})`);
+                forceCloseWebSockets(server);
                 finishDrain();
             }, SHUTDOWN_DRAIN_GRACE_MS).unref?.();
         };

@@ -44,9 +44,10 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, EgressIdentityFaultError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError, diffEgressView } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError } from "../storage/egress-state.js";
+import { elementOfCore } from "../msgid-pin.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
@@ -468,19 +469,75 @@ export function stampEgressRids(
     } catch {
         return msgs as BiliMessage[];
     }
-    // Prospective allocation (see WHY above). The diff mutates rid fields
-    // on the FRESH `next` rows only — never on `view` (which holds the
-    // stored rows' rids) — so this read path writes nothing.
-    const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0);
-    const sysOffset = next.length - msgs.length;
+    if (view.length === 0 || msgs.length === 0) return msgs as BiliMessage[];
+    // Fast occurrence-aware spine matching against `view` without serializing
+    // all N messages through `buildEgressViewRows`: `diffEgressView` only
+    // stamps `r.rid = prev[pi].rid` for matched spine rows, and only consults
+    // `bytes` when a `(msgid, partNum)` key has >1 occurrence in `view`.
+    const prevOcc = new Map<string, number[]>();
+    let p = -1;
+    let hasSysRow = false;
+    for (let i = 0; i < view.length; i++) {
+        const r = view[i];
+        if (r.msgid === EGRESS_SYSTEM_MSGID) hasSysRow = true;
+        const k = `${r.msgid}\u0000${r.partNum ?? ""}`;
+        const occs = prevOcc.get(k);
+        if (occs) occs.push(i);
+        else prevOcc.set(k, [i]);
+    }
+    // Mirror diffEgressView's leading system-row advance when `systemText` is
+    // present so the monotonic pointer `p` starts at the exact same index.
+    if (systemText !== undefined && systemText.length > 0 && hasSysRow) {
+        const sysOccs = prevOcc.get(`${EGRESS_SYSTEM_MSGID}\u0000`);
+        if (sysOccs && sysOccs.length > 0) {
+            let match = -1;
+            for (const i of sysOccs) {
+                if (i > p && view[i].bytes === systemText) { match = i; break; }
+            }
+            if (match === -1) {
+                for (const i of sysOccs) {
+                    if (i > p) { match = i; break; }
+                }
+            }
+            if (match !== -1) p = match;
+        }
+    }
     let touched = false;
-    const out = msgs.map((m, i) => {
-        const row = next[i + sysOffset];
-        const n = row?.rid;
-        if (typeof n !== "number" || n < 1 || m.ledgerSeq === n) return m;
-        touched = true;
-        return { ...m, ledgerSeq: n };
-    });
+    const out = new Array<BiliMessage>(msgs.length);
+    for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        const { element: elementId, ordinal } = elementOfCore(m.id);
+        const occs = prevOcc.get(`${elementId}\u0000${ordinal > 0 ? ordinal : ""}`);
+        let match = -1;
+        if (occs !== undefined) {
+            if (occs.length === 1) {
+                if (occs[0] > p) match = occs[0];
+            } else {
+                // Collision pair (>1 occurrence of the same msgid+partNum):
+                // serialize only this one message to preserve exact byte-first matching.
+                const record = m.ledgerSeq === undefined ? m : Object.assign({}, m, { ledgerSeq: undefined });
+                if (m.ledgerSeq !== undefined) delete (record as { ledgerSeq?: number }).ledgerSeq;
+                const rowBytes = JSON.stringify(record);
+                for (const idx of occs) {
+                    if (idx > p && view[idx].bytes === rowBytes) { match = idx; break; }
+                }
+                if (match === -1) {
+                    for (const idx of occs) {
+                        if (idx > p) { match = idx; break; }
+                    }
+                }
+            }
+        }
+        if (match !== -1) {
+            p = match;
+            const n = view[match].rid;
+            if (typeof n === "number" && n >= 1 && m.ledgerSeq !== n) {
+                touched = true;
+                out[i] = { ...m, ledgerSeq: n };
+                continue;
+            }
+        }
+        out[i] = m;
+    }
     return touched ? out : (msgs as BiliMessage[]);
 }

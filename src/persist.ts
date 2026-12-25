@@ -3626,16 +3626,13 @@ export class SessionStore {
         loggerLog("error", `[persist] ${sessionId}: skipping ${route} envelope save — JSON envelope writes FROZEN since ${since} (digest-drift escalation #4323); the unified store keeps receiving the save and compression continues from the in-memory view, but the two copies are NOT converging — see the [storage] DIGEST DRIFT lines for the divergence diagnosis (#5408)`);
     }
 
-    /** #7474 P2 (ruling 7439, proposal comment-19805485): the egress-on
-     *  session's transcript authority lives in the op log
-     *  (egress_state/egress_flow), so the per-turn unified-index ingest — the
-     *  O(ledger) double bookkeeping behind the 2s→5.7s @10w-row steady RT
-     *  (#7474) — stops: the messages projection is FROZEN and rebuilt lazily
-     *  by the first legacy FULL ingest after the plane rolls back (the rollback
-     *  turn resends full client history, the delta probe misses, the full path
-     *  re-interns everything). Gated on the LIVE plane flag so a mid-process
-     *  rollback resumes normal ingest at once. The JSON envelope (where
-     *  active) keeps flowing — only the unified legs are skipped. */
+    /** #7474 P2 / P2b-ext (ruling 7439, d28d9ff3a): the egress-on session's
+     *  transcript authority lives in the op log (egress_state/egress_flow), so
+     *  BOTH the per-turn unified-index projection ingest AND the per-turn JSON
+     *  envelope rewrite stay FROZEN at their pre-latch copy — preventing
+     *  O(ledger) re-serialization of growing 30k-ref kernel state on every
+     *  turn. Gated on the LIVE plane flag so a mid-process rollback resumes
+     *  normal ingest + envelope writes at once. */
     private egressProjectionFrozen(session: Session): boolean {
         if (!this.enabled || !this.shadow || this.shadow.stats.disabled || !egressPlaneGateOn()) {
             this.egressFrozenIds.delete(session.id);
@@ -3854,11 +3851,13 @@ export class SessionStore {
         const frozen = this.envelopeFrozen(session.id);
         const egressFrozen = this.egressProjectionFrozen(session);
         const indexOnly = this.writerOffActive() || frozen;
-        if (egressFrozen && indexOnly) {
-            // #7474 P2: an egress-frozen projection has no unified leg to
-            // ingest and the JSON writer is off/frozen — settle the flush
-            // contract without building a stale projection record.
+        if (egressFrozen) {
+            // #7474 P2b-ext (ruling 7439): an egress-frozen session keeps its
+            // canonical transcript in egress_state/egress_flow; both the
+            // unified projection and the JSON envelope remain frozen at their
+            // pre-latch copy so steady turns stay O(live window).
             if (frozen) this.noteFrozenSkip(session.id, "scheduled");
+            this.durabilityArms.delete(session.id);
             if (session.inFlight > 0 && session.lastMessagesFolded === true) {
                 this.deferredPostSnapshot.add(session.id);
                 return;
@@ -4223,9 +4222,10 @@ export class SessionStore {
         const frozen = this.envelopeFrozen(session.id);
         const egressFrozen = this.egressProjectionFrozen(session);
         const indexOnly = this.writerOffActive() || frozen;
-        if (egressFrozen && indexOnly) {
+        if (egressFrozen) {
             if (frozen) this.noteFrozenSkip(session.id, "writeNow");
             this.writerOffPending.delete(session.id);
+            this.durabilityArms.delete(session.id);
             this.lastSaveLanded.set(session.id, true);
             this.drainFlushWaiters(session.id, true);
             return;
@@ -4617,9 +4617,16 @@ export class SessionStore {
         const frozen = this.envelopeFrozen(session.id);
         const egressFrozen = this.egressProjectionFrozen(session);
         const indexOnly = this.writerOffActive() || frozen;
-        if (egressFrozen && indexOnly) {
+        if (egressFrozen) {
             if (frozen) this.noteFrozenSkip(session.id, "flushSync");
+            const armed = this.saveTimers.get(session.id);
+            if (armed) {
+                clearTimeout(armed);
+                this.saveTimers.delete(session.id);
+                this.saveBuilders.delete(session.id);
+            }
             this.writerOffPending.delete(session.id);
+            this.durabilityArms.delete(session.id);
             this.lastSaveLanded.set(session.id, true);
             this.drainFlushWaiters(session.id, true);
             return true;
