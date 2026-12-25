@@ -903,10 +903,13 @@ export class UnifiedShadow {
                     loggerLog("error", `[storage] unified shadow DIGEST DRIFT for ${legacy.id}: unified replay != legacy load view${repeat ? " (repeat: consecutive sampled drift — the views are not converging)" : ""}${diagnosis} — dropped the ingest watermark, the next save re-ingests the full tail`);
                 } else {
                     this.stats.verifyOk++;
+                    this.driftedSessions.delete(legacy.id);
+                    if (this.driftedSessions.size === 0 && this.stats.lastError?.startsWith("digest drift for ")) {
+                        this.stats.lastError = null;
+                    }
                     // #3135 ④/#3818: a clean sample re-admits the session to
                     // index-first reads (the watermark re-verify path above
                     // proved the views converged again).
-                    this.driftedSessions.delete(legacy.id);
                     // #4323: convergence also ends the streak and unfreezes
                     // this process's envelope writes for the session.
                     this.driftStreaks.delete(legacy.id);
@@ -1756,6 +1759,9 @@ export class UnifiedShadow {
                     } else {
                         this.stats.verifyOk++;
                         this.driftedSessions.delete(legacy.id);
+                        if (this.driftedSessions.size === 0 && this.stats.lastError?.startsWith("digest drift for ")) {
+                            this.stats.lastError = null;
+                        }
                     }
                 }
                 this.consecutiveFailures = 0;
@@ -2311,17 +2317,25 @@ function missingSlot(): DriftSlotFingerprint {
  *  `splitMediaContent(hydrate(x)) === x` was verified byte-identical on every
  *  media-bearing row sampled, so a real content edit still changes the digest.
  */
-/** Strip both volatile wire-item metadata and `m.ts` (which `serializeForStore`
- *  moves out of `messages.content` into the dedicated `messages.ts` column,
- *  defaulting absent timestamps to `batchTs` on insert). Stripping `ts`
- *  symmetrically on both legs prevents false `fields: ["ts"]` DIGEST DRIFT
- *  without injecting synthetic `batchTs` onto untimestamped rows. */
+/** Strip both volatile wire-item metadata and the position/timestamp stamps
+ *  that `identityInputOf` ignores (`m.ts` moves out of `messages.content` into
+ *  the dedicated `messages.ts` column; `wireIndex`/`ledgerSeq` are position
+ *  stamps). Stripping them symmetrically on both legs prevents false
+ *  `fields: ["ts"]` / `fields: ["wireIndex"]` DIGEST DRIFT when the delta
+ *  boundary accepts an identity match and leaves the stored row's old bytes
+ *  in place. */
 function normalizeMessageForDigest(value: unknown): unknown {
     const stripped = stripVolatileWireItemMetadata(value);
-    if (stripped && typeof stripped === "object" && !Array.isArray(stripped) && Object.hasOwn(stripped, "ts")) {
+    if (stripped && typeof stripped === "object" && !Array.isArray(stripped)) {
         const copy = { ...(stripped as Record<string, unknown>) };
-        delete copy.ts;
-        return copy;
+        let changed = false;
+        for (const key of ["ts", "wireIndex", "ledgerSeq"]) {
+            if (Object.hasOwn(copy, key)) {
+                delete copy[key];
+                changed = true;
+            }
+        }
+        if (changed) return copy;
     }
     return stripped;
 }
