@@ -24,10 +24,13 @@ billion-context/
 │   │   ├── handle.ts             #   Proxy request pipeline (route triage, compat relay, compress orchestration) (#1440 P2 cut 3)
 │   │   ├── handoff-response.ts   #   Retains parsed assistant output for handoff export without changing request snapshots; turn-final reply stashed in metadata.handoffReply for durable DB persistence (never lastMessages/messages table — the view is the ref-ledger's territory, #6947)
 │   │   ├── headers.ts            #   Client-provided id sanitization for dump filenames (#286)
+│   │   ├── http-io.ts            #   HTTP request body read, gzip decode, proxy header/timeout helpers (extracted from server.ts)
 │   │   ├── inject.ts             #   Per-wire tool-injection wrappers + FORCE_TEXT_PROTOCOL switch (#1440)
 │   │   ├── observability.ts      #   Body dumps (dumps/req-*.json, raw/*), unrecognized-path stats
+│   │   ├── preflight-orchestrator.ts #   Preflight compression hold/run orchestration decoupled from server.ts
 │   │   ├── prepare-anthropic.ts  #   Anthropic request preparation (fold → rebuild → system/nudge injection) (#1440)
 │   │   ├── prepare-google.ts     #   Gemini request preparation incl. :countTokens twin (#1440)
+│   │   ├── prepare-helpers.ts    #   Shared per-wire prepare/compress/policy helpers extracted from server.ts
 │   │   ├── prepare-openai.ts     #   OpenAI chat request preparation (#1440)
 │   │   ├── prepare-responses.ts  #   Responses request preparation + codex compact/prompt-cache helpers (#1440)
 │   │   ├── relay.ts             #   Upstream relay zone: forward() + fake-completion recovery (#1440 P2 cut 4)
@@ -51,6 +54,7 @@ billion-context/
 │   │   ├── thinking-posture.ts   #   Signature-less thinking posture: 400-wording detector + wire strip + session memory (#5998)
 │   │   ├── tool-surface.ts       #   Recursive Codex namespace and wire tool-declaration observer
 │   │   ├── update-actions.ts     #   Web Updates tab actions over the self-updater (#3719)
+│   │   ├── upstream-target.ts    #   Upstream URL/route/proxy target resolution helpers extracted from server.ts
 │   │   └── stream-io.ts          #   Small response-body reader for non-2xx inspection
 │   ├── knobs.ts                  # Single knob resolver: env > config file > default (#2030)
 │   ├── config.ts                 # Config file (billion-context.json) + providers table + loadOptions
@@ -163,27 +167,39 @@ billion-context/
 │   │   ├── plane.ts              #   Stage-0 decision glue: R3 identity check, 400 fault breaker, lane decide (#6181)
 │   │   ├── stage0.ts             #   Lane-agnostic stage-0 entry: pin + R3 + stage-0 decision + assembly, shared by the openai and responses lanes (#6181)
 │   │   └── types.ts              #   Shared stage-0 types (type-only, kernel-public-types only) (#6181)
-│   ├── storage/                  # Unified storage layer (schema, SQLite engine ladder, backends) (#2671)
-│   │   ├── backend.ts            #   Storage backend contract: sqlite + mysql operation seam (#3931)
+│   ├── storage/                  # Pure-SQLite storage layer (v1 UnifiedStore + v2 10-table STRICT StorageEngine + binary CAS)
+│   │   ├── backend.ts            #   Pure-SQLite storage backend contract seam
+│   │   ├── blob-cas.ts           #   Binary Content-Addressed Storage (inline <64 KiB + external files >=64 KiB + mark-and-sweep GC)
 │   │   ├── canonical.ts          #   Shared canonicalization for storage digests (#2671)
-│   │   ├── driver.ts             #   SQLite driver ladder: bun/node builtin, host, self-downloaded (#2833)
+│   │   ├── driver.ts             #   SQLite driver ladder: bun/node builtin, host, self-downloaded + LRU stmt cache (#2833)
+│   │   ├── engine.ts             #   Pure-SQLite v2 StorageEngine (10 STRICT tables, single-txn turn commits, zero-copy fork, incremental affinity)
 │   │   ├── engine-bootstrap.ts   #   Self-downloads pinned better-sqlite3 prebuilt when no engine exists
+│   │   ├── hash.ts               #   Zero-dep SHA-256 hex & raw 32-byte digest leaf
 │   │   ├── identity.ts           #   messages-table identity hash: strips position metadata (#4390)
-│   │   ├── egress-state.ts         #   Egress op-log outbound view: dual-table state+flow, replay, compaction, any-seq rollback (#7398)
+│   │   ├── egress-state.ts         #   Egress op-log outbound view: dual-table state+flow, O(1) ridToIdx replay, compaction, any-seq rollback (#7398)
 │   │   ├── egress-block.ts         #   Egress block op-log: dual-table block state+flow, replay, compaction, point-fork, kstate sidecar (#7577, rollout egressPlane)
 │   │   ├── egress-record.ts        #   Egress op-log RECORDING: build the outbound view rows, diff vs prev, append sparse ops, fold-triggered compaction (#7398, rollout egressPlane)
 │   │   ├── egress-usage.ts         #   Egress usage event stream: the cache-ledger mutations as an append-only M/S/F op log (append/fork/delete, restart replay rows, usage:stats materialization) (owner ruling 2026-11-27, rollout egressPlane)
 │   │   ├── egress-serve.ts         #   Egress op-log SERVE: rebuild the outbound elements from the self-contained op-log rows (byte-identity chain, ladder recovery, whole-turn degrade) + shadow byte comparison (#7398, rollout egressPlane)
 │   │   ├── ingest.ts             #   Legacy → unified row mapping + legacy view rebuild (#2671)
 │   │   ├── integrity-check.ts    #   Cached + background quick_check off the boot critical path (#4609)
-│   │   ├── mysql.ts              #   MySQL 8.0 backend implementing the storage contract (#3388)
+│   │   ├── migrate-v2.ts         #   Atomic zero-data-loss read-only v1 index.db → v2 bili.db + blobs/ migrator
 │   │   ├── runtime-status.ts     #   Runtime storage degradation status for status surfaces (#3040)
 │   │   ├── schema.ts             #   Unified storage schema DDL + migrations (v12)
+│   │   ├── schema-v2.ts          #   Pure-SQLite v2 10-table STRICT schema DDL + optimal PRAGMAs
 │   │   ├── shadow.ts             #   Unified-storage sidecar: shadow double-write / full read flip
 │   │   ├── slim.ts               #   Slim CCR envelope (envelope-only column, CAS-served originals) + row-backed kstate split (#6785 steps 6/8)
 │   │   ├── snap.ts               #   Snapshot-plane storage primitives: l1_world stage-0 ledger, fold_journal rows, egress_snapshot cache (#5874 v2)
-│   │   ├── sqlite-errors.ts      #   Corruption-shaped SQLite error classification (#5108)
+│   │   ├── sqlite-errors.ts      #   Corruption-shaped SQLite error classification + win32 open hints (#5108)
 │   │   ├── store.ts              #   UnifiedStore: index.db (WAL) + content blobs, one txn per mutation
+│   ├── transport/                # Decoupled streaming transport primitives (zero compression imports)
+│   │   ├── response-sink.ts      #   Unified ResponseSink composing Watchdog -> Keepalive -> V1Framer -> HTTP (zero res.write monkey-patches)
+│   │   └── stream-passthrough.ts #   Pure zero-compression streaming pump (pipeReadableToResponse)
+│   ├── summarization/            # Decoupled background summarization coordinator
+│   │   └── coordinator.ts        #   Unlocked single-flight background summarization with revisionEpoch CAS commit
+│   ├── native/                   # Optional Rust N-API native core (crates/bili-core + crates/bili-napi) with pure-TS fallback
+│   │   ├── loader.ts             #   Opaque createRequire loader for native/bili-core.<platform>.node (KDD #1 compliant)
+│   │   └── session-arena.ts      #   NativeSessionEngine + fastCountTokensCjk adapter over Rust SessionArena
 │   ├── encrypt.ts                # At-rest encoding: AES-256-GCM (#708) + zstd (#1080), independent
 │   ├── export.ts                 # Session export (block summaries + originals)
 │   ├── preflight.ts              # Preflight compression gate (hold grace, dead-end cooldown)
@@ -275,12 +291,24 @@ billion-context/
 │   │   ├── bootstrap-hook.ts     #   SessionStart attach-only bootstrap (#963)
 │   │   ├── native-mcp.ts         #   Per-session native MCP entry
 │   │   ├── native.ts             #   config.toml origin routing rewrite (idempotent)
-│   │   └── toml-edit.ts          #   Managed TOML block add/remove
+│   │   ├── toml-edit.ts          #   Managed TOML block add/remove
+│   │   └── unroute.ts            #   Zero-cycle Kimi unroute leaf
 │   ├── zcode/                    # ZCode native lane
 │   │   ├── bootstrap-hook.ts     #   SessionStart attach-only bootstrap (#1145)
 │   │   ├── json-edit.ts          #   Provider config JSON managed edit
 │   │   ├── mcp-entry.ts          #   Idle/degraded entry candidate proxies (#1892)
-│   │   └── native.ts             #   Routing scope/exemptions policy (#1622)
+│   │   ├── native.ts             #   Routing scope/exemptions policy (#1622)
+│   │   └── unroute.ts            #   Zero-cycle ZCode unroute leaf
+│   ├── billing-settings.ts       # Zero-cycle billing settings resolution leaf
+│   ├── compress-breaker.ts       # Zero-cycle per-session compress circuit-breaker leaf
+│   ├── core-estimate.ts          # Zero-cycle CJK-aware message/body token estimator (Rust-accelerated)
+│   ├── fold-reconcile-keys.ts    # Canonical fold-reconcile epoch metadata keys + atomic epoch reset helper
+│   ├── proxy-url.ts              # Zero-cycle proxy URL/origin normalization leaf
+│   ├── responses-input-norm.ts   # Zero-cycle Responses API input normalization leaf
+│   ├── route-match.ts            # Zero-cycle provider/route matching leaf
+│   ├── runtime-defaults.ts       # Zero-cycle runtime defaults leaf
+│   ├── session-store-hook.ts     # Inversion-of-control SessionStorePort hook breaking session/persist/store cycles
+│   ├── summary-wire.ts           # Zero-cycle external-summary wire helper leaf
 │   ├── agent-providers.ts        # In-memory agent-registry provider recipes; file recipes win (#2336)
 │   ├── announcements.ts          # Notice surface registry: record schema + gates shared by builtin/remote/local (#5548)
 │   ├── anon-provenance.ts        # First-writer producer provenance for anonymous pfa-* sessions (#2879)
