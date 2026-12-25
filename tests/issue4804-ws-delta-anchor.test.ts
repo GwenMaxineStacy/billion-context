@@ -482,6 +482,23 @@ test("#4804 session: developer/tools order and compaction refresh replace slots 
     }
 });
 
+test("#4804 legacy expand: a mid-history compaction is replaced instead of duplicated", () => {
+    const h = new ResponsesWsHistory();
+    const oldCompaction = { type: "compaction", id: "cmp_old", encrypted_content: "gAAAAABold_blob" };
+    const newCompaction = { type: "compaction", id: "cmp_new", encrypted_content: "gAAAAABnew_blob" };
+    h.commit(
+        { model: "m", input: [userItem("hello"), oldCompaction, assistantOut("mid")] },
+        completedTurn("resp_legacy_compaction", [assistantOut("done")]),
+    );
+    const expanded = h.expand({
+        type: "response.create",
+        previous_response_id: "resp_legacy_compaction",
+        input: [newCompaction, userItem("next")],
+    });
+    const compactions = (expanded.input as Item[]).filter((item) => item.type === "compaction" || item.type === "compaction_summary");
+    assert.deepEqual(compactions, [newCompaction]);
+});
+
 test("#4804 session: checkpoint prefix and output are cloned before dispatch mutation", async () => {
     const turns: Item[] = [];
     const s = makeSession(async (req, res) => {

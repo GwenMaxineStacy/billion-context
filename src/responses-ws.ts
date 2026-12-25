@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import http from "node:http";
-import { extractResponsesPreservedPrefix, type ResponsesRequestBody } from "acp-kernel/wire";
+import {
+    extractResponsesPreservedPrefix,
+    partitionResponsesPreservedPrefix,
+    responsesPreservedDirectiveKey,
+    type ResponsesRequestBody,
+} from "acp-kernel/wire";
 import { WebSocket as UpstreamWebSocket, type Dispatcher } from "undici";
 import WebSocket from "ws";
 import { fetchWithTimeout, hasInternalSideCallHeader, stripInternalSideCallHeader, type FetchOptions } from "./fetch-util.js";
@@ -216,14 +221,7 @@ interface Checkpoint {
 }
 
 function headDirectiveKey(item: unknown): string | undefined {
-    if (!object(item) || typeof item.type !== "string") return undefined;
-    if (item.type === "additional_tools") return "additional_tools";
-    if (item.type === "mcp_list_tools") {
-        const label = typeof item.server_label === "string" ? item.server_label : "";
-        return `mcp_list_tools:${label}`;
-    }
-    if (item.type === "compaction" || item.type === "compaction_summary") return "compaction";
-    return undefined;
+    return responsesPreservedDirectiveKey(item);
 }
 
 function isHeadDirective(item: unknown): boolean {
@@ -242,13 +240,7 @@ function cloneCheckpointItems(items: readonly unknown[]): unknown[] {
 /** Split the non-conversational head (`additional_tools`, `mcp_list_tools`,
  *  leading `system`/`developer`, and compaction blobs) from the conversation. */
 function splitLeadingHead(items: readonly unknown[]): { prefix: unknown[]; body: unknown[] } {
-    let index = 0;
-    while (index < items.length) {
-        const item = items[index];
-        if (!isHeadDirective(item) && !isSysDevMessage(item)) break;
-        index += 1;
-    }
-    return { prefix: items.slice(0, index), body: items.slice(index) };
+    return partitionResponsesPreservedPrefix(items);
 }
 
 /** Merge a checkpoint's preserved head/directive items onto a #4804 delta turn

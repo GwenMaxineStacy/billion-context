@@ -136,17 +136,94 @@ function isBiliForgedCompactionBlob(item: Record<string, unknown>): boolean {
   return false;
 }
 
-function preservedDirectiveSlotKey(
-  item: ResponseInputItem,
+/** Canonical composite identity for a preserved host directive or native
+ *  compaction item; host and kernel must agree on slot replacement. */
+export function responsesPreservedDirectiveKey(
+  item: unknown,
 ): string | undefined {
-  if (item.type === "additional_tools") return "additional_tools";
-  if (item.type === "mcp_list_tools") {
-    const label = (item as { server_label?: unknown }).server_label;
+  if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
+  const normalized = normalizeEasyInputItem(item as ResponseInputItem);
+  const type = typeof normalized.type === "string" ? normalized.type : "";
+  if (normalized.type === "additional_tools") return "additional_tools";
+  if (normalized.type === "mcp_list_tools") {
+    const label = (normalized as { server_label?: unknown }).server_label;
     return typeof label === "string"
       ? `mcp_list_tools:${label}`
       : "mcp_list_tools:";
   }
+  if (
+    (type === "compaction" || type === "compaction_summary") &&
+    !isBiliForgedCompactionBlob(item as Record<string, unknown>)
+  ) {
+    return "compaction";
+  }
   return undefined;
+}
+
+function isResponsesSysDevItem(item: ResponseInputItem): boolean {
+  const type = typeof item.type === "string" ? item.type : "";
+  const role = (item as { role?: unknown }).role;
+  return (
+    (type === "" || type === "message") &&
+    (role === "system" || role === "developer")
+  );
+}
+
+/** Split preserved non-conversational items from conversation items using the
+ *  same first-occurrence/leading-head rules as responsesToCore(). */
+export function partitionResponsesPreservedPrefix(input: unknown): {
+  prefix: ResponseInputItem[];
+  body: ResponseInputItem[];
+} {
+  if (!Array.isArray(input)) return { prefix: [], body: [] };
+  const prefix: ResponseInputItem[] = [];
+  const body: ResponseInputItem[] = [];
+  const directiveSlotByKey = new Map<string, number>();
+  let latestCompactionSlot = -1;
+  let sysDevHead = true;
+  for (const raw of input) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      body.push(raw as ResponseInputItem);
+      sysDevHead = false;
+      continue;
+    }
+    const item = normalizeEasyInputItem(raw as ResponseInputItem);
+    const directiveKey =
+      item.type === "additional_tools" || item.type === "mcp_list_tools"
+        ? responsesPreservedDirectiveKey(item)
+        : undefined;
+    if (directiveKey !== undefined) {
+      const existingSlot = directiveSlotByKey.get(directiveKey);
+      if (existingSlot !== undefined) {
+        prefix[existingSlot] = raw as ResponseInputItem;
+      } else {
+        directiveSlotByKey.set(directiveKey, prefix.length);
+        prefix.push(raw as ResponseInputItem);
+      }
+      continue;
+    }
+    if (isResponsesSysDevItem(item) && sysDevHead) {
+      prefix.push(raw as ResponseInputItem);
+      continue;
+    }
+    sysDevHead = false;
+    const type = typeof item.type === "string" ? item.type : "";
+    if (type === "compaction" || type === "compaction_summary") {
+      if (isBiliForgedCompactionBlob(raw as Record<string, unknown>)) {
+        body.push(raw as ResponseInputItem);
+        continue;
+      }
+      if (latestCompactionSlot >= 0) {
+        prefix[latestCompactionSlot] = raw as ResponseInputItem;
+      } else {
+        latestCompactionSlot = prefix.length;
+        prefix.push(raw as ResponseInputItem);
+      }
+      continue;
+    }
+    body.push(raw as ResponseInputItem);
+  }
+  return { prefix, body };
 }
 
 /** Extract strictly bounded non-conversational prefix/directive items from a
@@ -161,51 +238,7 @@ function preservedDirectiveSlotKey(
 export function extractResponsesPreservedPrefix(
   input: unknown,
 ): ResponseInputItem[] {
-  if (!Array.isArray(input) || input.length === 0) return [];
-  const out: ResponseInputItem[] = [];
-  const directiveSlotByKey = new Map<string, number>();
-  let latestCompactionSlot = -1;
-  let sysDevHead = true;
-  for (const raw of input) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      sysDevHead = false;
-      continue;
-    }
-    const item = normalizeEasyInputItem(raw as ResponseInputItem);
-    const type = typeof item.type === "string" ? item.type : "";
-    const role = (item as { role?: unknown }).role;
-    const isSysDevMsgItem =
-      (type === "" || type === "message") &&
-      (role === "system" || role === "developer");
-
-    const directiveKey = preservedDirectiveSlotKey(item);
-    if (directiveKey !== undefined) {
-      const existingSlot = directiveSlotByKey.get(directiveKey);
-      if (existingSlot !== undefined) {
-        out[existingSlot] = raw as ResponseInputItem;
-      } else {
-        directiveSlotByKey.set(directiveKey, out.length);
-        out.push(raw as ResponseInputItem);
-      }
-      // Matches responsesToCore: additional_tools / mcp_list_tools do NOT break sysDevHead.
-      continue;
-    }
-    if (isSysDevMsgItem && sysDevHead) {
-      out.push(raw as ResponseInputItem);
-      continue;
-    }
-    sysDevHead = false;
-    if (type === "compaction" || type === "compaction_summary") {
-      if (isBiliForgedCompactionBlob(raw as Record<string, unknown>)) continue;
-      if (latestCompactionSlot >= 0) {
-        out[latestCompactionSlot] = raw as ResponseInputItem;
-      } else {
-        latestCompactionSlot = out.length;
-        out.push(raw as ResponseInputItem);
-      }
-    }
-  }
-  return out;
+  return partitionResponsesPreservedPrefix(input).prefix;
 }
 
 const EASY_INPUT_ROLES = new Set(["user", "assistant", "system", "developer"]);
