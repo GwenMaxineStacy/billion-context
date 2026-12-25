@@ -256,7 +256,7 @@ export function coreMessageIdentity(m: CoreMessage): string {
 /** Builds rows + pointer sequences. Pure: no database touched, so tests can
  *  assert the mapping itself. seq assignment: first-seen over the ordered
  *  union (pluginSnapshot first — frozen raw prefix — then fresh tail ids). */
-export function planIngest(session: LegacySessionLike): IngestPlan {
+export function planIngest(session: LegacySessionLike, preserveExistingCcr?: boolean): IngestPlan {
     const byRawRef = session.state.messageRefs.byRaw;
 
     // Pass 1: ordered union of identities (msg_id + content hash).
@@ -290,7 +290,7 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
     const pluginSnapshotSeqs = session.pluginSnapshot ? session.pluginSnapshot.map(intern) : null;
     const tailSeqs = session.lastMessages ? session.lastMessages.map(intern) : null;
 
-    return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
+    return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs, preserveExistingCcr);
 }
 
 /** #3133 fast-path planner: build the ingest plan for a session whose
@@ -355,6 +355,7 @@ export function planIngestDelta(
     },
     hasRawTail: boolean,
     head?: { msgId: string } | null,
+    preserveExistingCcr?: boolean,
 ): IngestPlan | null {
     if (session.pluginSnapshot && session.pluginSnapshot.length > 0) return null;
     // #3301: an import payload would be skipped as "trusted prefix" here — force
@@ -449,7 +450,7 @@ export function planIngestDelta(
     // holes included — folding removes log positions from the middle); the
     // delta path skips remapPlanToAbsolute by construction.
     const tailSeqs = [...trustedTailSeqs, ...appended];
-    const plan = finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
+    const plan = finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs, preserveExistingCcr);
     if (boundaryProbeIdentity !== undefined) plan.boundaryProbeIdentity = boundaryProbeIdentity;
     return plan;
 }
@@ -464,6 +465,7 @@ export function planAnchoredDelta(
     watermark: number,
     trustedTailSeqs: number[],
     deltaMessages: readonly CoreMessage[],
+    preserveExistingCcr?: boolean,
 ): IngestPlan | null {
     if (
         trustedTailSeqs.length === 0 ||
@@ -501,7 +503,7 @@ export function planAnchoredDelta(
     // #4804 anchored delta appends RAW tail messages onto the unified raw
     // transcript: tail_json MUST record tailFolded: false even if the resident
     // in-memory `session.lastMessages` had been folded between turns.
-    return finishPlan({ ...session, lastMessagesFolded: false }, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
+    return finishPlan({ ...session, lastMessagesFolded: false }, byRawRef, log, pluginSnapshotSeqs, tailSeqs, preserveExistingCcr);
 }
 
 /** #7474 window re-anchor planner: the pf-window lane persists only the
@@ -516,7 +518,7 @@ export function planAnchoredDelta(
  *  gives window plans; the sampled digest stays the backstop). Any doubt
  *  (all rows new, a tombstone, changed bytes at a stable identity) refuses
  *  to the exact full path. */
-export function planIngestReanchor(session: LegacySessionLike): IngestPlan | null {
+export function planIngestReanchor(session: LegacySessionLike, preserveExistingCcr?: boolean): IngestPlan | null {
     if (session.pluginSnapshot && session.pluginSnapshot.length > 0) return null;
     // #3301: import payloads need the full path (sweep + lowest-seq rows).
     if (session.decompositionLog && session.decompositionLog.length > 0) return null;
@@ -547,7 +549,7 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
         });
     }
     const pluginSnapshotSeqs = session.pluginSnapshot ? [] : null;
-    const plan = finishPlan(session, byRawRef, log, pluginSnapshotSeqs, log.map((e) => e.seq));
+    const plan = finishPlan(session, byRawRef, log, pluginSnapshotSeqs, log.map((e) => e.seq), preserveExistingCcr);
     plan.reanchor = true;
     return plan;
 }
@@ -563,6 +565,7 @@ function finishPlan(
     log: LogEntry[],
     pluginSnapshotSeqs: number[] | null,
     tailSeqs: number[] | null,
+    preserveExistingCcr?: boolean,
 ): IngestPlan {
     // Ref ledger: verbatim, ordered by the persisted map's key order.
     // Ghost ids (dead refs) have rows here and nowhere else — by design.
@@ -666,7 +669,7 @@ function finishPlan(
         recordedAt: session.lastSeen,
     }));
 
-    const ccrEntries: CcrEntryRow[] = session.contentStore
+    const ccrEntries: CcrEntryRow[] = session.contentStore && preserveExistingCcr !== true
         ? Object.entries(session.contentStore.byRef).map(([key, value], ord): CcrEntryRow => {
               const content = JSON.stringify(value);
               // #6785 step 6: the orig half — the kernel invariant
@@ -763,7 +766,7 @@ function finishPlan(
         // #6785 step 6: slim envelope — the column keeps key→hash only; the
         // original bytes live in the CAS behind ccr_entries and are re-fetched
         // on read (byte-identical by construction).
-        ccrJson: session.contentStore ? JSON.stringify(slimCcrEnvelope(session.contentStore)) : null,
+        ccrJson: session.contentStore && preserveExistingCcr !== true ? JSON.stringify(slimCcrEnvelope(session.contentStore)) : null,
     };
 
     return { session: sessionRow, messages, blocks, deadRefs, refs, ccrEntries, stateFields, pluginSnapshotSeqs, tailSeqs };

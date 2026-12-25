@@ -221,10 +221,17 @@ export function lazyMetadata(
 
 /** #4788 phase 2: proxies for CCR content stores currently folded away. */
 const droppedContentStoreProxies = new WeakSet<object>();
+const droppedContentStoreKnownRefs = new WeakMap<object, ReadonlySet<string>>();
 
 /** True when the record is a lazy content-store proxy currently folded away. */
 export function isDroppedContentStore(value: unknown): boolean {
     return typeof value === "object" && value !== null && droppedContentStoreProxies.has(value);
+}
+
+/** Known ref keys of a folded content-store proxy, without triggering a load. */
+export function droppedContentStoreRefs(value: unknown): ReadonlySet<string> | null {
+    if (typeof value !== "object" || value === null) return null;
+    return droppedContentStoreKnownRefs.get(value) ?? null;
 }
 
 /** #4788 phase 2 (owner decision 2026-10-31, discussion #3916-E): a session's
@@ -239,6 +246,7 @@ export function isDroppedContentStore(value: unknown): boolean {
 export function lazyContentStore(
     sessionId: string,
     loader: (id: string) => MessageContentStore | null,
+    knownRefs?: ReadonlySet<string>,
 ): MessageContentStore {
     const target: Record<string, unknown> = {};
     let dropped = true;
@@ -251,9 +259,14 @@ export function lazyContentStore(
         Object.assign(target, record);
         dropped = false;
         droppedContentStoreProxies.delete(proxy);
+        droppedContentStoreKnownRefs.delete(proxy);
     };
     const proxy = new Proxy(target, {
         get(t, prop, receiver) {
+            if (prop === "hasRef") {
+                const known = droppedContentStoreKnownRefs.get(proxy);
+                return (ref: string): boolean => !dropped || known === undefined || known.has(ref);
+            }
             ensure();
             return Reflect.get(t, prop, receiver);
         },
@@ -283,6 +296,7 @@ export function lazyContentStore(
         },
     });
     droppedContentStoreProxies.add(proxy);
+    if (knownRefs !== undefined) droppedContentStoreKnownRefs.set(proxy, knownRefs);
     return proxy as unknown as MessageContentStore;
 }
 
@@ -1356,6 +1370,7 @@ function deepSizeOf(value: unknown): number {
         if (Buffer.isBuffer(v)) return 64 + v.byteLength;
         if (v instanceof LazyBlockContents && v.isDropped) return 64; // #3050 R3 ②b: folded away — measuring must not re-materialize it
         if (droppedMetadataProxies.has(v)) return 64; // #3050 R3 ②c: same for folded metadata records
+        if (droppedContentStoreProxies.has(v)) return 64; // same for the folded CCR content-store proxy
         let bytes = 64;
         if (v instanceof Map) {
             for (const [key, item] of v) bytes += size(key) + size(item) + 32;

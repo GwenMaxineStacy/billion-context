@@ -911,6 +911,11 @@ export function noteCalibrationPair(session: Session, pair: { estimate: number; 
     if (capture?.session === session) { capture.calibration = pair; return; }
 }
 
+export function clearCalibrationPair(session: Session): void {
+    const capture = captures.getStore();
+    if (capture?.session === session) delete capture.calibration;
+}
+
 function settleImageLearning(session: Session, billedTotal: number, upstreamOrigin?: string): void {
     const capture = captures.getStore();
     const facts = capture?.session === session ? capture.imageFacts : imageFactsLastSent.get(session);

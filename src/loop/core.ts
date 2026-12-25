@@ -9,11 +9,11 @@ import { estimateCoreMessages } from "../preflight.js";
 import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
-import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteForwardedBody, noteForwardedImageFacts, settleUsageReport } from "../cache-ledger.js";
+import { clearCalibrationPair, credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, settleUsageReport } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { maybeJudgeContinuity } from "../invariant-judge.js";
 import type { SeparatorSlot } from "../server/responses-ordering.js";
-import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
+import { countImagesInParsedBody, countImagesInRawBody, imageTokensInParsedBody, imageTokensInRawBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { coreToAnthropic } from "acp-kernel/wire";
@@ -659,6 +659,19 @@ export async function* runCompressLoop(
                     fp: ctx.imageLearn.fp,
                 });
             }
+        }
+        if (typeof wireBodyStr !== "string" || !ctx.protocol) {
+            clearCalibrationPair(ctx.session);
+        } else {
+            const loopImageTokens = wireShedRewrote
+                ? imageTokensInRawBody(ctx.protocol, wireBodyStr)
+                : imageTokensInParsedBody(ctx.protocol, wireObj);
+            noteCalibrationPair(ctx.session, {
+                estimate: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, wireBodyStr),
+                imageTokens: loopImageTokens,
+                origin: ctx.upstreamOrigin,
+                model: requestModel,
+            });
         }
         // N3 (PR #4725 round-3 review): the loop lane's own sends (compression
         // re-requests, round-2+ rebuilds) were invisible to the 429 governor —

@@ -21,6 +21,7 @@ import { mkdirSync, writeFileSync, appendFileSync, readFileSync, readSync, exist
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
+import { renderCoreId } from "../msgid-pin.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
@@ -502,6 +503,18 @@ export function assertKvValueSize(namespace: string, key: string, value: unknown
     if (size > KV_VALUE_MAX_CHARS) {
         throw new Error(`[storage] kv value too large: ${namespace}|${key} = ${size} chars (max ${KV_VALUE_MAX_CHARS} — eg-plane cap: retire the payload or add a registered whitelist entry, discussions/7735)`);
     }
+}
+
+/** Archive JSON round-trips BLOBs as {type:"Buffer",data:[…]}; revive them for sqlite. */
+function reviveArchivedBlob(value: unknown): Buffer | null {
+    if (value === null || value === undefined) return null;
+    if (Buffer.isBuffer(value)) return value;
+    if (value instanceof Uint8Array) return Buffer.from(value);
+    if (typeof value === "object" && (value as { type?: unknown }).type === "Buffer" && Array.isArray((value as { data?: unknown }).data)) {
+        return Buffer.from((value as { data: number[] }).data);
+    }
+    if (typeof value === "string") return Buffer.from(value, "base64");
+    return null;
 }
 
 /** Escapes LIKE metacharacters for the ESCAPE '\\' clause used by listKv. */
@@ -1497,7 +1510,7 @@ export class UnifiedStore {
     private ingestCoreSessionOnly(
         s: SessionRow,
         input: IngestSessionInput,
-        opts?: { completeLog?: boolean; envelopeImport?: boolean },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; preserveExistingCcr?: boolean },
     ): boolean {
         this.db.transaction((): void => {
             // stored-column ∪ incoming — the applyOrphanBlocks merge minus
@@ -1577,7 +1590,7 @@ export class UnifiedStore {
                        metadata_json = CASE WHEN metadata_json IS excluded.metadata_json THEN sessions.metadata_json ELSE excluded.metadata_json END,
                        kstate_json = CASE WHEN kstate_json IS excluded.kstate_json THEN sessions.kstate_json ELSE excluded.kstate_json END,
                        tail_json = excluded.tail_json,
-                       ccr_json = CASE WHEN ccr_json IS excluded.ccr_json THEN sessions.ccr_json ELSE excluded.ccr_json END,
+                       ccr_json = CASE WHEN @preserveCcr = 1 THEN sessions.ccr_json WHEN ccr_json IS excluded.ccr_json THEN sessions.ccr_json ELSE excluded.ccr_json END,
                        last_ingested_seq = excluded.last_ingested_seq,
                        orphans_json = excluded.orphans_json`,
                 )
@@ -1601,6 +1614,7 @@ export class UnifiedStore {
                     metadataJson: s.metadataJson,
                     kstateJson,
                     tailJson: s.tailJson,
+                    preserveCcr: opts?.preserveExistingCcr === true ? 1 : 0,
                     ccrJson: s.ccrJson,
                     statsGuard: opts?.envelopeImport === true ? 1 : 0,
                     lastIngestedSeq: null,
@@ -1696,7 +1710,7 @@ export class UnifiedStore {
             boundaryProbeIdentity?: string;
             trustedTailSeqs: number[];
         },
-        opts?: { completeLog?: boolean; envelopeImport?: boolean; preserveRawTail?: boolean },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; preserveRawTail?: boolean; preserveExistingCcr?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
@@ -1987,7 +2001,7 @@ export class UnifiedStore {
                        metadata_json = CASE WHEN metadata_json IS excluded.metadata_json THEN sessions.metadata_json ELSE excluded.metadata_json END,
                        kstate_json = CASE WHEN kstate_json IS excluded.kstate_json THEN sessions.kstate_json ELSE excluded.kstate_json END,
                        tail_json = excluded.tail_json,
-                       ccr_json = CASE WHEN ccr_json IS excluded.ccr_json THEN sessions.ccr_json ELSE excluded.ccr_json END,
+                       ccr_json = CASE WHEN @preserveCcr = 1 THEN sessions.ccr_json WHEN ccr_json IS excluded.ccr_json THEN sessions.ccr_json ELSE excluded.ccr_json END,
                        last_ingested_seq = excluded.last_ingested_seq,
                        -- #6780: no same-value skip here (or for the #6325 columns): an unchanged
                        -- OVERFLOW blob (a JSON column big enough to spill onto overflow pages) is
@@ -2016,6 +2030,7 @@ export class UnifiedStore {
                     metadataJson: s.metadataJson,
                     kstateJson: s.kstateJson,
                     tailJson: s.tailJson,
+                    preserveCcr: opts?.preserveExistingCcr === true ? 1 : 0,
                     ccrJson: s.ccrJson,
                     statsGuard: opts?.envelopeImport === true ? 1 : 0,
                     lastIngestedSeq: watermark,
@@ -2655,6 +2670,7 @@ export class UnifiedStore {
             // released while nothing references them anymore (#4242
             // redirect-then-release), then the changed+new entries are
             // put+inserted.
+            if (opts?.preserveExistingCcr !== true) {
             const incomingCcr = new Map<string, CcrEntryRow>();
             for (const e of input.ccrEntries) incomingCcr.set(e.key, e);
             const storedCcr = this.db
@@ -2698,6 +2714,7 @@ export class UnifiedStore {
                 this.db
                     .prepare("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)")
                     .run(s.sessionId, e.ord, e.key, hash, orig);
+            }
             }
             return true;
         });
@@ -3375,7 +3392,10 @@ export class UnifiedStore {
             const view = egressStateView(this.db, sessionId);
             const out: Record<string, number> = {};
             for (const row of view) {
-                if (row.ts !== undefined) out[row.msgid] = row.ts;
+                if (row.ts !== undefined) {
+                    if (!(row.msgid in out)) out[row.msgid] = row.ts;
+                    if (row.partNum !== undefined) out[renderCoreId(row.msgid, row.partNum)] = row.ts;
+                }
             }
             return Object.keys(out).length > 0 ? out : null;
         } catch {
@@ -3965,6 +3985,9 @@ export class UnifiedStore {
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
+            this.refsSyncMemo.delete(sessionId);
+            this.retiredCountMemo.delete(sessionId);
+            this.ingestTouchedThisProcess.delete(sessionId);
             for (const hash of refs) this.releaseContent(hash);
             // #4796 follow-up: scoped collection over this session's own
             // released hashes (see collectZeroRefIn) — never the whole table.
@@ -4190,7 +4213,7 @@ export class UnifiedStore {
         // #4313: ts rides along so restored rows keep their wall-clock stamps.
         const messages = (this.db.prepare("SELECT seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages WHERE session_id = ? ORDER BY seq").all(sessionId) as Record<string, unknown>[]);
         const mediaMaps = (this.db.prepare("SELECT seq, media_hash FROM message_media WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
-        const blocks = (this.db.prepare("SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json FROM blocks WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
+        const blocks = (this.db.prepare("SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes, start_msgid, end_msgid FROM blocks WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const refsRows = (this.db.prepare("SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const deadRefs = (this.db.prepare("SELECT ord, ref, ref_num, recorded_at FROM dead_refs WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const ccr = (this.db.prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
@@ -4354,9 +4377,9 @@ export class UnifiedStore {
             }
             const insMedia = this.db.prepare("INSERT OR IGNORE INTO message_media (session_id, seq, media_hash) VALUES (?, ?, ?)");
             for (const mm of (dump as { mediaMaps?: Record<string, unknown>[] }).mediaMaps ?? []) insMedia.run(sessionId, mm.seq, mm.media_hash);
-            const insBlock = this.db.prepare(`INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id, block_id) DO NOTHING`);
-            for (const b of dump.blocks) insBlock.run(b.block_id, sessionId, b.ord, b.start_seq, b.end_seq, b.start_ref ?? null, b.end_ref ?? null, b.tier, b.summary_hash, b.one_hash ?? null, b.supersedes_block_id ?? null, b.active, b.created_at, b.covered_hash, b.payload_json);
+            const insBlock = this.db.prepare(`INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes, start_msgid, end_msgid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id, block_id) DO NOTHING`);
+            for (const b of dump.blocks) insBlock.run(b.block_id, sessionId, b.ord, b.start_seq, b.end_seq, b.start_ref ?? null, b.end_ref ?? null, b.tier, b.summary_hash, b.one_hash ?? null, b.supersedes_block_id ?? null, b.active, b.created_at, b.covered_hash, b.payload_json, reviveArchivedBlob(b.summary_bytes), b.start_msgid ?? null, b.end_msgid ?? null);
             const insRef = this.db.prepare("INSERT INTO refs (session_id, ord, raw_id, ref, ref_num) VALUES (?, ?, ?, ?, ?)");
             for (const r of dump.refs) insRef.run(sessionId, r.ord, r.raw_id, r.ref, r.ref_num ?? null);
             const insDead = this.db.prepare("INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES (?, ?, ?, ?, ?)");
@@ -4415,6 +4438,7 @@ export class UnifiedStore {
      *  legitimate fold's covered rows always persist here (retire-don't-delete,
      *  #4390), so only a genuinely foreign block reads zero intersection. */
     allMessageIds(sessionId: string): string[] {
+        if (!this.legacyTablesPresent) return [];
         const rows = this.db.prepare("SELECT msg_id FROM messages WHERE session_id = ?").all(sessionId) as Record<string, unknown>[];
         return rows.map((r) => r.msg_id as string);
     }
@@ -4428,7 +4452,7 @@ export class UnifiedStore {
      *  no-ops with reason 'not-found'. */
     archiveBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } {
         const row = this.db.prepare(
-            "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json FROM blocks WHERE session_id = ? AND block_id = ?",
+            "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes, start_msgid, end_msgid FROM blocks WHERE session_id = ? AND block_id = ?",
         ).get(sessionId, blockId) as Record<string, unknown> | undefined;
         if (!row) return { ok: false, reason: "not-found" };
         const exportPath = join(opts.archiveDir, UnifiedStore.BLOCK_ARCHIVE_LOG_NAME);
@@ -4494,13 +4518,14 @@ export class UnifiedStore {
                 this.putContent(body, hash);
             }
             this.db.prepare(
-                `INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id, block_id) DO NOTHING`,
+                `INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes, start_msgid, end_msgid)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id, block_id) DO NOTHING`,
             ).run(
                 dump.block.block_id as string, sessionId, dump.block.ord as number, dump.block.start_seq as number, dump.block.end_seq as number,
                 (dump.block.start_ref as number | null) ?? null, (dump.block.end_ref as number | null) ?? null, dump.block.tier as number,
                 dump.block.summary_hash as string, (dump.block.one_hash as string | null) ?? null, (dump.block.supersedes_block_id as string | null) ?? null,
                 dump.block.active as number, dump.block.created_at as number, dump.block.covered_hash as string, dump.block.payload_json as string,
+                reviveArchivedBlob(dump.block.summary_bytes), (dump.block.start_msgid as string | null) ?? null, (dump.block.end_msgid as string | null) ?? null,
             );
         });
         const kept: string[] = [];
@@ -4934,6 +4959,10 @@ export class UnifiedStore {
     counts(): Record<string, number> {
         const out: Record<string, number> = {};
         for (const t of ["sessions", "messages", "refs", "blocks", "dead_refs", "ccr_entries", "content", "checkpoints"]) {
+            if (!this.legacyTablesPresent && t !== "sessions") {
+                out[t] = 0;
+                continue;
+            }
             const row = this.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number };
             out[t] = row.n;
         }
@@ -4941,6 +4970,7 @@ export class UnifiedStore {
     }
 
     contentDedupReport(): { rows: number; bytesTotal: number; refcounted: number } {
+        if (!this.legacyTablesPresent) return { rows: 0, bytesTotal: 0, refcounted: 0 };
         const row = this.db
             .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(byte_len),0) AS b, COALESCE(SUM(refcount),0) AS r FROM content")
             .get() as { n: number; b: number; r: number };
@@ -5001,6 +5031,7 @@ export class UnifiedStore {
      *  conversation id) pair to its sessions row key. Null when the pair was
      *  never claimed. */
     lookupConversation(namespace: string, conversationId: string): string | null {
+        if (!this.legacyTablesPresent) return null;
         const row = this.db
             .prepare("SELECT session_id FROM conversations WHERE namespace = ? AND conversation_id = ?")
             .get(namespace, conversationId) as { session_id: string } | undefined;
@@ -5010,6 +5041,7 @@ export class UnifiedStore {
     /** All identity bindings, optionally filtered by namespace (test/web
      *  consumption face). */
     listConversationBindings(namespace?: string): { namespace: string; conversationId: string; sessionId: string; claimedAt: number }[] {
+        if (!this.legacyTablesPresent) return [];
         const rows = (namespace === undefined
             ? this.db.prepare("SELECT namespace, conversation_id, session_id, claimed_at FROM conversations ORDER BY namespace, conversation_id").all()
             : this.db
@@ -5031,6 +5063,45 @@ export class UnifiedStore {
      *  count, so a leading block with neither defers to the next block
      *  (the MySQL sibling query carries the same filter). */
     sessionSummaries(): SessionSummaryRow[] {
+        if (!this.legacyTablesPresent) {
+            const simple = this.db
+                .prepare(
+                    `SELECT s.session_id AS sessionId, s.host_title AS hostTitle, s.title AS title, s.label AS label,
+                            s.protocol AS protocol, s.origin AS origin, s.namespace AS namespace, s.stats_json AS statsJson,
+                            s.status AS status, s.updated_at AS updatedAt
+                       FROM sessions s`,
+                )
+                .all() as Array<{
+                sessionId: string; hostTitle: string | null; title: string | null; label: string | null;
+                protocol: string | null; origin: string | null; namespace: string; statsJson: string;
+                status: string; updatedAt: number;
+            }>;
+            return simple.map((r) => {
+                let contextTokens: number | undefined;
+                try {
+                    const v = (JSON.parse(r.statsJson) as { contextTokens?: unknown }).contextTokens;
+                    if (typeof v === "number" && Number.isFinite(v)) contextTokens = v;
+                } catch {
+                    /* malformed stats: leave undefined, same as a missing field */
+                }
+                return {
+                    sessionId: r.sessionId,
+                    title: r.hostTitle ?? r.title ?? undefined,
+                    label: r.label ?? undefined,
+                    protocol: r.protocol ?? undefined,
+                    origin: r.origin ?? undefined,
+                    namespace: r.namespace,
+                    blocks: 0,
+                    latestBlockAt: undefined,
+                    contextTokens,
+                    status: r.status,
+                    updatedAt: r.updatedAt,
+                    hostTitle: r.hostTitle ?? undefined,
+                    firstTopic: undefined,
+                    firstSummary: undefined,
+                };
+            });
+        }
         const rows = this.db
             .prepare(
                 `WITH bl AS (
@@ -5222,6 +5293,7 @@ export class UnifiedStore {
     /** Scalar drift arbitration without reading or decoding block CAS views.
      *  Count rows even when the session header is absent, as getBlocks does. */
     activeBlockCount(sessionId: string): number {
+        if (!this.legacyTablesPresent) return 0;
         const row = this.db.prepare("SELECT COUNT(*) AS n FROM blocks WHERE session_id = ? AND active = 1")
             .get(sessionId) as { n: number };
         return row.n;
@@ -5229,6 +5301,23 @@ export class UnifiedStore {
 
     /** Small arbitration fields for lazy reads; no serialized session surfaces. */
     getLoadHeader(sessionId: string): { requests: number; nextBlockId: number; activeBlockCount: number; mappedRefCount: number } | null {
+        if (!this.legacyTablesPresent) {
+            const simple = this.db
+                .prepare("SELECT next_block_id, stats_json FROM sessions WHERE session_id = ?")
+                .get(sessionId) as { next_block_id: number; stats_json: string } | undefined;
+            if (!simple) return null;
+            try {
+                const stats = JSON.parse(simple.stats_json) as { requests?: unknown };
+                return {
+                    requests: Number(stats.requests ?? 0),
+                    nextBlockId: simple.next_block_id,
+                    activeBlockCount: 0,
+                    mappedRefCount: 0,
+                };
+            } catch {
+                return null;
+            }
+        }
         const row = this.db.prepare(`
             SELECT next_block_id, stats_json,
                 (SELECT COUNT(*) FROM blocks WHERE session_id = ? AND active = 1) AS active_blocks,
@@ -5267,6 +5356,7 @@ export class UnifiedStore {
      *  decoding (storage-bounded-load / issue4739-storage-read-snapshot pin
      *  this shape). */
     getBlockContents(sessionId: string, opts: { limit: number; offset?: number }): Pick<BlockRow, "blockId" | "summary" | "one">[] {
+        if (!this.legacyTablesPresent) return [];
         const rows = this.db.prepare(`SELECT b.block_id, b.one_hash, COALESCE(b.summary_bytes, s.bytes) AS summary_bytes, o.bytes AS one_bytes
             FROM (SELECT block_id, ord, summary_hash, one_hash, summary_bytes FROM blocks
                 WHERE session_id = ? ORDER BY ord, block_id LIMIT ? OFFSET ?) b
@@ -5324,6 +5414,7 @@ export class UnifiedStore {
      *  stay on their legacy refs (kept honestly instead of re-bound wrongly). */
     /** #4316 PR3/3: live (non-retired) row count. */
     liveRowCount(sessionId: string): number {
+        if (!this.legacyTablesPresent) return 0;
         const row = this.db
             .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND retired_at IS NULL")
             .get(sessionId) as Record<string, unknown>;
@@ -5344,6 +5435,7 @@ export class UnifiedStore {
     }
 
     seqByRaw(sessionId: string): Map<string, number> {
+        if (!this.legacyTablesPresent) return new Map();
         const rows = this.db
             .prepare(
                 "SELECT msg_id, MIN(seq) AS seq, COUNT(*) AS n FROM messages WHERE session_id = ? AND retired_at IS NULL GROUP BY msg_id",
@@ -5523,6 +5615,7 @@ export class UnifiedStore {
      *  BYTES never ride the outbound — loading them per request is pure read
      *  amplification on big folded sessions. */
     messageIdRows(sessionId: string): { seq: number; msgId: string; ts: number | null }[] {
+        if (!this.legacyTablesPresent) return [];
         const rows = this.db
             .prepare("SELECT seq, msg_id, ts FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq")
             .all(sessionId) as Record<string, unknown>[];
@@ -5534,6 +5627,7 @@ export class UnifiedStore {
      *  are merged before querying the uncovered gaps in bounded batches.
      *  Empty interval list = every live row. */
     uncoveredRows(sessionId: string, intervals: readonly [number, number][]): (MessageRow & { contentHash: string })[] {
+        if (!this.legacyTablesPresent) return [];
         const merged: [number, number][] = [];
         for (const [start, end] of [...intervals].sort((a, b) => a[0] - b[0])) {
             if (start > end) continue;

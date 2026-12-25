@@ -134,6 +134,7 @@ export function contentStoreOf(session: Session): MessageContentStore {
  *  only when new entries appeared, so a no-growth turn costs nothing. */
 export function adoptContentStore(session: Session, store: MessageContentStore): void {
     const prev = session.contentStore;
+    if (store === prev) return;
     // #4788 phase-2 dropped prev can be a lazy re-materialize proxy whose disk
     // proof vanished after the drop (envelope lost/corrupted). Touching it
     // throws by design (#2674 payload-first discipline) — but nothing READABLE

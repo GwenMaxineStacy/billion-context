@@ -11,8 +11,12 @@ import { imageRescaleMaxDim } from "./knobs.js";
 import { applyImageRescaleItems } from "./image-rescale.js";
 import { executeProxyToolAsync, buildVisibilityMarker } from "./loop/core.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
-import { mergeAdjacentConfigurationUpdates } from "./responses-tool-output.js";
-import { type ResponseInputItem } from "acp-kernel/wire";
+import { mergeAdjacentConfigurationUpdates, responsesToCoreWithToolImages as responsesToCore } from "./responses-tool-output.js";
+import { type ResponseInputItem, type ResponsesRequestBody } from "acp-kernel/wire";
+import { clearCalibrationPair, noteCalibrationPair } from "./cache-ledger.js";
+import { estimateCoreMessages } from "./preflight.js";
+import { estimateWireOverhead } from "./server/budget.js";
+import { imageTokensInParsedBody } from "./image-tokens.js";
 import { MAX_LOOP_ROUNDS } from "./loop/index.js";
 import { stripResponsesText } from "./loop/tag-echo-filter.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
@@ -28,6 +32,8 @@ interface CompressLoopResponsesCtx {
     log: (msg: string) => void;
     /** Resolved upstream proxy URL (http://host:port) or undefined for direct. */
     proxyUrl?: string;
+    /** Upstream origin of the loop's re-requests, for estimate calibration. */
+    upstreamOrigin?: string;
     textProtocol?: boolean;
     /** #862: when `false`, suppress 📦/❌ visibility markers (same contract as
      *  LoopCtx.visibilityMarkers). Default (undefined) keeps markers on. */
@@ -222,6 +228,27 @@ export async function compressLoopResponsesJson(
         // signature covers the shipped bytes.
         if (requestOptions.egress) roundBody = await requestOptions.egress(roundBody);
         requestOptions.resign?.(requestOptions.headers, roundBody);
+        let calibrationBody: Record<string, unknown> | null = null;
+        try {
+            calibrationBody = typeof roundBody === "string" ? JSON.parse(roundBody) as Record<string, unknown> : null;
+        } catch {
+            calibrationBody = null;
+        }
+        if (calibrationBody === null) {
+            clearCalibrationPair(ctx.session);
+        } else {
+            try {
+                const msgs = responsesToCore(calibrationBody as unknown as ResponsesRequestBody).msgs;
+                noteCalibrationPair(ctx.session, {
+                    estimate: estimateCoreMessages(msgs) + estimateWireOverhead("responses", roundBody),
+                    imageTokens: imageTokensInParsedBody("responses", calibrationBody),
+                    origin: ctx.upstreamOrigin,
+                    model: typeof calibrationBody.model === "string" && calibrationBody.model !== "" ? calibrationBody.model : undefined,
+                });
+            } catch {
+                clearCalibrationPair(ctx.session);
+            }
+        }
         const result = await fetchWithRetry(requestOptions.url, {
             method: "POST",
             headers: requestOptions.headers,

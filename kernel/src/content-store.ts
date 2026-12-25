@@ -52,6 +52,9 @@ export interface MessageContentStore {
   byHash: Record<string, string>;
   /** Per-ref index: ref → entry. Append-only; first write wins. */
   byRef: Record<string, StoredEntry>;
+  /** Optional cheap existence probe for lazily-proxied stores: lets callers
+   *  skip a byRef read (and the proxy's hydration) for refs known absent. */
+  hasRef?(ref: string): boolean;
 }
 
 export interface StoreSpec {

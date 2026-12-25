@@ -24,3 +24,9 @@ tests/fixtures/vertex-anthropic/* text eol=lf
 # default autocrlf=true rewrote whole files to CRLF on commit (a +18-line docs
 # PR landed as +1509/-1489). Pin LF so Windows-side edits stay line-accurate.
 docs/**/*.md text eol=lf
+
+# Website config reference seeds and generated assets are parsed/emitted
+# byte-exactly by tools/gen-config-docs.mjs; pin LF so Windows autocrlf
+# checkouts do not break the docs-coverage seed parser or inject CRLF diffs.
+website/config-reference/*.yaml text eol=lf
+website/**/*.{js,html,css} text eol=lf

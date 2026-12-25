@@ -350,19 +350,6 @@ export function buildCompressibleRanges(
   for (const msg of messages) {
     msgIndex++;
     const ref = state.messageRefs.byRaw[msg.id];
-    if (!ref || ref === "BLOCKED") {
-      // Unrecoverable media without a numeric ref must open a real group gap
-      // as well as a hard merge gap so no range ever spans across it.
-      // Protected tools / BLOCKED compress pairs keep array-adjacency bridging
-      // (aligning with report.ts #7536 and filterProtectedToolMessages carving)
-      // while recording hardGapSinceCompressible for unrefed items.
-      if (hasUnrecoverableMediaPayload(msg)) {
-        skipSinceCompressible = true;
-        skipSinceProtected = true;
-      }
-      hardGapSinceCompressible = true;
-      continue;
-    }
     if (isSyntheticOrPruned(msg, covered)) {
       skipSinceCompressible = true;
       skipSinceProtected = true;
@@ -408,18 +395,29 @@ export function buildCompressibleRanges(
       ) ||
       isMessageLatestProtected(msg, latest)
     ) {
-      protectedMsgs.push({
-        ref,
-        gapBefore: skipSinceProtected,
-        tokens: countMessageTokens(msg, countTokens),
-        tools: msg.toolName ? [msg.toolName] : [],
-        index: msgIndex,
-      });
+      if (ref && ref !== "BLOCKED") {
+        protectedMsgs.push({
+          ref,
+          gapBefore: skipSinceProtected,
+          tokens: countMessageTokens(msg, countTokens),
+          tools: msg.toolName ? [msg.toolName] : [],
+          index: msgIndex,
+        });
+      }
       skipSinceProtected = false;
+      // Protected exchanges stay array-adjacent: a spanning range carves them
+      // out at apply time (filterProtectedToolMessages / #2672), so the
+      // segmentation contract keeps them inside one contiguous range. Do not
+      // open a gap here or every protected tool round would fragment ranges.
+      // Leave hardGapSinceCompressible untouched — a protected gap following
+      // a hard gap stays hard.
+      continue;
+    }
+
+    if (!ref || ref === "BLOCKED") {
       skipSinceCompressible = true;
-      // Protected-exchange skip: the ONLY bridge-able skip class (see the
-      // hardGapSinceCompressible doc). Leave hardGapSinceCompressible
-      // untouched — a protected gap following a hard gap stays hard.
+      skipSinceProtected = true;
+      hardGapSinceCompressible = true;
       continue;
     }
 

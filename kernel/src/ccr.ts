@@ -514,6 +514,15 @@ export function storeLargeResults(
     )
       return message;
     if (!ref || ref === BLOCKED_REF) return message;
+    const tokens = input.countTokens(text);
+    if (tokens < cfg.minToolTokens) {
+      // Raw retransmission of an already-stored ref re-projects its placeholder
+      // byte-identically even when the caller's reported count is small. On a
+      // lazily-proxied store, hasRef() answers without hydrating; a ref known
+      // absent cannot have been stored, so skip the byRef read entirely.
+      if (current.hasRef !== undefined && !current.hasRef(ref)) return message;
+      if (current.byRef[ref] === undefined) return message;
+    }
     const existing = current.byRef[ref];
     if (existing) {
       return {
@@ -527,8 +536,6 @@ export function storeLargeResults(
         ),
       };
     }
-    const tokens = input.countTokens(text);
-    if (tokens < cfg.minToolTokens) return message;
     const kind = classifyKind(toolName);
     const head = normalizeHead(text, cfg.maxHeadChars);
     const command = extractCommand(

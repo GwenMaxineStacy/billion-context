@@ -51,6 +51,11 @@ import { proxyDispatcher } from "./upstream-proxy.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { executeAnthropicProxyTool, type RewriteCtx } from "./stream.js";
+import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
+import { clearCalibrationPair, noteCalibrationPair } from "./cache-ledger.js";
+import { estimateCoreMessages } from "./preflight.js";
+import { estimateWireOverhead } from "./server/budget.js";
+import { imageTokensInParsedBody } from "./image-tokens.js";
 
 interface Block {
     type?: string;
@@ -63,6 +68,8 @@ interface CompressLoopAnthropicOptions {
     signal?: AbortSignal;
     /** Resolved upstream proxy URL (http://host:port) or undefined for direct. */
     proxyUrl?: string;
+    /** Upstream origin of the loop's re-requests, for estimate calibration. */
+    upstreamOrigin?: string;
 }
 
 interface CompressLoopAnthropicRequestOptions {
@@ -146,6 +153,27 @@ export async function compressLoopAnthropicJson(
         // signature covers the shipped bytes.
         if (requestOptions.egress) roundBody = await requestOptions.egress(roundBody);
         requestOptions.resign?.(requestOptions.headers, roundBody);
+        let calibrationBody: Record<string, unknown> | null = null;
+        try {
+            calibrationBody = typeof roundBody === "string" ? JSON.parse(roundBody) as Record<string, unknown> : null;
+        } catch {
+            calibrationBody = null;
+        }
+        if (calibrationBody === null) {
+            clearCalibrationPair(session);
+        } else {
+            try {
+                const msgs = anthropicToCore(calibrationBody as unknown as AnthropicRequestBody).msgs;
+                noteCalibrationPair(session, {
+                    estimate: estimateCoreMessages(msgs) + estimateWireOverhead("anthropic", roundBody),
+                    imageTokens: imageTokensInParsedBody("anthropic", calibrationBody),
+                    origin: options.upstreamOrigin,
+                    model: typeof calibrationBody.model === "string" && calibrationBody.model !== "" ? calibrationBody.model : undefined,
+                });
+            } catch {
+                clearCalibrationPair(session);
+            }
+        }
         log(`[acp-proxy: non-stream anthropic proxy-tool round ${round}; re-requesting so the model sees the result]`);
         const result = await fetchWithRetry(
             requestOptions.url,

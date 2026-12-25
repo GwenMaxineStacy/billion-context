@@ -1990,6 +1990,40 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                                     } catch { acceptedParsed = null; }
                                     const acceptedArr = acceptedParsed !== null ? (acceptedParsed.messages ?? acceptedParsed.input ?? acceptedParsed.contents) : null;
                                     noteForwardedBody(prepared.session, acceptedStr, Array.isArray(acceptedArr) ? acceptedArr.length : null, credentialFingerprint(headers), generationParamFp(acceptedParsed));
+                                    const billingRouteUrl = route?.rewrittenUrl ?? upstreamUrl;
+                                    const acceptedEst = outboundContextEstimates(prepared, acceptedStr, opts, billingRouteUrl, acceptedParsed);
+                                    const kFactor = currentCalibrationFactor(prepared.session.stats, prepared.session.metadata?.lastModel);
+                                    const scaledText = applyEstimateCalibration(acceptedEst.textOverhead, kFactor, prepared.session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamUrl));
+                                    noteOutboundContextEstimates(prepared.session, {
+                                        upperBound: acceptedEst.upperBound,
+                                        scaledText,
+                                        imageTokens: acceptedEst.imageTokens,
+                                        calibrated: scaledText !== acceptedEst.textOverhead,
+                                    });
+                                    noteCalibrationPair(prepared.session, {
+                                        estimate: acceptedEst.textOverhead,
+                                        imageTokens: acceptedEst.imageTokens,
+                                        origin: normalizeUpstreamOrigin(upstreamUrl),
+                                        model: typeof acceptedParsed?.model === "string" && acceptedParsed.model !== "" ? acceptedParsed.model : (prepared.model ?? prepared.google?.model),
+                                    });
+                                    let nImages = 0;
+                                    try {
+                                        if (prepared.protocol) {
+                                            nImages = acceptedParsed !== null
+                                                ? countImagesInParsedBody(prepared.protocol, acceptedParsed)
+                                                : countImagesInRawBody(prepared.protocol, wireBody);
+                                        }
+                                    } catch { /* unparseable — no image facts */ }
+                                    if (nImages > 0) {
+                                        const learnUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
+                                        const msgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+                                        noteForwardedImageFacts(prepared.session, {
+                                            nImages,
+                                            textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, acceptedParsed ?? wireBody),
+                                            host: upstreamHost(learnUpstream),
+                                            fp: `${imageBillingFor(opts, learnUpstream)}:${imageTokenCapFor(opts, learnUpstream)}`,
+                                        });
+                                    }
                                 }
                                 log("info", `[${s.id}] context overflow — refolded and re-sent within the same request, upstream accepted (#1195)`);
                             }
@@ -2884,7 +2918,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     const visibilityMarkers = resolveCompress(opts.routes, route?.rewrittenUrl, (requestBody as { model?: string }).model, opts.compress).visibilityMarkers ?? true;
                     json = await compressLoopResponsesJson(
                         json,
-                        { core, config, messages: prepared.originalMessages, session: prepared.session, log: ctx.log, proxyUrl, textProtocol: true, visibilityMarkers, signal: clientAbort.signal },
+                        { core, config, messages: prepared.originalMessages, session: prepared.session, log: ctx.log, proxyUrl, upstreamOrigin: targetOrigin, textProtocol: true, visibilityMarkers, signal: clientAbort.signal },
                         requestBody,
                         { url: upstreamUrl, headers: requestHeaders, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", requestHeaders) },
                     );
@@ -2903,7 +2937,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     json = await compressLoopAnthropicJson(
                         json,
                         ctx,
-                        { proxyUrl, signal: clientAbort.signal },
+                        { proxyUrl, upstreamOrigin: targetOrigin, signal: clientAbort.signal },
                         requestBody,
                         { url: upstreamUrl, headers: anthropicReqHeaders, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", anthropicReqHeaders) },
                     );

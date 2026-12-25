@@ -379,6 +379,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             // keeps part_num via applyOpsToState, but every in-memory consumer
             // of egressAppendTurn's return value saw a part-less row).
             if (op.partNum !== undefined) entry.partNum = op.partNum;
+            if (op.sysIn !== undefined) entry.sysIn = op.sysIn;
             view.splice(at + 1, 0, entry);
         } else if (op.type === "D") {
             const s = idxOf(op.start);
@@ -398,7 +399,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             // Cross-check: the flow row's msgid column must name the same
             // row the rid resolves to — a stale column is corruption.
             if (row.msgid !== op.msgid) throw new EgressStateCorruptError(sessionId, `update rid ${op.rid} points at msgid ${row.msgid}, not ${op.msgid}`);
-            view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}) };
+            view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}), ...(op.sysIn !== undefined ? { sysIn: op.sysIn } : {}) };
         }
     }
     return view;

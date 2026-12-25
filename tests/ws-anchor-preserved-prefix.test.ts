@@ -540,7 +540,7 @@ test("UnifiedShadow.record preserves existing unfolded raw tail_json and delta w
         metadata: { tag: "after-fold" },
         lastMessages: rawMsgs.slice(-2),
         lastMessagesFolded: true,
-      } as never);
+      } as never, undefined, undefined, { preserveStoredRawTail: true });
 
       shadow.record({
         ...base,
@@ -548,7 +548,7 @@ test("UnifiedShadow.record preserves existing unfolded raw tail_json and delta w
         metadata: { tag: "after-delta-usage" },
         lastMessages: undefined,
         lastMessagesFolded: undefined,
-      } as never);
+      } as never, undefined, undefined, { preserveStoredRawTail: true });
 
       const syncStore = (shadow as unknown as { sync: { ingestWatermark: (id: string) => { seq: number; tailSeqs: number[] } | null; getSessionRow: (id: string) => { metadataJson: string } | null } }).sync;
       const mark = syncStore.ingestWatermark("preserve-raw-sess");

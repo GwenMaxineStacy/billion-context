@@ -2,6 +2,8 @@ import {
     BLOCKED_REF,
     countMessageTokens,
     defaultCountTokens,
+    effectiveMessageChars,
+    effectiveMessageTokens,
     hasMediaPayload,
     viableRanges,
     type CompressionCore,
@@ -795,8 +797,18 @@ function mergeSubMinimumFragments(
     if (minChars <= 0 || spans.length === 0) return spans;
     const chars = (s: [number, number]) => {
         let total = 0;
-        for (let i = s[0]; i <= s[1]; i++) total += (messages[i]?.text ?? "").length;
+        for (let i = s[0]; i <= s[1]; i++) {
+            const m = messages[i];
+            total += m !== undefined ? effectiveMessageChars(m) : 0;
+        }
         return total;
+    };
+    const hasCoveredBetween = (from: number, to: number): boolean => {
+        if (!isCoveredIdx) return false;
+        for (let i = from; i <= to; i++) {
+            if (isCoveredIdx(i)) return true;
+        }
+        return false;
     };
     const out: Array<[number, number]> = [];
     let fragStart = -1;
@@ -816,7 +828,9 @@ function mergeSubMinimumFragments(
         // the covered boundary would fold covered content into a new range —
         // worse than the churn.
         // A trailing fragment (nothing ahead to swallow it) folds backward.
-        if (chars(run) < minChars && out.length > 0) out[out.length - 1]![1] = run[1];
+        if (chars(run) < minChars && out.length > 0 && !hasCoveredBetween(out[out.length - 1]![1] + 1, run[0] - 1)) {
+            out[out.length - 1]![1] = run[1];
+        }
         else out.push(run);
         fragStart = -1;
     }
@@ -842,7 +856,7 @@ function splitChunks(
         let total = 0;
         let last = cur;
         for (let i = cur; i <= endIdx; i++) {
-            const t = countText(messages[i].text ?? "");
+            const t = effectiveMessageTokens(messages[i], countText);
             if (total + t > budget && i > cur && (minUnits <= 0 || total >= minUnits)) break;
             total += t;
             last = i;
@@ -2822,7 +2836,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // char count against it instead of the token-based credit.
             const compressed = deps.session.stats.compressCreditTokens - creditBefore;
             const folded = baselineKnown ? compressed : coveredMessageChars(messages, effectiveMessageIds);
-            currentTokens = Math.max(0, currentTokens - folded + countText(summary));
+            const summaryTokens = countText(summary);
+            const saved = Math.max(0, folded - summaryTokens);
+            currentTokens = Math.max(0, currentTokens - folded + summaryTokens);
+            result.payloadEstimate = Math.max(0, result.payloadEstimate - saved);
+            decisionTokens = Math.max(0, decisionTokens - saved);
             // The apply path (stream.ts applyRanges) already netted the gross
             // fold out of lastInputTokens and credited compressCreditTokens;
             // add the re-entering summary's cost back so the baseline tracks
@@ -3833,7 +3851,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             break;
         }
     }
-    if (currentTokens >= limit && !failure) {
+    if (currentTokens + viewDeltaCorrection >= limit && !failure) {
         // #2952 Design A: last-resort bounded tier-distillation recovery before any
         // exhaustion verdict is final. Reached from a deferred futility gate, a
         // deferred mid-walk bail, or natural walk exhaustion alike — exactly one
@@ -3850,7 +3868,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 failure = { kind: "exhausted", detail: rec.honestDetail };
             }
         }
-        if (currentTokens >= limit && !failure) {
+        if (currentTokens + viewDeltaCorrection >= limit && !failure) {
             // #726: carry the most recent unusable-summary diagnosis into the
             // fail-fast message — "no range could be compressed" with no reason is
             // undiagnosable from the client side.
@@ -3887,7 +3905,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // #4288: a fit-forward exit outranks the stale-floored currentTokens —
     // the payload fits by its own estimate and the caller forwards it; an
     // exhausted verdict here would report a marathon that did not happen.
-    if ((currentTokens >= limit && !fitExitForward) || failure?.kind === "aborted") result.failure = failure;
+    if ((currentTokens + viewDeltaCorrection >= limit && !fitExitForward) || failure?.kind === "aborted") {
+        result.failure = failure;
+    }
     // #3146: both regimes judge fit on the calibrated CJK-aware estimate — the
     // char-count upper bound was the trigger arm, never the reject-forward gate.
     // #5974: corrected scale — fitsWindow must reflect the predicted OUTBOUND size, not just the blind view.

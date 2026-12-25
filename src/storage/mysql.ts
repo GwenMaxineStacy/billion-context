@@ -704,7 +704,7 @@ export class MysqlBackend implements StorageBackend {
     async ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] },
-        opts?: { completeLog?: boolean },
+        opts?: { completeLog?: boolean; preserveExistingCcr?: boolean; preserveRawTail?: boolean },
     ): Promise<boolean> {
         return this.ingestSessionOn(input, delta, opts);
     }
@@ -712,13 +712,13 @@ export class MysqlBackend implements StorageBackend {
     private async ingestSessionOn(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] },
-        opts?: { completeLog?: boolean },
+        opts?: { completeLog?: boolean; preserveExistingCcr?: boolean; preserveRawTail?: boolean },
         connection?: PoolConnection,
     ): Promise<boolean> {
         const s = { ...input.session, tailJson: input.session.tailJson };
         const ingest = async (c: PoolConnection): Promise<boolean> => {
-            let messages: MessageRow[];
-            let watermark: number | null;
+            let messages: MessageRow[] = [];
+            let watermark: number | null = null;
             if (delta) {
                 const probe = await this.probeIngestBoundaryOn(c, s.sessionId, delta.trustedSeq);
                 const boundaryMatches = probe !== null && probe.msgId === delta.boundaryMsgId && (
@@ -752,6 +752,35 @@ export class MysqlBackend implements StorageBackend {
                 });
                 watermark = messages.length > 0 ? messages[messages.length - 1].seq : delta.trustedSeq;
             } else {
+                let preservedRawTail = false;
+                if (opts?.preserveRawTail === true) {
+                    const existingRows = (await c.query(
+                        "SELECT tail_json, last_ingested_seq FROM sessions WHERE session_id = ?",
+                        [s.sessionId],
+                    )) as unknown as Row[][];
+                    const existingRow = existingRows[0]?.[0];
+                    if (existingRow?.tail_json) {
+                        try {
+                            const existingTail = JSON.parse(str(existingRow.tail_json)) as { tailSeqs?: unknown; tailFolded?: unknown };
+                            const incomingTail = JSON.parse(s.tailJson) as { tailSeqs?: unknown; tailFolded?: unknown; pluginSnapshotSeqs?: unknown };
+                            if (
+                                existingTail.tailFolded !== true &&
+                                Array.isArray(existingTail.tailSeqs) &&
+                                existingTail.tailSeqs.length > 0 &&
+                                (incomingTail.tailSeqs === null || incomingTail.tailFolded === true) &&
+                                incomingTail.pluginSnapshotSeqs === null
+                            ) {
+                                s.tailJson = str(existingRow.tail_json);
+                                messages = [];
+                                watermark = existingRow.last_ingested_seq === null || existingRow.last_ingested_seq === undefined ? null : num(existingRow.last_ingested_seq);
+                                preservedRawTail = true;
+                            }
+                        } catch {
+                            // Unparseable tail_json → fall through to full remap.
+                        }
+                    }
+                }
+                if (!preservedRawTail) {
                 // Remapping mutates tailJson; persist the same session object
                 // it updates, not the caller's separate plan-space snapshot.
                 const full = await this.remapPlanToAbsoluteOn(c, { ...input, session: s });
@@ -798,6 +827,7 @@ export class MysqlBackend implements StorageBackend {
                         }
                     }
                 }
+                }
             }
             // Preserve the established lineage as a pair. MySQL evaluates
             // assignments left-to-right: inspect the OLD parent for the fork
@@ -826,7 +856,7 @@ export class MysqlBackend implements StorageBackend {
                    metadata_json = VALUES(metadata_json),
                    kstate_json = VALUES(kstate_json),
                    tail_json = VALUES(tail_json),
-                   ccr_json = VALUES(ccr_json),
+                   ccr_json = IF(?, ccr_json, VALUES(ccr_json)),
                    last_ingested_seq = VALUES(last_ingested_seq)`,
                 [
                     s.sessionId,
@@ -848,6 +878,7 @@ export class MysqlBackend implements StorageBackend {
                     s.metadataJson,
                     s.kstateJson,
                     s.tailJson,
+                    opts?.preserveExistingCcr === true ? 1 : 0,
                     s.ccrJson ?? null,
                     watermark,
                 ],
@@ -1124,6 +1155,7 @@ export class MysqlBackend implements StorageBackend {
             }
             // #5744 (mirror of store.ts): diff instead of DELETE-all +
             // re-INSERT-all; unchanged entries skip the CAS round-trips.
+            if (opts?.preserveExistingCcr !== true) {
             const incomingCcr = new Map<string, CcrEntryRow>();
             for (const e of input.ccrEntries) incomingCcr.set(e.key, e);
             const storedCcrRows = (await c.query(
@@ -1172,6 +1204,7 @@ export class MysqlBackend implements StorageBackend {
                     "INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)",
                     [s.sessionId, e.ord, e.key, hash, orig],
                 );
+            }
             }
             return true;
         };

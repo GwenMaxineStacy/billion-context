@@ -38,7 +38,7 @@ import { markDirty } from "./session.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
 import { restampRefsToLedger, restampContentStore } from "acp-kernel";
-import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
+import { LazyBlockContents, droppedContentStoreRefs, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
@@ -629,6 +629,11 @@ export class SessionStore {
     private readonly committedMetaFp = new Map<string, string>();
     /** #4788 D1-A: hard-cap warn timestamp per id (60 s throttle). */
     private readonly capWarnAt = new Map<string, number>();
+    /** Live sessions whose resident fields were folded to lazy proxies. Used
+     *  to re-materialize them before the sidecar closes: pure-SQLite mode has
+     *  no JSON envelope fallback, so a held session read after closeQuietly
+     *  would hit "database is not open" and lose metadata/blockContents. */
+    private readonly droppedResidentSessions = new Set<WeakRef<Session>>();
     private readonly debounceMs: number;
 
     constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow }) {
@@ -3227,6 +3232,9 @@ export class SessionStore {
      *  chain last wrote (or converged to), and the in-process comparison
      *  below (monotonic counters, same session object) is sufficient. */
     private staleDiskPayload(incoming: PersistedSession): PersistedSession | null {
+        // #7474 P2: egress-frozen projections are not ingested, so the
+        // stale-disk guard has nothing to protect — skip the full envelope read.
+        if (this.recordEgressProjectionFrozen(incoming)) return null;
         if (this.ownershipFastPath(incoming)) return null;
         this.staleGuardFullReads++;
         const envelope = this.loadEnvelope(incoming.id, incoming.meta);
@@ -3285,13 +3293,18 @@ export class SessionStore {
         const incRequests = incoming.stats?.requests ?? incoming.requests ?? 0;
         const incBlocks = incoming.state?.nextBlockId ?? 0;
         if (incRequests < own.requests || incBlocks < own.nextBlockId) return false;
-        let row: { requests: number; nextBlockId: number } | null = null;
-        try {
-            row = shadow.sessionCounters(incoming.id);
-        } catch {
-            return false; // sidecar hiccup — full read decides
+        // #7474 P2: an egress-frozen projection stops updating sessions stats,
+        // so the frozen row counters legitimately trail ownCommit. Skip the
+        // comparison for those sessions; everything else still demands equality.
+        if (!this.recordEgressProjectionFrozen(incoming)) {
+            let row: { requests: number; nextBlockId: number } | null = null;
+            try {
+                row = shadow.sessionCounters(incoming.id);
+            } catch {
+                return false; // sidecar hiccup — full read decides
+            }
+            if (!row || row.requests !== own.requests || row.nextBlockId !== own.nextBlockId) return false;
         }
-        if (!row || row.requests !== own.requests || row.nextBlockId !== own.nextBlockId) return false;
         // #5805: index-only saves (writerOff, or a per-session envelope freeze)
         // never touch the file, so "written" never exists and the proof below
         // would fall back to the expensive full read on EVERY save — on a
@@ -3395,10 +3408,16 @@ export class SessionStore {
                 // which the delta path already routes to the full ingest.
                 const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
                 if (!this.egressProjectionFrozen(session)) {
+                    const liveCcr = this.shadowLiveCcr(session);
                     this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                         tail && tail.length > 0
                             ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                            : undefined, session.contentStore ?? undefined);
+                            : undefined,
+                        liveCcr,
+                        {
+                            preserveStoredRawTail: this.shadowPreserveStoredRawTail(session),
+                            preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
+                        });
                 }
                 this.noteOwnCommit(session.id, record);
                 return record;
@@ -3550,8 +3569,43 @@ export class SessionStore {
      *  rollback resumes normal ingest at once. The JSON envelope (where
      *  active) keeps flowing — only the unified legs are skipped. */
     private egressProjectionFrozen(session: Session): boolean {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return false;
+        // Reading a folded metadata proxy would re-materialize the very record
+        // resident-field discharge just freed; frozen sessions never drop it.
         if (isDroppedMetadata(session.metadata)) return false;
-        return session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
+        try {
+            return (session.metadata as Record<string, unknown> | undefined)?.["egressAuthority"] === true && egressPlaneGateOn();
+        } catch {
+            return false;
+        }
+    }
+
+    /** Read-side twin of egressProjectionFrozen for a record being built (the
+     *  stale-disk guard only has the PersistedSession, not the live Session). */
+    private recordEgressProjectionFrozen(incoming: PersistedSession): boolean {
+        const meta = incoming.metadata as Record<string, unknown> | undefined;
+        return meta?.["egressAuthority"] === true && egressPlaneGateOn();
+    }
+
+    /** Live CCR store only when it is resident or has unsaved growth. A
+     *  folded-clean lazy proxy must not be handed to the shadow: touching it
+     *  hydrates the whole CAS store just to rebuild bytes already on disk. */
+    private shadowLiveCcr(session: Session): MessageContentStore | undefined {
+        const store = session.contentStore;
+        if (!store) return undefined;
+        if (isDroppedContentStore(store) && session.contentStoreDirty !== true) return undefined;
+        return store;
+    }
+
+    private shadowPreserveExistingCcr(session: Session): boolean {
+        const store = session.contentStore;
+        return store !== undefined && isDroppedContentStore(store) && session.contentStoreDirty !== true;
+    }
+
+    /** Local saves with no raw tail in hand (resident tail folded or absent)
+     *  must not overwrite the unfolded raw tail already stored in the index. */
+    private shadowPreserveStoredRawTail(session: Session): boolean {
+        return session.lastMessagesFolded === true || session.lastMessages === undefined || session.lastMessages.length === 0;
     }
 
     /** #4804 anchored WS delta persistence: appends ONLY the newly arrived
@@ -3580,10 +3634,11 @@ export class SessionStore {
                     lastMessages: session.lastMessages,
                     lastMessagesFolded: session.lastMessagesFolded,
                     pluginSnapshot: session.pluginSnapshot,
-                    contentStore: session.contentStore ?? undefined,
+                    contentStore: this.shadowLiveCcr(session),
                 }),
                 deltaMessages,
                 verifyBoundaryContent,
+                { preserveExistingCcr: this.shadowPreserveExistingCcr(session) },
             );
             if (ok) {
                 this.noteOwnCommit(session.id, record);
@@ -3638,10 +3693,16 @@ export class SessionStore {
             const payload = session.decompositionLog;
             if (payload !== undefined) session.decompositionLog = undefined;
             const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
+            const liveCcr = this.shadowLiveCcr(session);
             this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                 tail && tail.length > 0
                     ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                    : undefined, session.contentStore ?? undefined);
+                    : undefined,
+                liveCcr,
+                {
+                    preserveStoredRawTail: this.shadowPreserveStoredRawTail(session),
+                    preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
+                });
             this.noteOwnCommit(session.id, record);
             this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
         } catch (err) {
@@ -3682,7 +3743,30 @@ export class SessionStore {
             return;
         }
         const frozen = this.envelopeFrozen(session.id);
-        if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
+        const egressFrozen = this.egressProjectionFrozen(session);
+        const indexOnly = this.writerOffActive() || frozen;
+        if (egressFrozen && indexOnly) {
+            // #7474 P2: an egress-frozen projection has no unified leg to
+            // ingest and the JSON writer is off/frozen — settle the flush
+            // contract without building a stale projection record.
+            if (frozen) this.noteFrozenSkip(session.id, "scheduled");
+            if (session.inFlight > 0 && session.lastMessagesFolded === true) {
+                this.deferredPostSnapshot.add(session.id);
+                return;
+            }
+            if (this.writerOffPending.has(session.id)) return;
+            const run = (): void => {
+                this.writerOffPending.delete(session.id);
+                this.lastSaveLanded.set(session.id, true);
+                this.drainFlushWaiters(session.id, true);
+            };
+            this.writerOffPending.set(session.id, run);
+            queueMicrotask(() => {
+                if (this.writerOffPending.get(session.id) === run) run();
+            });
+            return;
+        }
+        if (indexOnly) {
             if (frozen) this.noteFrozenSkip(session.id, "scheduled");
             // TailPersistenceGuard: while a request is in flight and lastMessages still
             // holds the inter-turn folded shadow (before snapshotMessages restores the
@@ -4010,7 +4094,16 @@ export class SessionStore {
             throw new Error(`Originals were not saved for ${session.id}`);
         }
         const frozen = this.envelopeFrozen(session.id);
-        if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
+        const egressFrozen = this.egressProjectionFrozen(session);
+        const indexOnly = this.writerOffActive() || frozen;
+        if (egressFrozen && indexOnly) {
+            if (frozen) this.noteFrozenSkip(session.id, "writeNow");
+            this.writerOffPending.delete(session.id);
+            this.lastSaveLanded.set(session.id, true);
+            this.drainFlushWaiters(session.id, true);
+            return;
+        }
+        if (indexOnly) {
             if (frozen) this.noteFrozenSkip(session.id, "writeNow");
             // #3133: drop the armed microtask (token mismatch below) — this
             // sync build subsumes it; later mutations re-arm on their own.
@@ -4151,6 +4244,8 @@ export class SessionStore {
      *  session is not egress-projection-frozen. */
     private canDropResidentFields(session?: Session): boolean {
         if (!this.enabled) return false;
+        // Never thin a session while a request references its resident view.
+        if (session !== undefined && session.inFlight > 0) return false;
         if (session !== undefined && this.egressProjectionFrozen(session)) return false;
         if (!this.writerOffActive()) return true;
         return this.shadow?.readsUnified === true && !this.shadow.stats.disabled;
@@ -4201,6 +4296,7 @@ export class SessionStore {
         session.metadata = lazyMetadata(session.id, { protocol: meta?.protocol, upstreamOrigin: meta?.upstreamOrigin }, (id, m) => {
             return this.loadResidentFields(id, m, { metadata: true })?.metadata ?? null;
         });
+        this.trackDroppedResidentSession(session);
     }
 
     /** #3050 R3 ②b: after a successful save, an idle session's block
@@ -4213,6 +4309,7 @@ export class SessionStore {
         const existing = session.blockContents;
         if (existing instanceof LazyBlockContents) {
             existing.drop();
+            this.trackDroppedResidentSession(session);
             return;
         }
         if (existing.size === 0) return;
@@ -4222,6 +4319,7 @@ export class SessionStore {
         });
         lazy.drop();
         session.blockContents = lazy;
+        this.trackDroppedResidentSession(session);
     }
 
     /** #4788 phase 2 (owner decision 2026-10-31, discussion #3916-E): the CCR
@@ -4252,9 +4350,44 @@ export class SessionStore {
             // these two sources, so prove one of them before dropping RAM.
             return;
         }
-        session.contentStore = lazyContentStore(session.id, (id) =>
-            this.unifiedCcrFor(id)
-            ?? this.contentStoreById(id, { protocol: meta?.protocol, upstreamOrigin: meta?.upstreamOrigin }));
+        session.contentStore = lazyContentStore(
+            session.id,
+            (id) => this.unifiedCcrFor(id) ?? this.contentStoreById(id, { protocol: meta?.protocol, upstreamOrigin: meta?.upstreamOrigin }),
+            new Set(Object.keys(store.byRef)));
+        this.trackDroppedResidentSession(session);
+    }
+
+    /** Remember a session whose resident fields were folded, so close paths can
+     *  re-materialize them while the sidecar is still open. */
+    private trackDroppedResidentSession(session: Session): void {
+        if (this.droppedResidentSessions.size > 64) {
+            for (const ref of this.droppedResidentSessions) {
+                if (ref.deref() === undefined) this.droppedResidentSessions.delete(ref);
+            }
+        }
+        this.droppedResidentSessions.add(new WeakRef(session));
+    }
+
+    /** Pure-SQLite mode has no JSON-envelope fallback: a dropped resident field
+     *  whose session outlives the sidecar would throw "database is not open" on
+     *  touch and lose metadata/blockContents. Re-materialize them while the
+     *  sidecar still answers, before close/flush tears it down. */
+    private rehydrateDroppedResidentSessions(): void {
+        for (const ref of this.droppedResidentSessions) {
+            const session = ref.deref();
+            if (!session) continue;
+            try {
+                if (isDroppedMetadata(session.metadata)) void Object.keys(session.metadata).length;
+                if (session.blockContents instanceof LazyBlockContents && session.blockContents.isDropped) {
+                    void session.blockContents.size;
+                }
+                const store = session.contentStore;
+                if (store !== undefined && isDroppedContentStore(store)) void Object.keys(store.byRef).length;
+            } catch {
+                // Sidecar already unusable — leave the proxy in place.
+            }
+        }
+        this.droppedResidentSessions.clear();
     }
 
     /** #4788 phase 2, landing proof for dropResidentContentStore: mirrors the
@@ -4349,7 +4482,16 @@ export class SessionStore {
         if (!this.saveContentStore(session)) return false;
         this.tryRecoverSidecar(); // #5188: eviction-time flushes are also a recovery opportunity
         const frozen = this.envelopeFrozen(session.id);
-        if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
+        const egressFrozen = this.egressProjectionFrozen(session);
+        const indexOnly = this.writerOffActive() || frozen;
+        if (egressFrozen && indexOnly) {
+            if (frozen) this.noteFrozenSkip(session.id, "flushSync");
+            this.writerOffPending.delete(session.id);
+            this.lastSaveLanded.set(session.id, true);
+            this.drainFlushWaiters(session.id, true);
+            return true;
+        }
+        if (indexOnly) {
             if (frozen) this.noteFrozenSkip(session.id, "flushSync");
             // #3133: same subsume rule as writeNow.
             this.writerOffPending.delete(session.id);
@@ -4382,6 +4524,7 @@ export class SessionStore {
                 // same bytes on disk.
                 this.lastSaveLanded.set(session.id, true);
             }
+            this.drainFlushWaiters(session.id, true);
             return true;
         }
         // Mirror the kernel flushSync contract: a sync commit supersedes any
@@ -4406,6 +4549,7 @@ export class SessionStore {
             this.dropResidentMetadata(session);
             this.dropResidentContentStore(session);
         }
+        this.drainFlushWaiters(session.id, ok);
         return ok;
     }
 
@@ -4468,6 +4612,7 @@ export class SessionStore {
         for (const session of sessions) this.saveContentStore(session);
         await this.flushScheduledSaves();
         await this.store.flushAll();
+        this.rehydrateDroppedResidentSessions();
         this.shadow?.close();
     }
 
@@ -4476,7 +4621,7 @@ export class SessionStore {
      *  kernel's drain: clear timers, write each pending builder now (stamped),
      *  log failures; store.flushAll then also drains any still-in-flight chain. */
     private async flushScheduledSaves(): Promise<void> {
-        const ids = [...this.saveTimers.keys()];
+        const ids = new Set<string>([...this.saveTimers.keys(), ...this.saveBuilders.keys()]);
         for (const timer of this.saveTimers.values()) clearTimeout(timer);
         this.saveTimers.clear();
         const armed = new Map<string, { build: () => PersistedSession; rec: PersistedSession | null }>();
@@ -4489,10 +4634,15 @@ export class SessionStore {
             this.withPreoomSnapshot(id, peekSession(id)?.meta, () => this.store.writeNow(id, slot.build)).then(() => {
                 this.stampOwnWrite(id);
                 if (slot.rec) this.noteMetaFp(id, slot.rec.metadata ?? {}); // #5506: shutdown flush landed
+                this.drainFlushWaiters(id, true);
             }).catch((e) => {
                 this.log("error", `[persist] shutdown flush failed for ${id}: ${String(e)}`);
+                this.drainFlushWaiters(id, false);
             }),
         ));
+        for (const id of ids) {
+            if (!armed.has(id)) this.drainFlushWaiters(id, false);
+        }
     }
 
     /** #3135 ③/#3818: the honest per-instance mode stamp — the mode that is
@@ -4513,6 +4663,7 @@ export class SessionStore {
      *  the caller's cleanup. Never throws. */
     closeQuietly(): void {
         this.cancelAll();
+        this.rehydrateDroppedResidentSessions();
         this.shadow?.close();
     }
 
@@ -4524,6 +4675,7 @@ export class SessionStore {
     async closeQuietlyAsync(): Promise<void> {
         await this.ready();
         this.cancelAll();
+        this.rehydrateDroppedResidentSessions();
         await this.shadow?.closeAsync();
     }
 
@@ -4551,11 +4703,13 @@ export class SessionStore {
 
     /** Cancel all pending writes without flushing (e.g. for tests). */
     cancelAll(): void {
+        const ids = new Set<string>([...this.saveTimers.keys(), ...this.saveBuilders.keys(), ...this.writerOffPending.keys()]);
         for (const timer of this.saveTimers.values()) clearTimeout(timer);
         this.saveTimers.clear();
         this.saveBuilders.clear();
         this.store.cancelAll();
         this.writerOffPending.clear();
+        for (const id of ids) this.drainFlushWaiters(id, false);
     }
 
     /** #3133: run and clear armed writerOff builds now (shutdown path). */
@@ -4596,11 +4750,12 @@ function buildRecord(session: Session, storageMode: "legacy" | "shadow" | "full"
     const observation = currentContextObservation(session);
     if (session.pluginSnapshot && session.contentStore) {
         const previous = session.metadata.publicSnapshotStoredRefs;
+        const knownRefs = droppedContentStoreRefs(session.contentStore);
         session.metadata.publicSnapshotStoredRefs = [...new Set([
             ...(Array.isArray(previous) ? previous : []),
             ...session.pluginSnapshot.flatMap((m) => {
                 const ref = session.state.messageRefs.byRaw[m.id];
-                return ref && session.contentStore!.byRef[ref] ? [ref] : [];
+                return ref && (knownRefs !== null ? knownRefs.has(ref) : session.contentStore!.byRef[ref]) ? [ref] : [];
             }),
         ])];
     }

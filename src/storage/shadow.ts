@@ -46,7 +46,7 @@ import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
-import type { CoreMessage, MessageContentStore } from "acp-kernel";
+import { isRenderedSummaryMessage, type CoreMessage, type MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -279,6 +279,15 @@ export function orphanContents(legacy: LegacySessionLike): boolean {
         if (!known.has(id)) return true;
     }
     return false;
+}
+
+interface ShadowRecordOptions {
+    /** Local save spilled the raw tail out of the envelope; keep the unfolded
+     *  raw tail already stored in the unified index instead of overwriting it. */
+    preserveStoredRawTail?: boolean;
+    /** The resident contentStore is a dropped lazy proxy and the caller did
+     *  not pass liveCcr; keep the stored ccr_json/ccr_entries untouched. */
+    preserveExistingCcr?: boolean;
 }
 
 export class UnifiedShadow {
@@ -663,11 +672,13 @@ export class UnifiedShadow {
      *  message log authoritatively, so the ingest uses the raw tail whenever
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
-    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+    /** Explicit caller intent for tail/ccr preservation; never inferred from
+     *  the record shape (convergeToDisk and resets must not preserve). */
+    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore, opts?: ShadowRecordOptions): void {
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
-            this.enqueueAsyncRecord(record, rawTail, liveCcr);
+            this.enqueueAsyncRecord(record, rawTail, liveCcr, opts);
             return;
         }
         // #5627: which stage is running — the failure forensics must name
@@ -725,23 +736,24 @@ export class UnifiedShadow {
             // latch releases, the delta resumes. Bounded cost (full ingest per
             // save) paid only by sessions whose views are already proven
             // divergent; healthy sessions never see it.
+            const preserveExistingCcr = opts?.preserveExistingCcr === true;
             const wantsPreserveRawTail =
+                opts?.preserveStoredRawTail === true &&
                 !hasRawTail &&
                 !this.driftedSessions.has(legacy.id) &&
-                (legacy.lastMessages === undefined || legacy.lastMessagesFolded === true) &&
                 legacy.pluginSnapshot === undefined &&
                 this.sync.hasUnfoldedRawTail(legacy.id);
-            const deltaApplied = !wantsPreserveRawTail && !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail);
+            const deltaApplied = !wantsPreserveRawTail && !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail, preserveExistingCcr);
             if (wantsPreserveRawTail) {
                 ingestPath = "meta-only";
                 phase = "plan-ingest";
-                const plan = planIngest({ ...legacy, lastMessages: undefined, lastMessagesFolded: undefined });
+                const plan = planIngest({ ...legacy, lastMessages: undefined, lastMessagesFolded: undefined }, preserveExistingCcr);
                 phase = "ingest-session";
-                this.sync.ingestSession(plan, undefined, { completeLog: false, preserveRawTail: true });
+                this.sync.ingestSession(plan, undefined, { completeLog: false, preserveRawTail: true, preserveExistingCcr });
             } else if (!deltaApplied) {
                 ingestPath = "full";
                 phase = "plan-ingest";
-                const plan = planIngest(legacy);
+                const plan = planIngest(legacy, preserveExistingCcr);
                 phase = "ingest-session";
                 // #3285: only a raw-tail plan is the complete log — that is
                 // what lets the full path sweep foreign rows as stale.
@@ -754,7 +766,7 @@ export class UnifiedShadow {
                 // clear on its own (the incident behind #5408 sat frozen for
                 // 8h on exactly this shape).
                 const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
-                this.sync.ingestSession(plan, undefined, { completeLog });
+                this.sync.ingestSession(plan, undefined, { completeLog, preserveExistingCcr });
             }
             this.stats.ingests++;
             const ingestMs = Math.round(performance.now() - tIngestStart);
@@ -810,7 +822,9 @@ export class UnifiedShadow {
                     this.sync.getCcrEntries(legacy.id),
                     this.sync.getStateFields(legacy.id),
                     this.sync.getOrphanViews(legacy.id) ?? {},
+                    false,
                     wantsPreserveRawTail,
+                    preserveExistingCcr,
                 );
                 for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
                     const rows = this.sync.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
@@ -913,7 +927,7 @@ export class UnifiedShadow {
      *  routes to `false` (→ the caller's full ingest); failures here must
      *  never throw into record(), whose catch counts toward disabling the
      *  shadow — a watermark hiccup is not a storage health problem. */
-    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean): boolean {
+    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean, preserveExistingCcr = false): boolean {
         if (this.sync === null) return false;
         try {
             // #3285 (2026-11-21 per-session): prime THIS session's trust
@@ -952,6 +966,7 @@ export class UnifiedShadow {
                 },
                 hasRawTail,
                 head,
+                preserveExistingCcr,
             );
             if (plan) {
                 const applied = this.sync.ingestSession(plan, {
@@ -961,7 +976,7 @@ export class UnifiedShadow {
                     boundaryIdentity: boundary.identity,
                     boundaryProbeIdentity: plan.boundaryProbeIdentity,
                     trustedTailSeqs: mark.tailSeqs,
-                });
+                }, { preserveExistingCcr });
                 if (applied) this.stats.deltaIngests++;
                 return applied;
             }
@@ -972,9 +987,9 @@ export class UnifiedShadow {
             // gates stay authoritative there); any in-txn doubt returns the
             // caller to the exact full path.
             if (!hasRawTail) {
-                const rp = planIngestReanchor(legacy);
+                const rp = planIngestReanchor(legacy, preserveExistingCcr);
                 if (rp) {
-                    const applied = this.sync.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
+                    const applied = this.sync.ingestSession(rp, undefined, { preserveExistingCcr }, { trustedTailSeqs: mark.tailSeqs });
                     if (applied) this.stats.deltaIngests++;
                     return applied;
                 }
@@ -993,6 +1008,7 @@ export class UnifiedShadow {
         legacy: LegacySessionLike,
         deltaMessages: readonly CoreMessage[],
         verifyBoundaryContent: (content: string) => boolean,
+        opts?: { preserveExistingCcr?: boolean },
     ): boolean {
         if (this.sync === null) return false;
         try {
@@ -1004,7 +1020,8 @@ export class UnifiedShadow {
             const rows = this.sync.getMessages(legacy.id, { seqs: [mark.seq] });
             const boundaryRow = rows.find((r) => r.seq === mark.seq);
             if (!boundaryRow || !verifyBoundaryContent(boundaryRow.content)) return false;
-            const plan = planAnchoredDelta(legacy, mark.seq, mark.tailSeqs, deltaMessages);
+            const preserveExistingCcr = opts?.preserveExistingCcr === true;
+            const plan = planAnchoredDelta(legacy, mark.seq, mark.tailSeqs, deltaMessages, preserveExistingCcr);
             if (!plan) return false;
             const applied = this.sync.ingestSession(plan, {
                 trustedSeq: mark.seq,
@@ -1012,7 +1029,7 @@ export class UnifiedShadow {
                 boundaryHash: boundary.contentHash,
                 boundaryIdentity: boundary.identity,
                 trustedTailSeqs: mark.tailSeqs,
-            });
+            }, { preserveExistingCcr });
             if (applied) {
                 this.stats.ingests++;
                 this.stats.deltaIngests++;
@@ -1614,7 +1631,7 @@ export class UnifiedShadow {
      *  above (orphan guard + #3841 reap journal, #3133 watermark delta,
      *  full ingest, #3133 sampled verify + drift latch). Serialized by the
      *  shadow queue; failures feed the same per-message warn — nothing disables (#2432-era breaker removed 2026-10-30). */
-    private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+    private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore, opts?: ShadowRecordOptions): void {
         void this.enqueue(async () => {
             // #5627: same failing-stage forensics as the sync record() above.
             let phase = "legacy-load";
@@ -1648,6 +1665,12 @@ export class UnifiedShadow {
                 // already serialize); every LegacySessionLike field is pure
                 // data (the same purity the JSON persistence legs assume).
                 legacy = structuredClone(legacy);
+                const preserveExistingCcr = opts?.preserveExistingCcr === true;
+                const wantsPreserveRawTail =
+                    opts?.preserveStoredRawTail === true &&
+                    !hasRawTail &&
+                    !this.driftedSessions.has(legacy.id) &&
+                    legacy.pluginSnapshot === undefined;
                 // #4216/#4242: orphan shape rides the plan journal — normal
                 // ingest (the async twin of the sync fix); no freeze.
                 // #3133 watermark delta.
@@ -1657,7 +1680,7 @@ export class UnifiedShadow {
                 // latched session's stored prefix is proven untrustworthy by
                 // definition; the exact full path keeps both legs same-
                 // generation so the next sample can re-admit and release it.
-                if (!this.driftedSessions.has(legacy.id)) {
+                if (!wantsPreserveRawTail && !this.driftedSessions.has(legacy.id)) {
                     try {
                         // #3285 (2026-11-21 per-session): prime THIS session's
                         // trust before reading the watermark (idempotent).
@@ -1666,9 +1689,9 @@ export class UnifiedShadow {
                         if (mark) {
                             const boundary = await backend.probeIngestBoundary(legacy.id, mark.seq);
                             if (boundary) {
-                                const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail);
+                                const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, undefined, preserveExistingCcr);
                                 if (plan) {
-                                    applied = await backend.ingestSession(plan, { trustedSeq: mark.seq, boundaryMsgId: boundary.msgId, boundaryHash: boundary.contentHash, trustedTailSeqs: mark.tailSeqs });
+                                    applied = await backend.ingestSession(plan, { trustedSeq: mark.seq, boundaryMsgId: boundary.msgId, boundaryHash: boundary.contentHash, trustedTailSeqs: mark.tailSeqs }, { preserveExistingCcr });
                                     if (applied) this.stats.deltaIngests++;
                                 }
                             }
@@ -1686,11 +1709,16 @@ export class UnifiedShadow {
                 // incomplete view, the next sample drifts again, and the
                 // frozen session never self-heals.
                 const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
-                if (!applied) {
+                if (wantsPreserveRawTail) {
                     phase = "plan-ingest";
-                    const plan = planIngest(legacy);
+                    const plan = planIngest({ ...legacy, lastMessages: undefined, lastMessagesFolded: undefined }, preserveExistingCcr);
                     phase = "ingest-session";
-                    await backend.ingestSession(plan, undefined, { completeLog });
+                    await backend.ingestSession(plan, undefined, { completeLog: false, preserveRawTail: true, preserveExistingCcr });
+                } else if (!applied) {
+                    phase = "plan-ingest";
+                    const plan = planIngest(legacy, preserveExistingCcr);
+                    phase = "ingest-session";
+                    await backend.ingestSession(plan, undefined, { completeLog, preserveExistingCcr });
                 }
                 this.stats.ingests++;
                 phase = "verify-sample";
@@ -1703,7 +1731,7 @@ export class UnifiedShadow {
                     this.stats.verifySamples++;
                     const sessionRow = await backend.getSessionRow(legacy.id);
                     if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                    const verifier = new BatchedViewVerification(legacy, sessionRow, await backend.getRefs(legacy.id), await backend.getDeadRefs(legacy.id), await backend.getCcrEntries(legacy.id), await backend.getStateFields(legacy.id), (await backend.getOrphanViews(legacy.id)) ?? {});
+                    const verifier = new BatchedViewVerification(legacy, sessionRow, await backend.getRefs(legacy.id), await backend.getDeadRefs(legacy.id), await backend.getCcrEntries(legacy.id), await backend.getStateFields(legacy.id), (await backend.getOrphanViews(legacy.id)) ?? {}, false, wantsPreserveRawTail, preserveExistingCcr);
                     for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
                         const rows = await backend.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
                         verifier.addBlocks(rows);
@@ -2058,7 +2086,7 @@ interface DriftDiagnostics {
 /** Compare the replay by component, retaining only message fingerprints across batches. */
 export class BatchedViewVerification {
     readonly messageSeqs: number[];
-    private readonly tail: { tailSeqs: number[] | null; pluginSnapshotSeqs: number[] | null };
+    private readonly tail: { tailSeqs: number[] | null; pluginSnapshotSeqs: number[] | null; tailFolded?: boolean };
     private readonly remainingContents: LegacySessionLike["blockContents"];
     private readonly orphans: LegacySessionLike["blockContents"];
     // #5677: the parsed row rides along with its signature so the FIRST
@@ -2073,19 +2101,21 @@ export class BatchedViewVerification {
     private tailGaps = 0;
     private tailSlot: DriftDiagnostics["tailSlot"];
 
-    constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], ccrRows: readonly CcrLedgerRow[] = [], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false) {
+    constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], ccrRows: readonly CcrLedgerRow[] = [], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false, private readonly preserveRawTail = false, private readonly preserveExistingCcr = false) {
         const header = loadLegacyView({ session, refs, deadRefs, messages: [], blocks: [] }, ccrRows, stateFieldsRows, orphanViews ?? undefined);
         this.orphans = header.blockContents;
         this.remainingContents = new Map(completeBlockContents(legacy.blockContents, legacy.state.blocks));
         this.tail = JSON.parse(session.tailJson);
         this.messageSeqs = [...new Set([...(this.tail.tailSeqs ?? []), ...(this.tail.pluginSnapshotSeqs ?? [])])];
+        const maskTail = skipLastMessages || this.preserveRawTail;
         const withoutBulk = (view: LegacySessionLike | typeof header) => ({
             ...view,
             state: { ...view.state, blocks: [] },
             blockContents: new Map(),
-            lastMessages: skipLastMessages ? undefined : (view.lastMessages === undefined ? undefined : []),
-            ...(skipLastMessages ? { lastMessagesFolded: undefined } : {}),
+            lastMessages: maskTail ? undefined : (view.lastMessages === undefined ? undefined : []),
+            ...(maskTail ? { lastMessagesFolded: undefined } : {}),
             pluginSnapshot: view.pluginSnapshot === undefined ? undefined : [],
+            ...(this.preserveExistingCcr ? { contentStore: undefined } : {}),
         });
         const expect = withoutBulk(legacy);
         const got = withoutBulk(header);
@@ -2153,7 +2183,20 @@ export class BatchedViewVerification {
         // Absence of a leg is handled by the header digest, which distinguishes `undefined`
         // from `[]` (`withoutBulk`), so it must not be re-litigated here. Row PRESENCE is
         // still checked (tailGaps, #4390) for every seq.
-        const expected = this.legacy[key];
+        let expected = this.legacy[key];
+        if (key === "lastMessages" && this.preserveRawTail && expected !== undefined && this.legacy.lastMessagesFolded === true && this.tail.tailFolded !== true) {
+            // The envelope carries a folded snapshot (rendered summary carrier plus the
+            // newest raw suffix) while the unified rows hold the unfolded raw tail. Align
+            // on the raw suffix that follows the last rendered summary carrier.
+            let start = 0;
+            for (let i = expected.length - 1; i >= 0; i--) {
+                if (isRenderedSummaryMessage(expected[i]!)) {
+                    start = i + 1;
+                    break;
+                }
+            }
+            if (start > 0) expected = expected.slice(start);
+        }
         const tailLen = seqs?.length ?? 0;
         const offset = expected === undefined ? 0 : Math.max(0, tailLen - expected.length);
         let index = 0;

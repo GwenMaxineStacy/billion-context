@@ -161,7 +161,7 @@ function verifyFoldAfterLongTail(t: TestContext, opts: { corruptOverlap?: boolea
     const suffix = (base.lastMessages ?? []).slice(-ENVELOPE_LEN);
     for (let i = 0; i < 20; i++) {
         legacy = view({ tail: suffix, folded: true });
-        shadow.record(legacy, undefined);
+        shadow.record(legacy, undefined, undefined, { preserveStoredRawTail: true });
     }
 
     assert.ok(served > 0, "the verifier must read the session row (test seam actually engaged)");

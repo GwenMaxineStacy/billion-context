@@ -81,7 +81,7 @@ function parseSeed(text, file) {
   const entries = [];
   let cur = null;
   let inEntries = false;
-  const lines = text.split("\n");
+  const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (/^\s*$/.test(line) || /^\s*#/.test(line)) continue;
@@ -157,7 +157,9 @@ function replaceBlock(text, id, body, open, close) {
   if (oi < 0) fail("open marker not found: " + open + " — wire it into the target file first");
   const ci = text.indexOf(close, oi + open.length);
   if (ci < 0) fail("close marker not found for " + id);
-  return text.slice(0, oi) + open + "\n" + body + "\n" + close + text.slice(ci + close.length);
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const normalizedBody = body.split(/\r?\n/).join(eol);
+  return text.slice(0, oi) + open + eol + normalizedBody + eol + close + text.slice(ci + close.length);
 }
 
 function genParamRef(entries, lang) {
@@ -352,7 +354,7 @@ function extractEnvNames() {
     }
     // helper calls that pass the name as a LATER argument (envMillis(env, "NAME", d)):
     // quoted BILI_/ACP_ literals on lines that reference the env object.
-    for (const ln of t.split("\n")) {
+    for (const ln of t.split(/\r?\n/)) {
       if (/^\s*(\/|\*|#)/.test(ln)) continue;
       if (!/process\.env|\benv\b/.test(ln)) continue;
       quotedName.lastIndex = 0;

@@ -356,6 +356,10 @@ export function unregisterRequestAbort(res: http.ServerResponse): void {
     requestAborts.delete(res);
 }
 
+function peekRequestAbort(res: http.ServerResponse): AbortController | undefined {
+    return requestAborts.get(res);
+}
+
 export function requestWatchdogBudgetMs(): number {
     return knobRequestWatchdogBudgetMs();
 }
@@ -4728,14 +4732,16 @@ export async function preflightCompressIfNeeded(
     // #300: stamp the chain marker so a downstream bili skips these
     // summarization calls too (preflight always processes).
     const { upstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
+    const prevAbort = peekRequestAbort(res);
     const clientAbort = new AbortController();
     registerRequestAbort(res, clientAbort);
-    res.on("close", () => {
+    const onPreflightClose = (): void => {
         if (!res.writableEnded) {
             clientAbort.abort();
             noteClientAbort(session);
         }
-    });
+    };
+    res.on("close", onPreflightClose);
     const started = Date.now();
     let stopHold: (() => void) | undefined;
     const holdTimer = setTimeout(() => {
@@ -4847,6 +4853,9 @@ export async function preflightCompressIfNeeded(
     } finally {
         clearTimeout(holdTimer);
         stopHold?.();
+        res.off("close", onPreflightClose);
+        if (prevAbort) registerRequestAbort(res, prevAbort);
+        else unregisterRequestAbort(res);
     }
     // #726: a preflight that did not end in failure clears any dead-end marker
     // — the state changed (conversation shrank, upstream recovered).
