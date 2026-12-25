@@ -88,7 +88,6 @@ export interface Stage0Input {
     /** The openai fast-path watermark hit; the responses lane has none.
      *  (D3: a hit turn still refreshes the cursor — this field is now
      *  informational for logs only.) */
-    wpHit?: unknown;
     log: (level: string, msg: string) => void;
 }
 
@@ -116,7 +115,7 @@ export interface Stage0Result {
 }
 
 export function runStage0(opts: Stage0Input): Stage0Result {
-    const { sessionId, lane, msgs, incomingMsgIds, incomingSeqs, incomingTailIds, pluginMode, wpHit, log } = opts;
+    const { sessionId, lane, msgs, incomingMsgIds, incomingSeqs, incomingTailIds, pluginMode, log } = opts;
     // Identity consolidation (discussions/7591): the lane-supplied
     // conversation-bound verdict (egress-on sessions — no conversations row
     // exists or will ever exist for them) wins; otherwise the legacy store
@@ -129,7 +128,6 @@ export function runStage0(opts: Stage0Input): Stage0Result {
             return false;
         }
     };
-    void wpHit; // D3: the arm no longer keys on the hit state (logs only)
     const rollout = featureEnabled("pluginLaneServerHistory");
     const declared = Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0;
     // #7064 §8 phase 2 (owner 2026-11-18): TWO-FORM rule on the declared

@@ -163,17 +163,6 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // install-id bucketing is unusable on the store-open path (KDD #25 wx
     // race), and two disagreeing gates manufacture mixed states.
     egressPlane: { percent: 0 },
-    // #5825 identity-channel harvest seam (registry in identity-harvest.ts):
-    // loopback clients without an explicit body channel get stable session+
-    // message identity aligned from their OWN local transcript/sqlite
-    // (claude-code / codebuddy / mcode adapters). The per-install env switch
-    // BILI_IDENTITY_HARVEST alone already enables it; this key exists for a
-    // COHORT-WIDE ramp that never touches anyone's env. Decoupled from
-    // pluginLaneServerHistory on purpose (owner ruling 2026-11-07): that flag
-    // governs whether stamped ids get PINNED to rows, this one governs where
-    // the seam may even read local files — coupling them made opting one's
-    // own install in require bumping an unrelated rollout. Default 0%.
-    identityChannelHarvest: { percent: 0 },
     // #7168/#7439 DSH client-extension intercept: DSH (deepseek-harness) rides
     // top-level `dsh_*` fields on every request — `dsh_session_log` (the 8 MiB
     // lossless session-log upload for the official DeepSeek API; the model never

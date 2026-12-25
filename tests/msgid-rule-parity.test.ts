@@ -18,7 +18,7 @@ import { collectRequestIds } from "../src/request-membership.js";
 import { PF_SLOT_UNKNOWN, pfCaptureIds, pfLearnStamp, pfRequestHeaders } from "../src/agent/pf-channel.js";
 import { ENVELOPE_MSG_IDS_FIELD, _hostMsgIdsOfForTest, _pfSlotIdsOfForTest } from "../src/agent/dsh-native.js";
 import { _screenMsgIdsForTest } from "../src/agent/incremental-client.js";
-import { _parseTailIdsForTest } from "../src/server/fastpath.js";
+import { parseTailIdsForPin as _parseTailIdsForTest } from "../src/msgid-pin.js";
 
 const GOOD = "h_deadbeefcafe0001";
 const GOOD2 = "h_cafebabe12345678";

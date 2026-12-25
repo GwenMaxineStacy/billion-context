@@ -257,9 +257,35 @@ export function incomingSeqsOf(body: unknown): number[] | undefined {
 /** #7064 §8: the pin-mode signal the server stamps on the response — tells
  *  the client what it may send NEXT turn: "incremental" (the ledger pins the
  *  prefix; ride only x-bili-pf-tail-ids, suppress the full list) or "full"
- *  (send the full id list — bootstrap / reanchor / this turn degraded).
- *  Rides with the existing watermark response headers (same chokepoint). */
+ *  (send the full id list — bootstrap / reanchor / this turn degraded). */
 export const MSGID_MODE_HEADER = "x-bili-msgid-mode";
+
+/** #5418 / #7064 §8: bounded incremental tail-ids header. */
+export const PF_TAIL_IDS_HEADER = "x-bili-pf-tail-ids";
+const PF_SLOT_UNKNOWN = "?";
+
+/** Decode the client's `x-bili-pf-tail-ids` header (comma-joined per-segment
+ *  percent-encoded ids). All-or-nothing validation: any malformed or duplicate
+ *  real id voids the whole list; `"?"` slots may repeat for compressed items. */
+export function parseTailIdsForPin(raw: string): string[] | null {
+    const segs = raw.split(",");
+    if (segs.length === 0 || segs.length > 2048) return null;
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const seg of segs) {
+        let id: string;
+        try { id = decodeURIComponent(seg); } catch { return null; }
+        if (id.length === 0 || id.length > MAX_ID_LEN) return null;
+        if (id.startsWith(RESERVED_PREFIX)) return null;
+        if (/[\s\p{C}]/u.test(id)) return null;
+        if (id !== PF_SLOT_UNKNOWN) {
+            if (seen.has(id)) return null;
+            seen.add(id);
+        }
+        ids.push(id);
+    }
+    return ids;
+}
 
 /** Strict validation for the seq stamp array: 1-based positive integers,
  *  exactly one per message. Non-monotonic or non-contiguous values are

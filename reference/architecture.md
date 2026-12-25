@@ -45,8 +45,6 @@ billion-context/
 │   │   ├── turn-prep-engine.ts   #   Canonical standing ACP system prompt builder, 3-branch nudge resolver, and post-prepare outbound turn metrics shared by all 4 protocol lanes and round-2 rebuilds
 │   │   ├── attribution-status.ts #   Takeover-failure visibility from host attribution reports (#3581)
 │   │   ├── dsh-authored-compaction.ts #   Bili-authored dsh compaction: answers the summarize call locally (#3733)
-│   │   ├── fastpath.ts           #   Watermark fastpath: full-resend turns decode head + tail only (#5403)
-│   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
 │   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417)
 │   │   ├── nudge-policy.ts       #   Unified cross-protocol nudge eligibility and emergency self-heal override policy
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
@@ -335,13 +333,6 @@ billion-context/
 │   ├── duration.ts               # Duration string parsing (1d12h) for update-policy keys (#3619)
 │   ├── fold-decomposition-lookup.ts # Stored message decompositions for fold-anchor backfill (#3301)
 │   ├── host-profiles.ts          # Per-agent declared-defaults registry, import-free leaf (#3417)
-│   ├── identity-claude.ts        # Identity harvest source: claude-code transcript JSONL uuids (#5825)
-│   ├── identity-codebuddy.ts     # Identity harvest source: codebuddy local transcript jsonl (#5825)
-│   ├── identity-goose.ts         # Identity harvest source: goose sessions.db message rows (#5825)
-│   ├── identity-harvest.ts       # Registry harvesting per-message ids from client local stores (#5825)
-│   ├── identity-mcode.ts         # Identity harvest source: mcode (MiniMax Code) runtime sqlite (#5825)
-│   ├── identity-qwen.ts          # Identity harvest source: qwen-code transcript, opt-in join key (#5825)
-│   ├── identity-sources.ts       # Identity source registry barrel: one import registers every lane (#5825)
 │   ├── incremental-lane.ts       # Incremental-turn server lane: delta acks via x-bili-applied-seq (#3248)
 │   ├── inline-engine.ts          # In-process compression engine behind the pseudo-origin (#3278)
 │   ├── inline-ws.ts              # Loopback-only WS bridge for the inline engine (#3278)

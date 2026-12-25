@@ -106,10 +106,6 @@ import { recordAuthorityTurn, resolveEgressAuthority, egressBlockLedgerFor, egre
 import { recoverEgressBase } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
-import { DeltaReanchorError } from "./fastpath.js";
-import { synthesizeTopLevel } from "./fastpath-scan.js";
-import { harvestIdentity } from "../identity-harvest.js";
-import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareOpenai } from "./prepare-openai.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
@@ -846,9 +842,6 @@ async function handleRequest(
     // the global env default if neither matches.
     // Parse body once and reuse everywhere (fixes duplicate JSON.parse).
     let parsed: unknown = null;
-    let bodyText: string | undefined;
-    let bodyParseDeferred = false;
-    let deferredMsgCount = 0;
     if (protocol && hasInboundBody()) {
         if (wsPreParsed !== undefined) {
             parsed = wsPreParsed.parsed;
@@ -859,45 +852,10 @@ async function handleRequest(
                 parsed = null;
             }
         } else {
-            bodyText = bodyBuffer.toString("utf8");
-            // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
-            // plugin-lane resend whose conversation array the fastpath/delta lane
-            // never needs whole (byte span scan + window-only parse). The full
-            // JSON.parse costs 150-600ms here for nothing on a hit, so synthesize
-            // `parsed` from the span scan (top-level fields only; messages stays
-            // the null marker). prepareOpenai re-parses the full body exactly once
-            // if — and only if — the lanes miss. No pf header / small body /
-            // unscannable shape / any field-span parse failure = legacy parse,
-            // byte-for-byte the old behavior. materializeDeferredBody
-            // (prepare-openai) puts the array back with every OTHER field exactly
-            // as handle.ts left it. The rollout flag is part of the condition:
-            // with it off the fastpath gate in prepareOpenai can never open, so
-            // deferring would only move the same parse later.
-            const pfProto = req.headers["x-bili-pf-count"] !== undefined || req.headers["x-bili-pf-delta"] !== undefined || req.headers["x-bili-pf-tail-ids"] !== undefined;
-            if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark")) {
-                const scanCounts = { total: 0 };
-                const synth = synthesizeTopLevel(bodyText, scanCounts);
-                // #7857 review: deferral must not break conversation identity. With
-                // NO client conversation header, conversationSignalOpenai falls to a
-                // first-user-message fingerprint — which the synthesized body
-                // (messages = null marker) cannot produce: it would yield
-                // hashId("default"), one shared key for every such client =
-                // cross-conversation compression state. A prompt_cache_key (scanned
-                // top-level) keeps identity safe via the pck promotion below; a
-                // header or a pck is required, otherwise fall back to the legacy
-                // full parse (byte-for-byte the pre-#7398 behavior).
-                const synthPck = synth !== null && typeof (synth as { prompt_cache_key?: unknown }).prompt_cache_key === "string"
-                    ? (synth as { prompt_cache_key: string }).prompt_cache_key
-                    : "";
-                const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
-                if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
-            }
-            if (!bodyParseDeferred) {
-                try {
-                    parsed = JSON.parse(bodyText);
-                } catch {
-                    parsed = null;
-                }
+            try {
+                parsed = JSON.parse(bodyBuffer.toString("utf8"));
+            } catch {
+                parsed = null;
             }
         }
     }
@@ -1010,25 +968,13 @@ async function handleRequest(
     //  `ensureBodyBuffer()` — which otherwise re-serializes multi-hundred-MiB
     //  image sessions (682+ MiB, ~15s stall) solely for a substring scan.
     const bodyMayCarryImages = protocol !== null
-        ? (bodyText !== undefined
-            ? bodyMightCarryImages(bodyText, protocol)
-            : parsed !== null
-                ? parsedBodyMightCarryImages(parsed, protocol)
-                : bodyMightCarryImages(ensureBodyBuffer(), protocol))
+        ? (parsed !== null
+            ? parsedBodyMightCarryImages(parsed, protocol)
+            : bodyMightCarryImages(ensureBodyBuffer(), protocol))
         : false;
-    // #5403/#5418: the plugin full-resend watermark fastpath (prepare-openai) needs
-    // the raw body text. #4753 released it unconditionally, which silently disabled
-    // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
-    // only on the wire+flag slice where the fastpath can fire; the strict gate in
-    // prepare-openai (pluginMode + !titleGen) remains authoritative. A deferred
-    // parse keeps the text regardless: the conversation array exists nowhere
-    // else, and the gate in prepare-openai may still be closed for this request.
-    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark")) && !bodyParseDeferred) bodyText = undefined;
     // #903: inbound message count for the per-request cost line — messages
     // (anthropic/openai) or input (responses); null when the body has neither.
-    // A deferred body carries the count the span scan measured.
     const inboundMsgs: number | null = (() => {
-        if (bodyParseDeferred) return deferredMsgCount;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
         const p = parsed as Record<string, unknown>;
         if (Array.isArray(p.messages)) return p.messages.length;
@@ -1773,23 +1719,7 @@ async function handleRequest(
         const headerStampedMsgIds = stampedInboundMsgIds === undefined
             ? incomingMsgIdsHeader(req.headers["x-bili-msg-ids"])
             : undefined;
-        let inboundMsgIds = stampedInboundMsgIds ?? headerStampedMsgIds;
-        if (inboundMsgIds === undefined && zcodeParentIdentity?.clientProvided) {
-            const openaiLike = protocol === "openai" || protocol === "anthropic" ? (parsed as { messages?: unknown }).messages : undefined;
-            if (Array.isArray(openaiLike) && openaiLike.length > 0) {
-                const messageRoles = (openaiLike as Array<{ role?: unknown }>).map((m) => (typeof m?.role === "string" ? m.role : ""));
-                const harvested = harvestIdentity({
-                    sessionId: zcodeParentIdentity.value,
-                    expectedLen: openaiLike.length,
-                    remoteAddress: req.socket.remoteAddress,
-                    headers: req.headers as Record<string, string | string[] | undefined>,
-                    messageRoles,
-                });
-                if (harvested !== null) {
-                    inboundMsgIds = [...harvested.ids];
-                }
-            }
-        }
+        const inboundMsgIds = stampedInboundMsgIds ?? headerStampedMsgIds;
         // The pin-consumers are prepare-openai, prepare-anthropic AND
         // prepare-google/prepare-responses (#6525): all four read + strip
         // MSG_IDS_BODY_FIELD unconditionally before it can reach the real
@@ -3631,7 +3561,7 @@ async function handleRequest(
                     const preparedOut = protocol === "anthropic"
                         ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
                         : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred)
+                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide)
                           : pureChainContinuation
                             ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed)
                             : responsesCompact
@@ -4048,17 +3978,7 @@ async function handleRequest(
             // convergence, the same contract as every pf miss). No pf-seq
             // stamp; mode relearned as "full" via the header.
             let pendingForward;
-            try {
-                pendingForward = await withTurnPipelineLock(session.id, () => runPreparedPipeline!(true));
-            } catch (err) {
-                if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
-                    log("warn", `[${session.id}] watermark delta re-anchor 400 (${err.reason}) — client resends in full form`);
-                    res.writeHead(400, { "content-type": "application/json", [MSGID_MODE_HEADER]: "full" });
-                    res.end(JSON.stringify({ error: { type: "pf_delta_reanchor", message: err.reason } }));
-                    return;
-                }
-                throw err;
-            }
+            pendingForward = await withTurnPipelineLock(session.id, () => runPreparedPipeline!(true));
             if (pendingForward) {
                 forwarded = true;
                 // #8100: hand the inbound body-msgid count to the egress_debug

@@ -137,7 +137,7 @@ export function matchWindow(input: WorldMatchInput): WorldDecision {
     const k = prefixContainLen(s.tailIds, incomingSliceAtTail);
     // The stored anchor fully contained at the stored boundary: the chain
     // extends (or holds).
-    if (k >= s.tailIds.length && incoming.length >= s.count && sameArr(s.headIds, incoming.slice(0, WORLD_HEAD_K))) {
+    if (k >= s.tailIds.length && incoming.length >= s.count && sameArr(s.headIds, incoming.slice(0, s.headIds.length))) {
         // head + count + tail all agree → nothing moved (the middle is
         // invisible by design — head digest + count is the strongest claim
         // the windows can make).

@@ -845,7 +845,6 @@ test("#7064 D2: a conversation-bound sid never takes the R3 fault path", async (
             incomingMsgIds: [" "], // worse: 1 id for 6, and it is whitespace
             incomingSeqs: null,
             pluginMode: true,
-            wpHit: { view: [] as BiliMessage[], lastSeq: 5 },
             log,
         });
         assert.equal(r2.pinned, null);
@@ -963,7 +962,6 @@ test("#7064 D3: the tail anchor stays live across watermark-hit runs", async (t)
             incomingMsgIds: ids2,
             incomingSeqs: null,
             pluginMode: true,
-            wpHit: { view: msgs1, lastSeq: ids1.length },
             log,
         });
         assert.notEqual(r2.pinned, null, "the hit turn pins too (c3623bf1)");
@@ -980,7 +978,6 @@ test("#7064 D3: the tail anchor stays live across watermark-hit runs", async (t)
             incomingMsgIds: ids2,
             incomingSeqs: null,
             pluginMode: true,
-            wpHit: { view: msgs2, lastSeq: ids2.length },
             log,
         });
         assert.equal(r3.anchorAdvanced, false, "an echo turn does not bump the epoch");
