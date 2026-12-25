@@ -335,6 +335,13 @@ export function parseJsonBodySafe(body: string | Buffer): unknown {
     return typeof body === "string" ? JSON.parse(body) : parseJsonBuffer(body);
 }
 
+/** Decode a string or Buffer body for diagnostics without ever converting a >512 MiB Buffer into a JS string. */
+export function decodeBodySafe(body: string | Buffer, maxBytes = SAFE_WHOLE_STRING_BYTES): string {
+    if (typeof body === "string") return body;
+    if (body.length <= maxBytes) return body.toString("utf8");
+    return `${body.subarray(0, maxBytes).toString("utf8")}\n[truncated: ${body.length - maxBytes} more byte(s)]\n`;
+}
+
 /** Byte/string equality without ever converting a >512 MiB Buffer into a JS string. */
 export function bodiesEqual(a: string | Buffer, b: string | Buffer): boolean {
     if (typeof a === "string" && typeof b === "string") return a === b;

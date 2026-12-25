@@ -2,7 +2,7 @@ import type { SummaryBudget, SummaryCandidate, SummaryWork } from "./external-su
 import { summaryAbortSource } from "./external-summary.js";
 import { defaultCountTokens } from "acp-kernel";
 import { classifyUpstreamFailure, isFailFastUpstreamKind, type UpstreamFailureKind } from "./upstream-fail.js";
-import { fetchWithTimeout, isTransientUpstreamError, sleep } from "./fetch-util.js";
+import { BILI_INTERNAL_SIDE_CALL_HEADER, fetchWithTimeout, isTransientUpstreamError, sleep } from "./fetch-util.js";
 import { extractSummaryFromSse, extractSummaryText, summaryPayload, type PreflightProtocol } from "./preflight.js";
 import { log as loggerLog } from "./logger.js";
 import { maskUrlForLog, maskUrlsInText } from "./log-mask.js";
@@ -215,6 +215,7 @@ export function createSummaryHttpCandidate(target: SummaryHttpTarget, maxRespons
     try { headers = new Headers(target.headers); } catch { throw new Error("Invalid external summary headers"); }
     const plan = { ...target, url: url.href, headers };
     plan.headers.set("content-type", "application/json");
+    plan.headers.set(BILI_INTERNAL_SIDE_CALL_HEADER, "1");
     if (plan.protocol === "anthropic" && !plan.headers.has("anthropic-version")) plan.headers.set("anthropic-version", "2023-06-01");
     // #2760: OpenCode Go rejects requests lacking a stable x-opencode-session
     // (HTTP 400 MissingSessionID). Stamp it plus bili's own user agent for Go

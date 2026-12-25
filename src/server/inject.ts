@@ -9,7 +9,7 @@ import { PROXY_TOOL_NAMES, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections, withExternalSummaryTools } from "../external-summary-surface.js";
 import { forceTextProtocol as knobForceTextProtocol, renderNone as knobRenderNone } from "../knobs.js";
 import { GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
-import { hasCodexExecTools } from "./tool-surface.js";
+import { hasCodexExecTools, observeWireTools } from "./tool-surface.js";
 
 export const CODEX_EXEC_EXEMPT_NOTE = " This proxy-provided tool has no functions.exec SDK binding: call it DIRECTLY as a normal tool call using its declared name and namespace. Do not invoke it through tools.* inside functions.exec; the proxy executes the direct call server-side.";
 
@@ -128,12 +128,15 @@ export const FORCE_TEXT_PROTOCOL = knobForceTextProtocol();
 /** Inject all ACP tools (compress/decompress/search_context/acp_status) in
  *  Responses API flat format, matching the PROXY_TOOL_NAMES set the compress
  *  loop dispatches on. Idempotent. */
-export function injectResponsesTool(tools: unknown[] | undefined, toolsToAdd: readonly { name: string }[] = BILI_ACP_TOOLS_RESPONSES, toolPrompts?: ToolPrompts, externalOn = false): unknown[] {
+export function injectResponsesTool(tools: unknown[] | undefined, toolsToAdd: readonly { name: string }[] = BILI_ACP_TOOLS_RESPONSES, toolPrompts?: ToolPrompts, externalOn = false, wireBody?: unknown): unknown[] {
     // #920 rule via mergeOwnedTools: bili owns these names (see core above).
     // #3252: exempt note when the client tools are run_code-shaped.
-    const mode = ptcNoteMode((tools ?? []).map((t) => (t as { name?: string })?.name));
+    const observed = wireBody === undefined ? undefined : observeWireTools(wireBody, "responses");
+    const clientNames = (tools ?? []).map((t) => (t as { name?: string })?.name);
+    if (observed) for (const entry of observed.entries) clientNames.push(entry.name);
+    const mode = ptcNoteMode(clientNames);
     const ownedDescriptions = packOwnsDescription(toolPrompts);
     let base = withAcpNotes(withExternalSummaryTools(applyAcpToolOverrides(toolsToAdd, toolPrompts), externalOn), mode, ownedDescriptions);
-    if (hasCodexExecTools(tools ?? [])) base = withCodexExecNotes(base, ownedDescriptions);
+    if (hasCodexExecTools(tools ?? []) || observed?.hasCodexExec === true) base = withCodexExecNotes(base, ownedDescriptions);
     return mergeOwnedTools<unknown>(tools, base, [], (t) => (t as { name?: string })?.name);
 }

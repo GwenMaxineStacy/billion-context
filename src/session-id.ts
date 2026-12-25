@@ -512,33 +512,59 @@ type CodexTurnIdentity = {
 };
 
 export function codexTurnIdentity(headers: Record<string, string | string[] | undefined>): CodexTurnIdentity | undefined {
+    const firstHeader = (value: string | string[] | undefined): string | undefined => {
+        const raw = Array.isArray(value) ? value[0] : value;
+        if (typeof raw !== "string") return undefined;
+        const trimmed = raw.trim();
+        return trimmed.length > 0 ? trimmed : undefined;
+    };
+    const subagent = firstHeader(headers["x-openai-subagent"]);
+    const threadHeader = firstHeader(headers["thread-id"]);
+    const sessionHeader = firstHeader(headers["session-id"]) ?? firstHeader(headers["session_id"]);
+    const subagentIdentity = (threadId: string | undefined): CodexTurnIdentity | undefined => {
+        if (subagent === undefined) return undefined;
+        const base = threadId ?? sessionHeader;
+        if (base === undefined) return undefined;
+        if (threadId !== undefined && threadId !== sessionHeader) return { value: threadId, threadSource: "subagent" };
+        return { value: `${base}|subagent:${subagent}`, threadSource: "subagent" };
+    };
     const raw = headers["x-codex-turn-metadata"];
-    if (typeof raw !== "string" || raw.trim().length === 0) return undefined;
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(raw);
-    } catch {
-        return undefined;
+    if (typeof raw === "string" && raw.trim().length > 0) {
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(raw);
+        } catch {
+            parsed = undefined;
+        }
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            const record = parsed as Record<string, unknown>;
+            const threadSource = record["thread_source"];
+            const metaThreadId = record["thread_id"];
+            if (
+                typeof threadSource === "string" &&
+                threadSource.trim().length > 0 &&
+                typeof metaThreadId === "string" &&
+                metaThreadId.trim().length > 0 &&
+                threadHeader !== undefined &&
+                threadHeader === metaThreadId.trim()
+            ) {
+                if (threadSource.trim() === "user") {
+                    // A root turn's headers are validated (the pair cross-checks),
+                    // but the session id still resolves through the legacy
+                    // precedence chain: binding directly to the session-id header
+                    // here would leapfrog stronger headers (e.g.
+                    // x-bili-plugin-conversation) and flip the identity when a
+                    // wrapper adds or drops the metadata mid-session. The legacy
+                    // chain reads the same session-id header for plain codex
+                    // traffic, so the root value is unchanged.
+                    if (subagent === undefined) return undefined;
+                    return subagentIdentity(threadHeader);
+                }
+                return { value: threadHeader, threadSource };
+            }
+        }
     }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-    const record = parsed as Record<string, unknown>;
-    const threadSource = record["thread_source"];
-    if (typeof threadSource !== "string" || threadSource.trim().length === 0) return undefined;
-    const metaThreadId = record["thread_id"];
-    if (typeof metaThreadId !== "string" || metaThreadId.trim().length === 0) return undefined;
-    const threadHeader = headers["thread-id"];
-    if (typeof threadHeader !== "string" || threadHeader.trim() !== metaThreadId.trim()) return undefined;
-    if (threadSource.trim() === "user") {
-        // A root turn's headers are validated (the pair cross-checks), but the
-        // session id still resolves through the legacy precedence chain:
-        // binding directly to the session-id header here would leapfrog
-        // stronger headers (e.g. x-bili-plugin-conversation) and flip the
-        // identity when a wrapper adds or drops the metadata mid-session. The
-        // legacy chain reads the same session-id header for plain codex
-        // traffic, so the root value is unchanged.
-        return undefined;
-    }
-    return { value: threadHeader.trim(), threadSource };
+    return subagentIdentity(threadHeader);
 }
 
 /**

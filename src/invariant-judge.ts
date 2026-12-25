@@ -53,6 +53,7 @@
 import { parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
 import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
+import { parseJsonBodySafe } from "./large-json.js";
 import { invariantJudgeEnabled } from "./knobs.js";
 import { normalizeEchoArtifacts } from "./loop/tag-echo-filter.js";
 import { collectSeparatorManifest, SeparatorManifest, separatorProvenanceSet, type SeparatorSlot } from "./server/responses-ordering.js";
@@ -844,8 +845,7 @@ function parseExitCores(body: string | Buffer | undefined, protocol: string | un
   if (!body || !protocol) return null;
   let value: unknown = parsed;
   if (value === undefined) {
-    const text = typeof body === "string" ? body : body.toString("utf8");
-    try { value = JSON.parse(text); } catch { return null; }
+    try { value = parseJsonBodySafe(body); } catch { return null; }
   }
   try {
     switch (protocol) {

@@ -7,6 +7,7 @@ import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES, RETRIEVE_TOOL_NA
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "../compress-tool.js";
 import { dshCarrierRawMarkers } from "../durable-message-guards.js";
 import { outputBudgetField, readOutputBudget, writeOutputBudget, type OutputBudgetField } from "./budget.js";
+import { observeWireTools } from "./tool-surface.js";
 
 // #6752: the output-budget field plumbing lives in budget.ts now (generic wire
 // plumbing, not side-lane logic); re-exported here so existing importers
@@ -615,14 +616,9 @@ const CODEX_UNCONDITIONAL_AUXILIARY_THREAD_SOURCES: ReadonlySet<string> = new Se
 
 function hasActionToolsOnBody(parsed: unknown): boolean {
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    const body = parsed as { tools?: unknown; input?: unknown };
-    if (Array.isArray(body.tools) && body.tools.length > 0) return true;
-    if (!Array.isArray(body.input)) return false;
-    return body.input.some((item) => {
-        if (item === null || typeof item !== "object" || Array.isArray(item)) return false;
-        const entry = item as { type?: unknown; tools?: unknown };
-        return entry.type === "additional_tools" && Array.isArray(entry.tools) && entry.tools.length > 0;
-    });
+    const tools = (parsed as { tools?: unknown }).tools;
+    if (Array.isArray(tools) && tools.length > 0) return true;
+    return observeWireTools(parsed).entries.length > 0;
 }
 
 export function isCodexAuxiliaryRequest(

@@ -110,9 +110,10 @@ function parseModelTable(raw: unknown): CodexModelEntry[] {
         const contextWindow = positiveWindow(value.context_window);
         const maxContextWindow = positiveWindow(value.max_context_window);
         if (contextWindow === undefined && maxContextWindow === undefined) continue;
+        const autoCompactTokenLimit = positiveWindow(value.auto_compact_token_limit);
         const percent = value.effective_context_window_percent ?? 95;
         if (typeof percent !== "number" || !Number.isInteger(percent) || percent <= 0 || percent > 100) continue;
-        models.push({ slug: value.slug, contextWindow, maxContextWindow, effectiveContextWindowPercent: percent });
+        models.push({ slug: value.slug, contextWindow, maxContextWindow, autoCompactTokenLimit, effectiveContextWindowPercent: percent });
     }
     return models;
 }
@@ -135,15 +136,8 @@ export function readCodexLiveModelWindow(model: string, codexHome: string): { wi
     const cfg = readCodexConfig(codexHome);
     const configured = positiveWindow(cfg.contextWindow);
     for (const candidate of liveTableCandidates(cfg, codexHome)) {
-        let models: CodexModelEntry[];
-        try {
-            const stat = fs.statSync(candidate.file);
-            const key = `${candidate.file}|${stat.ino}|${stat.mtimeMs}|${stat.ctimeMs}|${stat.size}`;
-            if (liveTable?.key !== key) liveTable = { key, models: parseModelTable(JSON.parse(fs.readFileSync(candidate.file, "utf8"))) };
-            models = liveTable.models;
-        } catch {
-            continue;
-        }
+        const models = readLiveTable(candidate.file);
+        if (!models) continue;
         const entry = lookupModel(model, models);
         if (entry) {
             const window = configured === undefined ? resolvedWindow(entry) : Math.min(configured, entry.maxContextWindow ?? configured);
@@ -159,6 +153,35 @@ export function readCodexLiveModelWindow(model: string, codexHome: string): { wi
     // usage). Used verbatim: without a table entry nothing caps it.
     if (configured !== undefined) return { window: configured, source: "codex-config-window" };
     return undefined;
+}
+
+function readLiveTable(file: string): CodexModelEntry[] | undefined {
+    try {
+        const stat = fs.statSync(file);
+        const key = `${file}|${stat.ino}|${stat.mtimeMs}|${stat.ctimeMs}|${stat.size}`;
+        if (liveTable?.key !== key) liveTable = { key, models: parseModelTable(JSON.parse(fs.readFileSync(file, "utf8"))) };
+        return liveTable.models;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Codex's own auto-compact threshold: config.toml `model_auto_compact_token_limit`
+ *  wins, then the live model table's `auto_compact_token_limit`, then the bundled
+ *  snapshot entry. Undefined when codex has no explicit override (90% default). */
+export function codexAutoCompactLimit(model: string | undefined, codexHome: string): number | undefined {
+    const cfg = readCodexConfig(codexHome);
+    const configured = positiveWindow(cfg.autoCompactLimit);
+    if (configured !== undefined && (cfg.model === undefined || model === undefined || cfg.model === model)) return configured;
+    if (model === undefined || model.trim().length === 0) return undefined;
+    for (const candidate of liveTableCandidates(cfg, codexHome)) {
+        const models = readLiveTable(candidate.file);
+        if (!models) continue;
+        const entry = lookupModel(model, models);
+        if (entry?.autoCompactTokenLimit !== undefined) return entry.autoCompactTokenLimit;
+        break;
+    }
+    return lookupModel(model, TABLE)?.autoCompactTokenLimit;
 }
 
 /** Backwards-compatible accessor (tests / legacy call sites). */

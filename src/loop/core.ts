@@ -41,8 +41,8 @@ import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { dump4xxEnabled, dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
-import { SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
+import { bodyDumpEnabled as knobBodyDumpEnabled, dump4xxEnabled, imageRescaleMaxDim } from "../knobs.js";
+import { decodeBodySafe, SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
 import { dumpsDir } from "../paths.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
@@ -1837,7 +1837,7 @@ export async function* runCompressLoop(
                     const dumpDir = dumpsDir();
                     fs.mkdirSync(dumpDir, { recursive: true });
                     const sid = (ctx.session.id ?? "unknown").replace(/[^a-zA-Z0-9_-]/g, "_");
-                    fs.writeFileSync(path.join(dumpDir, `req-${Date.now()}-${sid}-REREQUEST.json`), `${DUMP_PLAINTEXT_BANNER}\n${JSON.stringify(newBody, null, 2)}`);
+                    fs.writeFileSync(path.join(dumpDir, `req-${Date.now()}-${sid}-REREQUEST.json`), `${DUMP_PLAINTEXT_BANNER}\n${decodeBodySafe(serializeBodySafe(newBody))}`);
                 } catch { /* best-effort */ }
             }
             let respResult: { response: Response; clearTimer: () => void };

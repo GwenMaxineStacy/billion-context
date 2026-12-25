@@ -17,7 +17,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../loop/adapter-responses.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { buildAnchoredView, getCachedAnchoredTurn, identitySig, maybeSnapshotView, noteAnchoredRender, setCachedAnchoredTurn, setWsCommitTailSig, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
+import { buildAnchoredView, getCachedAnchoredTurn, identitySig, maybeSnapshotView, noteAnchoredRender, setCachedAnchoredTurn, setWsCommitTailSig, SnapshotAnchorFallbackError, transcriptTailSig, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
@@ -183,7 +183,7 @@ export async function prepareResponses(
     const laneDecisions = resolveLaneDecisions({ protocol: "responses", pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
     // Effective gate for the standing prompt + nudge: DSH reads as injectTool-off so it takes the same
     // stable tags-only developer slot as any non-injecting session (prefix cache stays append-stable).
-    const compressSurfaceOn = laneDecisions.compressSurfaceOn;
+    let compressSurfaceOn = laneDecisions.compressSurfaceOn;
     // Codex native remote-compact request: no compress prompt/tools (the model
     // produces the compaction itself), no acp tags, plain passthrough so the
     // response terminal state can gate the rebase marker.
@@ -202,9 +202,13 @@ export async function prepareResponses(
     // Route config is keyed by the upstream THIS request goes to (#286: a
     // session can outlive its first relay — session.meta.upstreamOrigin is
     // first-wins and would silently ignore the new relay's route settings).
+    const codexTextHost = isCodexResponsesLite(req.headers, parsed) || isChatGptCodexUpstream(upstreamOrigin);
     const responsesTextProtocol = FORCE_TEXT_PROTOCOL ||
-        resolveCompressProtocol(opts.routes, upstreamOrigin) === "marker";
-    const renderTags: "text-only" | "none" = knobRenderNone() || isCompactionTrigger ? "none" : "text-only";
+        resolveCompressProtocol(opts.routes, upstreamOrigin) === "marker" ||
+        codexTextHost;
+    const nativeCompactPrompt = compactForm === "prompt";
+    if (nativeCompactPrompt) compressSurfaceOn = false;
+    const renderTags: "text-only" | "none" = knobRenderNone() || isCompactionTrigger || nativeCompactPrompt ? "none" : "text-only";
 
     // Pre-decode / pre-kernel fast-path for trigger-form Codex compaction:
     // when the gate already passes with active blocks, forge directly from
@@ -236,6 +240,8 @@ export async function prepareResponses(
                 kind: "trigger" as const,
                 ...buildTriggerForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream),
             };
+            const tailSig = transcriptTailSig(session);
+            if (tailSig) setWsCommitTailSig(req, tailSig);
             log("info", `[${sessionId}] codex compact intercepted (trigger form fast-path); forged ${stream ? "SSE" : "JSON"} with ${summaries.length} block summary(s), upstream not contacted`);
             return {
                 body: "",
@@ -778,7 +784,7 @@ export async function prepareResponses(
                 const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
                 const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
                 const captured = mergeForgedSummaries(prevForged, session.state.blocks);
-                if (captured.length !== (prevForged?.length ?? 0)) {
+                if (captured.length !== (prevForged?.length ?? 0) || captured.some((s, i) => s !== prevForged?.[i])) {
                     session.metadata.codexForgedSummaries = captured;
                     markDirty(session);
                 }
@@ -922,8 +928,8 @@ export async function prepareResponses(
                 const ccrOn = ccrEnabled(session);
                 const respExtra = [...(absorbActive ? [absorbTools.responses] : []), ...(rulesActive ? [RULE_TOOL_RESPONSES] : []), ...(ccrOn ? [retrieveToolsFor(retrieveToolName(session)).responses] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []), ...(blockOpsActive ? blockOps.responses : [])];
                 toolsOut = responsesTextProtocol
-                    ? injectResponsesTool(parsed.tools, [...(ccrOn ? BILI_ACP_READONLY_TOOLS_RESPONSES : BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE), ...(blockOpsActive ? blockOps.responses : [])], surface?.toolPrompts, externalSummaryEnabled(config))
-                    : injectResponsesTool(parsed.tools, respExtra.length > 0 ? [...(ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), ...respExtra] : (ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), surface?.toolPrompts, externalSummaryEnabled(config));
+                    ? injectResponsesTool(parsed.tools, [...(ccrOn ? BILI_ACP_READONLY_TOOLS_RESPONSES : BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE), ...(blockOpsActive ? blockOps.responses : [])], surface?.toolPrompts, externalSummaryEnabled(config), parsed)
+                    : injectResponsesTool(parsed.tools, respExtra.length > 0 ? [...(ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), ...respExtra] : (ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), surface?.toolPrompts, externalSummaryEnabled(config), parsed);
             }
         } else if (tagsOnlyPrompt !== "" || projection.systemParts.length > 0 || forgedSummaries.length > 0) {
             const devContent = joinResponsesSystemSections([...projection.systemParts, ...forgedSummaries, ...(tagsOnlyPrompt !== "" ? [tagsOnlyPrompt] : []), ...(genBoundaryActive && !isCompactionTrigger ? [GENERATION_BOUNDARY_NOTE] : [])]);
@@ -1189,7 +1195,7 @@ export async function prepareResponses(
         systemNotes: sysNotes,
         protocol: "responses",
         stream,
-        compressInjected: injectTools && !isCompactionTrigger,
+        compressInjected: injectTools && !isCompactionTrigger && !nativeCompactPrompt,
         pluginMode,
         mcpDialectNote: laneDecisions.mcpDialect,
         responsesTextProtocol,
@@ -1199,7 +1205,7 @@ export async function prepareResponses(
         prompts,
         surface,
         renderTags,
-        resetAfterSuccess: isCompactionTrigger && codexForge === undefined,
+        resetAfterSuccess: (isCompactionTrigger || nativeCompactPrompt) && codexForge === undefined,
         codexForge,
         dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId),
     };

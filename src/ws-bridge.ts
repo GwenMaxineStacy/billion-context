@@ -68,6 +68,8 @@ export interface WsBridgeCodec {
      * session header (e.g. codex sends `session-id`).
      */
     conversationHeader?: string;
+    /** Additional accepted conversation-header spellings (e.g. `session_id`). */
+    conversationHeaders?: readonly string[];
     /** Return the upstream URL when this codec claims the upgrade path, else undefined. */
     matchUpgrade(url: string | undefined): string | undefined;
     /**
@@ -119,8 +121,15 @@ export function installWebSocketBridge(
     return (source, socket, head) => {
         const admitted = isLoopbackAddress(source.socket.remoteAddress);
         const claim = admitted ? codecs.flatMap(candidate => {
-            const conversation = source.headers[candidate.conversationHeader ?? "x-bili-plugin-conversation"];
-            const conversationId = typeof conversation === "string" ? conversation : "";
+            const headerNames = candidate.conversationHeaders ?? [candidate.conversationHeader ?? "x-bili-plugin-conversation"];
+            let conversationId = "";
+            for (const name of headerNames) {
+                const conversation = source.headers[name];
+                if (typeof conversation === "string" && conversation.trim().length > 0) {
+                    conversationId = conversation;
+                    break;
+                }
+            }
             if (conversationId.trim().length === 0) return [];
             if (candidate.pluginMarker !== undefined && source.headers["x-bili-plugin"] !== candidate.pluginMarker) return [];
             const upstream = candidate.matchUpgrade(source.url);

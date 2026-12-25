@@ -373,6 +373,7 @@ test("P3.6: ResponsesWsSession handles response.interrupt cleanly both when idle
                 const parsed = JSON.parse(txt) as { type?: string };
                 if (parsed.type === "response.create") {
                     ws.send(JSON.stringify({ type: "response.created", response: { id: "resp_live_1", status: "in_progress" } }));
+                    ws.send(JSON.stringify({ type: "response.output_text.delta", delta: "hi" }));
                 } else if (parsed.type === "response.interrupt") {
                     resolve(txt);
                     ws.send(JSON.stringify({ type: "response.incomplete", response: { id: "resp_live_1", status: "incomplete", output: [] } }));

@@ -81,8 +81,8 @@ import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
-import { parseJsonBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
-import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, unregisterRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { decodeBodySafe, parseJsonBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
+import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, registerRequestInterrupt, unregisterRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -912,9 +912,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const bodyText =
                 req.method === "GET" || req.method === "HEAD"
                     ? ""
-                    : typeof wireBody === "string"
-                      ? wireBody
-                      : Buffer.from(wireBody).toString("utf8");
+                    : decodeBodySafe(wireBody);
             const reqPath = `${rawBase}-REQ.txt`;
             fs.writeFileSync(reqPath, `${DUMP_PLAINTEXT_BANNER}\n${req.method ?? "POST"} ${maskUrlForLog(upstreamUrl)}\n${hdrText}\n\n${bodyText}`);
             log("info", `[debug] RAW request dump: ${reqPath}`);
@@ -1184,7 +1182,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // the rewriter loop below so fetch and loop stop together.
     const clientAbort = new AbortController();
     registerRequestAbort(res, clientAbort);
+    // Client `response.interrupt` over the WS lane stops the compress loop
+    // after the current round without killing the in-flight round-1 stream
+    // (the upstream still answers with its own terminal frame).
+    const loopAbort = new AbortController();
+    const unregisterInterrupt = registerRequestInterrupt(res, () => {
+        if (!loopAbort.signal.aborted) loopAbort.abort();
+    });
     if (clientAbort.signal.aborted) {
+        unregisterInterrupt();
         unregisterRequestAbort(res);
         return;
     }
@@ -2871,7 +2877,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
                 systemPrompt,
-                clientAbort.signal,
+                loopAbort.signal,
             );
             let protocolFragmentWarned = false;
             for await (const chunk of loop) {
@@ -3025,6 +3031,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     }
     } finally {
         res.off("close", onClientClose);
+        unregisterInterrupt();
         unregisterRequestAbort(res);
         // #411 safety net: clears on every exit — the early returns above, the
         // rewriter throws, and the fall-through completion. The rewriter paths

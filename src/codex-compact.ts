@@ -319,8 +319,8 @@ export function buildTriggerForgeBody(
             contentType: "application/json",
         };
     }
-    const frame1 = `data: ${JSON.stringify({ type: "response.output_item.done", item: compactionItem })}\n\n`;
-    const frame2 = `data: ${JSON.stringify({ type: "response.completed", response: { id, usage: usageJson } })}\n\n`;
+    const frame1 = `data: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: compactionItem })}\n\n`;
+    const frame2 = `data: ${JSON.stringify({ type: "response.completed", response: { id, status: "completed", output: [compactionItem], usage: usageJson } })}\n\n`;
     return { body: frame1 + frame2, contentType: "text/event-stream" };
 }
 
@@ -366,7 +366,7 @@ export function buildPromptForgeBody(
     body += frame({ type: "response.output_text.done", item_id: messageId, output_index: 0, content_index: 0, text: summaryText });
     body += frame({ type: "response.content_part.done", item_id: messageId, output_index: 0, content_index: 0, part: { type: "output_text", text: summaryText, annotations: [] } });
     body += frame({ type: "response.output_item.done", output_index: 0, item: messageItem });
-    body += frame({ type: "response.completed", response: { id, status: "completed", usage: usageJson } });
+    body += frame({ type: "response.completed", response: { id, status: "completed", output: [messageItem], usage: usageJson } });
     body += "data: [DONE]\n\n";
     return { body, contentType: "text/event-stream" };
 }

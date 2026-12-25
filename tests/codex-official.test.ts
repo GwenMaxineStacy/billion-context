@@ -118,19 +118,19 @@ test("Codex official transport preserves OAuth headers, decodes bodies, and reba
         };
         assert.deepEqual(forwarded.input.map((item) => item.type), ["additional_tools", "message", "reasoning", "message"]);
         assert.match(String(forwarded.input[1].content), /Compression Philosophy/);
-        assert.match(String(forwarded.input[1].content), /four context-management tools/);
+        assert.match(String(forwarded.input[1].content), /COMPRESSION PROTOCOL \(TEXT\)/);
+        assert.match(String(forwarded.input[1].content), /compress is ONLY available via the text marker/);
         assert.match(String(forwarded.input[1].content), /keep native Codex instructions/);
         assert.equal(forwarded.input[2].encrypted_content, "ciphertext");
         assert.equal((forwarded.input[3].content as Array<Record<string, unknown>>)[1].type, "input_image");
         assert.equal(forwarded.prompt_cache_key, undefined);
         assert.equal(forwarded.instructions, undefined);
         assert.deepEqual(forwarded.additional_tools, requestBody.additional_tools);
-        // CCR and rules explicitly enabled in this test's compress config
-        // (#1207 / #1399 are both opt-in), so acp_retrieve and acp_rule join
-        // the injected tool set.
+        // Codex official hosts use the text-marker protocol: compress itself is
+        // emitted as a text marker, so only the read-only ACP tools are injected.
         assert.deepEqual(
             forwarded.tools.map((t: unknown) => (t as { name: string }).name),
-            ["shell", "compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_rule", "acp_retrieve", "acp_read_original_image"],
+            ["shell", "decompress", "search_context", "acp_status", "acp_cache"],
         );
 
         const session = listSessions().find((candidate) => candidate.meta.label === sessionId);

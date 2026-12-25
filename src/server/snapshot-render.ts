@@ -504,6 +504,18 @@ export function wsCommitTailSig(req: http.IncomingMessage): string | undefined {
     return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
+export function transcriptTailSig(session: Session): string | undefined {
+    const base = loadTranscriptBase(session);
+    if ("reason" in base) return undefined;
+    const last = base.rows[base.rows.length - 1];
+    if (!last) return undefined;
+    const store = getStore();
+    if (!store) return undefined;
+    const line = store.unifiedMessageRows(session.id, [last.msgId])?.find((r) => r.msgId === last.msgId && r.seq === last.seq);
+    const probeMsg = line ? parseRow(line.content, line.seq) : null;
+    return probeMsg ? identitySig(probeMsg) : undefined;
+}
+
 /** Per-request cache for an already-verified and persisted #4804 anchored WS
  *  delta turn so re-entrant prepareResponses calls on the same req (preflight
  *  compression rebuild or #1195 overflow refold) reuse the canonical anchored

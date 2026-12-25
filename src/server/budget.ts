@@ -4,6 +4,7 @@ import { estimateCoreMessages } from "../preflight.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
 import { applyEstimateCalibration } from "../util.js";
+import { parseJsonBodySafe } from "../large-json.js";
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
 // it is generic wire plumbing (used by the clamp, the restore path, and the
@@ -300,7 +301,7 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
         parsed = body;
     } else {
         try {
-            parsed = JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
+            parsed = parseJsonBodySafe(body) as Record<string, unknown>;
         } catch {
             return 0;
         }

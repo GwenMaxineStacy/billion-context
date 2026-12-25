@@ -12,11 +12,13 @@ import type { ProxyOptions, ResignSettings } from "./config.js";
 export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
-import { parseJsonBuffer, serializeJsonToBuffer } from "./large-json.js";
+import { parseJsonBodySafe, parseJsonBuffer, serializeJsonToBuffer } from "./large-json.js";
 import { withExitDeadline } from "./exit-deadline.js";
 import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
-import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
+import { BILI_INTERNAL_SIDE_CALL_HEADER, fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
+import { abortRequest, peekRequestAbort, registerRequestAbort, registerRequestInterrupt, unregisterRequestAbort } from "./request-abort.js";
+export { abortRequest, peekRequestAbort, registerRequestAbort, registerRequestInterrupt, unregisterRequestAbort };
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForDiagnostics, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
@@ -119,6 +121,8 @@ import { sanitizeResponsesInputIds, dropWhitespaceResponsesMessages, normalizeRe
 import type { CommandcodeEnvelopeMeta } from "./commandcode-wire.js";
 import type { ZedEnvelopeMeta } from "./zed-wire.js";
 import { CODEX_COMPACT_HEALTH_RATIO, codexCompactMode, codexHealthBarApplies, hasCompactionTrigger, stripBiliCompactionItems, replaceBiliCompactionItems, codexCompactGate, codexCompactGatePre, buildTriggerForgeBody, mergeForgedSummaries } from "./codex-compact.js";
+import { codexAutoCompactLimit } from "./codex-models.js";
+import { resolveCodexHome } from "./client-config.js";
 import { emitPreflightError } from "./stream-error.js";
 import { agentProviderRecipes } from "./agent-providers.js";
 import { affinityToken, claudeSubagentAgentId, claudeSubagentSplit, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
@@ -344,22 +348,6 @@ export function resolveUpstream(_opts: ProxyOptions, reqUrl: string, req?: http.
 // the response — closing the response alone would NOT abort it (the close
 // handler only aborts when !writableEnded), leaving a zombie fetch holding its
 // socket for the full upstream idle timeout.
-const requestAborts = new WeakMap<http.ServerResponse, AbortController>();
-
-export function registerRequestAbort(res: http.ServerResponse, ac: AbortController): void {
-    // 取消可能已在 preflight 与 relay 交接前发生，close 事件不会重放。
-    if (requestAborts.get(res)?.signal.aborted || res.destroyed || res.writableEnded || res.socket?.destroyed) ac.abort();
-    requestAborts.set(res, ac);
-}
-
-export function unregisterRequestAbort(res: http.ServerResponse): void {
-    requestAborts.delete(res);
-}
-
-export function peekRequestAbort(res: http.ServerResponse): AbortController | undefined {
-    return requestAborts.get(res);
-}
-
 export function requestWatchdogBudgetMs(): number {
     return knobRequestWatchdogBudgetMs();
 }
@@ -406,7 +394,7 @@ function armRequestWatchdog(req: http.IncomingMessage, res: http.ServerResponse,
         if (res.writableEnded || res.destroyed || !res.socket || res.socket.destroyed) return;
         const secs = Math.round((Date.now() - startedAt) / 1000);
         log("error", `[watchdog] ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} produced no output for ${secs}s (idle budget ${Math.round(budgetMs / 1000)}s) — closing the request so the client can fail fast instead of hanging forever`);
-        requestAborts.get(res)?.abort();
+        abortRequest(res);
         try {
             if (!res.headersSent) {
                 res.writeHead(504, { "content-type": "application/json", "connection": "close" });
@@ -3571,7 +3559,7 @@ export async function runNudgeDecision(args: {
             url = url.replace(":streamGenerateContent", ":generateContent");
         }
         const bodyStr = JSON.stringify(sideBody);
-        const headers: Record<string, string> = { "content-type": "application/json", ...target.headers };
+        const headers: Record<string, string> = { "content-type": "application/json", ...target.headers, [BILI_INTERNAL_SIDE_CALL_HEADER]: "1" };
         const resignCtx = inboundResignCredential(req.headers, opts, target.upstreamUrl);
         if (resignCtx !== undefined) {
             try {
@@ -4117,9 +4105,8 @@ export function measuredBreakdownClause(b: RawBodyBreakdown): string {
 export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown }): MeasuredOutbound | undefined {
     let parsed: unknown = prepared.parsedBody;
     if (parsed === undefined) {
-        const raw = typeof prepared.body === "string" ? prepared.body : prepared.body.toString("utf8");
         try {
-            parsed = JSON.parse(raw);
+            parsed = parseJsonBodySafe(prepared.body);
         } catch {
             return undefined;
         }
@@ -4135,7 +4122,11 @@ function responsesPreflightMeter(prepared: Prepared, limit: number) {
     const declared = prepared.session.metadata.effectiveContextLimit;
     const fuseWindow = Math.max(typeof declared === "number" && declared > 0 ? declared : limit, MIN_ASSUMED_WINDOW_TOKENS);
     if (!measured) return undefined;
-    const body = prepared.parsedBody ?? JSON.parse(typeof prepared.body === "string" ? prepared.body : prepared.body.toString("utf8"));
+    const parsedOutbound = prepared.parsedBody ?? parseJsonBodySafe(prepared.body);
+    const body: Record<string, unknown> =
+        parsedOutbound !== null && typeof parsedOutbound === "object" && !Array.isArray(parsedOutbound)
+            ? (parsedOutbound as Record<string, unknown>)
+            : {};
     return {
         tokens: measured.tokens,
         fuseWindow,
@@ -4218,8 +4209,12 @@ export async function preflightCompressIfNeeded(
     // #3686: the lowered bar is HOST policy — it applies only when the requesting
     // host IS codex (a declared plugin host that ships a codex-shaped UA for
     // relay compatibility keeps its full-limit bar).
+    const codexAutoCompact = prepared.protocol === "responses" && codexHealthBarApplies(req.headers)
+        ? codexAutoCompactLimit(model, resolveCodexHome(process.env))
+        : undefined;
+    const codexHealthTarget = limit * CODEX_COMPACT_HEALTH_RATIO;
     const overflowTarget = prepared.protocol === "responses" && codexHealthBarApplies(req.headers)
-        ? limit * CODEX_COMPACT_HEALTH_RATIO
+        ? (codexAutoCompact !== undefined && codexAutoCompact > 0 ? Math.min(codexHealthTarget, codexAutoCompact) : codexHealthTarget)
         : limit;
     // [#autoFold] Growth folding: with externalSummary.autoFold on (and the
     // chain resolvable — an unresolvable target collapses the rail to
@@ -5051,7 +5046,7 @@ export async function preflightCompressIfNeeded(
     let outboundRawTokens: number | undefined;
     let outboundBreakdown: RawBodyBreakdown | undefined;
     try {
-        const outBody: unknown = JSON.parse(typeof outbound.body === "string" ? outbound.body : outbound.body.toString("utf8"));
+        const outBody: unknown = outbound.parsedBody ?? parseJsonBodySafe(outbound.body);
         outboundBreakdown = estimateRawBodyBreakdown(outBody);
         outboundRawTokens = outboundBreakdown.total;
         const outField = outputBudgetField(outBody);

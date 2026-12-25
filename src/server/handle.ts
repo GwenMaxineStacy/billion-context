@@ -35,7 +35,7 @@ import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { WS_PRE_PARSED_BODY_PROP, type WsPreParsedBody } from "../responses-ws.js";
-import { bodiesEqual, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
+import { bodiesEqual, decodeBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import { classifyCompactionRequest } from "./compaction-lifecycle.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
@@ -57,6 +57,7 @@ import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
+import { resolveCodexRolloutLineage } from "../codex-rollout-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
 import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
@@ -93,7 +94,7 @@ import { prepareOpenai } from "./prepare-openai.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
+import { isChatGptCodexUpstream, isCodexResponsesLite, prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
@@ -2487,6 +2488,23 @@ async function handleRequest(
                     log("warn", `[${sessionId}] [resume-inheritance] opencode fork lineage lookup failed (${String(err)}); falling back to prefix match (#7421)`);
                 }
             }
+            // Codex records its fork parent in the rollout SessionMeta
+            // (payload.forked_from_id) under $CODEX_HOME/sessions. Authoritative
+            // where the byte-exact prefix match below fails: equal-length
+            // forks, truncated forks from earlier turns, and fork_context
+            // subagents whose head diverges from the parent's first cell.
+            if (!resume && derivedParent === undefined && protocol === "responses" && isCodexHost(req.headers) && isLoopbackAddress(req.socket.remoteAddress)) {
+                try {
+                    const lineage = resolveCodexRolloutLineage(sessionId, (id) => id !== sessionId && loadParent(id) !== undefined);
+                    if (lineage.parentId !== undefined) {
+                        resume = { sessionId: lineage.parentId, sharedDepth: 0, via: `codex rollout forked_from_id (${lineage.hops} hop${lineage.hops === 1 ? "" : "s"})` };
+                    } else if (lineage.reason !== "no-rollout" && lineage.reason !== "no-fork-marker" && lineage.reason !== "invalid-id") {
+                        log("info", `[${sessionId}] [resume-inheritance] codex rollout lineage unusable (${lineage.reason}); falling back to prefix match`);
+                    }
+                } catch (err) {
+                    log("warn", `[${sessionId}] [resume-inheritance] codex rollout lineage lookup failed (${String(err)}); falling back to prefix match`);
+                }
+            }
             if (!resume) {
                 const affinityList = affinityMessageList();
                 const matched = derivedParent !== undefined
@@ -2761,7 +2779,8 @@ async function handleRequest(
         // ACP_NO_INJECT_TOOL disables all injection on that wire — both would
         // leave placeholders unretrievable.
         const storeChannelOk = protocol !== "responses" ||
-            (!knobNoInjectTool() && !FORCE_TEXT_PROTOCOL && resolveCompressProtocol(opts.routes, upstreamOrigin) !== "marker");
+            (!knobNoInjectTool() && !FORCE_TEXT_PROTOCOL && resolveCompressProtocol(opts.routes, upstreamOrigin) !== "marker"
+                && !isCodexResponsesLite(req.headers, { input: [] }) && !isChatGptCodexUpstream(upstreamOrigin));
         // [#1345/#1273] Plugin mode: the static manifest (handlePluginManifest
         // sees opts.compress.ccr, never the route/model-scoped merge) is the ONLY
         // declaration of the retrieve surface, so the executed policy must be the
@@ -4058,7 +4077,7 @@ async function handleRequest(
                             Object.fromEntries(Object.entries(req.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(",") : String(v)])),
                         );
                         const hdrText = Object.entries(hdrs).map(([k, v]) => `${k}: ${v}`).join("\n");
-                        fs.writeFileSync(path.join(rawDir, `${Date.now()}-${safeSessionId(session.id)}-INCOMING.txt`), `${DUMP_PLAINTEXT_BANNER}\n${req.method} ${maskUrlsInText(req.url ?? "")}\n${hdrText}\n\n${bodyBuffer.toString("utf8")}`);
+                        fs.writeFileSync(path.join(rawDir, `${Date.now()}-${safeSessionId(session.id)}-INCOMING.txt`), `${DUMP_PLAINTEXT_BANNER}\n${req.method} ${maskUrlsInText(req.url ?? "")}\n${hdrText}\n\n${decodeBodySafe(bodyBuffer)}`);
                         gcDumpDirIfConfigured(rawDir);
                     } catch (err) { logDumpFailure("INCOMING dump", err); }
                 }

@@ -10,6 +10,7 @@ import { jsonTextIfUnderLimit } from "../large-json.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
+import { estimateJsonBytes, SAFE_WHOLE_STRING_BYTES } from "../large-json.js";
 import { createSseFramer } from "../sse-util.js";
 import { extractResponsesTextTriggers } from "../compress-tool.js";
 import { isProxyToolIdentity } from "../absorb.js";

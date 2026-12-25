@@ -87,6 +87,7 @@ export function dump4xxEnabled(): boolean {
 
 export function dumpRejectedBody(status: number, sessionId: string, body: string | Buffer): string | null {
     if (!knobDump4xxEnabled()) return null;
+    if (body.length === 0) return null;
     try {
         const cap = cappedBudget();
         const isBuffer = typeof body !== "string";

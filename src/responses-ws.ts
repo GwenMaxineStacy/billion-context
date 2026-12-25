@@ -16,6 +16,7 @@ import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, wsCommitTailSig } from "./server/snapshot-render.js";
 import { estimateJsonBytes, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe, serializeJsonToBuffer } from "./large-json.js";
+import { abortRequest, interruptRequest } from "./request-abort.js";
 export { estimateJsonBytes };
 import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
@@ -115,7 +116,12 @@ function continuationRejected(error: JsonObject, status: unknown): boolean {
     if (error.code === "previous_response_not_found") return true;
     if (status === 400 && (error.code === undefined || error.code === "invalid_request_error")) return true;
     const message = error.message;
+    if (status === 400 && isLateControlFrameError(error)) return true;
     return error.type === "api_error" && typeof message === "string" && XAI_RESPONSE_MISSING.test(message);
+}
+
+function isLateControlFrameError(error: JsonObject): boolean {
+    return error.code === "invalid_request" && typeof error.message === "string" && /expected a response\.create frame/i.test(error.message);
 }
 
 function untypedErrorEnvelope(frame: unknown): { frame: JsonObject; error: JsonObject } | undefined {
@@ -636,6 +642,8 @@ export class ResponsesWsUpstream {
     private key?: string;
     private readonly history: ResponsesWsHistory;
     private active?: { fail: (error: Error, reason?: string) => void };
+    private activeResponseId?: string;
+    private controlFrameSent = false;
 
     constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false) {
         this.history = new ResponsesWsHistory(undefined, log);
@@ -647,14 +655,28 @@ export class ResponsesWsUpstream {
     }
 
     /** Forward a lightweight WS control frame (e.g. `response.interrupt` or
-     *  `response.cancel`) verbatim to the active upstream WebSocket. Returns
-     *  true when delivered, false if no active upstream WS exchange is open. */
+     *  `response.cancel`) to the active upstream WebSocket. A stale client
+     *  `response_id` (Round 1's id on a Round 2 exchange) is rewritten to the
+     *  upstream's current response id. Returns true when delivered, false if
+     *  no active upstream WS exchange is open. */
     sendControlFrame(rawText: string): boolean {
         if (!this.active || !this.socket || this.socket.readyState !== UpstreamWebSocket.OPEN) {
             return false;
         }
+        let payload = rawText;
+        if (this.activeResponseId !== undefined) {
+            try {
+                const parsed: unknown = JSON.parse(rawText);
+                if (object(parsed) && typeof parsed.response_id === "string" && parsed.response_id !== this.activeResponseId) {
+                    payload = JSON.stringify({ ...parsed, response_id: this.activeResponseId });
+                }
+            } catch {
+                // Not JSON: forward raw.
+            }
+        }
         try {
-            this.socket.send(rawText);
+            this.socket.send(payload);
+            this.controlFrameSent = true;
             return true;
         } catch {
             return false;
@@ -665,6 +687,8 @@ export class ResponsesWsUpstream {
         const socket = this.socket;
         this.socket = undefined;
         this.key = undefined;
+        this.activeResponseId = undefined;
+        this.controlFrameSent = false;
         if (this.active) this.active.fail(new Error("Responses WebSocket closed"), reason);
         else if (socket) this.resetHistory(reason);
         else this.history.clear();
@@ -881,6 +905,18 @@ export class ResponsesWsUpstream {
                 socket.removeEventListener("close", failed);
                 options.signal?.removeEventListener("abort", aborted);
                 this.active = undefined;
+                this.activeResponseId = undefined;
+                this.controlFrameSent = false;
+            };
+            // A forwarded client control frame can race an upstream that has
+            // already emitted its terminal frame. The upstream's late 400
+            // ("expected a response.create frame, got response.interrupt")
+            // would sit unread on the persistent socket and poison the next
+            // turn, so retire the socket at the end of any control-frame turn.
+            const cleanAndRetireTainted = (): void => {
+                const tainted = this.controlFrameSent;
+                clean();
+                if (tainted) this.close("control-frame-tainted");
             };
             const fail = (error: Error, reason = "transport-close"): void => {
                 if (ended) return;
@@ -920,6 +956,7 @@ export class ResponsesWsUpstream {
                             return;
                         }
                         clean();
+                        this.close("upstream-error");
                         this.resetHistory("upstream-error");
                         const status = typeof bare.frame.status === "number" && bare.frame.status >= 400 && bare.frame.status <= 599 ? bare.frame.status : 400;
                         this.log("warn", `upstream rejected phase=await-first-event status=${status}`);
@@ -943,9 +980,23 @@ export class ResponsesWsUpstream {
                             cached_tokens_present: Object.hasOwn(details, "cached_tokens"), cached_tokens: tokens(details.cached_tokens),
                         })}`);
                     }
+                    if (frame.type === "response.created" && object(frame.response) && typeof frame.response.id === "string") {
+                        this.activeResponseId = frame.response.id;
+                    }
+                    if (settled && frame.type === "error" && this.controlFrameSent && isLateControlFrameError(object(frame.error) ? frame.error : {})) {
+                        this.log("debug", "upstream ignored late control frame");
+                        return;
+                    }
                     const completed = output.observe(frame);
                     if (frame.type === "error" && !settled) {
                         const error = object(frame.error) ? frame.error : {};
+                        if (this.controlFrameSent && isLateControlFrameError(error)) {
+                            // Upstream answered our forwarded control frame after it
+                            // had already emitted its terminal frame; ignore the late
+                            // error and let the queued terminal settle the turn.
+                            this.log("debug", "upstream ignored late control frame error");
+                            return;
+                        }
                         if (rotateRetry && error.code === "websocket_connection_limit_reached") {
                             this.log("debug", "upstream retry reason=connection-limit action=reconnect-full");
                             clean();
@@ -961,6 +1012,7 @@ export class ResponsesWsUpstream {
                             return;
                         }
                         clean();
+                        this.close("upstream-error");
                         this.resetHistory("upstream-error");
                         const status = typeof frame.status === "number" && frame.status >= 400 && frame.status <= 599 ? frame.status : 400;
                         this.log("warn", `upstream rejected phase=await-first-event status=${status}`);
@@ -969,7 +1021,7 @@ export class ResponsesWsUpstream {
                     }
                     if (stream !== true) {
                         if (frame.type === "response.completed" || frame.type === "response.failed" || frame.type === "response.incomplete") {
-                            clean();
+                            cleanAndRetireTainted();
                             if (completed) this.history.clear();
                             else this.resetHistory(frame.type);
                             this.history.commit(body, completed);
@@ -987,7 +1039,7 @@ export class ResponsesWsUpstream {
                         return;
                     }
                     if (!settled && frame.type === "response.failed" && inspectContextOverflow(400, event.data).isOverflow) {
-                        clean();
+                        cleanAndRetireTainted();
                         this.resetHistory("response.failed");
                         preamble.length = 0;
                         this.log("warn", "upstream overflow phase=await-first-output status=400 (surfacing for #1195 refold)");
@@ -1001,7 +1053,7 @@ export class ResponsesWsUpstream {
                     controller?.enqueue(encoder.encode(block));
                     if (retained > 2 * streamBackpressureCap) throw new Error("Responses WebSocket upstream buffer limit exceeded");
                     if (frame.type === "response.completed" || frame.type === "response.failed" || frame.type === "response.incomplete" || frame.type === "error") {
-                        clean();
+                        cleanAndRetireTainted();
                         if (completed) this.history.clear();
                         else this.resetHistory(String(frame.type));
                         this.history.commit(body, completed);
@@ -1045,6 +1097,7 @@ class ResponsesWsResponse extends http.ServerResponse {
     response?: JsonObject;
     restoredOutputItems = 0;
     terminal = false;
+    interrupted = false;
 
     constructor(req: http.IncomingMessage, private readonly peer: WebSocket) {
         super(req);
@@ -1062,6 +1115,42 @@ class ResponsesWsResponse extends http.ServerResponse {
         super.destroy(error);
         if (!this.ended) this.emit("close");
         return this;
+    }
+
+    /** Record a client control frame forwarded to an active upstream exchange
+     *  so the compress loop stops after the current round instead of firing a
+     *  follow-up round the user already interrupted. */
+    markInterrupted(): void {
+        this.interrupted = true;
+        interruptRequest(this);
+    }
+
+    /** Client control frame could not be forwarded upstream: emit a terminal
+     *  frame so Codex never hangs, abort the in-flight exchange, and close. */
+    interrupt(): void {
+        if (this.ended || this.destroyed) return;
+        this.interrupted = true;
+        if (!this.terminal && this.peer.readyState === WebSocket.OPEN) {
+            const responseId = this.response && typeof this.response.id === "string" ? this.response.id : undefined;
+            const frame = {
+                type: "response.failed",
+                response: {
+                    ...(responseId !== undefined ? { id: responseId } : {}),
+                    status: "failed",
+                    error: { code: "interrupted", message: "Response interrupted by client" },
+                    output: [],
+                },
+            };
+            try {
+                this.peer.send(JSON.stringify(frame));
+                this.terminal = true;
+            } catch {
+                // peer already gone
+            }
+        }
+        interruptRequest(this);
+        abortRequest(this);
+        this.destroy();
     }
 
     override write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
@@ -1221,6 +1310,7 @@ export class ResponsesWsSession implements WsBridgeSession {
         // while idle breaks Codex turns on real sessions.
         let preParsedFrame: unknown;
         let hasPreParsedFrame = false;
+        let largeFrameType: string | undefined;
         if (data.length <= 64 * 1024) {
             try {
                 preParsedFrame = parseJsonBuffer(data);
@@ -1228,26 +1318,46 @@ export class ResponsesWsSession implements WsBridgeSession {
             } catch {
                 // Fall through to standard busy / JSON error handling below.
             }
-            if (
-                hasPreParsedFrame &&
-                object(preParsedFrame) &&
-                (preParsedFrame.type === "response.interrupt" || preParsedFrame.type === "response.cancel")
-            ) {
-                const frameType = String(preParsedFrame.type);
-                if (!this.busy) {
-                    this.context.log("debug", `ignoring late ${frameType} frame while idle (turn already finished)`);
-                    return;
-                }
-                const forwarded = this.transport.sendControlFrame(data.toString("utf8"));
-                if (forwarded) {
-                    this.context.log("info", `forwarded client control frame upstream type=${frameType}`);
-                } else {
-                    this.context.log("info", `cancelling active non-WS exchange for client control frame type=${frameType}`);
-                    this.warmupAbort?.abort();
-                    this.active?.destroy();
-                }
+        } else {
+            const prefix = data.subarray(0, 160).toString("utf8");
+            const match = /^\s*\{\s*"type"\s*:\s*"(response\.(?:interrupt|cancel|append))"/.exec(prefix);
+            if (match) largeFrameType = match[1];
+        }
+        const fastFrameType = hasPreParsedFrame && object(preParsedFrame) && typeof preParsedFrame.type === "string"
+            ? preParsedFrame.type
+            : largeFrameType;
+        if (fastFrameType === "response.append") {
+            if (!this.busy) {
+                this.context.log("debug", "ignoring late response.append frame while idle (turn already finished)");
                 return;
             }
+            if (this.transport.sendControlFrame(data.toString("utf8"))) {
+                this.context.log("info", "forwarded client response.append frame upstream");
+            } else {
+                this.context.log("warn", "dropping client response.append frame — no active upstream WebSocket exchange");
+            }
+            return;
+        }
+        if (fastFrameType === "response.interrupt" || fastFrameType === "response.cancel") {
+            const frameType = fastFrameType;
+            if (!this.busy) {
+                this.context.log("debug", `ignoring late ${frameType} frame while idle (turn already finished)`);
+                return;
+            }
+            const forwarded = this.transport.sendControlFrame(data.toString("utf8"));
+            if (forwarded) {
+                this.context.log("info", `forwarded client control frame upstream type=${frameType}`);
+                this.active?.markInterrupted();
+            } else {
+                this.context.log("info", `cancelling active non-WS exchange for client control frame type=${frameType}`);
+                this.warmupAbort?.abort();
+                if (this.active) {
+                    this.active.interrupt();
+                } else if (peer.readyState === WebSocket.OPEN) {
+                    peer.send(JSON.stringify({ type: "response.failed", response: { status: "failed", error: { code: "interrupted", message: "Response interrupted by client" }, output: [] } }));
+                }
+            }
+            return;
         }
         if (this.busy) { this.context.log("warn", "client rejected reason=response-in-progress"); peer.send(errorFrame("response_in_progress", "Only one active response is supported", 409)); return; }
         // Each admission failure names its own branch on the wire AND in the log:
@@ -1583,7 +1693,7 @@ export const responsesCodec: WsBridgeCodec = {
 // corruption, and the tunnel guard still gates the upstream.
 export const codexResponsesCodec: WsBridgeCodec = {
     name: "codex-responses-ws",
-    conversationHeader: "session-id",
+    conversationHeaders: ["session-id", "session_id"],
     matchUpgrade: url => /^\/bili\/(https?:\/\/.*\/responses(?:\?.*)?)$/.exec(url ?? "")?.[1],
     // Captured codex_cli 0.147.0 frames always carry stream:true; the
     // response.create body is otherwise the Responses API shape verbatim.

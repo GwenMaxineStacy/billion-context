@@ -2,6 +2,7 @@ import { fetchWithTimeout } from "./fetch-util.js";
 import { scrubLoneSurrogatesOnWire } from "./text-safe.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 import { awaitDrain } from "./server/stream-io.js";
+import { parseJsonBodySafe } from "./large-json.js";
 
 /** Minimal server-response surface the guard writes SSE frames to. Kept apart
  *  from node:http so the live fold can be unit-tested against a recording sink. */
@@ -485,15 +486,9 @@ export async function pipeThroughRaw(stream: ReadableStream<Uint8Array>, res: Ss
 
 export async function runReasoningGuard(p: GuardParams): Promise<void> {
     const cfg = resolveGuardConfig(p.config);
-    let bodyStr: string;
-    try {
-        bodyStr = typeof p.originalBody === "string" ? p.originalBody : p.originalBody.toString("utf8");
-    } catch {
-        bodyStr = "";
-    }
     let baseBody: Record<string, unknown>;
     try {
-        baseBody = JSON.parse(bodyStr) as Record<string, unknown>;
+        baseBody = parseJsonBodySafe(p.originalBody) as Record<string, unknown>;
     } catch {
         p.log("reasoning-guard: failed to parse request body; passing round 1 through verbatim");
         const rawBody = p.firstResponse.body;
