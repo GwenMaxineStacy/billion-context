@@ -725,8 +725,20 @@ export class UnifiedShadow {
             // latch releases, the delta resumes. Bounded cost (full ingest per
             // save) paid only by sessions whose views are already proven
             // divergent; healthy sessions never see it.
-            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail);
-            if (!deltaApplied) {
+            const wantsPreserveRawTail =
+                !hasRawTail &&
+                !this.driftedSessions.has(legacy.id) &&
+                (legacy.lastMessages === undefined || legacy.lastMessagesFolded === true) &&
+                legacy.pluginSnapshot === undefined &&
+                this.sync.hasUnfoldedRawTail(legacy.id);
+            const deltaApplied = !wantsPreserveRawTail && !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail);
+            if (wantsPreserveRawTail) {
+                ingestPath = "meta-only";
+                phase = "plan-ingest";
+                const plan = planIngest({ ...legacy, lastMessages: undefined, lastMessagesFolded: undefined });
+                phase = "ingest-session";
+                this.sync.ingestSession(plan, undefined, { completeLog: false, preserveRawTail: true });
+            } else if (!deltaApplied) {
                 ingestPath = "full";
                 phase = "plan-ingest";
                 const plan = planIngest(legacy);
@@ -790,7 +802,16 @@ export class UnifiedShadow {
                 this.stats.verifySamples++;
                 const sessionRow = this.sync.getSessionRow(legacy.id);
                 if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getCcrEntries(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
+                const verifier = new BatchedViewVerification(
+                    legacy,
+                    sessionRow,
+                    this.sync.getRefs(legacy.id),
+                    this.sync.getDeadRefs(legacy.id),
+                    this.sync.getCcrEntries(legacy.id),
+                    this.sync.getStateFields(legacy.id),
+                    this.sync.getOrphanViews(legacy.id) ?? {},
+                    wantsPreserveRawTail,
+                );
                 for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
                     const rows = this.sync.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
                     verifier.addBlocks(rows);
@@ -2062,7 +2083,8 @@ export class BatchedViewVerification {
             ...view,
             state: { ...view.state, blocks: [] },
             blockContents: new Map(),
-            lastMessages: view.lastMessages === undefined ? undefined : [],
+            lastMessages: skipLastMessages ? undefined : (view.lastMessages === undefined ? undefined : []),
+            ...(skipLastMessages ? { lastMessagesFolded: undefined } : {}),
             pluginSnapshot: view.pluginSnapshot === undefined ? undefined : [],
         });
         const expect = withoutBulk(legacy);

@@ -2773,7 +2773,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // section order AND separators can no longer drift between the two
             // builders. Non-responses keeps the historical plain-\n\n glue.
             const systemPrompt = prepared.protocol === "responses"
-                ? joinResponsesSystemSections([baseSystemPrompt, genBoundaryNote, absorbSection, blockOpsSection].filter(s => s !== ""))
+                ? joinResponsesSystemSections([...(prepared.responsesForgedSummaries ?? []), baseSystemPrompt, genBoundaryNote, absorbSection, blockOpsSection].filter(s => s !== ""))
                 : baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "") + (blockOpsSection ? `\n\n${blockOpsSection}` : "");
             // #1295: commandcode keeps the internal protocol "openai" (request
             // shape is openai-completions) but speaks bare JSONL on the wire.

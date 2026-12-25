@@ -498,7 +498,10 @@ export function planAnchoredDelta(
     }
     const pluginSnapshotSeqs = session.pluginSnapshot ? [] : null;
     const tailSeqs = [...trustedTailSeqs, ...appended];
-    return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
+    // #4804 anchored delta appends RAW tail messages onto the unified raw
+    // transcript: tail_json MUST record tailFolded: false even if the resident
+    // in-memory `session.lastMessages` had been folded between turns.
+    return finishPlan({ ...session, lastMessagesFolded: false }, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
 }
 
 /** #7474 window re-anchor planner: the pf-window lane persists only the

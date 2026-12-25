@@ -165,7 +165,10 @@ interface JudgeOptions {
   coveredIds?: ReadonlySet<string>;
 }
 
-function normText(m: CoreMessage): string {
+const RESCALE_NOTE_PREFIX = "[bili][resized] ";
+const RESCALE_NOTE_LINE_RE = /(?:^|\r?\n)\[bili\]\[resized\] [^\r\n]*/g;
+
+function rawNormText(m: CoreMessage): string {
   // #3938 PR-D closure: normalize by the SAME artifact set the outbound
   // stream filters strip (case-drift #1731, typo drift #673, bare #1881,
   // degen/self-close #2190/#2348, mangled #2066, markers #717, chain carriers
@@ -173,6 +176,13 @@ function normText(m: CoreMessage): string {
   // removed can never read as a mid-history rewrite. RENDER_TAG_RE stays as
   // a belt for the kernel's canonical render form.
   return normalizeEchoArtifacts((m.text ?? "").replace(RENDER_TAG_RE, "")).trim();
+}
+
+function normText(m: CoreMessage): string {
+  // Strip sanctioned inline `[bili][resized] ...` annotations appended by
+  // `applyImageRescaleItems` / `rescaleResponsesItem` inside image-bearing
+  // tool-results and user messages so rescaled tail items never false-flag I2.
+  return rawNormText(m).replace(RESCALE_NOTE_LINE_RE, "").trim();
 }
 
 function isReasoning(m: CoreMessage): boolean {
@@ -199,10 +209,8 @@ function isCompressReceipt(m: CoreMessage): boolean {
   return isCompressToolMsg(m) && m.contentType === "tool-result" && normText(m).startsWith(COMPRESS_RECEIPT_PREFIX);
 }
 
-const RESCALE_NOTE_PREFIX = "[bili][resized] ";
-
 function isRescaleNote(m: CoreMessage): boolean {
-  return m.contentType === "text" && normText(m).startsWith(RESCALE_NOTE_PREFIX);
+  return m.contentType === "text" && rawNormText(m).startsWith(RESCALE_NOTE_PREFIX);
 }
 
 function isCarrier(m: CoreMessage): boolean {

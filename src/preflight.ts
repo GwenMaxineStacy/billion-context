@@ -2,6 +2,7 @@ import {
     BLOCKED_REF,
     countMessageTokens,
     defaultCountTokens,
+    hasMediaPayload,
     viableRanges,
     type CompressionCore,
     type Config,
@@ -1733,6 +1734,42 @@ function readDeterministicProbeState(metadata: Record<string, unknown>): Determi
 // the soft zone is a preference, not a constraint: relax it to zero so its
 // oldest content becomes foldable. The hard protectedTools exclusion is
 // computed independently of preserveRecent* and still applies.
+/** Exclude candidate ranges that overlap unseen media payloads in the current
+ *  unanswered trailing turn (messages strictly after the last `assistant`
+ *  message). Preflight summarizes using text-only transcripts (`"[image]"`),
+ *  so blind-folding brand-new screenshots before the model has ever seen them
+ *  destroys the user's current visual input instead of folding historical
+ *  screenshots (whose assistant observations already live in history). */
+function filterUnseenTrailingMediaRanges<T extends { startRef: string; endRef: string }>(
+    ranges: readonly T[],
+    messages: readonly CoreMessage[],
+    state: Session["state"],
+): T[] {
+    if (ranges.length === 0 || messages.length === 0) return [...ranges];
+    let lastAssistantIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]!.role === "assistant") {
+            lastAssistantIdx = i;
+            break;
+        }
+    }
+    let firstUnseenMediaIdx = -1;
+    for (let i = lastAssistantIdx + 1; i < messages.length; i++) {
+        if (hasMediaPayload(messages[i]!)) {
+            firstUnseenMediaIdx = i;
+            break;
+        }
+    }
+    if (firstUnseenMediaIdx < 0) return [...ranges];
+    const { refToIdx } = refMaps(messages as CoreMessage[], state);
+    return ranges.filter((r) => {
+        const si = refToIdx.get(r.startRef);
+        const ei = refToIdx.get(r.endRef);
+        if (si === undefined || ei === undefined || si > ei) return true;
+        return ei < firstUnseenMediaIdx;
+    });
+}
+
 function relaxedConfig(config: Config): Config {
     return { ...config, preserveRecentMessages: 0, preserveRecentTokens: 0 };
 }
@@ -2538,7 +2575,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // advertising them, so without this filter every round re-walks and
         // re-previews them. Exact key match only: a wider range that merely
         // contains a dead chunk keeps its live members.
-        let ranges = filterDeadRanges(deps.session, aboveMin);
+        let ranges = filterUnseenTrailingMediaRanges(filterDeadRanges(deps.session, aboveMin), messages, deps.session.state);
         const deadDropped = aboveMin.length - ranges.length;
         if (deadDropped > 0) {
             deadDroppedTotal += deadDropped;
@@ -2613,7 +2650,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         contentStore: contentStoreOf(deps.session),
                     });
                     // #2638: structural verdicts hold under relax too (coverage-based, zone-independent) — dead mass cannot close the gap either.
-                    const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars));
+                    const relaxedRanges = filterUnseenTrailingMediaRanges(
+                        filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars)),
+                        messages,
+                        deps.session.state,
+                    );
                     const relaxedPotential = resolvableMass(relaxedRanges);
                     if (imageSavingBound(relaxedRanges, probe.messages) > 0 || calibrateFoldMass(relaxedPotential) * FUTILITY_SLACK >= deficit) {
                         activeConfig = relaxedConfig(deps.config);

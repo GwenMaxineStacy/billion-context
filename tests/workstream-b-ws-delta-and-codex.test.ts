@@ -75,6 +75,10 @@ function makeFakeReq(headers: Record<string, string>, anchoredTailSig?: string):
 }
 
 function makeTmpStore(): { store: SessionStore; cleanup: () => void } {
+  const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+  const prevJsonWriter = process.env.BILI_STORAGE_JSON_WRITER;
+  process.env.BILI_STORAGE_UNIFIED = "sqlite";
+  process.env.BILI_STORAGE_JSON_WRITER = "off";
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-wsb-"));
   const store = new SessionStore({ enabled: true, dir });
   _setStoreForTest(store);
@@ -82,7 +86,12 @@ function makeTmpStore(): { store: SessionStore; cleanup: () => void } {
     store,
     cleanup: () => {
       try { store.flushAll(); } catch { /* ignore */ }
+      try { store.closeQuietly(); } catch { /* ignore */ }
       _setStoreForTest(new SessionStore({ enabled: false }));
+      if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+      else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+      if (prevJsonWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+      else process.env.BILI_STORAGE_JSON_WRITER = prevJsonWriter;
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
     },
   };

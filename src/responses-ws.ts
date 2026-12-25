@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import http from "node:http";
-import type { ResponsesRequestBody } from "acp-kernel/wire";
+import { extractResponsesPreservedPrefix, type ResponsesRequestBody } from "acp-kernel/wire";
 import { WebSocket as UpstreamWebSocket, type Dispatcher } from "undici";
 import WebSocket from "ws";
 import { fetchWithTimeout, hasInternalSideCallHeader, stripInternalSideCallHeader, type FetchOptions } from "./fetch-util.js";
@@ -201,11 +201,51 @@ interface Checkpoint {
      *  transcript. Eligible for #4804 anchored WS delta continuation; never
      *  valid for legacy in-memory `expand()`. */
     anchorOnly?: true;
+    /** Non-conversational prefix/directive items from `input[]` that never
+     *  enter SQLite `messages` (`additional_tools`, `mcp_list_tools`, leading
+     *  `system`/`developer` prompt items, native encrypted `compaction` blobs).
+     *  Re-prepended onto every #4804 `deltaEligible` / `anchorOnly` turn so
+     *  Codex never loses its `input[0]` tool catalog or `input[1]` developer
+     *  system prompt when continuing past the 128 MiB checkpoint cap. */
+    preservedPrefix?: unknown[];
     /** Lazily cached canonical non-input fields hash & per-item baseline hashes
      *  for O(N) continuation() matching without re-canonicalizing the prior
      *  request+output on every turn. */
     cachedPriorFieldsHash?: string;
     cachedBaselineHashes?: string[];
+}
+
+/** Merge a checkpoint's preserved head/directive items onto a #4804 delta turn
+ *  (`[...keptPrefix, ...priorOutput, ...frameInput]`). If the incoming delta
+ *  explicitly refreshes a singleton directive category (`additional_tools`,
+ *  `mcp_list_tools`, or native `compaction`/`compaction_summary`), drop the
+ *  superseded category from `prefix` so it is never duplicated. */
+function mergePreservedPrefixIntoDelta(
+    prefix: readonly unknown[] | undefined,
+    priorOutput: readonly unknown[],
+    frameInput: readonly unknown[],
+): unknown[] {
+    if (!prefix || prefix.length === 0) return [...priorOutput, ...frameInput];
+    const replacedTypes = new Set<string>();
+    const frameHeadDirectives: unknown[] = [];
+    const frameRest: unknown[] = [];
+    for (const item of frameInput) {
+        if (object(item) && typeof item.type === "string") {
+            if (item.type === "additional_tools" || item.type === "mcp_list_tools") {
+                replacedTypes.add(item.type);
+                frameHeadDirectives.push(item);
+                continue;
+            }
+            if (item.type === "compaction" || item.type === "compaction_summary") {
+                replacedTypes.add(item.type);
+            }
+        }
+        frameRest.push(item);
+    }
+    const kept = replacedTypes.size === 0
+        ? prefix
+        : prefix.filter((item) => !(object(item) && typeof item.type === "string" && replacedTypes.has(item.type)));
+    return [...frameHeadDirectives, ...kept, ...priorOutput, ...frameRest];
 }
 
 /** #4804: output item types that are also LEGAL response.input items — the
@@ -365,11 +405,20 @@ export class ResponsesWsHistory {
         return this.checkpoint;
     }
 
-    commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[]; anchorOnly?: boolean }): void {
+    commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[]; anchorOnly?: boolean; preservedPrefix?: unknown[] }): void {
         if (!object(response) || response.status !== "completed" || typeof response.id !== "string" || !Array.isArray(response.output)) return;
         const contId = opts?.continuedId ?? (typeof request.previous_response_id === "string" ? request.previous_response_id : undefined);
         const prior = this.checkpoint;
         const chained = contId !== undefined && prior !== undefined && contId === prior.id;
+        const extractedPrefix =
+            opts?.preservedPrefix !== undefined
+                ? opts.preservedPrefix
+                : Array.isArray(request.input)
+                    ? extractResponsesPreservedPrefix(request.input)
+                    : chained
+                        ? prior?.preservedPrefix
+                        : undefined;
+        const preservedPrefix = extractedPrefix && extractedPrefix.length > 0 ? [...extractedPrefix] : undefined;
         const wantsAnchorOnly =
             opts?.anchorOnly === true ||
             (chained && prior?.anchorOnly === true) ||
@@ -378,16 +427,21 @@ export class ResponsesWsHistory {
         if (wantsAnchorOnly) {
             // Preserve #4804 over-budget drop semantics when no transcript anchor
             // (tailSig) is supplied; when tailSig IS available, pin a lightweight
-            // (~20 KiB) metadata+output+tailSig anchor so >128 MiB Codex sessions
-            // continue via anchored WS delta instead of 400 previous_response_not_found
-            // + multi-hundred-MiB full-history re-uploads on every single turn.
+            // (~50 KiB) metadata+preservedPrefix+output+tailSig anchor so >128 MiB
+            // Codex sessions continue via anchored WS delta with `additional_tools`
+            // and leading `developer` prompts intact instead of losing tools or
+            // forcing 400 previous_response_not_found full-history re-uploads.
             if (!opts?.tailSig) {
                 this.clear();
                 return;
             }
             const metaOnly: JsonObject = { ...request };
             delete metaOnly.input;
-            if (estimateJsonBytes(metaOnly) + estimateJsonBytes(response.output) > this.checkpointLimitBytes) {
+            const anchorBytes =
+                estimateJsonBytes(metaOnly) +
+                (preservedPrefix ? estimateJsonBytes(preservedPrefix) : 0) +
+                estimateJsonBytes(response.output);
+            if (anchorBytes > this.checkpointLimitBytes) {
                 this.clear();
                 return;
             }
@@ -397,6 +451,7 @@ export class ResponsesWsHistory {
                 output: response.output,
                 tailSig: opts.tailSig,
                 anchorOnly: true,
+                ...(preservedPrefix ? { preservedPrefix } : {}),
             };
             return;
         }
@@ -410,6 +465,7 @@ export class ResponsesWsHistory {
             ...(chained && prior ? { base: prior } : {}),
             ...(opts?.tailSig ? { tailSig: opts.tailSig } : {}),
             ...(opts?.tail ? { tail: [...opts.tail] } : {}),
+            ...(preservedPrefix ? { preservedPrefix } : {}),
         };
     }
 
@@ -1080,7 +1136,8 @@ export class ResponsesWsSession implements WsBridgeSession {
             if (deltaEligible) {
                 const { type: _type, previous_response_id: _prev, ...requestFields } = frame;
                 const { generate: _priorGenerate, ...priorRequest } = cp.request;
-                body = { ...priorRequest, ...requestFields, input: [...cp.output, ...(frame.input as unknown[])], stream: true };
+                const deltaInput = mergePreservedPrefixIntoDelta(cp.preservedPrefix, cp.output, frame.input as unknown[]);
+                body = { ...priorRequest, ...requestFields, input: deltaInput, stream: true };
                 anchoredTailSig = cp.tailSig;
                 deltaContinuation = { id: continuedId!, tail: frame.input as unknown[] };
                 approxBytes = estimateJsonBytes(body);
@@ -1208,9 +1265,14 @@ export class ResponsesWsSession implements WsBridgeSession {
         }
         const retainForCommit = approxBytes <= this.history.maxCheckpointBytes();
         const bodyForDispatch = body;
+        // Capture lightweight non-conversational head/directive items
+        // (`additional_tools`, `mcp_list_tools`, leading `system`/`developer`
+        // messages, native `compaction` blobs) BEFORE dispatch or `delete input`
+        // so both normal delta and >128 MiB `anchorOnly` checkpoints keep them.
+        const dispatchPreservedPrefix = extractResponsesPreservedPrefix(bodyForDispatch.input);
         let commitBody: JsonObject | undefined = retainForCommit ? bodyForDispatch : undefined;
         // For oversize (>checkpointLimitBytes) turns, retain ONLY lightweight
-        // request metadata (without `input[]`) so we can pin a ~20 KiB anchor-only
+        // request metadata (without `input[]`) so we can pin a ~50 KiB anchor-only
         // checkpoint on completion without retaining multi-hundred-MiB payloads.
         let commitMetaOnly: JsonObject | undefined;
         if (!retainForCommit) {
@@ -1258,15 +1320,18 @@ export class ResponsesWsSession implements WsBridgeSession {
                             tailSig: stampedTailSig ?? computeTailSig(commitBody) ?? undefined,
                             continuedId: deltaContinuation?.id,
                             tail: deltaContinuation?.tail,
+                            preservedPrefix: dispatchPreservedPrefix,
                         });
                     } else if (commitMetaOnly !== undefined && stampedTailSig !== undefined) {
-                        // Oversize (>checkpointLimitBytes) turn: pin a ~20 KiB
+                        // Oversize (>checkpointLimitBytes) turn: pin a ~50 KiB
                         // anchor-only checkpoint backed by the unified SQLite
-                        // transcript instead of clearing history and forcing
-                        // 400 previous_response_not_found + full-history replay.
+                        // transcript (plus preserved `additional_tools` / leading
+                        // `developer` items) instead of clearing history and
+                        // forcing 400 previous_response_not_found full replays.
                         this.history.commit(commitMetaOnly, res.response, {
                             tailSig: stampedTailSig,
                             anchorOnly: true,
+                            preservedPrefix: dispatchPreservedPrefix,
                         });
                     } else {
                         // Oversize turn without a verified transcript tailSig:

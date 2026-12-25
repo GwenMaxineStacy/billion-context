@@ -145,6 +145,7 @@ export async function prepareResponses(
     let transformOk = false;
     let codexForge: Prepared["codexForge"] | undefined;
     let responsesDevContent: string | undefined;
+    let injectedForgedSummaries: string[] = [];
     let sysNotes: string[] = [];
     // #3713: billed tokens of the #1638-masked mid-history sys/dev items — they
     // ride the rebuilt input verbatim yet enter neither projection.msgs nor
@@ -902,6 +903,7 @@ export async function prepareResponses(
         const forgedSummaries = suppressForgedInjection
             ? []
             : (session.metadata.codexForgedSummaries as string[] | undefined) ?? [];
+        injectedForgedSummaries = forgedSummaries;
         // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
         const tagsOnlyPrompt = !compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt() && !knobRenderNone()
             ? buildAcpTagsOnlyPrompt(responsesTextProtocol ? "hybrid" : "function", prompts, messageTimestampSections(surface?.promptSections, responsesTextProtocol ? "hybrid" : "function"))
@@ -1181,6 +1183,7 @@ export async function prepareResponses(
         judgeBaseline,
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
+        ...(injectedForgedSummaries.length > 0 ? { responsesForgedSummaries: injectedForgedSummaries } : {}),
         // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
         // this ack (op_seq + element count) — unparseable/absent → re-create.
         responseExtraHeaders: (() => {

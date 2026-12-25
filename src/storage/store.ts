@@ -1667,6 +1667,25 @@ export class UnifiedStore {
      *  steady-state shortcut must not apply. */
     private retiredCountMemo = new Map<string, number>();
 
+    /** True when the stored session row currently holds an unfolded raw
+     *  transcript (`tailFolded !== true` and non-empty `tailSeqs`). Used by
+     *  `UnifiedShadow.record` so metadata/stats/block-only saves (after
+     *  `foldResidentTail` or `ingestAnchoredDelta`) never clobber the raw
+     *  transcript index or wipe `last_ingested_seq`. */
+    hasUnfoldedRawTail(sessionId: string): boolean {
+        if (!this.legacyTablesPresent) return false;
+        const row = this.db
+            .prepare("SELECT tail_json FROM sessions WHERE session_id = ?")
+            .get(sessionId) as { tail_json?: string | null } | undefined;
+        if (!row?.tail_json) return false;
+        try {
+            const tail = JSON.parse(row.tail_json) as { tailSeqs?: unknown; tailFolded?: unknown };
+            return tail.tailFolded !== true && Array.isArray(tail.tailSeqs) && tail.tailSeqs.length > 0;
+        } catch {
+            return false;
+        }
+    }
+
     ingestSession(
         input: IngestSessionInput,
         delta?: {
@@ -1677,7 +1696,7 @@ export class UnifiedStore {
             boundaryProbeIdentity?: string;
             trustedTailSeqs: number[];
         },
-        opts?: { completeLog?: boolean; envelopeImport?: boolean },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; preserveRawTail?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
@@ -1700,8 +1719,8 @@ export class UnifiedStore {
             return this.ingestCoreSessionOnly(s, input, opts);
         }
         const runIngest = (): boolean => this.db.transaction((): boolean => {
-            let messages: MessageRow[];
-            let watermark: number | null;
+            let messages: MessageRow[] = [];
+            let watermark: number | null = null;
             let existingLiveSeqs: Set<number> | null = null;
             let reactivatedSeqs: Set<number> | null = null;
             if (reanchor) {
@@ -1809,6 +1828,33 @@ export class UnifiedStore {
                 });
                 watermark = messages.length > 0 ? messages[messages.length - 1].seq : delta.trustedSeq;
             } else {
+                let preservedRawTail = false;
+                if (opts?.preserveRawTail === true) {
+                    const existingRow = this.db
+                        .prepare("SELECT tail_json, last_ingested_seq FROM sessions WHERE session_id = ?")
+                        .get(s.sessionId) as { tail_json?: string | null; last_ingested_seq?: number | null } | undefined;
+                    if (existingRow?.tail_json) {
+                        try {
+                            const existingTail = JSON.parse(existingRow.tail_json) as { tailSeqs?: unknown; tailFolded?: unknown };
+                            const incomingTail = JSON.parse(s.tailJson) as { tailSeqs?: unknown; tailFolded?: unknown; pluginSnapshotSeqs?: unknown };
+                            if (
+                                existingTail.tailFolded !== true &&
+                                Array.isArray(existingTail.tailSeqs) &&
+                                existingTail.tailSeqs.length > 0 &&
+                                (incomingTail.tailSeqs === null || incomingTail.tailFolded === true) &&
+                                incomingTail.pluginSnapshotSeqs === null
+                            ) {
+                                s.tailJson = existingRow.tail_json;
+                                watermark = existingRow.last_ingested_seq ?? null;
+                                messages = [];
+                                preservedRawTail = true;
+                            }
+                        } catch {
+                            // Unparseable tail_json → fall through to full remap.
+                        }
+                    }
+                }
+                if (!preservedRawTail) {
                 const full = this.remapPlanToAbsolute(input);
                 messages = full.messages;
                 watermark = full.watermark;
@@ -1892,6 +1938,7 @@ export class UnifiedStore {
                         this.db.prepare("DELETE FROM message_media WHERE session_id = ? AND seq = ?").run(s.sessionId, row.seq);
                         for (const rm of retiredMedia) this.releaseContent(rm.media_hash);
                     }
+                }
                 }
             }
             // Lineage belongs to the first parent, including its nullable fork

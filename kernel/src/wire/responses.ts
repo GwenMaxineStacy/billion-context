@@ -120,6 +120,86 @@ function isOpaqueItem(item: ResponseInputItem): boolean {
   return OPAQUE_ITEM_TYPES.has(item.type);
 }
 
+/** Conversation-tracked item types handled by `responsesToCore` (mapped to
+ *  `BiliMessage` rows in SQLite rather than `projection.preamble`). */
+const TRACKED_CONVERSATION_ITEM_TYPES = new Set([
+  "reasoning",
+  "message",
+  "function_call",
+  "function_call_output",
+  "computer_call",
+  "computer_call_output",
+  "file_search_call",
+  "web_search_call",
+  "image_generation_call",
+  "code_interpreter_call",
+  "mcp_call",
+  "custom_tool_call",
+  "custom_tool_call_output",
+]);
+
+function isBiliForgedCompactionBlob(item: Record<string, unknown>): boolean {
+  if (typeof item.id === "string" && item.id.startsWith("fc_bili_")) return true;
+  if (
+    typeof item.encrypted_content === "string" &&
+    item.encrypted_content.startsWith("bili:acp:")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Extract all non-conversational prefix/directive items from a Responses
+ *  `input[]` array that `responsesToCore()` routes to `projection.preamble` or
+ *  `projection.systemParts` rather than `msgs[]` (so SQLite `messages` never
+ *  stores them and anchored WS delta / `anchorOnly` turns MUST re-attach them):
+ *   1. Host directives (`additional_tools`, `mcp_list_tools`) anywhere in `input[]`
+ *      — Codex places its entire local & MCP tool catalog in `input[0]`.
+ *   2. Leading `system` / `developer` messages (`sysDevHead === true`) — Codex
+ *      places its ~19 KB system prompt in `input[1]`.
+ *   3. Non-bili opaque preamble items (e.g. native encrypted `compaction` /
+ *      `compaction_summary` blobs), excluding one-shot `compaction_trigger`
+ *      items and bili's own `fc_bili_` / `bili:acp:` forged compaction echoes.
+ *
+ *  Shares the exact `OPAQUE_ITEM_TYPES`, `normalizeEasyInputItem`, and
+ *  `sysDevHead` semantics of `responsesToCore()` so the WS bridge and codec
+ *  cannot drift apart. */
+export function extractResponsesPreservedPrefix(
+  input: unknown,
+): ResponseInputItem[] {
+  if (!Array.isArray(input) || input.length === 0) return [];
+  const out: ResponseInputItem[] = [];
+  let sysDevHead = true;
+  for (const raw of input) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      sysDevHead = false;
+      continue;
+    }
+    const item = normalizeEasyInputItem(raw as ResponseInputItem);
+    const type = typeof item.type === "string" ? item.type : "";
+    const role = (item as { role?: unknown }).role;
+    const isSysDevMsgItem =
+      (type === "" || type === "message") &&
+      (role === "system" || role === "developer");
+
+    if (isOpaqueItem(item)) {
+      out.push(raw as ResponseInputItem);
+      // Matches responsesToCore: additional_tools / mcp_list_tools do NOT break sysDevHead.
+      continue;
+    }
+    if (isSysDevMsgItem && sysDevHead) {
+      out.push(raw as ResponseInputItem);
+      continue;
+    }
+    sysDevHead = false;
+    if (TRACKED_CONVERSATION_ITEM_TYPES.has(type)) continue;
+    if (type === "compaction_trigger") continue;
+    if (isBiliForgedCompactionBlob(raw as Record<string, unknown>)) continue;
+    out.push(raw as ResponseInputItem);
+  }
+  return out;
+}
+
 const EASY_INPUT_ROLES = new Set(["user", "assistant", "system", "developer"]);
 
 /** OpenAI's EasyInputMessage shorthand legally omits `type` (e.g. omp sends
@@ -1116,8 +1196,9 @@ export function coreToResponses(
           continue;
         }
         const callId = message.toolCallId ?? `call_${message.id}`;
-        if (customToolCallIds.has(callId)) {
+        if (customToolCallIds.has(callId) || raw?.type === "custom_tool_call") {
           out.push({
+            ...(raw?.type === "custom_tool_call" ? raw : {}),
             type: "custom_tool_call",
             call_id: callId,
             name: message.toolName ?? "unknown",
@@ -1151,8 +1232,12 @@ export function coreToResponses(
         continue;
       }
       const callId = message.toolCallId;
-      if (callId !== undefined && customToolCallIds.has(callId)) {
+      if (
+        callId !== undefined &&
+        (customToolCallIds.has(callId) || raw?.type === "custom_tool_call_output")
+      ) {
         out.push({
+          ...(raw?.type === "custom_tool_call_output" ? raw : {}),
           type: "custom_tool_call_output",
           call_id: callId,
           output: message.text ?? "",
