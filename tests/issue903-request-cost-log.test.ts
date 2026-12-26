@@ -131,12 +131,12 @@ test("e2e: per-request cost line reports msg count, inbound wire size and local 
         assert.equal(costLines.length, 3, `expected exactly one cost line per request, got: ${costLines.join(" | ")}`);
 
         const l1 = costLines[0]!;
-        assert.match(l1, /^\[cost-sess\] request: 5 msgs, inbound=\d+(?:\.\d+)?(B|KiB|MiB|GiB), outbound=\d+(?:\.\d+)?(B|KiB|MiB|GiB), local=\d+ms$/);
+        assert.match(l1, /^\[cost-sess\] request: 5 msgs, inbound=\d+(?:\.\d+)?(B|KiB|MiB|GiB), outbound=\d+(?:\.\d+)?(B|KiB|MiB|GiB), local=\d+ms(?:, preflight=[1-9]\d*ms, cpu=\d+ms)?$/);
         assert.ok(Math.abs(inboundBytesOf(l1) - Buffer.byteLength(first.raw)) <= 100, `inbound ${l1} vs sent ${Buffer.byteLength(first.raw)}`);
         assert.ok(l1.includes(`outbound=${formatBytes(up1)}`), `outbound ${l1} vs upstream-received ${up1}`);
 
         const l2 = costLines[1]!;
-        assert.match(l2, /^\[cost-sess\] request: 7 msgs, inbound=\d+(?:\.\d+)?(B|KiB|MiB|GiB), outbound=\d+(?:\.\d+)?(B|KiB|MiB|GiB), local=\d+ms$/);
+        assert.match(l2, /^\[cost-sess\] request: 7 msgs, inbound=\d+(?:\.\d+)?(B|KiB|MiB|GiB), outbound=\d+(?:\.\d+)?(B|KiB|MiB|GiB), local=\d+ms(?:, preflight=[1-9]\d*ms, cpu=\d+ms)?$/);
         assert.ok(Math.abs(inboundBytesOf(l2) - Buffer.byteLength(second.raw)) <= 100, `inbound ${l2} vs sent ${Buffer.byteLength(second.raw)}`);
         assert.ok(l2.includes(`outbound=${formatBytes(up2)}`), `outbound ${l2} vs upstream-received ${up2}`);
         assert.ok(inboundBytesOf(l2) > inboundBytesOf(l1), "growing history must show up as growing inbound");

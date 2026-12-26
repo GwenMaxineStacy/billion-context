@@ -91,6 +91,8 @@ test("#4743 A: an armed 429 hold answers the continuation refetch locally — th
     }
 }));
 
+import { _liveUpstreamTimersForTest } from "../src/fetch-util.ts";
+
 test("#4743 B: the refetch's own 429 verdict arms the governor; a resolved retry lifts the hold", async () => withGovernor(async () => {
     const rejected = await recordedServer(429, JSON.stringify({ error: { code: "keyring_all_limited", model: "m", message: "all keys limited" } }));
     const ok = await recordedServer(200, "event: message_start\ndata: {}\n\n");
@@ -104,8 +106,11 @@ test("#4743 B: the refetch's own 429 verdict arms the governor; a resolved retry
         assert.ok(armed, "keyring_all_limited remains an origin+credential hold");
         assert.ok(throttleReject(rejected.url, {}, Date.now(), "other-model"), "account quota holds all models");
 
+        const before = _liveUpstreamTimersForTest();
         const second = await makeContinuationRefetch(opts(ok.url, "lift-4743"))();
         assert.ok(second, "an ok retry still yields its stream");
+        assert.equal(await new Response(second).text(), "event: message_start\ndata: {}\n\n");
+        assert.equal(_liveUpstreamTimersForTest(), before, "the consumer must release the retry watchdog at EOF");
         // the ok settle resolved the (different-host) governor key of its own
         // upstream; verify the observe pair by checking the rejected host's
         // hold is still armed until an explicit resolved verdict lifts it

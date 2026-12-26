@@ -619,10 +619,10 @@ test("register landing after the child's first request still links late (#1362)"
 
 /** Read from an independent connection. Envelopes can be disabled, and
  *  the original session must still be live with its debounce timer pending. */
-async function diskLineageId(dir: string, id: string): Promise<string | undefined> {
+async function diskLineageId(dir: string, id: string, meta: { protocol?: string; upstreamOrigin?: string }): Promise<string | undefined> {
     const reader = new SessionStore({ enabled: true, dir, debounceMs: 60_000 });
     try {
-        const loaded = await reader.loadAsync(id);
+        const loaded = await reader.loadAsync(id, meta);
         const value = loaded?.metadata.derivedFromSessionId;
         return typeof value === "string" ? value : undefined;
     } finally {
@@ -691,7 +691,7 @@ test("derivedFromSessionId is durable on disk within a tick, not the debounce wi
         const deadline = Date.now() + 3000;
         let lineage: string | undefined;
         for (;;) {
-            lineage = await diskLineageId(dir, child.id);
+            lineage = await diskLineageId(dir, child.id, child.meta);
             if (lineage !== undefined) break;
             if (Date.now() >= deadline) break;
             await new Promise((r) => setTimeout(r, 50));

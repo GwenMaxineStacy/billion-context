@@ -170,7 +170,7 @@ test("Wave 0: restampRefsToLedger atomically remaps all ref-keyed latches, snaps
     assert.equal(state.viewLatches?.m00010?.text, "latched");
     assert.equal(state.emergencyTruncateLatch?.[0]?.ref, "m00010");
     assert.deepEqual(state.renderDeferredRefs, ["m00010"]);
-    assert.deepEqual(state.deadRefs, ["m00011"]);
+    assert.deepEqual(new Set(state.deadRefs), new Set(["m00011", "m00001", "m00002"]), "moved refs remain reserved against aliasing");
     assert.deepEqual(state.hiddenOrphanRefs, ["m00011"]);
     assert.equal(state.blocks[0]?.startRef, "m00010");
     assert.equal(state.blocks[0]?.endRef, "m00011");

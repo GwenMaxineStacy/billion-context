@@ -186,7 +186,9 @@ test("automatic whole-block spills keep different views written in one milliseco
         const { ctx, session, blockId } = foldBlock("unique-views", 8);
         const one = "one-level view\n".repeat(1_000);
         const full = "full original view\n".repeat(1_000);
-        session.blockContents.set(blockId, { one: { text: one, count: 1 }, full: { text: full, count: 2 } });
+        const count = session.state.blocks.find(b => b.blockId === blockId)!.effectiveMessageIds.length;
+        assert.ok(count > 0);
+        session.blockContents.set(blockId, { one: { text: one, count }, full: { text: full, count } });
         const now = Date.now();
         t.mock.method(Date, "now", () => now);
         const first = resolveDecompress({ blockId }, ctx).text.match(/written to: (.+)$/m)?.[1];

@@ -117,7 +117,7 @@ export class DecodedRequestAdmission {
                 cleanup();
                 reject(new DecodedRequestBusyError());
             }, waitMs);
-            timer.unref?.();
+            // A queued admission owns a pending operation until grant, abort or timeout.
             const cleanup = (): void => {
                 clearTimeout(timer);
                 signal?.removeEventListener("abort", onAbort);

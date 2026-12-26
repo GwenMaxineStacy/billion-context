@@ -290,7 +290,7 @@ test("#5744: forced full-path save converges to the exact state the diff path le
     assert.equal(snapshot(), diffState, "full-path save reproduces the diff-path end state exactly");
 });
 
-test("#5744: slow-ingest diagnostics expose WAL size and the last checkpoint triple", (t) => {
+test("#5744: slow-ingest diagnostics expose WAL size and the last checkpoint triple", async (t) => {
     const dir = tmpdir("bili-5744c-waldiag-");
     t.after(() => rmBestEffort(dir));
     const { shadow, store } = openPair(dir);
@@ -302,6 +302,8 @@ test("#5744: slow-ingest diagnostics expose WAL size and the last checkpoint tri
     for (let turn = 0; turn < 20; turn++) {
         shadow.record(mkLegacy(SID, 10 + turn, 0, null));
     }
+    // The 20th ingest schedules the passive checkpoint off the synchronous write path.
+    await new Promise<void>(resolve => setImmediate(resolve));
     const syncStore = (shadow as unknown as { sync: UnifiedStore }).sync;
     const suffix = syncStore.walDiagnosticsSuffix();
     assert.ok(typeof suffix === "string" && suffix.length > 0, "WAL forensics available once a WAL file exists");

@@ -12,26 +12,11 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
 
-// #247: mid-session model switch to a smaller-window model. The trigger and
-// the fit check run on the REAL post-fold payload size (max of the session's
-// lastInputTokens and the current payload estimate), so preflight fires both
-// for a stable session whose measured context exceeds the new window AND for
-// a fresh session (id rotated by the switch) whose lastInputTokens is 0 but
-// whose raw history overflows. Without it the payload overflows at forward
-// time and the reactive nudge can never fire (the request itself is rejected
-// before the model sees it) — the session is stuck. The proxy must
-// proactively compress the oldest compressible ranges BEFORE forwarding
-// (dedicated summarization calls sized to fit the smaller window), then
-// rebuild and forward a payload that fits.
-//
-// Scenario:
-//   1. Request 1 on claude-big (400k window), upstream reports
-//      input_tokens=300000 → session.lastInputTokens = 300000.
-//   2. Request 2 on claude-small (12k window) with a ~13k-token
-//      conversation: the payload itself overflows → preflight fires: the
-//      oldest compressible ranges are summarized (non-streaming JSON calls
-//      to the upstream) and folded into blocks; the rebuilt payload (recent
-//      protected messages + summaries) is forwarded and gets a 200.
+// #247: an oversized turn must recover even if the model changes.
+// The old model's usage cannot establish pressure on its replacement.
+// The new model can reject a probe with its real window, allowing a
+// summary and bounded retry in the same request. A fresh session also
+// exercises the local preflight path below.
 
 const SUMMARY_TEXT =
     "PREFLIGHT SUMMARY: the segment covered a multi-step debugging session. " +
@@ -59,7 +44,7 @@ function bigConversation(): Array<{ role: string; content: string }> {
     return msgs;
 }
 
-test("e2e: model switch to a smaller window → preflight compresses before forward", async () => {
+test("e2e: model switch to a smaller window → stated overflow compresses before retry", async () => {
     const calls: Array<{ stream: boolean; body: string }> = [];
     let streamCalls = 0;
     const upstream = http.createServer((req, res) => {
@@ -71,10 +56,13 @@ test("e2e: model switch to a smaller window → preflight compresses before forw
             try { parsed = JSON.parse(raw); } catch { /* keep {} */ }
             calls.push({ stream: !!parsed.stream, body: raw });
             if (parsed.stream) {
-                // The real forward: normal 200 SSE. The first forward (big
-                // model) reports a 300k-token context; later ones (small
-                // model, post-preflight) report 1000.
+                // Usage on the big model cannot establish the small model’s limit.
                 streamCalls += 1;
+                if (streamCalls > 1 && raw.includes("MARKER_1_")) {
+                    res.writeHead(400, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 18000 tokens > 12000 maximum" } }));
+                    return;
+                }
                 res.writeHead(200, { "content-type": "text/event-stream" });
                 res.end(okSse(streamCalls === 1 ? 300_000 : 1000));
             } else {
@@ -156,6 +144,7 @@ test("e2e: model switch to a smaller window → preflight compresses before forw
         await r2.text();
 
         const summaryCalls = calls.filter((c) => !c.stream);
+        assert.equal(streamCalls, 3, "big model, rejected probe, then rebuilt small-model retry");
         assert.ok(summaryCalls.length >= 1, `preflight made summarization call(s) before forwarding (got ${summaryCalls.length})`);
         for (const c of summaryCalls) {
             assert.ok(c.body.includes("Compression") || c.body.includes("compress"), "summarization call carries the compression rules");

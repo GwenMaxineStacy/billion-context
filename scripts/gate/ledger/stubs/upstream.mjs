@@ -75,6 +75,7 @@
 //
 import http from "node:http";
 import { readFileSync, appendFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
 const LANE_RE = {
   ic: (p) => p === "/v1/chat/completions",
@@ -228,15 +229,16 @@ function messageContent(lane, item) {
  *  asked to WRITE a block summary, not to act. Distinguished by the kernel's
  *  compression system prompt (defaultPrompts — golden-pinned wording); the
  *  stub must answer those with plain summary text, NEVER a tool call. */
-function hasCompressionSystem(lane, body) {
-  const head = (s) => String(s ?? "").slice(0, 40).startsWith("Compression Philosophy");
-  if (lane === "ga") return head(body?.systemInstruction);
-  const msgs = lane === "ir" ? (body?.input ?? []) : (body?.messages ?? []);
-  return Array.isArray(msgs) && msgs.some((m) => {
-    if (m?.role !== "system") return false;
-    const content = messageContent(lane, m);
-    return head(typeof content === "string" ? content : content?.[0]?.text);
-  });
+function hasSystemPrefix(lane, body, prefix) {
+  const head = (s) => typeof s === "string" && s.startsWith(prefix);
+  const matches = (c) => head(c) || (Array.isArray(c) && c.some(p => head(p?.text)));
+  if (lane === "ga") return matches(body?.systemInstruction?.parts ?? body?.systemInstruction);
+  if (lane === "am" && matches(body?.system)) return true;
+  if (lane === "ir" && matches(body?.instructions)) return true;
+  const msgs = lane === "ir" ? body?.input : body?.messages;
+  return Array.isArray(msgs) && msgs.some(m =>
+    (m?.role === "system" || (lane === "ir" && m?.role === "developer"))
+      && matches(messageContent(lane, m)));
 }
 
 /** One ref per MESSAGE: the FIRST ACP-tagged ref in each message, in order —
@@ -290,7 +292,11 @@ function irPrompt(input, pending) {
       return (p?.type === "input_text" || p?.type === "text") && typeof p.text === "string" ? p.text : "";
     }).join("");
     const prompt = text.replace(/^\x3cacp [^\x3e]*\x3em\d{5}\x3c\/acp\x3e\r?\n?/, "").trim();
-    if (!prompt || isNudgeText(prompt, "ir")) continue;
+    // DSH appends workspace, runtime and skill context as separate user
+    // messages after the human prompt. None of them starts a new turn.
+    if (!prompt || isNudgeText(prompt, "ir")
+      || /^<system-reminder>[\s\S]*<\/system-reminder>$/.test(prompt)
+      || prompt.startsWith("Current runtime context. This snapshot supersedes")) continue;
     return prompt;
   }
   return null;
@@ -710,7 +716,13 @@ export function createStubServer(opts = {}) {
       let readArg = null;
       let readIdx = null;
       let prompt = null;
-      if (hasCompressionSystem(lane, body)) {
+      const title = lane === "ir" && hasSystemPrefix(lane, body,
+        "Create a concise title for an AI coding-assistant session");
+      // A title request quotes human inputs as JSON, even during a read
+      // sequence. It neither issues work nor consumes the outstanding call.
+      if (title) {
+        mode = "title";
+      } else if (hasSystemPrefix(lane, body, "Compression Philosophy")) {
         mode = "summary";
       } else {
         // DETERMINISTIC FOLD CADENCE (the gate's core property): the stub is
@@ -845,7 +857,7 @@ export function createStubServer(opts = {}) {
 
       function respondNormal() {
       const id = mode === "read" ? `call_stub_r${n}` : mode === "compress" ? `call_stub_c${n}` : null;
-      if (lane === "ir" && mode !== "summary") pendingIr = id && prompt ? { id, prompt } : null;
+      if (lane === "ir" && mode !== "summary" && !title) pendingIr = id && prompt ? { id, prompt } : null;
       if (mode === "read") {
         const sse = stream || lane === "am";
         res.writeHead(200, { "content-type": sse ? "text/event-stream" : "application/json" });
@@ -923,7 +935,7 @@ function estimateTokens(body) {
 }
 
 // ---------- CLI ----------
-const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop());
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   const arg = (k, d = false) => {
     const i = process.argv.indexOf(k);

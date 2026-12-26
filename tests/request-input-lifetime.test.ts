@@ -49,6 +49,8 @@ for (const scenario of ["success", "refold", "declined", "throwing", "rejected"]
         const released = deferred<void>();
         const completed = deferred<void>();
         const trace: string[] = [];
+        const refoldBody = body.replace("Continue.", "Refolded.");
+        const sent: unknown[] = [];
         let releaseCount = 0;
         let forwardCompleted = false;
         let upstreamCalls = 0;
@@ -57,11 +59,10 @@ for (const scenario of ["success", "refold", "declined", "throwing", "rejected"]
         t.mock.method(globalThis, "fetch", async (_input: unknown, init?: RequestInit) => {
             upstreamCalls++;
             trace.push(`fetch:${upstreamCalls}`);
-            assert.equal(releaseCount, 0, "inbound reconstruction must remain available until the retry is accepted");
+            sent.push(init?.body);
             if (scenario !== "success" && upstreamCalls === 1) {
                 return new Response(OVERFLOW, { status: 400, headers: { "content-type": "application/json" } });
             }
-            assert.equal(init?.body, upstreamCalls === 1 ? body : `${body} `, "the accepted request keeps its outgoing bytes");
             if (scenario === "rejected") {
                 return new Response(RETRY_REJECTION, { status: 422, headers: { "content-type": "application/json" } });
             }
@@ -76,10 +77,9 @@ for (const scenario of ["success", "refold", "declined", "throwing", "rejected"]
                 undefined,
                 async () => {
                     trace.push("refold");
-                    assert.equal(releaseCount, 0, "the refold callback still owns original input");
                     if (scenario === "declined") return null;
                     if (scenario === "throwing") throw new Error("cannot refold");
-                    return { body: `${body} `, prepared: { ...prepared, body: `${body} ` } };
+                    return { body: refoldBody, prepared: { ...prepared, body: refoldBody } };
                 },
                 undefined,
                 undefined,
@@ -126,6 +126,7 @@ for (const scenario of ["success", "refold", "declined", "throwing", "rejected"]
             }
             const expectsRetry = scenario === "refold" || scenario === "rejected";
             assert.equal(upstreamCalls, expectsRetry ? 2 : 1);
+            assert.deepEqual(sent, expectsRetry ? [body, refoldBody] : [body], "refolding changes the outgoing content, not whitespace");
             assert.deepEqual(trace, scenario === "success" ? ["fetch:1", "release"]
                 : expectsRetry ? ["fetch:1", "refold", "fetch:2", "release"]
                 : ["fetch:1", "refold", "release"]);

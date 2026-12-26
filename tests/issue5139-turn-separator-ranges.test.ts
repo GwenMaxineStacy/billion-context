@@ -38,17 +38,16 @@ const resultMsg = (id: string, callId: string, text: string): CoreMessage => ({ 
 /** Geometry chosen so the ONLY candidate loss is the #5139 separator defect:
  *  tA → rB are consecutive assistant items in the original (one run), so the
  *  ordering repair splits them with acp_turn_sep_1 in the send view — the repro
- *  precondition. The foldable MID mass is a single USER message placed right
- *  after rB: that leaves rB an orphaned reasoning run (no companion burst → no
- *  #684 turn-integrity constraint), while the TAIL tool pairs each form their
- *  own complete turn group — the integrity gate stays silent, so whatever the
- *  offer loses is attributable to the marker endpoint, not to withdrawals. */
+ *  precondition. Give rB a real assistant companion so #133 does not
+ *  discard it as an orphan after the fold. The adjacent USER message
+ *  is a separate foldable unit and each tail tool pair remains intact. */
 function buildOriginal(): CoreMessage[] {
     return [
         textMsg("u1", "user", "Inspect services A and B and report. " + pad(500)),
         reasoningMsg("rA", "REASONING-A " + pad(500)),
         textMsg("tA", "assistant", "Starting inspection. " + pad(500)),
         reasoningMsg("rB", "REASONING-B " + pad(500)),
+        textMsg("companionB", "assistant", "Checking the second service."),
         textMsg("mid1", "user", "Pasted service logs: " + pad(8000)),
         textMsg("tB", "assistant", "Analysis of collected results. " + pad(500)),
         callMsg("f1", "c1"), resultMsg("o1", "c1", "TAILMASS-1 " + pad(4000)),

@@ -133,7 +133,7 @@ test("google rebuild: real-code replay baseline", async () => {
   // merged single user content: text leads, fr trails (#3159)
   assert.equal(c2.length, 1);
   assert.deepEqual(c2[0]!.parts[0], { text: "hello there" });
-  assert.deepEqual(c2[0]!.parts[1], { functionResponse: { name: "calc", id: "call_9" } });
+  assert.deepEqual(c2[0]!.parts[1], { functionResponse: { name: "calc", id: "call_9", response: { output: "42" } } });
   const c3 = coreToGoogle([base, { id: "a1", role: "assistant", contentType: "text", text: "hi", rawGoogleParts: [{ text: "hi" }] }] as never);
   assert.deepEqual(c3[0], { role: "user", parts: [{ text: "hello there" }] }, "alternating append keeps earlier content identical");
 });

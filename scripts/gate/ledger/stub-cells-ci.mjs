@@ -69,19 +69,28 @@ function reportCadence(scratch, cell) {
   const load = (file) => fs.readFileSync(path.join(scratch, file), "utf8")
     .split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
   const turns = [];
+  const trace = load("stub-trace.jsonl");
   for (const row of load("run.jsonl")) {
     if (row.kind === "turn-start") {
-      turns.push({ turn: row.turn, expectFold: !!row.expectFold, calls: 0, folds: 0 });
+      turns.push({ turn: row.turn, expectFold: !!row.expectFold, reads: 0, calls: 0, folds: 0 });
     } else if (turns.length && (row.kind === "call" || row.kind === "fold")) {
       turns.at(-1)[row.kind + "s"]++;
+      if (row.kind === "call" && trace[row.seq - 1]?.mode === "read") turns.at(-1).reads++;
     }
   }
   // Only counters and plan positions. Never dump raw requests or headers.
-  const steps = load("stub-trace.jsonl").filter(r =>
+  const steps = trace.filter(r =>
     r.mode !== "read" || r.turnReads === 1 || r.turnReads === r.foldEvery
   ).map(r => [r.seq, r.mode, r.turnReads, r.readIndex, r.planSize, r.range, r.msgs, r.pendingMatch, r.nudge]);
   console.log(`${cell} turns=${JSON.stringify(turns)}`);
   console.log(`${cell} [seq,mode,reads,index,plan,range,messages,pendingMatch,nudge]=${JSON.stringify(steps)}`);
+  // Side calls (title, summary) vary across hosts. The actual growth must not.
+  const actual = turns.map(t => t.reads).join(",");
+  if (actual !== "13,40,0,46,0,0") {
+    console.error(`${cell}: expected 13,40,0,46,0,0 reads, got ${actual}`);
+    return false;
+  }
+  return true;
 }
 
 let unexpected = 0;
@@ -108,7 +117,7 @@ for (const cell of CELLS) {
   const unexplained = reds.filter((b) => !allowed.includes(b));
   const summary = reds.length ? reds.join(",") : "no reds";
   console.log(`${cell}: overall=${v.overall} reds=[${summary}]`);
-  reportCadence(scratch, cell);
+  if (!reportCadence(scratch, cell)) unexpected++;
   if (unexplained.length) {
     unexpected += unexplained.length;
     for (const b of unexplained) {

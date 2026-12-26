@@ -208,11 +208,11 @@ test("#7537 C: the message-COUNT gate remains a local refusal (it is an exact wi
     const prev = process.env.BILI_MAX_MESSAGES;
     process.env.BILI_MAX_MESSAGES = "10";
     try {
-        // 30 small messages — no size bar is near, only the count gate trips.
+        // 30 client messages plus the injected system message on the final wire.
         const r = await post(ctx, bigMessages(30, 200));
         const body = await r.text();
         assert.equal(r.status, 413, "the count gate still refuses locally");
-        assert.match(body, /message count 30 exceeds the upstream wire limit 10/, "the count-gate message names the exact constraint");
+        assert.match(body, /message count 31 exceeds the upstream wire limit 10/, "the count-gate message names the exact constraint");
         assert.ok(calls.length === 0, "the count-gate refusal is NOT forwarded");
     } finally {
         if (prev === undefined) delete process.env.BILI_MAX_MESSAGES;

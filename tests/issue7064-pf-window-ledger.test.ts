@@ -1,14 +1,6 @@
-// #7064 ledger drain (PR #6785 family): on a watermark-HIT turn the persist
-// snapshot is the ~2-row tail WINDOW — a verified suffix of the ledger, NOT
-// the complete log. If that save claims rawness, the #3285
-// authoritative-set sweep retires every prefix row the window omits,
-// draining the msgid pin ledger (snapMsgIdLiveIds) to the window: the KDD#22
-// tail form then degrades to the full form every turn (full id list in the
-// body, full validation, path=full ingest) and the "唯一 id 事实源"
-// oscillates between 100k live rows and the 2-row window.
-//
-// Both directions are asserted (#3617): the window save must NOT sweep, and a
-// genuine complete raw-tail save (history truncation) must STILL sweep.
+// #7064: after 2baf3094a, a legacy client can still send the old watermark
+// headers. A complete append must retain the prefix while real truncation
+// still retires it. Never acknowledge a partial parse the server did not do.
 
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -38,7 +30,7 @@ function close(server: http.Server): Promise<void> {
 const msg = (role: "user" | "assistant", i: number) =>
     ({ role, content: `${role}-message-${i} ${"x".repeat(64)}-${i}` });
 
-test("watermark-HIT window snapshot must not retire the ledger prefix (#7064)", async () => {
+test("full resend with legacy watermark headers must not retire the ledger prefix (#7064)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pf-window-ledger-"));
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
@@ -106,27 +98,21 @@ test("watermark-HIT window snapshot must not retire the ledger prefix (#7064)", 
                 }
             };
 
-            // Turn 1: seed — 6 messages, no pf headers. The success response
-            // stamps x-bili-pf-seq so the client can send the tail form next.
+            // A seed no longer promises a watermark optimization.
             const seed = [msg("user", 0), msg("assistant", 1), msg("user", 2), msg("assistant", 3), msg("user", 4), msg("assistant", 5)];
             const h1 = await post(seed);
-            assert.equal(h1.get("x-bili-pf-seq"), "6", "seed turn stamps the watermark seq");
+            assert.equal(h1.has("x-bili-pf-seq"), false);
             await settle();
             assert.equal(rows().length, 6, "seed rows ingested");
 
             // Turn 2: +1 message, tail form (count=6, tail = anchor + new).
-            // This must be a fastpath HIT — the window snapshot then presents
-            // only the tail to the unified ingest.
             logs.length = 0;
             const h2 = await post([...seed, msg("user", 6)], {
                 "x-bili-pf-count": "6",
                 "x-bili-pf-tail-ids": "seed-anchor-5,seed-new-6",
             });
-            assert.equal(h2.get("x-bili-pf-seq"), "7", "hit turn re-stamps the watermark");
-            assert.ok(
-                logs.some((l) => l.includes("fastpath HIT") && l.includes(sessionId)),
-                `turn 2 must be a fastpath HIT (log: ${logs.filter((l) => l.includes("fastpath")).slice(0, 4).join(" | ")})`,
-            );
+            assert.equal(h2.has("x-bili-pf-seq"), false);
+            assert.ok(!logs.some((l) => l.includes("fastpath HIT") && l.includes(sessionId)), "retired watermark path cannot claim a hit");
             await settle();
             const r2 = rows();
             assert.equal(r2.length, 7, "all 7 rows present after the window save");

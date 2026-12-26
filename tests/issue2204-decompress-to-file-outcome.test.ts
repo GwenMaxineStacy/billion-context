@@ -165,11 +165,12 @@ test("#2204 whole-block toFile write failure → outcome:failure, labeled partia
         assert.match(out.text, /partial content follows \(\d+ of \d+ chars\)/, "truncated preview is labeled with shown/total");
         assert.match(out.text, /Historical detail 0\./, "the preview carries real content");
         assert.doesNotMatch(out.text, /written to:/);
-        assert.equal(session.stats.wholeBlockRestores, before + 1, "attempt telemetry unchanged");
+        assert.equal(session.stats.wholeBlockRestores ?? 0, before, "a failed export restored nothing");
         // Retry without toFile: the block is fully intact.
         const again = resolveDecompress({ blockId }, ctx);
         assert.equal(again.outcome, "success");
         assert.match(again.text, /Historical detail 0\./);
+        assert.equal(session.stats.wholeBlockRestores, before + 1, "count the successful retry once");
     } finally {
         rmrf(scratch);
     }

@@ -23,6 +23,7 @@ import {
 } from "../src/log-retention.ts";
 import { continuityOf, formatWindow, oldestLogLineMs } from "../src/log-retention-coverage.ts";
 import { rmrf } from "./tmp-rm.ts";
+import { logTimestamp } from "../src/logger.ts";
 
 const HOUR = 60 * 60 * 1000;
 
@@ -41,7 +42,7 @@ function writeGeneration(logPath: string, at: number, bytes: number, counter: st
     const dir = path.join(archiveOf(logPath), `${generationStamp(at)}-${pid}-${counter}`);
     fs.mkdirSync(dir, { recursive: true, mode: LOG_DIR_MODE });
     const file = path.join(dir, "bili.log");
-    const head = `${new Date(at).toISOString().slice(0, 23)} [info] [v=0] seal ${counter}\n`;
+    const head = `${logTimestamp(new Date(at))} [info] [v=0] seal ${counter}\n`;
     fs.writeFileSync(file, head + "x".repeat(Math.max(0, bytes - head.length)));
     return file;
 }
@@ -95,7 +96,7 @@ test("budget deletion never prefers a newer generation over older legacy bytes",
     try {
         const now = Date.now();
         // Legacy history is the OLDEST thing on disk; a stamped generation is newer.
-        fs.writeFileSync(`${p}.old`, `${new Date(now - 40 * HOUR).toISOString().slice(0, 23)} [info] legacy\n` + "y".repeat(1024 * 1024));
+        fs.writeFileSync(`${p}.old`, `${logTimestamp(new Date(now - 40 * HOUR))} [info] legacy\n` + "y".repeat(1024 * 1024));
         fs.utimesSync(`${p}.old`, new Date(now - 40 * HOUR), new Date(now - 40 * HOUR));
         const newer = writeGeneration(p, now - 2 * HOUR, 1024 * 1024, "1");
         fs.writeFileSync(p, "active\n");

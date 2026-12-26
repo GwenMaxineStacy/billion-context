@@ -121,8 +121,9 @@ test("#7432 openai adapter: a frame with reasoning alias AND content forwards on
     assert.ok(reasoning && reasoning.kind === "reasoning", "reasoning event yielded");
     assert.ok(text && text.kind === "text", "text event yielded");
     assert.equal(text!.delta, "say");
-    assert.equal(text!.raw, undefined, "text event must not duplicate the frame");
-    const raw = reasoning!.raw!.toString("utf8");
+    assert.equal(reasoning.raw, undefined, "reasoning event must not duplicate the frame");
+    assert.equal(reasoning.rawHandled, true);
+    const raw = text.raw!.toString("utf8");
     assert.ok(raw.includes('"reasoning_content":"think"'), `reasoning rides canonical, got: ${raw}`);
     assert.ok(raw.includes('"content":"say"'), `sibling content rides along once, got: ${raw}`);
 });

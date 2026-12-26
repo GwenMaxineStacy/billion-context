@@ -3,7 +3,7 @@ import { googleSystemText, type BiliMessage, type GoogleRequestBody } from "acp-
 import { estimateCoreMessages } from "../core-estimate.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
-import { applyEstimateCalibration, normalizeUpstreamOrigin } from "../util.js";
+import { applyEstimateCalibration, estimateCalibrationScale, normalizeUpstreamOrigin } from "../util.js";
 import { parseJsonBodySafe } from "../large-json.js";
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
@@ -276,7 +276,7 @@ export function projectThinkingMass(msgs: BiliMessage[], input: ThinkingMassInpu
     const overhead = typeof input.storedOverhead === "number" && Number.isFinite(input.storedOverhead) && input.storedOverhead > 0
         ? input.storedOverhead
         : countSystemAndToolsTokens(input.systemText, input.tools);
-    const effK = applyEstimateCalibration(1, input.calibrationFactor, input.calibrationOrigin, input.currentOrigin);
+    const effK = estimateCalibrationScale(input.calibrationFactor, input.calibrationOrigin, input.currentOrigin);
     const localBase = estimateCoreMessages(msgs) + overhead;
     const billedGap = Math.max(0, input.providerInputTokens - localBase * effK - Math.max(0, input.imageTokens));
     if (billedGap <= 0) return 0;

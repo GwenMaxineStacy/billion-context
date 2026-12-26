@@ -538,7 +538,7 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     PRIMARY KEY (session_id, op_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_egress_state_msgid ON egress_state (session_id, msgid);
-CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos);
+-- Index pos only after the pre-7773 table shape has been checked below.
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid_type_seq ON egress_flow (session_id, rid, row_type, op_seq);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);

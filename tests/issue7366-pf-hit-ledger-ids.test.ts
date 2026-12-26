@@ -1,13 +1,6 @@
-// #7366 (PR #6785 family): on a watermark-HIT turn in a pinned (2x2)
-// session, the rows written for the NEW tail messages must carry the
-// CLIENT-DECLARED host msgids — not the content-hash ids minted when the
-// tail fragment is re-converted by openaiToCore. Pre-fix, snapshotMessages
-// took wpHit.windowCores (fresh h_… ids) and ingest (INSERT OR IGNORE on
-// (session_id, seq) — msg_id write-once) wrote h_… into the ledger for
-// every post-seed row. The next turn's KDD#22 tail-overlap check then
-// compared declared host ids against h_… rows → guaranteed drift → the
-// session was locked into permanent full/incremental alternation and the
-// tail-only steady state was unreachable.
+// #7366: full conversation plus a bounded tail ID list. After 2baf3094a
+// the pin handshake is independent of the retired watermark parser.
+// Verify its response, ledger identities and split tool-call geometry.
 
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -38,7 +31,7 @@ function close(server: http.Server): Promise<void> {
 const msg = (role: "user" | "assistant", i: number) =>
     ({ role, content: `${role}-message-${i} ${"x".repeat(64)}-${i}` });
 
-test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async () => {
+test("pinned incremental turns ledger the DECLARED tail ids (#7366)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pf-hit-ledger-ids-"));
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
@@ -118,7 +111,7 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async ()
 
             // Turn 1: seed — full msgid list in the body (bootstrap form).
             const h1 = await post(seed, {}, { biliMsgIds: [0, 1, 2, 3, 4, 5].map(hostId) });
-            assert.equal(h1.get("x-bili-pf-seq"), "6", "seed turn stamps the watermark seq");
+            assert.equal(h1.get("x-bili-msgid-mode"), "incremental", "server acknowledged a verified host ID prefix");
             await settle();
             const r1 = idRows();
             assert.equal(r1.length, 6, "seed rows ingested");
@@ -129,18 +122,13 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async ()
             );
 
             // Turn 2: +1 message, KDD#22 tail form (count + anchor/new ids).
-            // Must be a fastpath HIT — and the NEW row must land with the
-            // declared id, not a content-hash mint.
+            // Require the incremental acknowledgment and the declared ID on disk.
             logs.length = 0;
             const h2 = await post([...seed, msg("user", 6)], {
                 "x-bili-pf-count": "6",
                 "x-bili-pf-tail-ids": `${hostId(5)},${hostId(6)}`,
             });
-            assert.equal(h2.get("x-bili-pf-seq"), "7", "hit turn re-stamps the watermark");
-            assert.ok(
-                logs.some((l) => l.includes("fastpath HIT") && l.includes(sessionId)),
-                `turn 2 must be a fastpath HIT (log: ${logs.filter((l) => l.includes("fastpath")).slice(0, 4).join(" | ")})`,
-            );
+            assert.equal(h2.get("x-bili-msgid-mode"), "incremental", "server acknowledged a verified host ID prefix");
             await settle();
             const r2 = idRows();
             assert.equal(r2.length, 7, "all 7 rows present after the window save");
@@ -160,11 +148,7 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async ()
                 "x-bili-pf-count": "7",
                 "x-bili-pf-tail-ids": `${hostId(6)},${hostId(7)}`,
             });
-            assert.equal(h3.get("x-bili-pf-seq"), "8", "steady turn re-stamps the watermark");
-            assert.ok(
-                logs.some((l) => l.includes("fastpath HIT") && l.includes(sessionId)),
-                `turn 3 must be a fastpath HIT (log: ${logs.filter((l) => l.includes("fastpath")).slice(0, 4).join(" | ")})`,
-            );
+            assert.equal(h3.get("x-bili-msgid-mode"), "incremental", "server acknowledged a verified host ID prefix");
             assert.ok(
                 !logs.some((l) => l.includes(sessionId) && l.includes("tail drift")),
                 `turn 3 must not log a tail drift (log: ${logs.filter((l) => l.includes(sessionId)).slice(-6).join(" | ")})`,
@@ -212,15 +196,8 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async ()
     }
 });
 
-// Regression: the #7366 length guard compared s0.pinned.length (CORE space —
-// split elements expanded, one tool_calling assistant = several cores)
-// against wpHit.totalT (RAW wire element count). That equality only held in
-// tool-call-free conversations, so every agent session fell through to the
-// wpHit.windowCores fallback (fresh h_ mints) and the ledger drifted back to
-// content-hash ids after all — the exact drift #7366 fixed, re-introduced by
-// the guard's own shape check. With tool_calls in history the HIT-turn new
-// row must STILL carry the declared id.
-test("pinned watermark-HIT turns with tool_calls ledger the DECLARED tail ids (#7366 guard, core/wire split)", async () => {
+// A split assistant message expands into several cores under one wire ID.
+test("pinned incremental turns with tool_calls ledger the DECLARED tail ids (#7366 guard, core/wire split)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pf-hit-ledger-ids-split-"));
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
@@ -313,36 +290,18 @@ test("pinned watermark-HIT turns with tool_calls ledger the DECLARED tail ids (#
             // Turn 1: seed — per-wire full form (5 declared ids, 5 wire
             // elements).
             const h1 = await post(seed, {}, { biliMsgIds: [0, 1, 2, 3, 4].map(hostId) });
-            assert.equal(h1.get("x-bili-pf-seq"), "5", "seed turn stamps the watermark seq");
+            assert.equal(h1.get("x-bili-msgid-mode"), "incremental", "server acknowledged a verified host ID prefix");
             await settle();
 
-            // Turn 2: +1 message, KDD#22 tail form. Must be a fastpath HIT —
-            // and with the split element in history the new row must land
-            // with the DECLARED id, not a content-hash mint.
+            // The tail ID must align in wire space even with the split in history.
             logs.length = 0;
             const h2 = await post([...seed, msg("user", 5)], {
                 "x-bili-pf-count": "5",
                 "x-bili-pf-tail-ids": `${hostId(4)},${hostId(5)}`,
             });
-            assert.equal(h2.get("x-bili-pf-seq"), "6", "hit turn re-stamps the watermark");
-            assert.ok(
-                logs.some((l) => l.includes("fastpath HIT") && l.includes(sessionId)),
-                `turn 2 must be a fastpath HIT (log: ${logs.filter((l) => l.includes("fastpath")).slice(0, 4).join(" | ")})`,
-            );
+            assert.equal(h2.get("x-bili-msgid-mode"), "incremental", "server acknowledged a verified host ID prefix");
             await settle();
-            // (b): a PINNED hit turn must present the FULL stamped view as
-            // raw so the pin ledger densifies by the window's worth. With
-            // the #7064 pruned-envelope presentation instead, the ledger
-            // only lands ~2-3 rows/turn while a tool_calling host appends
-            // ~5 wire elements/turn — the ledger can never catch up,
-            // n = T-C outruns the client's tail list L, every turn degrades
-            // to the full signal, and the anchor/unpinned ping-pong re-mints
-            // the id namespace (h_ <-> host) → ref/ts churn → mid-history
-            // acp tag rewrite → prompt-cache fork. (Assert on the LEDGER,
-            // not on session.lastMessagesFolded: the in-request flush's
-            // #3050 foldResidentTail legitimately re-folds the resident
-            // copy to the bounded view after the save captured the raw
-            // tail — the flag reads true post-flush by design.)
+            // Inspect the durable ledger after the bounded resident copy was evicted.
             const r2 = idRows();
             const lastRow = r2[r2.length - 1];
             assert.equal(lastRow.msg_id, hostId(5), `the HIT-turn new row must carry the DECLARED id even with split elements in history (got ${lastRow.msg_id})`);

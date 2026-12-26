@@ -87,6 +87,22 @@ function userText(run: string, i: number): string {
 
 type ChatMsg = { role: string; content: string };
 
+// A ref in the refold hint proves neither coverage nor content. Verify
+// the actual source messages and reject leaks from either side of the span.
+function assertRestored(text: string, history: ChatMsg[], first: number, end: number): void {
+    assert.ok(text.includes(`${end - first} item(s), full`), text.slice(0, 96));
+    let pos = 0;
+    for (const [i, m] of history.entries()) {
+        if (i < first || i >= end) {
+            assert.equal(text.includes(m.content), false, `unexpected original at ${i}`);
+            continue;
+        }
+        const at = text.indexOf(m.content, pos);
+        assert.ok(at >= pos, `missing or reordered original at ${i}`);
+        pos = at + m.content.length;
+    }
+}
+
 interface SnapshotMessage { rawId: string; ref: string; identityHash: string }
 interface SnapshotBody { sessionId: string; parentRevision: string; orderedMessages: SnapshotMessage[] }
 
@@ -202,21 +218,19 @@ for (const wire of WIRES) test(`scenario A (${wire}): a model switch (header + s
         assert.equal(snap1.status, 200, snap1.body.error ?? JSON.stringify(snap1.body));
         const refs = snap1.body.orderedMessages.map((m) => m.ref);
         const mRefs = refs.filter((r) => /^m\d+$/.test(r));
-        assert.ok(mRefs.length >= 4, `need compressible refs, got ${JSON.stringify(refs)}`);
+        assert.ok(mRefs.length >= 5, `need compressible refs, got ${JSON.stringify(refs)}`);
         const startId = mRefs[1]!;
         const endId = mRefs[4]!;
-        const foldedTexts = snap1.body.orderedMessages.slice(1, 5).map((m) => m.rawId);
+        // The most recent user turn is protected even when included in the request.
         const compressed = await h.pluginTool(conv, "compress", { content: [{ startId, endId, topic: "proof topic A", summary: "folded for the continuity proof: numbered questions and filler answers." }] });
         assert.equal(compressed.status, 200);
         assert.ok(!compressed.body.result?.includes("FAILED"), compressed.body.result);
         const dec = await h.pluginTool<{ result: string }>(conv, "decompress", { blockId: "b1", full: true });
         assert.equal(dec.status, 200, JSON.stringify(dec.body));
         const session = getSession(conv);
-        for (const raw of foldedTexts) {
-            const stored = session.state.messageRefs.byRaw[raw];
-            if (stored === undefined) continue;
-            assert.ok(dec.body.result!.includes(stored), `decompress must return the folded original ${stored}`);
-        }
+        const originals = snap1.body.orderedMessages.slice(1, 4).map((m) => m.rawId);
+        assert.deepEqual(session.state.blocks.find((b) => b.blockId === "b1")?.effectiveMessageIds, originals);
+        assertRestored(dec.body.result!, compacted, 1, 4);
         assert.ok(session.state.blocks.some((b) => b.active), "the post-switch session folds blocks");
         assert.deepEqual(subForkOf(conv), [], "still no fork after post-switch compression");
     } finally {
@@ -319,11 +333,8 @@ for (const wire of WIRES) test(`scenario B (${wire}): a fork with context COPIES
         // state must include the ORIGINAL content, not just the summary.
         const dec = await h.pluginTool<{ result: string }>(child, "decompress", { blockId: inherited[0]!.id, full: true });
         assert.equal(dec.status, 200, JSON.stringify(dec.body));
-        for (const raw of foldedRawIds) {
-            const ref = childSession.state.messageRefs.byRaw[raw];
-            if (ref === undefined || ref === "BLOCKED") continue;
-            assert.ok(dec.body.result!.includes(ref), `child decompress must return parent original ${ref}`);
-        }
+        assert.deepEqual(childSession.state.blocks.find((b) => b.blockId === inherited[0]!.id)?.effectiveMessageIds, foldedRawIds);
+        assertRestored(dec.body.result!, history, 3, 9);
 
         // The child keeps talking on its own lane — refs stay stable and no
         // new session appears for it.

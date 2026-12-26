@@ -157,7 +157,7 @@ test("#2952: when every tier is exhausted, fail honestly and never forward over-
     }
 });
 
-test("#2952: tiers=false keeps the existing behavior — no distillation, old futility verdict", async () => {
+test("#2952: tiers=false reports honest exhaustion without distillation", async () => {
     const { core, config, messages, session, activeBlocks } = buildFixture({ limit: 12000, blockCount: 6, blockChars: 18000, tailChars: 200 });
     (config as ResolvedKernelConfig).tiers.enabled = false;
     const logs: string[] = [];
@@ -170,7 +170,8 @@ test("#2952: tiers=false keeps the existing behavior — no distillation, old fu
     };
     const result = await preflightCompress(deps, messages);
     assert.equal(result.failure?.kind, "exhausted", `expected the pre-existing exhaustion, got: ${JSON.stringify(result.failure)}`);
-    assert.match(result.failure?.detail ?? "", /maximum possible saving|no combination of folds/i, `must keep the OLD futility wording (got: ${result.failure?.detail})`);
+    assert.match(result.failure?.detail ?? "", /exceeds the window after folding everything compressible/i);
+    assert.equal(result.externalDispatch?.calls ?? 0, 0, "tiers=false cannot dispatch a model-lane recovery");
     assert.ok(!logs.some((l) => l.includes("#2952")), `tiers=false must not enter tier recovery (logs: ${logs.join(" | ")})`);
     assert.equal(session.state.blocks.filter((b) => b.active).length, activeBlocks.length, "no blocks may be created or destroyed when tiers=false");
 });

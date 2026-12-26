@@ -341,10 +341,12 @@ export class ExternalSummaryExecutor {
                 const expireTarget = (): void => { attempt.abort(new SummaryAbortError("target-timeout")); };
                 const timer = setTimeout(expireTarget, limits.targetTimeoutMs);
                 // Retain the permit until the actual call settles, even if it ignores cancellation.
+                let dispatched = false;
                 const operation: Promise<AttemptResult> = Promise.resolve().then(() => {
                     if (performance.now() >= deadline) cancel("batch-deadline");
                     if (performance.now() >= targetDeadline) expireTarget();
                     if (attempt.signal.aborted) throw new Error("Summary attempt cancelled before dispatch");
+                    dispatched = true;
                     return target.summarize(request, attempt.signal);
                 }).then<AttemptResult, AttemptResult>((value) => ({ kind: "value", value }), (error) => {
                     const known = summaryErrorDetail(error);
@@ -359,6 +361,7 @@ export class ExternalSummaryExecutor {
                 }
                 if (performance.now() >= deadline) cancel("batch-deadline");
                 if (overall.signal.aborted) {
+                    if (!dispatched) return stopped();
                     if (signal?.aborted) attempts.push({ targetIndex, outcome: "cancelled", detail: "caller abort" });
                     else attempts.push({ targetIndex, outcome: "timeout", detail: timeoutDetail(summaryAbortSource(overall.signal) ?? "batch-deadline", limits, performance.now() - startedAt) });
                     return stopped();

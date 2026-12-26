@@ -36,7 +36,14 @@ function fakePi(): { pi: ExtensionAPI; handlers: Map<string, Handler>; tools: st
     const commandOpts = new Map<string, CommandOptions>();
     const pi = {
         on: (event: string, handler: Handler) => {
-            handlers.set(event, handler);
+            // The host keeps all subscribers. The delegate tool registers a
+            // second shutdown listener lazily during session_start.
+            const prior = handlers.get(event);
+            handlers.set(event, prior ? (e, ctx) => {
+                const first = prior(e, ctx);
+                const next = handler(e, ctx);
+                return Promise.all([first, next]);
+            } : handler);
         },
         registerTool: (tool: { name: string }) => {
             tools.push(tool.name);

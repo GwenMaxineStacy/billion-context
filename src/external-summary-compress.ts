@@ -46,6 +46,7 @@ export type PreparedExternalSummaryBatch =
         readonly work: SummaryWork[];
         readonly state: RewriteCtx["session"]["state"];
         readonly revision: number | undefined;
+        readonly configHash: unknown;
         readonly before: Map<string, RewriteCtx["session"]["state"]["blocks"][number]>;
     };
 
@@ -124,7 +125,7 @@ export function prepareExternalSummaryBatch(input: unknown, ctx: RewriteCtx, cal
         if (!hasProbeChanges) return { kind: "immediate", result: applyRanges({ ...parsed, ranges: probes }, ctx) };
         return { kind: "immediate", result: compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0) };
     }
-    return { kind: "pending", plan, parsed, valid, work, state, revision, before };
+    return { kind: "pending", plan, parsed, valid, work, state, revision, configHash: ctx.session.metadata.externalSummaryConfigHash, before };
 }
 
 /** Phase 3 (sync, <1 ms under session lock): optimistic CAS commit on
@@ -137,9 +138,14 @@ export function commitExternalSummaryBatch(
 ): ProxyToolResult {
     const { plan, parsed, valid, state, revision, before } = prepared;
     if (signal?.aborted || ctx.session.state !== state || ctx.session.revisionEpoch !== revision) {
-        const sessionMoved = ctx.session.state !== state || ctx.session.revisionEpoch !== revision;
-        const dispatched = batch.results.some((result) => result.attempts.length > 0);
-        if (!sessionMoved && signal?.aborted === true && dispatched) {
+        // Keep the strict revision check for applying folds. Independent
+        // metadata writes (including another cancellation) do not erase an
+        // actual dispatch against this same history and summary configuration.
+        const sameTarget = ctx.session.state === state &&
+            prepared.configHash === ctx.session.metadata.externalSummaryConfigHash;
+        const cancelledInFlight = batch.results.some(result =>
+            result.status === "cancelled" && result.attempts.some(a => a.outcome === "cancelled"));
+        if (sameTarget && signal?.aborted && cancelledInFlight) {
             const advice = "the call that asked for the summary ended before the summary did, so the external-summary budget is longer than the caller's own timeout — raise the host's tool timeout or lower budget.targetTimeoutMs / budget.totalTimeoutMs; the fold cannot land until one of them fits";
             const guard = recordExternalSummaryFailure(ctx, parsed.ranges, advice);
             return compressResult(`[Compression FAILED: the caller cancelled while generating external summaries. Nothing compressed. ${advice}]${guard}`, "refused", 0);

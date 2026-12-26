@@ -93,6 +93,9 @@ for (const route of ["ingest", "flush", "debounce"] as const) {
 
 for (const mutate of [false, true]) {
     test(`after the SQLite spill a sampled save checks the actual media and live fields (text edit=${mutate})`, async (t) => {
+        const env = process.env;
+        process.env = { ...env, BILI_PERSIST: "1", BILI_STORAGE_UNIFIED: "full", BILI_STORAGE_JSON_WRITER: "off", BILI_ROLLOUT_EGRESS_PLANE: "0" };
+        t.after(() => { process.env = env; });
         const dir = mkdtempSync(path.join(tmpdir(), "bili-media-proof-"));
         const store = new SessionStore({ dir, enabled: true, debounceMs: 60_000 });
         t.after(() => { store.closeQuietly(); rmrf(dir); });

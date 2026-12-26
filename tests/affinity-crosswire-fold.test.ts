@@ -109,6 +109,8 @@ test("cross-wire switch keeps the anonymous session AND its fold attached end-to
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
+    // Replacing the store does not replace the in-process prefix index.
+    for (const id of prefixAffinity.trackedSessionIds()) prefixAffinity.forget(id);
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const proxy = await startServer({
@@ -258,6 +260,8 @@ test("cross-wire switch onto the responses and google lanes keeps the session AN
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
+    // Replacing the store does not replace the in-process prefix index.
+    for (const id of prefixAffinity.trackedSessionIds()) prefixAffinity.forget(id);
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const proxy = await startServer({

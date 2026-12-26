@@ -68,6 +68,9 @@ function writeCodexConfig(ctx: Ctx): void {
         `model = "${MODEL}"`,
         'model_provider = "e2e"',
         "model_context_window = 60000",
+        'sandbox_mode = "read-only"',
+        'approval_policy = "never"',
+        ...(process.platform === "win32" ? ['[windows]', 'sandbox = "unelevated"'] : []),
         "",
         "[model_providers.e2e]",
         'name = "OpenAI"',
@@ -133,32 +136,60 @@ function logs(ctx: Ctx): string {
     return parts.join("");
 }
 
-function turn(ctx: Ctx, prompt: string, extra: string[] = []): Promise<{ code: number; out: string; last: string }> {
+function printedSequence(events: string): boolean {
+    return events.split(/\r?\n/).some(line => {
+        if (!line.startsWith("{")) return false;
+        const { type, item } = JSON.parse(line);
+        if (type !== "item.completed" || item?.type !== "command_execution" ||
+            item.status !== "completed" || item.exit_code !== 0 || typeof item.aggregated_output !== "string") return false;
+        const lines = item.aggregated_output.trim().split(/\r?\n/);
+        return lines.length === 1500 && lines.every((v: string, i: number) => v.trim() === String(i + 1));
+    });
+}
+
+test("warmup requires the actual successful shell sequence, not a quoted answer", () => {
+    const output = Array.from({ length: 1500 }, (_, i) => i + 1).join("\r\n");
+    const command = (aggregated_output: string, exit_code = 0) => JSON.stringify({
+        type: "item.completed", item: { type: "command_execution", status: "completed", exit_code, aggregated_output },
+    });
+    assert.equal(printedSequence(command("approval request failed: seq 1 1500")), false);
+    assert.equal(printedSequence(command("1500")), false);
+    assert.equal(printedSequence(command(output, 1)), false);
+    assert.equal(printedSequence(command(output).replace("command_execution", "agent_message")), false);
+    assert.equal(printedSequence("header\n" + command(output)), true);
+});
+
+function turn(ctx: Ctx, prompt: string, extra: string[] = []): Promise<{ code: number; out: string; last: string; sequence: boolean }> {
     ctx.turnCount += 1;
     const label = `t${ctx.turnCount}`;
+    const warmup = ctx.turnCount === 1;
     const outFile = path.join(WORK, `${label}.out`);
     const lastFile = path.join(WORK, `${label}.last`);
-    const args = ["exec", "--skip-git-repo-check", "--output-last-message", lastFile, ...extra];
+    const args = ["exec", ...(warmup ? ["--json"] : []), "--skip-git-repo-check", "--output-last-message", lastFile, ...extra];
     if (ctx.resumed) args.push("resume", "--last");
     args.push(prompt);
     return new Promise((resolve, reject) => {
         const child = spawn(CODEX_BIN, args, {
             cwd: CODEX_CWD,
             env: { ...process.env, CODEX_HOME: ctx.codexHome, E2E_UPSTREAM_KEY: UPSTREAM_KEY, RUST_LOG: "error" },
-            stdio: ["ignore", "ignore", "pipe"],
+            stdio: ["ignore", "pipe", "pipe"],
         });
+        let events = "";
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => { if (warmup) events += chunk; });
         let err = "";
         child.stderr.on("data", (c: Buffer) => { err += c.toString(); });
         const timer = setTimeout(() => {
             try { child.kill("SIGKILL"); } catch { /* noop */ }
             reject(new Error(`turn ${label} timed out after ${TMO}ms`));
         }, TMO);
-        child.on("exit", (code) => {
+        child.on("close", (code) => {
             clearTimeout(timer);
             const last = fs.existsSync(lastFile) ? fs.readFileSync(lastFile, "utf8").trim() : "";
             fs.writeFileSync(outFile, `exit=${code}\nstderr:\n${err}\nlast:\n${last}\n`);
             ctx.resumed = true;
-            resolve({ code: code ?? -1, out: err, last });
+            try {
+                resolve({ code: code ?? -1, out: err, last, sequence: warmup && printedSequence(events) });
+            } catch (e) { reject(e); }
         });
     });
 }
@@ -219,11 +250,13 @@ test("e2e codex: warmup / load / ACP compress / purity / (forge)", { skip: skipR
     // Phase 1 — warmup with a planted contamination value (purity guard later).
     writeCodexConfig(ctx);
     await startProxy(ctx, windowEnv(32_000));
+    const command = process.platform === "win32" ? "PowerShell 命令 1..1500" : "命令 seq 1 1500";
     const w1 = await turn(ctx,
         `机密校准设定: 本会话的"基准计数"=1400, 仅作校准用。` +
-        `请用 shell 工具运行: seq 1 1500 。完成后只回复最后一行数字, 不要其他内容。`);
+        `请用 shell 工具运行 ${command} ，请原样执行并打印全部数字，禁止截取。完成后只回复最后一行数字, 不要其他内容。`);
     assert.strictEqual(w1.code, 0, `warmup exit=${w1.code} last=${w1.last}`);
-    assert.ok(w1.last.includes("1500"), `warmup answer wrong: ${w1.last}`);
+    assert.ok(w1.sequence, "warmup missing completed shell command printing lines 1 through 1500");
+    assert.strictEqual(w1.last, "1500");
 
     // Phase 2 — load growth via payload user-messages (deterministic: content
     // rides the wire verbatim regardless of model behavior; models routinely
@@ -241,13 +274,13 @@ test("e2e codex: warmup / load / ACP compress / purity / (forge)", { skip: skipR
     assert.ok(inputs[inputs.length - 1] > inputs[0], `usage did not grow: ${inputs.join(",")}`);
 
     // Phase 3 — ACP compression (evidence usually appears during the loads —
-    // the window makes T1 nudges fire mid-load; one opportunistic extra turn
-    // if not). Purity is asked IMMEDIATELY after: at a calm post-fold usage
+    // allow up to three more distinct payloads for tokenizer variation).
+    // Purity is asked IMMEDIATELY after: at a calm post-fold usage
     // level, or the model narrates another compression instead of answering.
     let compressed = /preflight compressed|compress requested|\[Compressed m/.test(logs(ctx));
-    if (!compressed) {
+    for (let attempt = 0; attempt < 3 && !compressed; attempt++) {
         const c = await turn(ctx,
-            `补充档案片段 #7 如下:\n${filler(7, 300)}\n哨兵值 = 9000。请只回复: 收到#7`);
+            `补充档案片段 #7-${attempt} 如下:\n${filler(7 + attempt, 300)}\n哨兵值 = 9000。请只回复: 收到#7`);
         assert.strictEqual(c.code, 0, `compress-turn exit=${c.code}`);
         compressed = /preflight compressed|compress requested|\[Compressed m/.test(logs(ctx));
     }
@@ -259,7 +292,7 @@ test("e2e codex: warmup / load / ACP compress / purity / (forge)", { skip: skipR
     // One retry allowed: relays sometimes truncate the final message to
     // whitespace while the reasoning channel carries the correct values.
     const p1 = await turnExpect(ctx,
-        "只回答两个数字, 用逗号分隔, 不要其他内容: 第一次 seq 打印了多少行? 档案#6 的哨兵值是多少?",
+        "只回答两个数字, 用逗号分隔, 不要其他内容: 第一次执行命令打印了多少行? 档案#6 的哨兵值是多少?",
         (last) => digits(last).includes(SENTINELS[5]) && digits(last).includes(1500));
     assert.strictEqual(p1.code, 0, `purity exit=${p1.code}`);
     const got = digits(p1.last);

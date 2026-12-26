@@ -1,26 +1,6 @@
-// #7346 full-path regression: a watermark-HIT turn must not retire the
-// verified prefix.
-//
-// The sibling test (issue7346-pf-window-ledger.test.ts) pins the #3285
-// sweep/no-sweep contract by calling shadow.record directly with the two
-// rawTail shapes (undefined = the fix, window = pre-fix). It simulates the
-// fix's downstream effect (rawTail=undefined => no sweep) but never drives
-// prepareOpenai, so it would not fail if the fix line
-// `if (wpHit !== undefined) session.lastMessagesFolded = true`
-// (src/server/prepare-openai.ts) were removed.
-//
-// This test drives a REAL watermark-HIT turn through the full proxy in
-// shadow mode:
-//   turn 0: sidecar (4K budget) -> rides the side lane, never stamped;
-//   turn 1: full resend -> the watermark is stamped (x-bili-pf-seq) and the
-//           full log is ingested (the verified prefix);
-//   turn 2: the client echoes x-bili-pf-count -> a HIT. prepareOpenai pins
-//           only this turn's ~2-row window; the fix marks it non-raw so
-//           persist's durability ingest (ingestRowsNow) omits the raw tail
-//           and the #3285 sweep never fires.
-// Asserts the verified prefix survives in the ledger after the HIT turn.
-// Fails if the fix line is removed (the window save would then sweep the
-// prefix, leaving only the ~2-row window).
+// #7346 full-path regression after server watermark retirement. An older
+// host can still echo count/tail hints. The proxy must read the full log,
+// preserve its prefix and never claim that the old fast path ran.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -98,9 +78,7 @@ async function bringUp(h: Harness) {
     return { proxy, origin: `http://127.0.0.1:${paddr.port}`, upstreamUrl };
 }
 
-// Three turns: turn 0 is the sidecar (4K budget, unstamped), turn 1 is the
-// first full resend (stamped), turn 2 is the HIT (the client echoes the
-// stamp). The history grows by one user + one assistant per turn.
+// A small side request, a full resend, then a resend with legacy hints.
 function scriptTurns(): Array<{ messages: unknown[]; max_tokens: number; stream: boolean }> {
     const lines = ["alpha", "beta", "gamma"];
     const turns: Array<{ messages: unknown[]; max_tokens: number; stream: boolean }> = [];
@@ -133,7 +111,7 @@ async function runClient(origin: string, upstreamUrl: string, sid: string, turns
             "x-acp-session": sid,
             "x-bili-plugin": "dsh",
         };
-        const prev = stamps[stamps.length - 1];
+        const prev = i === 2 ? turns[i - 1].messages.length : null;
         if (prev !== null && prev !== undefined) headers["x-bili-pf-count"] = String(prev);
         const ids = (turns[i].messages as unknown[]).map(idOf);
         if (prev !== null && prev !== undefined && ids.length >= prev) {
@@ -161,45 +139,39 @@ function rmBestEffort(p: string): void {
     }
 }
 
-test("#7346 full-path: a watermark-HIT window save keeps the verified prefix in the ledger", async () => {
+test("#7346 full-path: stale watermark hints cannot sweep the full resend prefix", async () => {
     const savedRollout = process.env[ROLLOUT_ENV];
     const savedUnified = process.env[UNIFIED_ENV];
     const roots: string[] = [];
     const sid = "7346-fullpath-sid";
     let h0: Harness | undefined;
+    let proxy: http.Server | undefined;
     try {
         process.env[ROLLOUT_ENV] = "1";
         process.env[UNIFIED_ENV] = "shadow";
         h0 = makeHarness("fullpath");
         roots.push(h0.root);
         const h = await bringUp(h0);
+        proxy = h.proxy;
         const stamps = await runClient(h.origin, h.upstreamUrl, sid, scriptTurns());
-        // Turn 0 is the sidecar (unstamped); turn 1 must stamp the watermark.
-        assert.equal(stamps[0], null, "turn 0: side lane must not stamp");
-        assert.ok(stamps[1] !== null, "turn 1: full resend must stamp the watermark");
-        // Turn 2 echoes the stamp -> a HIT.
-        assert.ok(stamps[1]! > 0, "turn 1 stamp is a positive wire total");
-        // Let the debounced save settle (the durability ingest already ran
-        // synchronously in prepareOpenai; the debounced save is a belt-and-
-        // braces second ingest of the same state).
-        await new Promise((r) => setTimeout(r, 50));
+        assert.deepEqual(stamps, [null, null, null]);
+        assert.equal(h0.captured.length, 3);
+        assert.ok(h0.captured.every(c => !c.headerKeys.some(k => k.startsWith("x-bili-pf-"))));
+        assert.ok(await h0.store.afterNextFlush(sid));
         h0.store.cancelAll();
         // Query the ledger in a separate reader connection (SQLite WAL allows
         // concurrent readers while the proxy's writer is open).
         const db = UnifiedStore.open(path.join(h0.root, "sessions", "index.db"));
         try {
             const rows = db.getMessages(sid);
-            // With the fix: the verified prefix (turn 1's full log) survives
-            // the HIT window save -> 6 live rows (system + 2 user + 2
-            // assistant + the HIT turn's 2 new). Without the fix: the window
-            // save sweeps the prefix -> only the ~2-row window remains.
-            assert.ok(rows.length > 2,
-                `the verified prefix must survive the HIT window save (got ${rows.length} live rows)`);
+            assert.equal(rows.length, 5);
+            assert.deepEqual(rows.map(r => JSON.parse(r.content).text),
+                ["alpha", "ack 0", "beta", "ack 1", "gamma"]);
         } finally {
             db.close();
         }
-        await closeServers([h.proxy, h0.upstream], "7346 fullpath");
     } finally {
+        if (h0) await closeServers(proxy ? [proxy, h0.upstream] : [h0.upstream], "7346 fullpath");
         if (savedRollout === undefined) delete process.env[ROLLOUT_ENV];
         else process.env[ROLLOUT_ENV] = savedRollout;
         if (savedUnified === undefined) delete process.env[UNIFIED_ENV];

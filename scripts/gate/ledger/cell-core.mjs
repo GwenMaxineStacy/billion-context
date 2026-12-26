@@ -19,7 +19,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { expandCells, layersForCell, REPORTS_DIR } from "./matrix.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -345,7 +345,7 @@ export async function findDriver(cell) {
   const dir = path.join(HERE, "drivers");
   const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".mjs")).sort() : [];
   for (const f of names) {
-    const mod = await import(path.join(dir, f));
+    const mod = await import(pathToFileURL(path.join(dir, f)).href);
     if (typeof mod.match === "function" && mod.match(cell)) return { name: f, mod };
   }
   return null;

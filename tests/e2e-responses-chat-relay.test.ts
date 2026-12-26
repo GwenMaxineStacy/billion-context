@@ -326,6 +326,14 @@ test("e2e chat relay: reasoning item lifecycle preserved end-to-end (issue #94 r
         assert.ok(added, "reasoning output_item.added missing from client stream");
         const done = events.find((e) => e.event === "response.output_item.done" && String((e.data?.item as Record<string, unknown> | undefined)?.type) === "reasoning");
         assert.ok(done, "reasoning output_item.done missing from client stream");
+        const message = events.find(e => e.event === "response.output_item.added"
+            && (e.data?.item as Record<string, unknown> | undefined)?.type === "message");
+        assert.ok(message);
+        assert.notEqual(message.data?.output_index, added.data?.output_index);
+        assert.equal(done.data?.output_index, added.data?.output_index);
+        assert.ok(events.indexOf(added) < events.indexOf(done) && events.indexOf(done) < events.indexOf(message));
+        assert.equal(events.filter(e => e.event === "response.reasoning_summary_text.delta")
+            .map(e => e.data?.delta).join(""), "thinking hard about the answer");
         const deltas = events.filter((e) => e.event === "response.output_text.delta");
         assert.ok(deltas.some((d) => String(d.data?.delta ?? "").includes("Final answer")), "assistant text after reasoning missing");
     } finally {

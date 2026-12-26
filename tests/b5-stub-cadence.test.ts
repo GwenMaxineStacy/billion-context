@@ -60,6 +60,33 @@ function offlineStub() {
   return { send, ir, state };
 }
 
+test("DSH IR title quotes and trailing injected context do not replace the first human read plan", () => {
+  const { ir, send, state } = offlineStub();
+  const prompt = steps("IR").find(step => step.label === "t1")!.prompt!;
+  const title = [{ role: "system", content: "Create a concise title for an AI coding-assistant session from the supplied human messages." },
+    user("Generate the session title from this JSON array of human messages:\n" + JSON.stringify([{ seq: 8, text: prompt }]))];
+  const context: unknown[] = [user(tag(1) + prompt), user(tag(2) + "<system-reminder>\nWorkspace instructions\n</system-reminder>"),
+    user(tag(3) + "Current runtime context. This snapshot supersedes earlier runtime context."),
+    user(tag(4) + "<system-reminder>\nA skill is a reusable set of instructions.\n</system-reminder>")];
+  assert.equal(ir(title, true).type, "message");
+  for (let i = 1; i <= 13; i++) {
+    const next = ir(context, true);
+    assert.equal(next.name, "read");
+    assert.equal(state.turnReads, i);
+    if (i === 3) {
+      assert.equal(ir(title, true).type, "message");
+      assert.equal(ir([{ ...title[0], role: "developer" }, title[1]]).type, "message");
+      const summary = send("/v1/responses", { instructions: "Compression Philosophy:\nSummarize previous messages.",
+        input: [user("Historical text")], stream: false });
+      assert.match(summary, /stub-summary:/);
+      assert.equal(state.turnReads, i);
+    }
+    context.push(result(next.call_id));
+  }
+  assert.equal(ir(context).type, "message");
+  assert.equal(state.readIssued.size, 13);
+});
+
 for (const ew of ["IC", "IR", "ir", "Ir", "AM"]) {
   test(ew + " S0 plans have disjoint 13/40/46 reads and six answer turns", () => {
     const prompts = steps(ew).filter(s => s.prompt);

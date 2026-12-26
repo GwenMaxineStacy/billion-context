@@ -250,7 +250,8 @@ test("#857 C: unusable image-fold summaries leave the grounded baseline and forw
         // The mock cannot supply an acceptable summary. The bounded image-fold
         // attempts must therefore fail without forwarding the original wire or
         // replacing the measured baseline with an image estimate.
-        const r2 = await fetch(url, { method: "POST", headers, body: body(FALLBACK_MODEL, "s857c", [...fillerHistory(16), ...imageInput()]) });
+        // Historical images are eligible. The most recent user message is protected.
+        const r2 = await fetch(url, { method: "POST", headers, body: body(FALLBACK_MODEL, "s857c", [...imageInput(), ...fillerHistory(16)]) });
         assert.equal(r2.status, 502, "unusable summaries keep the hatch closed");
         const err2 = JSON.parse(await r2.text()) as { error?: { code?: string; message?: string } };
         assert.equal(err2.error?.code, "preflight_compress_failed");

@@ -171,6 +171,7 @@ test("B3-3: Storage v2 SessionRepository.saveSession preserves stored raw messag
         assert.equal(loaded.lastMessages?.length, 3, "raw stored messages must NOT be wiped by retireAfterRid");
         assert.equal(loaded.lastMessages?.[0]?.id, "m1");
         assert.equal(loaded.lastMessages?.[2]?.id, "m3");
+        assert.notEqual(loaded.lastMessagesFolded, true, "raw rows must remain writable on the next turn");
     } finally {
         repo?.close();
         rmrf(dir);

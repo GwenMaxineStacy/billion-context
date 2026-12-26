@@ -62,7 +62,7 @@ test("#2122 fix: calibrated local side restores provider-consistent headroom —
 
 test("#2122: the local side is scaled by k̂ on its own route", () => {
     const est = estimateInputTokens(MSGS, "", [], 0, "usage", 0.6, ORIGIN, ORIGIN);
-    assert.ok(Math.abs(est - 137_237 * 0.6) < 1e-9, `expected ~${137_237 * 0.6}, got ${est}`);
+    assert.equal(est, Math.round(137_237 * 0.6), "calibrate before rounding to whole tokens");
 });
 
 test("#2122: the usage-grade baseline is never scaled by k̂", () => {

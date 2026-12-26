@@ -154,9 +154,7 @@ test("openai: reasoning-only assistant message round-trips", () => {
     assert.equal(rebuilt[0]?.reasoning_content, "just thinking");
 });
 
-// 8. When a single streaming chunk carries BOTH reasoning_content and content,
-//    the raw buffer is attached only to the reasoning event — not duplicated on
-//    the text event — so the client never receives the same chunk twice.
+// A mixed frame rides the text event so a reasoning-only filter can't drop user-visible content.
 test("openai adapter: chunk with reasoning+content forwards raw once", async () => {
     const stream = mockStream(
         sseChunk({ reasoning_content: "think", content: "say" }),
@@ -172,6 +170,8 @@ test("openai adapter: chunk with reasoning+content forwards raw once", async () 
     assert.ok(reasoning && reasoning.kind === "reasoning", "reasoning event yielded");
     assert.ok(text && text.kind === "text", "text event yielded");
     assert.equal(text!.delta, "say", "text delta intact");
-    assert.ok(reasoning!.raw, "raw attached to reasoning event (carries full chunk)");
-    assert.equal(text!.raw, undefined, "raw NOT duplicated on text event (no double-forwarding)");
+    assert.equal(reasoning.raw, undefined);
+    assert.equal(reasoning.rawHandled, true);
+    assert.ok(text.raw, "text event carries the single mixed frame");
+    assert.ok(text.raw.toString().includes('"reasoning_content":"think","content":"say"'));
 });

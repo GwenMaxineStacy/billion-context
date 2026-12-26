@@ -158,11 +158,9 @@ test("kernel gating: prompts honor minToolTokens/contextThresholdPct at processT
     assert.equal(run({ ...A, enabled: true, minToolTokens: 100_000 }), false, "minToolTokens gate");
     assert.equal(run({ ...A, enabled: true, minToolTokens: 100, contextThresholdPct: 0.8 }), false, "below context threshold (50% usage)");
     assert.equal(run({ ...A, enabled: true, minToolTokens: 100, contextThresholdPct: 0.8 }, 180_000), true, "above context threshold (90% usage)");
-    // excludeTools is a known no-op on tool RESULTS: the wire projections build
-    // result CoreMessages without toolName, so isAbsorbCandidate's name guard
-    // never fires (ranxianglei/acp-kernel#213). Asserting current behavior so a
-    // kernel fix flips this line red instead of silently changing semantics.
-    assert.equal(run({ ...A, enabled: true, minToolTokens: 100, excludeTools: ["bash"] }), true, "excluded tool name (kernel limitation)");
+    // The kernel resolves the tool name from the paired call for nameless results.
+    assert.equal(run({ ...A, enabled: true, minToolTokens: 100, excludeTools: ["bash"] }), false, "excluded tool");
+    assert.equal(run({ ...A, enabled: true, minToolTokens: 100, excludeTools: ["ba*"] }), false, "excluded tool glob");
     assert.equal(run({ ...A, enabled: false, minToolTokens: 100 }), false, "feature disabled");
 });
 

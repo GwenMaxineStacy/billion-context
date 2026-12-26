@@ -23,18 +23,17 @@ This suite runs the **real `codex` CLI** against a **real Responses-compatible
 upstream** through the bili proxy, and asserts the full context-management
 lifecycle end-to-end:
 
-1. **warmup** — one turn; plants a known contamination value (`1400`) that the
-   purity guard must later defeat.
-2. **load growth** — `seq` tool outputs grow the payload deterministically
-   (client-side; independent of model cooperation). Asserts `[acp-usage]`
-   input grows.
+1. **warmup** checks the completed shell event for all 1,500 lines from
+   `seq 1 1500` or PowerShell's `1..1500` and plants the decoy `1400`.
+2. **load growth** adds six deterministic user messages and verifies that
+   `[acp-usage]` input grows. Up to three extra payloads drive compression.
 3. **ACP compress** — under a small configured window the proxy must compress
    (model-cooperative `compress requested` **or** autonomous `preflight
    compressed`). Asserts usage drops after compression.
-4. **purity** — post-compress recall of pre-compress facts (row counts of the
-   `seq` runs) must be correct and must **not** echo the planted `1400`.
-5. **forge** (gated by `E2E_FORGE=1`) — establishes an ACP block under an 8k
-   window, then flips to a 16k window with a codex-side auto-compact limit
+4. **purity** checks recall of the shell line count and the sixth payload's
+   sentinel after compression. The answer must exclude the decoy `1400`.
+5. **forge** (gated by `E2E_FORGE=1`) establishes an ACP block under a 32k
+   window, then flips to a 128k window with a codex-side auto-compact limit
    below the ACP trigger so codex emits a **native compaction request**;
    asserts `codex compact intercepted … upstream not contacted`, a
    `fc_bili_` compaction item in the codex rollout, correct echo-stripping
@@ -60,7 +59,7 @@ By default the suite **skips** (`set ACP_TEST_E2E=1`) so `npm test` stays free.
 | `E2E_BILI_DIST` | repo `dist/index.js` | proxy entry under test — point at any build for capability-matrix runs |
 | `E2E_CODEX_BIN` | `codex` | codex binary |
 | `E2E_FORGE` | – | `1` runs the forge phase (needs a dist with `BILI_CODEX_COMPACT` support, i.e. #325+) |
-| `E2E_TMO` | `300000` | per-turn timeout ms |
+| `E2E_TMO` | `420000` | per-turn timeout ms |
 
 Preflight (no tokens): `E2E_CHECK=1 node --import tsx --test tests/e2e/e2e-codex.test.ts`
 prints codex version, dist path, and an upstream `/models` probe.

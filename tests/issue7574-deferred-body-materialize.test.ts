@@ -6,8 +6,8 @@
 // and every session while the watermark rollout is off. The upstream was
 // never reached.
 //
-// Cause: handle.ts skips JSON.parse of the big body for such requests and
-// hands prepareOpenai a top-level object whose `messages` is null. The
+// Cause: handle.ts used to skip JSON.parse of the big body for such requests and
+// hand prepareOpenai a top-level object whose `messages` is null. The
 // decode back into a full body lived INSIDE the fast path's own gate, so
 // every request that gate turned away went on with `messages: null`.
 //
@@ -281,8 +281,7 @@ test("#7574 a deferred big body is always decoded back before it is forwarded", 
                 "plugin title-gen: upstream got the whole conversation",
             );
 
-            // (5) fast-path HIT keeps the proxy's top-level decisions: the
-            // dsh_* extension fields of turn 0 are gone on turn 1 too.
+            // (5) Legacy headers must not resurrect stripped dsh_* fields.
             const t0 = {
                 model: MODEL,
                 stream: false,
@@ -295,7 +294,7 @@ test("#7574 a deferred big body is always decoded back before it is forwarded", 
                 "x-bili-plugin": "dsh",
             });
             assert.equal(e0.status, 200, `hit turn 0: ${e0.body}`);
-            assert.equal(e0.pfSeq, 6, "turn 0 stamps the wire total");
+            assert.equal(e0.pfSeq, null, "no retired watermark acknowledgment");
             assert.deepEqual(
                 Object.keys(upstreamBody(on0, 4)),
                 ["model", "stream", "messages"],
@@ -317,10 +316,8 @@ test("#7574 a deferred big body is always decoded back before it is forwarded", 
                 },
             );
             assert.equal(e1.status, 200, `hit turn 1: ${e1.body}`);
-            assert.ok(
-                lines.some((l) => l.includes("[dfr-hit]") && l.includes("fastpath HIT")),
-                "turn 1 was answered by the fast path",
-            );
+            assert.equal(e1.pfSeq, null);
+            assert.ok(!lines.some((l) => l.includes("[dfr-hit]") && l.includes("fastpath HIT")));
             const up1 = upstreamBody(on0, 5);
             assert.deepEqual(
                 Object.keys(up1),

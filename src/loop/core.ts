@@ -939,7 +939,9 @@ export async function* runCompressLoop(
                         // real frames itself. Forwarding it here (raw is absent) would
                         // re-create one block per delta and, worse, hand the client an
                         // unsigned block a truncation can poison (#2501).
-                        if (!ctx.textProtocol && !ev.withheld) {
+                        // Responses markers replace assistant text only. Reasoning
+                        // has its own item lifecycle and reserved output index.
+                        if (!ev.withheld && (!ctx.textProtocol || (ctx.protocol === "responses" && ev.raw))) {
                             if (ev.raw || ev.rawHandled) {
                                 recordReplyText("reasoning", ev.delta);
                                 if (ev.raw) yield fwd(ev.raw);
@@ -1271,7 +1273,9 @@ export async function* runCompressLoop(
                     !truncatedDone &&
                     !suppressCompletion &&
                     typeof finishReason === "string" &&
-                    !unsuccessfulFinish(finishReason) &&
+                    // #2303/#3905: a text-only handoff cut short by the output cap
+                    // may continue once. Never authorize tool execution on length.
+                    (finishReason === "length" || finishReason === "max_tokens" || !unsuccessfulFinish(finishReason)) &&
                     (ctx.protocol === "openai" || ctx.protocol === "anthropic") &&
                     !ctx.textProtocol &&
                     assistantText.length > 0 &&

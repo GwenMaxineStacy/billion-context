@@ -439,6 +439,33 @@ test("revision changes during generation discard results instead of committing a
     }, (_req, res) => { markDirty(session); success(res); });
 });
 
+test("#8146 cancellation accounting follows dispatched work and state identity across metadata changes", () => {
+    for (const mode of ["metadata", "queued", "completed", "replaced", "reconfigured"]) {
+        const ctx = context(offlineSettings);
+        const jobs = Array.from({ length: 3 }, () => {
+            const job = prepareExternalSummaryBatch(args(ctx), ctx);
+            assert.equal(job.kind, "pending");
+            return job;
+        });
+        if (mode === "replaced") ctx.session.state = { ...ctx.session.state };
+        if (mode === "reconfigured") ctx.session.metadata.externalSummaryConfigHash = "other-plan";
+        markDirty(ctx.session);
+        for (const job of jobs) {
+            const result = commitExternalSummaryBatch(job, mode === "completed"
+                ? { status: "finished", results: [{ status: "success", summary: SUMMARY, targetIndex: 0,
+                    attempts: [{ targetIndex: 0, outcome: "success" }] }] }
+                : { status: "cancelled", results: [{ status: "cancelled",
+                    attempts: mode === "queued" ? [] : [{ targetIndex: 0, outcome: "cancelled" }] }] },
+            ctx, AbortSignal.abort());
+            assert.equal(result.outcome, "refused");
+        }
+        assert.equal(ctx.session.state.blocks.length, 0);
+        const next = prepareExternalSummaryBatch(args(ctx), ctx);
+        assert.equal(next.kind, mode === "metadata" ? "immediate" : "pending", mode);
+        if (next.kind === "immediate") assert.match(next.result.text, /COMPRESS CIRCUIT BREAKER/);
+    }
+});
+
 test("caller cancellation leaves no fold and does not dispatch the backup", async () => {
     const abort = new AbortController();
     let calls = 0;

@@ -34,7 +34,8 @@ function buildLargeBlock(tag: string, bodySize: number) {
     const blockId = [...session.state.blocks].slice(-1)[0]?.blockId;
     assert.ok(blockId, "block created");
     const big = "x".repeat(bodySize);
-    session.blockContents.set(blockId!, { one: { text: big, count: 1 }, full: { text: big, count: 1 } });
+    const count = session.state.blocks.at(-1)!.effectiveMessageIds.length;
+    session.blockContents.set(blockId!, { one: { text: big, count }, full: { text: big, count } });
     return { ctx, blockId: blockId! };
 }
 
@@ -42,9 +43,10 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 test("resolveDecompress reaper: caps tracked temp files, unlinks oldest", async () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bili-reap-"));
-    const prevTmpdir = process.env.TMPDIR;
+    const tmpKey = process.platform === "win32" ? "TEMP" : "TMPDIR";
+    const prevTmpdir = process.env[tmpKey];
     const prevCap = process.env.BILI_DECOMPRESS_TMP_CAP;
-    process.env.TMPDIR = scratch;
+    process.env[tmpKey] = scratch;
     process.env.BILI_DECOMPRESS_TMP_CAP = "3";
     try {
         const written: string[] = [];
@@ -64,8 +66,8 @@ test("resolveDecompress reaper: caps tracked temp files, unlinks oldest", async 
         assert.ok(fs.existsSync(written[3]), "4th file should survive");
         assert.ok(fs.existsSync(written[4]), "5th file should survive");
     } finally {
-        if (prevTmpdir === undefined) delete process.env.TMPDIR;
-        else process.env.TMPDIR = prevTmpdir;
+        if (prevTmpdir === undefined) delete process.env[tmpKey];
+        else process.env[tmpKey] = prevTmpdir;
         if (prevCap === undefined) delete process.env.BILI_DECOMPRESS_TMP_CAP;
         else process.env.BILI_DECOMPRESS_TMP_CAP = prevCap;
         try {

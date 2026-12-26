@@ -420,13 +420,9 @@ test("AC11: resumeInheritance:false disables boot reconcile", async () => {
     }
 });
 
-// Upstream review finding 2: the sweep walks sessions by lastSeen descending,
-// so in a P→C→G chain the grandchild is often reached before the child has
-// adopted from its own parent. If G closed its gate while C was still empty,
-// G could never retry (the weak derived path also skips once the lineage link
-// is persisted) and would depend on preflight compression alone. Every
-// non-success branch must leave the marker unset so the next boot retries.
-test("AC12: a multi-hop grandchild stays eligible when its intermediate parent has nothing to adopt yet", async () => {
+// Visit the grandchild before the intermediate parent. An empty parent
+// must leave the gate open for another pass in the SAME startup sweep.
+test("AC12: multi-hop adoption defers an empty parent, then converges in the same boot", async () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "lrec-hop-"));
     process.env.XDG_STATE_HOME = stateDir;
     _setStoreForTest(new SessionStore({ enabled: true, dir: path.join(stateDir, "sessions") }));
@@ -476,18 +472,15 @@ test("AC12: a multi-hop grandchild stays eligible when its intermediate parent h
             // blocks and legally adopt the grandchild, closing its gate.
             assert.ok(getStore().flushSync(s), `post-strip persist of ${id} must land`);
         }
-        // The scenario under test needs the sweep to reach the grandchild
-        // BEFORE the child adopts. listSessions() orders by lastSeen desc, and
-        // the two turns' timestamps are ambient wall-clock: a coarse clock or
-        // a reload path restamping lastSeen can tie or flip them (observed
-        // deterministically on the windows-latest CI lanes). Once the child is
-        // visited first it legitimately adopts from the root, and the
-        // grandchild's adoption from a now-block-bearing parent is CORRECT
-        // behavior (#2807 contract) — failing this assertion for the wrong
-        // reason. Pin the order instead of leaning on clock luck.
+        // Probe the empty intermediate before permitting the root to participate.
         const pinnedChild = listSessions().find((x) => x.id === childId)!;
         const pinnedGrandchild = listSessions().find((x) => x.id === grandchildId)!;
+        const { reconcileDerivedLineage } = await import("../src/fork-adoption.ts");
+        await reconcileDerivedLineage([pinnedGrandchild], { log: () => {}, adoptionEnabled: true });
+        assert.notEqual(pinnedGrandchild.metadata.derivedBlocksAdopted, true, "empty parent must not close the gate");
+        assert.equal(pinnedGrandchild.state.blocks.length, 0);
         pinnedGrandchild.lastSeen = Math.max(pinnedGrandchild.lastSeen, pinnedChild.lastSeen + 60_000);
+        assert.ok(getStore().flushSync(pinnedGrandchild));
     } finally {
         await close(proxy);
         await close(relay);
@@ -506,11 +499,10 @@ test("AC12: a multi-hop grandchild stays eligible when its intermediate parent h
         const grandchild = listSessions().find((s) => s.id === grandchildId);
         assert.ok(child && grandchild, "both generations must load from disk");
         assert.ok(child.state.blocks.length > 0, "the child must adopt the root's blocks on boot");
-        assert.notEqual(
-            grandchild.metadata.derivedBlocksAdopted,
-            true,
-            "a grandchild whose parent was empty at visit time must stay eligible, not close its gate",
-        );
+        assert.equal(grandchild.metadata.derivedBlocksAdopted, true, "next pass adopts after the child");
+        assert.deepEqual(grandchild.state.blocks.map((b) => b.effectiveMessageIds), child.state.blocks.map((b) => b.effectiveMessageIds));
+        assert.ok(child.blockContents.size > 0);
+        assert.deepEqual([...grandchild.blockContents], [...child.blockContents]);
     } finally {
         await close(proxy2);
         await close(relay2);

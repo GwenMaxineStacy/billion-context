@@ -25,7 +25,7 @@ import { sanitizeResponsesInputIds } from "../src/loop/adapter-responses.ts";
 import { EXTERNAL_SUMMARY_CALL_ID_PREFIX, isExternalSummaryBlock } from "../src/external-summary-marker.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ADAPTER = path.join(HERE, "..", "src", "loop", "adapter-responses.ts");
+const MINTS = path.join(HERE, "..", "src", "responses-input-norm.ts");
 
 test("M1 sanitizer owns exactly msg-proxy- and marker- on assistant message items", () => {
     const input = [
@@ -58,8 +58,8 @@ test("M2 over-length ids: msg-proxy- rewrites to msg-fix-, marker- deletes with 
     assert.equal(input[1].id, undefined, ">64 marker- with content must be deleted (delete branch precedes rewrite)");
 });
 
-test("M3 mint prefixes are pinned verbatim in adapter-responses.ts", () => {
-    const src = fs.readFileSync(ADAPTER, "utf8");
+test("M3 mint prefixes are pinned verbatim in responses-input-norm.ts", () => {
+    const src = fs.readFileSync(MINTS, "utf8");
     assert.ok(
         src.includes('const PROXY_MESSAGE_ID_PREFIX = "msg-proxy-";'),
         "PROXY_MESSAGE_ID_PREFIX literal changed — update the mint ledger (this test + #2374 class) consciously",

@@ -5081,7 +5081,9 @@ export async function pipePluginResponsesWithStrip(
      *  client cannot resolve (#1061). Returns true when the event was consumed. */
     const retryFraming = (type: unknown, ev?: Record<string, unknown>): boolean => {
         if (!inRetry) return false;
-        if (typeof type === "string" && type.startsWith("response.reasoning_summary_")) return true;
+        if (typeof type === "string" && type.startsWith("response.reasoning")) return true;
+        if ((type === "response.output_item.added" || type === "response.output_item.done") &&
+            (ev?.["item"] as Record<string, unknown> | undefined)?.["type"] === "reasoning") return true;
         if (type === "response.created") return true;
         if (type === "response.output_item.added") {
             const added = ev?.["item"] as Record<string, unknown> | undefined;
@@ -5171,6 +5173,7 @@ export async function pipePluginResponsesWithStrip(
         const r = resp as Record<string, unknown>;
         if (heldResponseId !== undefined) r["id"] = heldResponseId;
         const output = r["output"];
+        if (Array.isArray(output)) r["output"] = output.filter(item => item?.type !== "reasoning");
         if (heldItemId !== undefined && Array.isArray(output)) {
             for (const outItem of output) {
                 if (outItem && typeof outItem === "object") {

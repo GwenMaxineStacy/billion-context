@@ -86,13 +86,20 @@ test("transcript lookup: same id naming different parents in two projects is amb
     assert.deepEqual(claudeTranscriptParent(child, [cfg]), { kind: "none", reason: "ambiguous" });
 });
 
-test("transcript lookup: a symlink escaping the projects root is not followed", () => {
+test("transcript lookup: a symlink escaping the projects root is not followed", (t) => {
     const cfg = mkConfigDir();
     const outside = mkConfigDir();
     const child = randomUUID();
     const target = writeTranscript(outside, "x", child, [forkLine(randomUUID())]);
     fs.mkdirSync(path.join(cfg, "projects", "p"), { recursive: true });
-    fs.symlinkSync(target, path.join(cfg, "projects", "p", `${child}.jsonl`));
+    try {
+        fs.symlinkSync(target, path.join(cfg, "projects", "p", `${child}.jsonl`));
+    } catch (err) {
+        if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") {
+            return t.skip("Windows denied creation of the file symlink fixture");
+        }
+        throw err;
+    }
     assert.deepEqual(claudeTranscriptParent(child, [cfg]), { kind: "none", reason: "no-transcript" });
 });
 
@@ -289,6 +296,8 @@ test("e2e: equal-length, tail-rewritten Claude resume inherits from the transcri
 
         writeTranscript(cfg, "-home-user-proj", childId, [forkLine(parentId)]);
         const resumed = redecorate(lastRequest);
+        // Break the byte prefix before the weak 80% adoption threshold.
+        resumed[1] = { ...resumed[1]!, content: "host regenerated early answer" };
         const reply = await rig.send(childId, resumed);
         const child = listSessions().find((s) => s.id === childId);
         assert.ok(child, "child session exists");
@@ -310,7 +319,7 @@ test("e2e: equal-length, tail-rewritten Claude resume inherits from the transcri
     }
 });
 
-test("e2e: without a transcript the same resume finds no parent (the pre-fix failure shape)", async () => {
+test("e2e: without a transcript an early rewrite cannot establish a parent", async () => {
     const cfg = mkConfigDir();
     const prevCfg = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = cfg;
@@ -319,10 +328,12 @@ test("e2e: without a transcript the same resume finds no parent (the pre-fix fai
         const parentId = randomUUID();
         const childId = randomUUID();
         const lastRequest = await growParent(rig, parentId, 6);
-        await rig.send(childId, redecorate(lastRequest));
+        const resumed = redecorate(lastRequest);
+        resumed[1] = { ...resumed[1]!, content: "host regenerated early answer" };
+        await rig.send(childId, resumed);
         const child = listSessions().find((s) => s.id === childId);
         assert.ok(child);
-        assert.notEqual(child.metadata.derivedFromSessionId, parentId, "equal-length tail-rewritten resume is invisible to the prefix match");
+        assert.notEqual(child.metadata.derivedFromSessionId, parentId, "early-rewritten resume is invisible to the prefix match");
     } finally {
         await rig.closeAll();
         if (prevCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR;
@@ -340,7 +351,9 @@ test("e2e: a transcript is only consulted for x-claude-code-session-id identitie
         const childId = randomUUID();
         const lastRequest = await growParent(rig, parentId, 6, "x-acp-session");
         writeTranscript(cfg, "p", childId, [forkLine(parentId)]);
-        await rig.send(childId, redecorate(lastRequest), "x-acp-session");
+        const resumed = redecorate(lastRequest);
+        resumed[1] = { ...resumed[1]!, content: "host regenerated early answer" };
+        await rig.send(childId, resumed, "x-acp-session");
         const child = listSessions().find((s) => s.id === childId);
         assert.ok(child);
         assert.notEqual(child.metadata.derivedFromSessionId, parentId, "generic session headers never read Claude transcripts");

@@ -280,11 +280,11 @@ test("e2e #488-A2 (Responses): image tokens count toward the output-budget clamp
     const { proxy, url } = await startProxy(upstreamPort);
 
     try {
-        // Control: text-only input vs the 10k window — a 5k output request fits, no clamp.
+        // Both requests include the same tools and instructions. Choose an output budget below the plain request’s available headroom.
         const r1 = await fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "img-sess-c1", instructions: "You are the test coding agent.", input: [{ type: "message", role: "user", content: "hello there" }], max_output_tokens: 5_000 }),
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "img-sess-c1", instructions: "You are the test coding agent.", input: [{ type: "message", role: "user", content: "hello there" }], max_output_tokens: 4_000 }),
         });
         assert.equal(r1.status, 200);
         await r1.text();
@@ -296,14 +296,14 @@ test("e2e #488-A2 (Responses): image tokens count toward the output-budget clamp
         const r2 = await fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "img-sess-c2", instructions: "You are the test coding agent.", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "screenshots attached" }, { type: "input_image", image_url: shot }, { type: "input_image", image_url: shot }] }], max_output_tokens: 5_000 }),
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "img-sess-c2", instructions: "You are the test coding agent.", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hello there" }, { type: "input_image", image_url: shot }, { type: "input_image", image_url: shot }] }], max_output_tokens: 4_000 }),
         });
         assert.equal(r2.status, 200);
         await r2.text();
 
-        assert.equal(forwardedMaxOutput[0], 5_000, "text-only request keeps its requested output budget");
-        assert.ok(forwardedMaxOutput.length >= 2, "image-bearing request was forwarded");
-        assert.ok(forwardedMaxOutput[1] < 5_000, `image tokens shrink the output budget (got ${forwardedMaxOutput[1]})`);
+        assert.equal(forwardedMaxOutput[0], 4_000, "text-only request keeps its requested output budget");
+        assert.ok(forwardedMaxOutput.length === 2, "image-bearing request was forwarded");
+        assert.ok(forwardedMaxOutput[1] < 4_000, `image tokens shrink the output budget (got ${forwardedMaxOutput[1]})`);
         assert.ok(forwardedMaxOutput[1] >= 1024, "clamp stays above the floor");
     } finally {
         await closeAll(proxy, upstream);

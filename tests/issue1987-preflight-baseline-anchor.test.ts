@@ -116,17 +116,17 @@ test("e2e #1987: post-fold usage baseline anchors to the shipped payload, not th
         assert.equal(r1.status, 200);
         await r1.text();
 
-        // Twenty bash tool pairs (~300k tokens untruncated) against a 10k window is a ~30x
-        // overshoot — past EMERGENCY_FOLD_COVERAGE (19.2x, #2383). Preflight therefore folds
+        // Keep the locally estimated foldable mass well over the 19.2x
+        // emergency threshold even when repeated tool text is cheap.
         // every range with a CPU-only deterministic digest (zero summarization calls) and
         // CONVERGES in one invocation instead of exhausting the LLM budget and refusing.
         // The #1987 invariant this test pins is orthogonal to that mechanism: the post-fold
         // usage baseline must anchor to the payload that ACTUALLY ships (here, the small
-        // digested rebuild), never to the kernel's no-emergency-truncate view (~300k).
+        // digested rebuild), never to the kernel's no-emergency-truncate view.
         const pairs: Array<{ role: string; content: unknown }> = [];
         for (let i = 0; i < 20; i++) {
             pairs.push({ role: "assistant", content: [{ type: "tool_use", id: `call_${i}`, name: "bash", input: { command: `step ${i}` } }] });
-            pairs.push({ role: "user", content: [{ type: "tool_result", tool_use_id: `call_${i}`, content: `OUT_${i}_`.repeat(8_571) }] });
+            pairs.push({ role: "user", content: [{ type: "tool_result", tool_use_id: `call_${i}`, content: `OUT_${i}_`.repeat(16_500) }] });
         }
         pairs.push({ role: "user", content: "continue the task" });
         const r2 = await fetch(url, {

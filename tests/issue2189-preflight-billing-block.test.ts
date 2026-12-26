@@ -88,10 +88,13 @@ function makeUpstream(calls: Call[], summaryStatus: number, summaryBody: string)
             try { parsed = JSON.parse(raw); } catch { /* keep {} */ }
             calls.push({ stream: !!parsed.stream, body: raw });
             if (parsed.stream) {
-                // Main-lane forward: normal 200 SSE. The first one reports a
-                // 300k-token context (arms the session baseline) so the next
-                // small-window request triggers preflight.
+                // Usage on the big model cannot establish the small model’s limit.
                 streamCalls += 1;
+                if (streamCalls > 1 && raw.includes("MARKER_1_")) {
+                    res.writeHead(400, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 18000 tokens > 12000 maximum" } }));
+                    return;
+                }
                 res.writeHead(200, { "content-type": "text/event-stream" });
                 res.end(okSse(streamCalls === 1 ? 300_000 : 1000));
             } else if (summaryStatus >= 400) {
@@ -261,6 +264,15 @@ test("#2189 legacy string system keeps the byte-identical summary shape", async 
     }
 });
 
+// Exercise the initial preflight failure response, distinct from the
+// pass-through of a 400 if a recovery attempt itself fails.
+function armSmallWindow(id: string): void {
+    const session = listSessions().find((s) => s.id.includes(id))!;
+    session.stats.lastInputTokens = 18_000;
+    session.stats.lastInputTokensSource = "overflow-arm";
+    session.stats.overflowArmTokens = 12_000;
+}
+
 test("#2189 bare-Error 429 fails fast after ONE attempt, retryable=false, retries re-run bounded", async () => {
     const lines: string[] = [];
     setLogCapture((_level, msg) => { lines.push(msg); });
@@ -273,6 +285,7 @@ test("#2189 bare-Error 429 fails fast after ONE attempt, retryable=false, retrie
         assert.equal(r1.status, 200);
         await r1.text();
 
+        armSmallWindow("s2189-shape");
         const body2 = { model: "claude-small", max_tokens: 1024, stream: true, system: ccSystem(), messages: bigConversation() };
         const r2 = await drive(proxyPort, upstreamPort, "s2189-shape", body2);
         assert.equal(r2.status, 503);
@@ -319,6 +332,7 @@ test("#2189 a genuine rate limit keeps the legacy 3-attempt replay and retryable
         assert.equal(r1.status, 200);
         await r1.text();
 
+        armSmallWindow("s2189-genuine");
         const r2 = await drive(proxyPort, upstreamPort, "s2189-genuine", {
             model: "claude-small", max_tokens: 1024, stream: true, system: ccSystem(), messages: bigConversation(),
         });

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isStreamWriteError, isBenignSocketRaceError } from "../src/logger.ts";
 import { rmrf } from "./tmp-rm.ts";
 
@@ -86,7 +86,7 @@ test("closed stderr pipe: no uncaughtException storm, file-only logging, one war
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-epipe-"));
     const logFile = path.join(dir, "bili.log");
     const childScript = path.join(dir, "child.ts");
-    const loggerPath = path.join(root, "src", "logger.ts");
+    const loggerPath = pathToFileURL(path.join(root, "src", "logger.ts")).href;
 
     fs.writeFileSync(childScript, [
         `import { configureLogger, closeLogger, log, isStreamWriteError } from ${JSON.stringify(loggerPath)};`,
@@ -126,6 +126,8 @@ test("closed stderr pipe: no uncaughtException storm, file-only logging, one war
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (earlyErr += d));
 
+    // A failed import can write to stderr and close before the pipe cut.
+    const closed = new Promise<number | null>(resolve => child.once("close", resolve));
     await new Promise<void>((resolve, reject) => {
         const fail = setTimeout(() => reject(new Error(`child did not start: ${earlyErr.slice(0, 500)}`)), 15000);
         child.stderr.once("data", () => { clearTimeout(fail); resolve(); });
@@ -136,8 +138,11 @@ test("closed stderr pipe: no uncaughtException storm, file-only logging, one war
     child.stderr.destroy();
 
     const code = await new Promise<number | null>((resolve, reject) => {
-        const fail = setTimeout(() => reject(new Error("child timed out after pipe close")), 30000);
-        child.on("close", (c) => { clearTimeout(fail); resolve(c); });
+        const fail = setTimeout(() => {
+            child.kill();
+            reject(new Error("child timed out after pipe close"));
+        }, 30000);
+        void closed.then(c => { clearTimeout(fail); resolve(c); });
     });
 
     const content = fs.readFileSync(logFile, "utf8");

@@ -209,10 +209,8 @@ test("#1492 A: poisoned estimate baseline must not drive nudge/preflight on a fo
         assert.ok(streamed[1].includes(`CODE_${i}_`), `heavy ${i} must survive unfolded (no fold ran)`);
     }
     assert.equal(session.stats.lastInputTokens, 5000, "the recovered turn's real usage report overwrote the poisoned value");
-    assert.ok(
-        !logs.some((l) => l.includes("preflight target reached") || l.includes("preflight made no progress") || l.includes("preflight")),
-        `preflight must not even ENTER on a folded fitting payload with an estimate-grade baseline (trigger gate): ${JSON.stringify(logs.filter((l) => l.toLowerCase().includes("preflight")))}`,
-    );
+    const activity = logs.filter((l) => l.includes("preflight") && !/\bpreflight=\d+ms\b/.test(l));
+    assert.deepEqual(activity, [], "no preflight actions on an estimate-grade baseline (request timing is separate)");
 });
 
 test("#1492 B (post-#4288): a usage-sourced baseline above the window on a FITTING payload forwards instead of burning summarization — the overflow, if real, arms on rejection", async () => {

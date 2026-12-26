@@ -59,7 +59,7 @@ function extractUsage(tail) {
   const found = [];
   try {
     const o = JSON.parse(s);
-    const u = o?.usage ?? o?.message?.usage ?? (o?.usageMetadata ? o : null);
+    const u = o?.usage ?? o?.response?.usage ?? o?.message?.usage ?? (o?.usageMetadata ? o : null);
     if (u) found.push(u);
   } catch {}
   if (!found.length) {
@@ -67,7 +67,7 @@ function extractUsage(tail) {
       if (!l.startsWith("data:")) continue;
       try {
         const o = JSON.parse(l.slice(5).trim());
-        const u = o?.usage ?? o?.message?.usage;
+        const u = o?.usage ?? o?.response?.usage ?? o?.message?.usage;
         if (u) found.push(u);
       } catch {}
     }

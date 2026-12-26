@@ -269,7 +269,7 @@ test("e2e #987 T2: an overflow WITHOUT a window number arms at the payload's own
     }
 });
 
-test("e2e #987 T3: with a CORRECT declared window, an oversized turn still recovers — stated 400 arms, the next turn preflight-folds under the declared window", async () => {
+test("e2e #987 T3: with a CORRECT declared window, an oversized turn still recovers — stated 400 arms, the same turn folds and retries under the declared window", async () => {
     let streamingCall = 0;
     let summaryCalls = 0;
     const bodies: string[] = [];
@@ -318,23 +318,13 @@ test("e2e #987 T3: with a CORRECT declared window, an oversized turn still recov
         const body = JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true, messages: bigConversation() });
         const headers = { "content-type": "application/json", "x-acp-session": "t3-sess" };
 
-        // r1: 13000-token payload vs the declared 8192 — preflight should fold
-        // BEFORE the upstream is hit... except the arm comes from this 400. In
-        // the #987 world the first oversized turn is rejected verbatim (the
-        // proxy cannot guess a window), which arms the shrink.
         const r1 = await fetch(url, { method: "POST", headers, body });
-        assert.equal(r1.status, 400);
+        assert.equal(r1.status, 200, "the stated 400 is recovered before exposing a failure to the client");
         await r1.text();
+        assert.equal(streamingCall, 2, "one failed forward and exactly one bounded retry");
         const s = listSessions().find((x) => x.id === "t3-sess");
         assert.ok(s, "session exists");
-        assert.equal(s!.stats.lastInputTokens, 8192, "armed at the stated window");
-        assert.equal(s!.metadata.confirmedContextLimits, undefined, "nothing learned");
-
-        // r2: the payload (~13k) exceeds the DECLARED window (8192) — preflight
-        // folds it under the window and forwards the summary-carrying body.
-        const r2 = await fetch(url, { method: "POST", headers, body });
-        assert.equal(r2.status, 200, "second request recovers via preflight fold under the declared window");
-        await r2.text();
+        assert.equal(s.metadata.confirmedContextLimits, undefined, "nothing learned");
         assert.ok(summaryCalls >= 1, "preflight ran a compress summary call");
         const lastForward = bodies[bodies.length - 1];
         assert.ok(lastForward.includes(SUMMARY_TEXT), "the forwarded body carries the fold summary");
