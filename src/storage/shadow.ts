@@ -33,7 +33,7 @@
 import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planAnchoredDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
-import { identityOfStoredContent, splitMediaContent, stripVolatileWireItemMetadata } from "./identity.js";
+import { identityOfStoredContent, splitMediaContent, normalizeMessageForDigest } from "./identity.js";
 import { egressBlockContentsFromReplay, rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
@@ -344,6 +344,15 @@ export class UnifiedShadow {
     /** #3133: per-session ingest counters (verify sampling). Per-process
      *  only — nothing persisted, no schema change. */
     private readonly ingestCounts = new Map<string, number>();
+
+    /** Validate the first repair immediately. A persistent defect then
+     * resumes the normal sampling interval, avoiding a full read every save. */
+    private shouldVerifyAfterSave(id: string): boolean {
+        const repairing = this.driftedSessions.has(id) && (this.driftStreaks.get(id) ?? 0) <= 1;
+        const count = repairing ? 1 : (this.ingestCounts.get(id) ?? 0) + 1;
+        this.ingestCounts.set(id, count);
+        return (count - 1) % VERIFY_EVERY_INGESTS === 0;
+    }
     /** Warn-dedup key of the last logged failure — the error message itself
      *  (#5140: one warn per distinct message, no per-turn spam). #5627 makes
      *  the message victim-specific where possible, so distinct victims still
@@ -777,8 +786,7 @@ export class UnifiedShadow {
             // samples. Clearing the stale latch restores the delta fast path
             // for sessions that were already on the O(rows) full-ingest path.
             phase = "verify-sample";
-            const count = (this.ingestCounts.get(legacy.id) ?? 0) + 1;
-            this.ingestCounts.set(legacy.id, count);
+            const sampleNow = this.shouldVerifyAfterSave(legacy.id);
             // #7574: only while the plane is switched ON. The marker is saved
             // with the session, so after an install turns the plane off it
             // would otherwise keep the sampled verification off and keep the
@@ -799,7 +807,7 @@ export class UnifiedShadow {
             // chronic loop source). The egress probe (client bytes vs flow
             // sampled rows) is the sole verification for egress-on sessions.
             const egressOn = legacy.metadata?.egressAuthority === true && egressPlaneGateOn();
-            if (!egressOn && !this.skipViewVerification && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
+            if (!egressOn && !this.skipViewVerification && sampleNow) {
                 this.stats.verifySamples++;
                 const sessionRow = this.sync.getSessionRow(legacy.id);
                 if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
@@ -1228,15 +1236,23 @@ export class UnifiedShadow {
         }
     }
 
-    /** GC parity: remove the session's rows when the legacy files are deleted. */
-    remove(id: string): void {
-        if (this.sync === null) return;
+    private forgetRemovedSession(id: string): void {
         this.ingestCounts.delete(id);
+        this.driftedSessions.delete(id);
+        if (!this.driftedSessions.size && this.stats.lastError?.startsWith("digest drift for ")) {
+            this.stats.lastError = null;
+        }
         this.driftStreaks.delete(id);
         this.frozenEnvelopeIds.delete(id);
         this.frozenEnvelopeSince.delete(id);
+    }
+
+    /** GC parity: release the latch only after the bad rows are gone. */
+    remove(id: string): void {
+        if (this.sync === null) return;
         try {
             this.sync.deleteSession(id);
+            this.forgetRemovedSession(id);
         } catch (err) {
             loggerLog("warn", `[storage] unified remove failed for ${id} (${String(err)})`);
         }
@@ -1737,12 +1753,11 @@ export class UnifiedShadow {
                 }
                 this.stats.ingests++;
                 phase = "verify-sample";
-                const count = (this.ingestCounts.get(legacy.id) ?? 0) + 1;
-                this.ingestCounts.set(legacy.id, count);
+                const sampleNow = this.shouldVerifyAfterSave(legacy.id);
                 // #7439 item 1: BatchedViewVerification disabled for egress-on
                 // sessions (same rationale as the sync path above).
                 const egressOnAsync = legacy.metadata?.egressAuthority === true && egressPlaneGateOn();
-                if (!egressOnAsync && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
+                if (!egressOnAsync && sampleNow) {
                     this.stats.verifySamples++;
                     const sessionRow = await backend.getSessionRow(legacy.id);
                     if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
@@ -1760,12 +1775,14 @@ export class UnifiedShadow {
                     if (!verified.matches) {
                         this.stats.verifyDrift++;
                         this.driftedSessions.add(legacy.id);
+                        this.driftStreaks.set(legacy.id, (this.driftStreaks.get(legacy.id) ?? 0) + 1);
                         this.stats.lastError = `digest drift for ${legacy.id}: unified replay != legacy load view`;
                         await backend.clearIngestWatermark(legacy.id);
                         loggerLog("error", `[storage] unified shadow DIGEST DRIFT for ${legacy.id}: unified replay != legacy load view — dropped the ingest watermark, the next save re-ingests the full tail`);
                     } else {
                         this.stats.verifyOk++;
                         this.driftedSessions.delete(legacy.id);
+                        this.driftStreaks.delete(legacy.id);
                         if (this.driftedSessions.size === 0 && this.stats.lastError?.startsWith("digest drift for ")) {
                             this.stats.lastError = null;
                         }
@@ -1836,7 +1853,10 @@ export class UnifiedShadow {
     }
 
     removeAsync(id: string): Promise<void> {
-        return this.viaAsync(undefined, () => this.remove(id), () => this.enqueue(() => this.backend!.deleteSession(id)).then(() => undefined));
+        return this.viaAsync(undefined, () => this.remove(id), () => this.enqueue(async () => {
+            await this.backend!.deleteSession(id);
+            this.forgetRemovedSession(id);
+        }).then(() => undefined));
     }
 
     listSessionIdsAsync(): Promise<string[]> {
@@ -2328,28 +2348,6 @@ function missingSlot(): DriftSlotFingerprint {
  *  `splitMediaContent(hydrate(x)) === x` was verified byte-identical on every
  *  media-bearing row sampled, so a real content edit still changes the digest.
  */
-/** Strip both volatile wire-item metadata and the position/timestamp stamps
- *  that `identityInputOf` ignores (`m.ts` moves out of `messages.content` into
- *  the dedicated `messages.ts` column; `wireIndex`/`ledgerSeq` are position
- *  stamps). Stripping them symmetrically on both legs prevents false
- *  `fields: ["ts"]` / `fields: ["wireIndex"]` DIGEST DRIFT when the delta
- *  boundary accepts an identity match and leaves the stored row's old bytes
- *  in place. */
-function normalizeMessageForDigest(value: unknown): unknown {
-    const stripped = stripVolatileWireItemMetadata(value);
-    if (stripped && typeof stripped === "object" && !Array.isArray(stripped)) {
-        const copy = { ...(stripped as Record<string, unknown>) };
-        let changed = false;
-        for (const key of ["ts", "wireIndex", "ledgerSeq"]) {
-            if (Object.hasOwn(copy, key)) {
-                delete copy[key];
-                changed = true;
-            }
-        }
-        if (changed) return copy;
-    }
-    return stripped;
-}
 
 const spillProofs = new WeakMap<CoreMessage, { source: ReturnType<typeof messageSignature>; residentDigest: string }>();
 

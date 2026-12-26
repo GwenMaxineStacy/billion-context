@@ -26,6 +26,68 @@ function sha256Hex(bytes: string | Buffer): string {
     return createHash("sha256").update(bytes).digest("hex");
 }
 
+/** Strip both volatile wire-item metadata and the position/timestamp stamps
+ *  that `identityInputOf` ignores (`m.ts` moves out of `messages.content` into
+ *  the dedicated `messages.ts` column; `wireIndex`/`ledgerSeq` are position
+ *  stamps). Stripping them symmetrically on both legs prevents false
+ *  `fields: ["ts"]` / `fields: ["wireIndex"]` DIGEST DRIFT when the delta
+ *  boundary accepts an identity match and leaves the stored row's old bytes
+ *  in place. */
+export function normalizeMessageForDigest(value: unknown): unknown {
+    const stripped = stripVolatileWireItemMetadata(value);
+    if (stripped && typeof stripped === "object" && !Array.isArray(stripped)) {
+        const copy = { ...(stripped as Record<string, unknown>) };
+        let changed = false;
+        for (const key of ["ts", "wireIndex", "ledgerSeq"]) {
+            if (Object.hasOwn(copy, key)) {
+                delete copy[key];
+                changed = true;
+            }
+        }
+        if (changed) return copy;
+    }
+    return stripped;
+}
+
+/** Proof of the ordered, caller-supplied transcript, including ids. Feed
+ * strings as length-delimited UTF-16 code units to preserve lone surrogates
+ * and avoid serializing a second copy of a multi-MiB image. A mutable
+ * message or host id alone is never evidence that its fields are unchanged.
+ * The stored proof and probe use the same normalization as read-back. */
+export function transcriptDigests(messages: readonly unknown[], prefixLength?: number): { full: string; prefix?: string } {
+    const hash = createHash("sha256");
+    const putString = (value: string): void => {
+        hash.update("s" + value.length + ":");
+        for (let i = 0; i < value.length; i += 65536) hash.update(value.slice(i, i + 65536), "utf16le");
+    };
+    const visit = (value: unknown): void => {
+        if (typeof value === "string") return putString(value);
+        if (value === null || typeof value !== "object") {
+            hash.update((JSON.stringify(value) ?? "null") + ";");
+        } else if (Array.isArray(value)) {
+            hash.update("[");
+            for (const item of value) visit(item);
+            hash.update("]");
+        } else {
+            hash.update("{");
+            const record = value as Record<string, unknown>;
+            for (const key of Object.keys(record).sort()) {
+                const field = record[key];
+                if (field === undefined) continue;
+                putString(key);
+                visit(field);
+            }
+            hash.update("}");
+        }
+    };
+    let prefix: string | undefined;
+    for (let i = 0; i < messages.length; i++) {
+        visit(normalizeMessageForDigest(messages[i]));
+        if (i + 1 === prefixLength) prefix = hash.copy().digest("hex");
+    }
+    return { full: hash.digest("hex"), ...(prefix ? { prefix } : {}) };
+}
+
 /**
  * Media payloads below this size ride inline even inside raw sidecars —
  * splitting them costs a CAS row + a join for a few hundred bytes (#4069).

@@ -716,13 +716,16 @@ export function createStubServer(opts = {}) {
       let readArg = null;
       let readIdx = null;
       let prompt = null;
-      const title = lane === "ir" && hasSystemPrefix(lane, body,
+      // The host's standing rules also start with Compression Philosophy.
+      // Only tool-free side requests can be title or summary generation.
+      const sideRequest = !body?.tools?.length;
+      const title = sideRequest && hasSystemPrefix(lane, body,
         "Create a concise title for an AI coding-assistant session");
       // A title request quotes human inputs as JSON, even during a read
       // sequence. It neither issues work nor consumes the outstanding call.
       if (title) {
         mode = "title";
-      } else if (hasSystemPrefix(lane, body, "Compression Philosophy")) {
+      } else if (sideRequest && hasSystemPrefix(lane, body, "Compression Philosophy")) {
         mode = "summary";
       } else {
         // DETERMINISTIC FOLD CADENCE (the gate's core property): the stub is

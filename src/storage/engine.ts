@@ -701,35 +701,7 @@ export class StorageEngine {
                 };
             });
 
-            const ccrRows = this.db
-                .prepare(`
-                    SELECT c.ref, c.kind, c.tokens, c.chars, c.head, c.content_hash, c.created_at,
-                           b.storage_kind AS c_kind, b.inline_data AS c_inline, b.file_relpath AS c_path
-                    FROM session_ccr c
-                    LEFT JOIN blobs b ON b.hash = c.content_hash
-                    WHERE c.session_id = ?
-                    ORDER BY c.ref ASC
-                `)
-                .all(sessionId) as Array<Record<string, unknown>>;
-            const ccr: V2CcrRecord[] = ccrRows.map((r) => {
-                const contentHash = Buffer.from(r.content_hash as Uint8Array);
-                return {
-                    ref: String(r.ref),
-                    kind: String(r.kind),
-                    tokens: Number(r.tokens),
-                    chars: Number(r.chars),
-                    head: String(r.head),
-                    contentHash,
-                    content: this.blobs
-                        .decodeJoinedRow(
-                            r.c_kind as string | null,
-                            r.c_inline as Uint8Array | Buffer | null,
-                            r.c_path as string | null,
-                        )
-                        .toString("utf8"),
-                    createdAt: Number(r.created_at),
-                };
-            });
+            const ccr = this.getSessionCcr(sessionId);
 
             const refRows = this.db
                 .prepare("SELECT ord, raw_id, ref, ref_num, dead_at FROM session_refs WHERE session_id = ? ORDER BY ord ASC")
@@ -768,6 +740,39 @@ export class StorageEngine {
             .prepare("SELECT data_json FROM session_state WHERE session_id = ? AND domain = ?")
             .get(sessionId, domain) as { data_json: string } | undefined;
         return row ? this.decodeJsonField<T>(row.data_json) : null;
+    }
+
+    /** Fetch only the CCR rows and their original bytes. Caller owns the read snapshot. */
+    getSessionCcr(sessionId: string): V2CcrRecord[] {
+        const ccrRows = this.db
+            .prepare(`
+                SELECT c.ref, c.kind, c.tokens, c.chars, c.head, c.content_hash, c.created_at,
+                       b.storage_kind AS c_kind, b.inline_data AS c_inline, b.file_relpath AS c_path
+                FROM session_ccr c
+                LEFT JOIN blobs b ON b.hash = c.content_hash
+                WHERE c.session_id = ?
+                ORDER BY c.ref ASC
+            `)
+            .all(sessionId) as Array<Record<string, unknown>>;
+        return ccrRows.map((r) => {
+            const contentHash = Buffer.from(r.content_hash as Uint8Array);
+            return {
+                ref: String(r.ref),
+                kind: String(r.kind),
+                tokens: Number(r.tokens),
+                chars: Number(r.chars),
+                head: String(r.head),
+                contentHash,
+                content: this.blobs
+                    .decodeJoinedRow(
+                        r.c_kind as string | null,
+                        r.c_inline as Uint8Array | Buffer | null,
+                        r.c_path as string | null,
+                    )
+                    .toString("utf8"),
+                createdAt: Number(r.created_at),
+            };
+        });
     }
 
     /** Narrow read of only `session_blocks` + joined summary/detail blobs for

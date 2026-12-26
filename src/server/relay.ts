@@ -1750,24 +1750,23 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             }
         }
     }
-    // #987/#1195: arm the one-shot emergency shrink (declared window unchanged,
-    // nothing persisted/learned) — extracted so the same-request overflow retry
-    // below and the !ok passthrough share it exactly once per request.
+    // First-send recovery and error passthrough may see the same rejection.
+    // A follow-up after tool execution is a distinct body, with its own
+    // pending estimate. Only arm the NEXT preflight for that rejection.
     let overflowArmed = false;
-    const armOverflowShrink = (info: ContextOverflowInfo): void => {
-        if (overflowArmed || !info.isOverflow) return;
-        overflowArmed = true;
-        const s = prepared!.session;
-        let reqModel: string | undefined;
-        let rawBody: string | undefined;
-        try {
-            const parsedBody = (prepared!.parsedBody ?? parseJsonBodySafe(prepared!.body)) as Record<string, unknown>;
-            rawBody = typeof prepared!.body === "string"
-                ? prepared!.body
-                : (prepared!.body.length <= SAFE_WHOLE_STRING_BYTES ? prepared!.body.toString("utf8") : undefined);
-            reqModel = typeof parsedBody.model === "string" ? parsedBody.model : undefined;
-        } catch {
-            reqModel = undefined;
+    const armOverflowShrink = (info: ContextOverflowInfo, replay?: string | Buffer): void => {
+        if (!prepared || !info.isOverflow || (replay === undefined && overflowArmed)) return;
+        if (replay === undefined) overflowArmed = true;
+        const s = prepared.session;
+        const rejected = replay ?? prepared.body;
+        const rawBody = typeof rejected === "string" ? rejected
+            : rejected.length <= SAFE_WHOLE_STRING_BYTES ? rejected.toString("utf8") : undefined;
+        let reqModel = replay === undefined ? throttleModel : requestModelFromBody(replay) ?? throttleModel;
+        if (replay === undefined) {
+            try {
+                const parsedBody = (prepared.parsedBody ?? parseJsonBodySafe(rejected)) as Record<string, unknown>;
+                if (typeof parsedBody.model === "string") reqModel = parsedBody.model;
+            } catch { /* opaque envelope: keep the routed model */ }
         }
         if (info.window) {
             // Arm the emergency shrink at EXACTLY the stated window: the
@@ -1862,7 +1861,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             let est = 0;
             try {
                 // #1492: same CJK-aware lower bound as armFailureShrink.
-                est = defaultCountTokens(rawBody ?? "");
+                est = rawBody === undefined ? judging : defaultCountTokens(rawBody);
             } catch { est = 0; }
             const arm = Math.max(0, Math.min(judging, Number.isFinite(est) ? est : judging));
             if (arm > 0) {
@@ -2884,7 +2883,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // #3280: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's
                 // single adoption point or parseStream sees no candidates.
-                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
+                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, resign: applyResign, onOverflow: armOverflowShrink, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
                 systemPrompt,
                 clientAbort.signal,
@@ -3003,7 +3002,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         json,
                         { core, config, messages: prepared.originalMessages, session: prepared.session, log: ctx.log, proxyUrl, upstreamOrigin: targetOrigin, textProtocol: prepared.responsesTextProtocol, settleRound, visibilityMarkers, signal: clientAbort.signal },
                         requestBody,
-                        { url: upstreamUrl, headers: requestHeaders, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", requestHeaders) },
+                        { url: upstreamUrl, headers: requestHeaders, wireTransform, resign: applyResign, onOverflow: armOverflowShrink, egress: (b) => runEgress(b, "loop", requestHeaders) },
                     );
                     responsesLoopHandled = true;
                 }
@@ -3023,7 +3022,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         ctx,
                         { settleRound, proxyUrl, upstreamOrigin: targetOrigin, signal: clientAbort.signal },
                         requestBody,
-                        { url: upstreamUrl, headers: anthropicReqHeaders, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", anthropicReqHeaders) },
+                        { url: upstreamUrl, headers: anthropicReqHeaders, wireTransform, resign: applyResign, onOverflow: armOverflowShrink, egress: (b) => runEgress(b, "loop", anthropicReqHeaders) },
                     );
                 } else {
                     settleRound(json);

@@ -212,7 +212,7 @@ test("UnifiedShadow: Codex .jsonl reload mutating volatile rawResponsesItem tele
     }
 });
 
-test("UnifiedShadow: genuine rawResponsesItem semantic mutation below watermark still triggers DIGEST DRIFT", () => {
+test("UnifiedShadow: genuine rawResponsesItem semantic mutation below watermark is reflected before the first read-back", () => {
     const dir = tmpdir("bili-codex-real-drift-");
     let shadow: UnifiedShadow | null = null;
     try {
@@ -222,7 +222,6 @@ test("UnifiedShadow: genuine rawResponsesItem semantic mutation below watermark 
             (r) => r as LegacySessionLike,
         );
         assert.ok(shadow);
-
         const history: CoreMessage[] = [codexInMemoryUserMessage(), plainMsg(1)];
         shadow.record(mkLegacySession("sess-real-drift", [...history]));
         assert.equal(shadow.stats.verifyDrift, 0);
@@ -232,12 +231,17 @@ test("UnifiedShadow: genuine rawResponsesItem semantic mutation below watermark 
         ((tampered as unknown as { rawResponsesItem: { content: Array<{ text: string }> } }).rawResponsesItem.content[0]!).text =
             "TAMPERED WIRE PAYLOAD";
         history[0] = tampered;
+        history.push(plainMsg(2));
+        assert.equal(shadow.record(mkLegacySession("sess-real-drift", [...history])), true);
+        const reloaded = shadow.viewFor("sess-real-drift")?.lastMessages?.[0];
+        assert.deepEqual((reloaded as {rawResponsesItem?: unknown})?.rawResponsesItem, (tampered as {rawResponsesItem?: unknown}).rawResponsesItem);
+        assert.equal(shadow.stats.verifySamples, 1);
 
         while (shadow.stats.verifySamples < 2) {
             history.push(plainMsg(history.length + 10));
             shadow.record(mkLegacySession("sess-real-drift", [...history]));
         }
-        assert.equal(shadow.stats.verifyDrift, 1, "genuine wire content divergence must still be caught");
+        assert.equal(shadow.stats.verifyDrift, 0, "the edit already converged before the sample");
     } finally {
         shadow?.close();
         rmBestEffort(dir);

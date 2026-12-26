@@ -15,7 +15,8 @@
 // executeAnthropicProxyTool).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -146,12 +147,20 @@ test("#2626: explicit \"list\" (any case, padded) still selects image mode", () 
     }
 });
 
-test("a replaced spill cannot pass direct restore after the index verified it", () => {
+test("a replaced spill cannot pass direct restore after the index verified it", (t) => {
     const path = join(process.env.XDG_STATE_HOME!, "changed.png");
     const bytes = Buffer.from([1, 2, 3]);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const ctx = imgCtx(new Map([["m00042", [{ mediaType: "image/png", bytes: 3, path, sha256 }]]]));
     writeFileSync(path, bytes);
+    // Simulate a filesystem that reports identical metadata for two writes
+    // within one timestamp tick. Real Windows runners have hit this case.
+    const stamp = fs.statSync(path, { bigint: true });
+    const stat = fs.statSync;
+    const fixedStamp = t.mock.method(fs, "statSync", (file: string, opts: { bigint?: boolean }) =>
+        file === path && opts?.bigint ? stamp : stat(file, opts));
+    syncBuiltinESMExports();
+    t.after(() => { fixedStamp.mock.restore(); syncBuiltinESMExports(); });
     assert.equal(resolveDecompress({ imageRef: "m00042" }, ctx).outcome, "success");
     writeFileSync(path, Buffer.from([3, 2, 1]));
     const result = resolveDecompress({ imageRef: "m00042" }, ctx);

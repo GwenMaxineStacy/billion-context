@@ -445,6 +445,8 @@ export interface GcPlan {
 }
 
 export interface IngestSessionInput {
+    /** For a resent transcript, the incoming digest up to the witnessed tip. */
+    expectedPrefix?: string;
     session: SessionRow;
     messages: MessageRow[];
     blocks: BlockRow[];
@@ -1851,6 +1853,16 @@ export class UnifiedStore {
                 s.tailJson = JSON.stringify({ ...planTail, tailSeqs: mapped.map((x) => x.abs) });
                 watermark = mapped[mapped.length - 1].abs;
             } else if (delta) {
+                // Re-read the actual committed generation under the writer lock.
+                // Checking the plan's numbers against the same numbers passed to
+                // its builder cannot detect concurrent edits or interior rewrites.
+                const saved = this.db.prepare("SELECT last_ingested_seq, tail_json FROM sessions WHERE session_id = ?")
+                    .get(s.sessionId) as { last_ingested_seq: number | null; tail_json: string } | undefined;
+                if (!saved || saved.last_ingested_seq !== delta.trustedSeq) return false;
+                const prior = JSON.parse(saved.tail_json) as { tailSeqs?: number[]; tailDigest?: string };
+                if (!Array.isArray(prior.tailSeqs) || prior.tailSeqs.length !== delta.trustedTailSeqs.length ||
+                    !delta.trustedTailSeqs.every((n, i) => n === prior.tailSeqs![i])) return false;
+                if (input.expectedPrefix !== undefined && prior.tailDigest !== input.expectedPrefix) return false;
                 const probe = this.probeIngestBoundary(s.sessionId, delta.trustedSeq);
                 const expectedBoundaryIdentity = delta.boundaryProbeIdentity ?? delta.boundaryIdentity;
                 const boundaryMatches = probe !== null && probe.msgId === delta.boundaryMsgId && (

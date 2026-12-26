@@ -5,6 +5,7 @@ import { Socket } from "node:net";
 import type http from "node:http";
 import * as bridge from "../src/responses-ws.ts";
 import { BodyTooLargeError, readBody } from "../src/server/http-io.ts";
+import { fetchWithTimeout } from "../src/fetch-util.ts";
 import type { WsBridgeContext } from "../src/ws-bridge.ts";
 
 const MiB = 1024 * 1024;
@@ -39,6 +40,27 @@ for (const length of [undefined, String(3 * MiB), String(2 * MiB), "999999999999
         assert.equal(copied, 0, "must not retain all input chunks and concatenate a second full wire copy");
     });
 }
+
+test("direct fetch accepts a growable receive buffer without sending unused bytes or detaching the retry source", async t => {
+    const source = new ArrayBuffer(11, { maxByteLength: 64 });
+    const body = Buffer.from(source, 2, 6);
+    body.write("abcdef");
+    const sent: unknown[] = [];
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+        sent.push(init.body);
+        return new Response(null, { status: 204 });
+    });
+    const fixed = Buffer.from("fixed");
+    for (const bytes of [body, fixed]) {
+        const result = await fetchWithTimeout("http://127.0.0.1:1/", { method: "POST", body: bytes }, 2000, undefined, true);
+        result.clearTimer();
+    }
+    assert.equal((sent[0] as Buffer<ArrayBuffer>).buffer.resizable, false);
+    assert.deepEqual(sent[0], Buffer.from("abcdef"));
+    assert.equal(body.toString(), "abcdef");
+    assert.equal(source.byteLength, 11);
+    assert.strictEqual(sent[1], fixed);
+});
 
 test("readBody counts actual bytes after the large allocation and preserves cancellation", async (t) => {
     const original = process.env.BILI_RECEIVE_BODY_BYTES;

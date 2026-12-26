@@ -1,4 +1,5 @@
 import test from "node:test";
+import { defaultCountTokens } from "acp-kernel";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type http from "node:http";
@@ -44,6 +45,7 @@ async function mockUpstream<T>(responses: Response[], run: () => Promise<T>) {
 
 async function jsonTurn(protocol: "anthropic" | "responses", rounds: Response[], textProtocol = true) {
     const session = getSession("wire-json-" + ++serial);
+    session.metadata.effectiveContextLimit = 200000;
     const req = { method: "POST", url: protocol === "responses" ? "/v1/responses" : "/v1/messages", headers: { "content-type": "application/json" } } as http.IncomingMessage;
     let result = "";
     const sink = Object.assign(new EventEmitter(), {
@@ -91,6 +93,33 @@ for (const protocol of ["anthropic", "responses"] as const) {
         assert.equal(session.stats.outputTokens, 30);
         assert.equal(session.stats.cacheSamples, 2);
         assert.equal(session.stats.lastInputTokens, 200);
+    });
+    test(protocol + " follow-up overflow arms the next turn without replaying the tool or counting phantom usage", async () => {
+        const rejection = Response.json({ error: { code: "context_length_exceeded",
+            message: "Your input exceeds the context window of this model. Please adjust your input and try again." } }, { status: 400 });
+        const { requests, session, code } = await jsonTurn(protocol, [Response.json(first), rejection]);
+        assert.equal(code, 400);
+        assert.equal(requests.length, 2);
+        assert.equal(session.stats.inputTokens, 100);
+        assert.equal(session.stats.lastInputTokensSource, "overflow-arm");
+        assert.equal(session.stats.lastInputTokensModel, "test");
+        assert.equal(session.stats.lastInputTokensOrigin, origin);
+        assert.equal(session.stats.overflowArmTokens, defaultCountTokens(requests[1]!));
+        assert.equal(session.metadata.handoffResponse, undefined);
+    });
+    test(protocol + " records the rejected follow-up measurement, wall and completion separately", async () => {
+        const rejection = Response.json({ error: { code: "context_length_exceeded",
+            message: "Maximum context length is 12000 tokens. You requested 12128 tokens (11872 in the messages, 256 in the completion). Please try again." } }, { status: 502 });
+        const { requests, session, code } = await jsonTurn(protocol, [Response.json(first), rejection]);
+        assert.equal(code, 502);
+        assert.equal(requests.length, 2);
+        assert.equal(session.stats.inputTokens, 100);
+        assert.equal(session.stats.lastInputTokens, 11872);
+        assert.equal(session.stats.lastInputTokensSource, "overflow-arm");
+        assert.equal(session.stats.lastInputTokensModel, "test");
+        assert.equal(session.stats.overflowArmTokens, 12000);
+        assert.equal(session.stats.overflowArmCompletionReserve, 256);
+        assert.equal(session.stats.lastLocalTextEstimate, undefined);
     });
     for (const bad of ["http", "invalid-json"]) {
         test(protocol + " JSON follow-up " + bad + " failure cannot replay the consumed response", async () => {
@@ -146,6 +175,26 @@ async function stream(wire: Wire, source: string, options: {
     });
     return { out: Buffer.concat(chunks).toString(), requests, session };
 }
+
+test("streaming replay overflow reports the exact rejected round, then terminates", async () => {
+    const session = getSession("wire-stream-" + ++serial);
+    const body = { model: "test", stream: true, input: [] };
+    const ctx: LoopCtx = { protocol: "responses", core: createCore(), config, messages, session, log: () => {} };
+    const rejected: (string | Buffer)[] = [];
+    const { requests, value } = await mockUpstream([new Response("context_length_exceeded: adjust input and try again", { status: 400 })], async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of runCompressLoop(new Response(fc + completed).body!, ctx, body, {
+            url: origin, headers: {},
+            onOverflow: (info, sent) => { if (info.isOverflow) rejected.push(sent); },
+        }, pickAdapter("responses", body), "")) chunks.push(chunk);
+        return Buffer.concat(chunks).toString();
+    });
+    assert.equal(requests.length, 1);
+    assert.match(requests[0]!, /function_call_output/);
+    assert.deepEqual(rejected, requests);
+    assert.match(value, /response.failed|event: error/);
+    assert.doesNotMatch(value, /response.completed/);
+});
 
 for (const terminal of ["failed", "incomplete", "eof"]) {
     test("Responses " + terminal + " blocks both structured and extracted proxy tools", async () => {

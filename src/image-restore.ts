@@ -62,29 +62,28 @@ export interface IndexedImage {
     toolCallId?: string;
 }
 
-// A stable file identity avoids re-reading every original on a warm replay.
-// Keep the first observed digest for legacy entries without mutating the index.
-const verifiedSpills = new WeakMap<IndexedImage, { stamp: string; digest: string }>();
+// Timestamps and file size can be identical across an in-place rewrite.
+// Preserve the first digest for legacy index entries, never a cached verdict.
+const legacyDigests = new WeakMap<IndexedImage, string>();
 
 export function indexedDigest(entry: IndexedImage): string | undefined {
-    return entry.sha256 ?? verifiedSpills.get(entry)?.digest;
+    return entry.sha256 ?? legacyDigests.get(entry);
 }
 
-function spillStamp(entry: IndexedImage): string | undefined {
-    const st = statSync(entry.path, { bigint: true, throwIfNoEntry: false });
-    if (!st?.isFile() || st.size !== BigInt(entry.bytes) || !entry.bytes) return undefined;
-    return [entry.path, st.dev, st.ino, st.mtimeNs, st.ctimeNs, entry.sha256].join("|");
+function hasExpectedSize(entry: IndexedImage): boolean {
+    const st = statSync(entry.path, { throwIfNoEntry: false });
+    return !!st?.isFile() && entry.bytes > 0 && st.size === entry.bytes;
 }
 
 export function spillAvailable(entry: IndexedImage): boolean {
     try {
-        const stamp = spillStamp(entry);
-        if (!stamp) return false;
-        if (verifiedSpills.get(entry)?.stamp === stamp) return true;
+        if (!hasExpectedSize(entry)) return false;
+        const bytes = readFileSync(entry.path);
+        if (bytes.length !== entry.bytes) return false;
+        const digest = createHash("sha256").update(bytes).digest("hex");
         const expected = indexedDigest(entry);
-        const digest = createHash("sha256").update(readFileSync(entry.path)).digest("hex");
-        if (expected && digest !== expected) return false;
-        verifiedSpills.set(entry, { stamp, digest });
+        if (expected !== undefined) return digest === expected;
+        legacyDigests.set(entry, digest);
         return true;
     } catch {
         return false;
@@ -334,9 +333,8 @@ const conversionWarned = new Set<string>();
 
 /** Avoid decoding and rewriting cached images. A host can reuse its message
  *  id with a new screenshot of the same size, header and footer. Key on the
- *  full encoded payload without allocating a decoded buffer. Each hit still
- *  verifies statSync(path).size === decodedBytes so truncated/deleted spills on
- *  disk are repaired immediately. */
+ *  full encoded payload without allocating a decoded buffer. Each hit checks
+ *  file size and content so truncated, missing and replaced files are repaired. */
 const SPILL_CACHE_MAX = 4096;
 const spillCache = new Map<string, IndexedImage>();
 
@@ -404,7 +402,6 @@ export function buildIncomingImageIndexFromCores(
             } catch {}
             const entry: IndexedImage = { mediaType: im.mediaType, bytes, width, height, path, sha256 };
             if (m.toolCallId) entry.toolCallId = m.toolCallId;
-            verifiedSpills.set(entry, { stamp: written.stamp, digest: sha256 });
             putCachedSpill(cKey, entry);
             arr.push(entry);
         }
@@ -668,7 +665,7 @@ function extFor(mediaType: string): string {
  *  spill files survive on disk, so a ref-only name plus skip-if-exists would
  *  silently return the PREVIOUS generation's pixels for a new image under a
  *  reused ref (#1995 review F1). Verify existing bytes before reusing a file. */
-function writeRestoredImageWithDigest(ref: string, idx: number, img: RestorableImage, sessionId: string): { path: string; sha256: string; bytes: number; stamp: string } | null {
+function writeRestoredImageWithDigest(ref: string, idx: number, img: RestorableImage, sessionId: string): { path: string; sha256: string; bytes: number } | null {
     const safeRef = ref.replace(/[^a-zA-Z0-9_-]/g, "-");
     const dir = restoreExportDir(sessionId);
     const body = Buffer.from(img.b64, "base64");
@@ -690,8 +687,7 @@ function writeRestoredImageWithDigest(ref: string, idx: number, img: RestorableI
                 throw e;
             }
         }
-        const stamp = spillStamp(entry);
-        return stamp ? { ...entry, stamp } : null;
+        return hasExpectedSize(entry) ? entry : null;
     } catch (e) {
         loggerLog("warn", `[image-restore] write failed (${path}): ${String(e)}`);
         return null;

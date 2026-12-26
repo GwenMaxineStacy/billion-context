@@ -64,6 +64,29 @@ test("aborting while an HTTP error body is read preserves cancellation", async (
     assert.deepEqual(retries, []);
 });
 
+for (const status of [400, 413, 502]) {
+    test(`HTTP ${status} explicit context overflow wins over "try again" and never replays the same bytes`, async () => {
+        process.env.BILI_REPLAY_RETRY_MAX = "3";
+        process.env.BILI_REPLAY_RETRY_BASE_MS = "0";
+        let sends = 0;
+        const retries: ReplayRetryInfo[] = [];
+        const body = JSON.stringify({ error: {
+            code: "context_length_exceeded", message: "Your input exceeds the context window of this model. Please adjust your input and try again.",
+        } });
+        await withFetchTransport(async () => {
+            sends++;
+            return new Response(body, { status });
+        }, async () => {
+            await assert.rejects(
+                fetchWithRetry("https://upstream.example/api", {}, undefined, undefined, (info) => retries.push(info)),
+                { status, body, attempts: 1 },
+            );
+        });
+        assert.equal(sends, 1);
+        assert.deepEqual(retries, []);
+    });
+}
+
 test("complete transient error bodies still retry and recover", async () => {
     process.env.BILI_REPLAY_RETRY_MAX = "3";
     process.env.BILI_REPLAY_RETRY_BASE_MS = "0";

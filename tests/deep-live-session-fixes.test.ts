@@ -318,7 +318,7 @@ test("P4.3: oversize anchor-only WS checkpoint enables multi-turn #4804 anchored
     }
 });
 
-test("P4.4: buildIncomingImageIndexFromCores caches already-spilled images in O(1) while still repairing 0-byte truncated spills on disk", () => {
+test("P4.4: buildIncomingImageIndexFromCores verifies cached images and repairs truncated spills on disk", () => {
     const imgB64 = Buffer.alloc(64 * 1024, 0xab).toString("base64");
     const msgs: BiliMessage[] = Array.from({ length: 12 }, (_, i) => ({
         id: `img_core_${i}`,

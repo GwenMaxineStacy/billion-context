@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSession } from "../src/session.ts";
-import { SessionStore } from "../src/persist.ts";
+import { createSession, isDroppedContentStore } from "../src/session.ts";
+import { SessionStore, contentStoreRelPathFor } from "../src/persist.ts";
 import { exportSession } from "../src/export.ts";
 import { runStorageBackupCommand, runStorageRepairCommand, runStorageV2StatsCommand } from "../src/storage-backup-repair.ts";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
@@ -196,6 +196,60 @@ test("v2 delete drops ordinary checkpoints and their unreachable blobs only", (t
         assert.ok(repo.loadCheckpoint("true"));
         assert.equal(repo.loadCheckpoint("false"), null);
         assert.equal(repo.engine.readBlob(hashes[0]!), null);
+    } finally { repo.close(); }
+});
+
+test("v2 idle reload never switches to a stale v1 CCR sidecar", t => {
+    const { dir, session } = fixture(t);
+    const sidecar = join(dir, contentStoreRelPathFor(sid));
+    mkdirSync(join(sidecar, ".."), { recursive: true });
+    const stale = { ...session.contentStore, byHash: { h: "stale" } };
+    const store = new SessionStore({ dir, enabled: true, v2: true });
+    try {
+        const live = store.loadSync(sid)!;
+        writeFileSync(sidecar, JSON.stringify(stale));
+        assert.ok(store.flushSync(live));
+        assert.ok(isDroppedContentStore(live.contentStore));
+        assert.equal(live.contentStore!.byHash.h, "original");
+        assert.deepEqual(store.loadContentStore(live), session.contentStore);
+        live.contentStore!.byHash.h = "new";
+        live.contentStoreDirty = true;
+        assert.ok(store.flushSync(live));
+        assert.equal(live.contentStoreDirty, false);
+        assert.ok(isDroppedContentStore(live.contentStore));
+        assert.equal(live.contentStore!.byHash.h, "new");
+        live.contentStore = undefined;
+        live.contentStoreDirty = true;
+        assert.ok(store.flushSync(live));
+        assert.equal(store.loadContentStore(live), null);
+        assert.equal(readFileSync(sidecar, "utf8"), JSON.stringify(stale));
+    } finally { store.closeQuietly(); }
+});
+
+test("v2 joined CCR reads distinguish missing external bytes from a valid empty original", t => {
+    const { dir, session } = fixture(t);
+    const repo = SessionRepository.open(dir);
+    try {
+        const blobs = repo.engine.blobs;
+        const key = blobs.put("");
+        assert.equal(blobs.has(key), true);
+        assert.equal(blobs.get(key)?.length, 0);
+        const payload = "o".repeat(INLINE_BLOB_THRESHOLD_BYTES + 10);
+        session.contentStore!.byHash.h = payload;
+        repo.saveSession(session);
+        const hash = blobs.put(payload);
+        const file = blobs.resolvePath(hash)!;
+        assert.ok(file);
+        rmSync(file);
+        assert.throws(() => repo.loadSession(sid), /missing.*blob|ENOENT/i);
+        assert.equal(blobs.has(hash), false);
+        assert.equal(blobs.resolvePath(hash), null);
+        assert.equal(blobs.get(hash), null);
+        assert.throws(() => blobs.decodeJoinedRow(null, null, null), /missing.*blob/i);
+        assert.throws(() => blobs.decodeJoinedRow("inline", null, null), /missing.*blob/i);
+        assert.equal(blobs.decodeJoinedRow("inline", Buffer.alloc(0), null).length, 0);
+        blobs.put(payload);
+        assert.equal(repo.loadSession(sid)?.contentStore?.byHash.h, payload);
     } finally { repo.close(); }
 });
 

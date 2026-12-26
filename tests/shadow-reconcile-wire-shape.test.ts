@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { UnifiedShadow, VERIFY_EVERY_INGESTS } from "../src/storage/shadow.ts";
+import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { identityOfStoredContent, stripVolatileWireItemMetadata } from "../src/storage/identity.ts";
 import type { LegacySessionLike } from "../src/storage/ingest.ts";
 import type { CoreMessage } from "acp-kernel";
@@ -166,19 +167,23 @@ test("UnifiedShadow: wireIndex/ledgerSeq stamp churn on the boundary row produce
         shadow.record(mkLegacySession(sid, [...history]));
         assert.equal(shadow.stats.verifyDrift, 0);
 
-        // Force one real drift (same id, tampered semantics) to set sticky stats.lastError.
-        const tampered = { ...plainMsg(0), text: "tampered" } as CoreMessage;
-        history[0] = tampered;
-        while (shadow.stats.verifySamples < 2) {
-            history.push(plainMsg(history.length + 10));
-            shadow.record(mkLegacySession(sid, [...history]));
-        }
-        assert.equal(shadow.stats.verifyDrift, 1);
-        assert.ok(shadow.stats.lastError?.startsWith("digest drift for "));
-
-        // Restore original semantics via full re-ingest.
-        history[0] = plainMsg(0);
-        shadow.record(mkLegacySession(sid, [plainMsg(0)]));
+        // A host edit now invalidates the prefix immediately. Induce actual
+        // read-back drift by replacing the stored bytes behind an existing key.
+        const db = openSqliteDatabase(path.join(dir, "index.db")).db;
+        try {
+            const row = db.prepare("SELECT hash, bytes FROM content WHERE hash=(SELECT content_hash FROM messages WHERE session_id=? ORDER BY seq LIMIT 1)").get(sid) as { hash: string; bytes: Uint8Array };
+            db.prepare("UPDATE content SET bytes=? WHERE hash=?").run(Buffer.from(JSON.stringify({ ...plainMsg(0), text: "tampered" })), row.hash);
+            for (let i = 0; i < VERIFY_EVERY_INGESTS; i++) {
+                history.push(plainMsg(history.length + 10));
+                shadow.record(mkLegacySession(sid, [...history]));
+            }
+            assert.equal(shadow.stats.verifyDrift, 1);
+            assert.ok(shadow.stats.lastError?.startsWith("digest drift for "));
+            db.prepare("UPDATE content SET bytes=? WHERE hash=?").run(row.bytes, row.hash);
+            assert.equal(shadow.record(mkLegacySession(sid, history)), true);
+            assert.equal(shadow.stats.lastError, null);
+            assert.ok(!shadow.driftedSessions.has(sid));
+        } finally { db.close(); }
         // Re-open a fresh shadow instance (like restarting the live service)
         // and verify that wireIndex/ledgerSeq stamp churn alone never drifts.
         shadow.close();

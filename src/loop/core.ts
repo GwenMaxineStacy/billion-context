@@ -25,7 +25,7 @@ import { type RewriteCtx } from "../stream.js";
 import { executeProxyToolWithLock } from "../external-summary-compress.js";
 export { executeProxyTool } from "../stream.js";
 export { executeProxyToolAsync, executeProxyToolWithLock } from "../external-summary-compress.js";
-import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
+import { fetchWithRetry, UpstreamHttpError, type ReplayOverflowHandler } from "../fetch-util.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429ModelScope } from "../upstream-throttle.js";
 import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
@@ -283,6 +283,8 @@ export interface RequestOptions {
     /** Exact request model when this wire carries it in a URL/envelope instead of the body. */
     model?: string;
     headers: Record<string, string>;
+    /** Arm the next preflight using the rejected round, after egress transforms. */
+    onOverflow?: ReplayOverflowHandler;
     /** Final-stage wire transform (e.g. compat.roles role rewrite, #552).
      *  Applied to every outgoing body this loop re-sends — truncation retry,
      *  degraded retry, rebuilt rounds — so re-sent bodies carry the same
@@ -621,6 +623,7 @@ export async function* runCompressLoop(
                 ctx.log(`[acp-proxy: upstream rejected replay (HTTP ${info.status}: ${info.detail.slice(0, 120)}); likely provider risk-control — retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}]`);
                 loggerLog("warn", `[acp-loop] upstream rejected replay (HTTP ${info.status}); retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}`);
             },
+            requestOptions.onOverflow,
         );
         // fetchWithRetry only ever RESOLVES ok responses — non-ok terminal
         // states (incl. 429) throw UpstreamHttpError — so there is no settled
@@ -1809,7 +1812,7 @@ export async function* runCompressLoop(
                         !(e instanceof UpstreamHttpError) ||
                         e.status < 400 ||
                         e.status >= 500 ||
-                        degradedRetried ||
+                        degradedRetried || e.overflow.isOverflow ||
                         isThinkingModifiedError(e) ||
                         isReasoningRequiredError(e) ||
                         (ctx.protocol !== "anthropic" && ctx.protocol !== "google") ||
@@ -1822,7 +1825,7 @@ export async function* runCompressLoop(
                     replaceMessages(coreMessages, stripped);
                     ctx.log(`[acp-loop] round ${round}: re-request rejected (${e.status}: ${e.body.slice(0, 200)}); retrying without replayed thinking blocks`);
                     loggerLog("warn", `[acp-loop] re-request rejected (${e.status}); retrying without thinking replay: ${e.body.slice(0, 200)}`);
-                    newBody = await buildLoopRequestBody();
+                    newBody = await buildLoopRequestBody(ephemeralRetryExtra);
                     respResult = await fetchUpstream(newBody);
                 }
             } catch (e) {

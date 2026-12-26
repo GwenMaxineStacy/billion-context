@@ -1070,6 +1070,9 @@ export class ResponsesWsUpstream {
                         return;
                     }
                     if (!object(frame) || typeof frame.type !== "string") throw new Error("Invalid Responses WebSocket event");
+                    // A stacked relay's liveness signal is local to this hop.
+                    // It cannot commit HTTP 200 or disable pre-output recovery.
+                    if (frame.type === "ping") return;
                     receivedEvents++;
                     if (["response.completed", "response.failed", "response.incomplete", "error"].includes(frame.type)) {
                         const response = object(frame.response) ? frame.response : {};
@@ -1220,25 +1223,26 @@ class ResponsesWsResponse extends http.ServerResponse {
     terminal = false;
     interrupted = false;
 
-    constructor(req: http.IncomingMessage, private readonly peer: WebSocket, pingIntervalMs = resolveWsClientPingIntervalMs()) {
+    constructor(req: http.IncomingMessage, private readonly peer: WebSocket, codex: boolean, pingIntervalMs = resolveWsClientPingIntervalMs()) {
         super(req);
         (this as unknown as Record<symbol, unknown>)[SKIP_SSE_KEEPALIVE_PROP] = true;
         Object.defineProperty(this, "headersSent", { get: () => this.sent });
         Object.defineProperty(this, "writableEnded", { get: () => this.ended });
         Object.defineProperty(this, "socket", { get: () => req.socket });
-        // RFC 6455 protocol-level ping keep-alive: replaces the disabled HTTP
-        // SSE `: keepalive` comments on the Responses WebSocket lane so clients
-        // with a 300s idle-read timeout (e.g. Codex) do not disconnect mid-turn
-        // during slow upstream prefill or multi-round preflight compression.
+        // Codex 0.180 answers RFC 6455 pings while its event reader can
+        // still time out during preflight. A JSON ping resets that reader
+        // without inventing response ids, usage, progress or output items.
+        // Keep the ordinary Responses lane transport-only.
         if (pingIntervalMs > 0) {
             this.keepAliveTimer = setInterval(() => {
-                if (this.ended || this.destroyed || this.peer.readyState !== WebSocket.OPEN) {
+                if (this.ended || this.terminal || this.interrupted || this.destroyed || this.peer.readyState !== WebSocket.OPEN) {
                     this.stopKeepAlive();
                     return;
                 }
                 if (Date.now() - this.lastClientActivityAt < pingIntervalMs) return;
                 try {
                     this.peer.ping();
+                    if (codex) this.peer.send('{"type":"ping"}', { binary: false });
                     this.lastClientActivityAt = Date.now();
                 } catch {
                     this.stopKeepAlive();
@@ -1778,7 +1782,7 @@ export class ResponsesWsSession implements WsBridgeSession {
             deltaContinuation = undefined;
         }
         attachWsPreParsedBody(req, body, approxBytes);
-        const res = new ResponsesWsResponse(req, peer);
+        const res = new ResponsesWsResponse(req, peer, this.context.codec.name === codexResponsesCodec.name);
         res.on("error", () => {});
         this.active = res;
         // Install the WS-backed fetch as the request transport so the relay's

@@ -1,6 +1,7 @@
 import net from "node:net";
 import { Agent } from "undici";
 import { currentFetchTransport } from "./fetch-transport.js";
+import { inspectContextOverflow, type ContextOverflowInfo } from "./util.js";
 import { classifyUpstreamFailure, isFailFastUpstreamKind, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
 import { _resetUpstreamCaForTest, upstreamCaIdentity, upstreamExtraCa } from "./upstream-ca.js";
 import {
@@ -364,6 +365,14 @@ export async function fetchWithTimeout(
         // Dispatcher — but at runtime they're the same thing. Assert to the
         // concrete RequestInit type (no `as any`) to satisfy the call site.
         const transport = forceDirect ? undefined : currentFetchTransport();
+        // Some fetch implementations reject resizable ArrayBuffer views.
+        // Copy exactly the outbound view, only at the direct HTTP handoff.
+        // The source may still be needed for a signed retry or a WS fallback.
+        if (!transport && ArrayBuffer.isView(finalOpts.body)
+            && finalOpts.body.buffer instanceof ArrayBuffer && finalOpts.body.buffer.resizable) {
+            const view = finalOpts.body;
+            finalOpts.body = Buffer.from(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+        }
         const raw = transport
             ? await transport(url, finalOpts)
             : await fetch(url, { ...finalOpts, headers: stripInternalSideCallHeader(finalOpts.headers) } as RequestInit) as Response;
@@ -513,12 +522,14 @@ export class UpstreamHttpError extends Error {
     readonly status: number;
     readonly body: string;
     readonly attempts: number;
+    readonly overflow: ContextOverflowInfo;
     constructor(status: number, body: string, attempts: number) {
         super(`upstream error ${status}`);
         this.name = "UpstreamHttpError";
         this.status = status;
         this.body = body;
         this.attempts = attempts;
+        this.overflow = inspectContextOverflow(status, body);
     }
 }
 
@@ -552,6 +563,9 @@ const DECLARATION_BODY_CAP = 65_536;
 const DECLARATION_NODE_BUDGET = 4_096;
 
 export function isTransientUpstreamError(status: number, body: string): boolean {
+    // "Please adjust your input and try again" requires a DIFFERENT body.
+    // A context rejection also survives gateways that wrap it as a 5xx.
+    if (inspectContextOverflow(status, body).isOverflow) return false;
     if (status === 429 || status >= 500) return true;
     if (status < 400) return false;
     const lower = body.toLowerCase();
@@ -664,6 +678,8 @@ export interface ReplayRetryInfo {
     maxAttempts: number;
 }
 
+export type ReplayOverflowHandler = (info: ContextOverflowInfo, sent: string | Buffer) => void;
+
 /** fetchWithTimeout with bounded retry on transient upstream HTTP failures.
  *  For acp-loop replay requests, where provider risk-control may briefly
  *  reject a request whose context was just rewritten (#189). Network-level
@@ -679,6 +695,7 @@ export async function fetchWithRetry(
     timeoutMs: number | undefined,
     externalSignal: AbortSignal | undefined,
     onRetry?: (info: ReplayRetryInfo) => void,
+    onOverflow?: ReplayOverflowHandler,
 ): Promise<{ response: Response; clearTimer: () => void }> {
     const maxAttempts = replayMaxAttempts();
     for (let attempt = 1; ; attempt++) {
@@ -709,7 +726,13 @@ export async function fetchWithRetry(
             await sleep(delayMs, externalSignal);
             continue;
         }
-        throw new UpstreamHttpError(result.response.status, errText, attempt);
+        const error = new UpstreamHttpError(result.response.status, errText, attempt);
+        // The loop already consumed a tool. Report the actual rejected body
+        // synchronously, then fail the turn without executing it again.
+        if (error.overflow.isOverflow && (typeof opts.body === "string" || Buffer.isBuffer(opts.body))) {
+            onOverflow?.(error.overflow, opts.body);
+        }
+        throw error;
     }
 }
 

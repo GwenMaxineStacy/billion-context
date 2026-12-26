@@ -87,6 +87,32 @@ test("DSH IR title quotes and trailing injected context do not replace the first
   assert.equal(state.readIssued.size, 13);
 });
 
+test("AM separates title, standing compression rules and billing-prefixed summary from real reads", () => {
+  const { send, state } = offlineStub();
+  const sys = (text: string) => ({ type: "text", text });
+  const philosophy = sys("Compression Philosophy:\n- All compression serves the primary task");
+  const prompt = user(plan(13));
+  const url = "/v1/messages";
+  const title = { system: [sys("Create a concise title for an AI coding-assistant session.")],
+    messages: [user("Generate a title from " + JSON.stringify([prompt]))] };
+  const normal = { system: [sys("You are an AI agent."), philosophy], tools: [{ name: "read" }], messages: [prompt] };
+  const summary = { system: [sys("x-anthropic-billing-header: cc_version=2.0"), philosophy], messages: [prompt] };
+  send(url, title);
+  for (let i = 0; i < 13; i++) {
+    send(url, i === 0 ? normal : { ...normal, messages: [prompt,
+      { role: "assistant", content: [{ type: "tool_use", id: "r" + i, name: "read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "r" + i, content: "ok" }] }] });
+    if (i === 3) {
+      send(url, title);
+      assert.match(send(url, summary), /stub-summary:/);
+      assert.match(send(url, { ...summary, system: philosophy.text }), /stub-summary:/);
+    }
+    assert.equal(state.turnReads, i + 1);
+  }
+  assert.equal(state.readIssued.size, 13);
+  assert.deepEqual(state.stubEvents.slice(0, 7).map(e => e.kind), ["title", "read", "read", "read", "read", "title", "summary"]);
+});
+
 for (const ew of ["IC", "IR", "ir", "Ir", "AM"]) {
   test(ew + " S0 plans have disjoint 13/40/46 reads and six answer turns", () => {
     const prompts = steps(ew).filter(s => s.prompt);

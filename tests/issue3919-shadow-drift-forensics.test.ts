@@ -182,6 +182,74 @@ test("head probe: a rewritten first tail slot fails the delta immediately and co
     }
 });
 
+for (const shape of ["replace", "reorder", "same-id"] as const) {
+    test(`a trusted tail must validate every interior slot before committing a delta (${shape})`, () => {
+        const dir = tmpdir("bili-prefix-");
+        const { shadow, store } = openShadow(dir);
+        const id = "middle-" + shape;
+        try {
+            const base = Array.from({ length: 10 }, (_, i) => msg(i));
+            const save = (a: CoreMessage[]) => shadow.record(mkLegacy(id, a), { lastMessages: a });
+            assert.equal(save(base), true);
+            const rewrite = [...base];
+            if (shape === "reorder") [rewrite[4], rewrite[5]] = [rewrite[5], rewrite[4]];
+            else rewrite[4] = shape === "replace" ? msg(412) : msg(4, "changed, same host ID");
+            rewrite.push(msg(15));
+            assert.equal(save(rewrite), true);
+            assert.deepEqual(view(store, id).lastMessages, rewrite, "first save must not acknowledge stale bytes");
+            const deltas = stats(shadow).deltaIngests;
+            for (let i = 1; i <= 4; i++) {
+                rewrite.push(msg(15 + i));
+                assert.equal(save(rewrite), true);
+                assert.equal(stats(shadow).deltaIngests, deltas + i, "each committed tail advances its own digest");
+                assert.deepEqual(view(store, id).lastMessages, rewrite);
+            }
+            assert.equal(stats(shadow).verifyDrift, 0);
+        } finally {
+            shadow.close();
+            store.close();
+            rmBestEffort(dir);
+        }
+    });
+}
+
+test("removing a drifted session releases the latch before reuse of its id", () => {
+    const dir = tmpdir("bili-drift-remove-");
+    const { shadow, store } = openShadow(dir);
+    const id = "removed";
+    try {
+        assert.equal(shadow.record(mkLegacy(id, [msg(1)])), true);
+        drifted(shadow).add(id);
+        shadow.remove(id);
+        assert.equal(drifted(shadow).has(id), false);
+    } finally {
+        shadow.close();
+        store.close();
+        rmBestEffort(dir);
+    }
+});
+
+test("a repaired full projection can be confirmed on the next save without waiting for twenty samples", () => {
+    const dir = tmpdir("bili-drift-heal-");
+    const { shadow, store } = openShadow(dir);
+    const id = "heal-next";
+    try {
+        const base = Array.from({ length: 10 }, (_, i) => msg(i));
+        const save = () => shadow.record(mkLegacy(id, base), { lastMessages: base });
+        assert.equal(save(), true);
+        drifted(shadow).add(id);
+        store.clearIngestWatermark(id);
+        assert.equal(save(), true);
+        assert.equal(stats(shadow).verifyOk, 2);
+        assert.equal(drifted(shadow).has(id), false);
+        assert.deepEqual(view(store, id).lastMessages, base);
+    } finally {
+        shadow.close();
+        store.close();
+        rmBestEffort(dir);
+    }
+});
+
 test("forensics: the drift diagnosis names the diverged dimension and slot without body text", () => {
     const dir = tmpdir("bili-3919-fx-");
     try {

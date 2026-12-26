@@ -57,6 +57,7 @@ import { estimateCoreMessages } from "./preflight.js";
 import { estimateWireOverhead } from "./server/budget.js";
 import { imageTokensInParsedBody } from "./image-tokens.js";
 import { unsuccessfulJson } from "./loop/round-outcome.js";
+import type { RequestOptions } from "./loop/core.js";
 
 interface Block {
     type?: string;
@@ -74,27 +75,13 @@ interface CompressLoopAnthropicOptions {
     upstreamOrigin?: string;
 }
 
-interface CompressLoopAnthropicRequestOptions {
-    url: string;
-    headers: Record<string, string>;
-    /** Final-stage wire transform (compat.roles, #552) — same contract as the
-     *  unified loop's RequestOptions.wireTransform. */
-    wireTransform?: (body: Record<string, unknown>) => Record<string, unknown>;
-    /** #1884: re-sign hook for the armed tunnel — same contract as the unified
-     *  loop's RequestOptions.resign (loop/core.ts). */
-    resign?: (headers: Record<string, string>, body: string | Buffer) => void;
-    /** #6003 phase 2: user egress-transform pipeline hook — runs after the round
-     *  body is built and before resign so the signature covers shipped bytes.
-     *  undefined when unconfigured (exact no-op). */
-    egress?: (body: string | Buffer) => Promise<string | Buffer>;
-}
 
 export async function compressLoopAnthropicJson(
     initialResponse: Record<string, unknown>,
     ctx: RewriteCtx,
     options: CompressLoopAnthropicOptions,
     requestBody: Record<string, unknown>,
-    requestOptions: CompressLoopAnthropicRequestOptions,
+    requestOptions: RequestOptions,
 ): Promise<Record<string, unknown>> {
     const { session, config, log } = ctx;
     let current = initialResponse;
@@ -201,6 +188,8 @@ export async function compressLoopAnthropicJson(
             { method: "POST", headers: requestOptions.headers, body: roundBody, ...(options.proxyUrl ? { dispatcher: proxyDispatcher(options.proxyUrl) } : {}) },
             undefined,
             options.signal,
+            undefined,
+            requestOptions.onOverflow,
         ).catch((e) => {
             if (e instanceof UpstreamHttpError) log(`[acp-proxy: non-stream anthropic loop upstream error ${e.status}: ${e.body.slice(0, 200)}]`);
             throw e;

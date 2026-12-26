@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
 import * as os from "node:os";
@@ -827,6 +828,7 @@ export class SessionStore {
 
     private readContentStoreRels(id: string, rels: string[]): MessageContentStore | null {
         if (!this.enabled) return null;
+        if (this.v2Repo) return this.v2Repo.readContentStore(id);
         for (const file of this.candidateContentStorePaths(id, rels)) {
             let buf: Buffer;
             try {
@@ -4189,15 +4191,7 @@ export class SessionStore {
                     session.blockContents = lazy;
                     this.trackDroppedResidentSession(session);
                 }
-                if (session.contentStore && !isDroppedContentStore(session.contentStore) && !session.contentStoreDirty && !contentStorePinned() && Object.keys(session.contentStore.byRef).length > 0 && this.contentStoreLanded(session.id, session.meta ?? undefined)) {
-                    const meta = session.meta ?? undefined;
-                    session.contentStore = lazyContentStore(
-                        session.id,
-                        (id) => this.unifiedCcrFor(id) ?? this.contentStoreById(id, { protocol: meta?.protocol, upstreamOrigin: meta?.upstreamOrigin }),
-                        new Set(Object.keys(session.contentStore.byRef)),
-                    );
-                    this.trackDroppedResidentSession(session);
-                }
+                this.dropLandedContentStore(session);
             }
             invalidateSessionWeight(session);
             return;
@@ -4532,13 +4526,18 @@ export class SessionStore {
      *  behavior for operators who want it. */
     private dropResidentContentStore(session: Session): void {
         if (!this.canDropResidentFields(session) || session.inFlight > 0) return;
+        this.dropLandedContentStore(session);
+    }
+
+    /** Both ordinary and egress-frozen saves must prove the same recovery path. */
+    private dropLandedContentStore(session: Session): void {
         if (isDroppedContentStore(session.contentStore)) return;
         if (session.contentStoreDirty) return; // unsaved growth stays resident until its own save settles
         if (contentStorePinned()) return;     // owner escape hatch
         const store = session.contentStore;
         if (!store || Object.keys(store.byRef).length === 0) return; // nothing to fold
         const meta = session.meta ?? undefined;
-        if (!this.contentStoreLanded(session.id, meta)) {
+        if (!this.contentStoreLanded(session.id, store, meta)) {
             // No provably-landed copy on disk — folding would make the next
             // touch throw where a resident set still exists. Fork children are
             // the canonical case: their store rides in the ENVELOPE's
@@ -4654,7 +4653,16 @@ export class SessionStore {
         }
     }
 
-    private contentStoreLanded(id: string, meta?: { protocol?: string; upstreamOrigin?: string } | null): boolean {
+    private contentStoreLanded(id: string, resident: MessageContentStore, meta?: { protocol?: string; upstreamOrigin?: string } | null): boolean {
+        // A legacy sidecar can outlive migration and a later v2 reset. Only
+        // release the resident copy when its actual loader can recover it.
+        if (this.v2Repo) {
+            try { return isDeepStrictEqual(this.v2Repo.readContentStore(id), resident); }
+            catch (err) {
+                this.log("warn", `[persist] keeping CCR originals for ${id} after v2 read failure: ${String(err)}`);
+                return false;
+            }
+        }
         if (this.unifiedCcrFor(id) !== null) return true;
         // Same candidate set the lazy loader probes (candidateContentStorePaths);
         // existence checks only, no parsing.

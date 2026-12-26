@@ -400,10 +400,15 @@ def clean_node_bin():
     # global install puts its \`bili\` symlink next to \`node\` on the standard npm layout.
     d = os.path.join(BASE, "cleanbin")
     os.makedirs(d, exist_ok=True)
-    node = os.path.join(d, "node")
+    node = os.path.join(d, "node.exe" if os.name == "nt" else "node")
     if os.path.lexists(node):
         os.remove(node)
-    os.symlink(os.environ["BC_NODE"], node)
+    if os.name == "nt":
+        # A clean node-only PATH does not require Windows symlink privileges.
+        shutil.copy2(os.environ["BC_NODE"], node)
+    else:
+        os.symlink(os.environ["BC_NODE"], node)
+    assert shutil.which("node", path=d) is not None
     return d
 
 # --- #2905 instance-record fixtures (identity fields discovery now checks) ---

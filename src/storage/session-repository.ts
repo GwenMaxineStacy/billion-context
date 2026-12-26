@@ -33,6 +33,39 @@ interface SessionRepositoryOptions {
     log?: LogFn;
 }
 
+function hydrateContentStore(
+    rows: ReturnType<StorageEngine["getSessionCcr"]>,
+    meta: unknown,
+    resolveRaw: (ref: string) => string | undefined,
+): MessageContentStore | undefined {
+    if (!rows.length && !meta) return undefined;
+    const metaCcr = meta as
+        | { byRef?: MessageContentStore["byRef"]; orphanByHash?: Record<string, string> }
+        | undefined;
+    const byRef: MessageContentStore["byRef"] = metaCcr?.byRef ? { ...metaCcr.byRef } : {};
+    const byHash: Record<string, string> = { ...metaCcr?.orphanByHash };
+    for (const c of rows) {
+        const existingEntry = byRef[c.ref];
+        const hash = existingEntry?.hash ?? c.contentHash.toString("hex");
+        if (!existingEntry) {
+            byRef[c.ref] = {
+                hash,
+                rawId: resolveRaw(c.ref) ?? c.ref,
+                kind: c.kind,
+                tokens: c.tokens,
+                chars: c.chars,
+                head: c.head,
+            };
+        }
+        byHash[hash] = c.content;
+    }
+    return {
+        version: 1,
+        byRef,
+        byHash,
+    };
+}
+
 function blockStatusOf(b: CompressionBlock): BlockStatus {
     if (b.expanded) return "expanded";
     if (b.retired) return "retired";
@@ -259,7 +292,30 @@ export class SessionRepository {
             stateDomains,
         });
         session.persisted = true;
+        session.contentStoreDirty = false;
         return res;
+    }
+
+    /** Same CCR authority as cold load, without decoding messages or blocks. */
+    readContentStore(sessionId: string): MessageContentStore | null {
+        return this.engine.db.readTransaction(() => {
+            const rows = this.engine.getSessionCcr(sessionId);
+            const meta = this.engine.getStateDomain(sessionId, "contentStoreMeta");
+            let refs: Map<string, string> | undefined;
+            return hydrateContentStore(rows, meta, ref => {
+                // Older engine-only writes may have no byRef metadata.
+                if (!refs) {
+                    refs = new Map();
+                    const entries = this.engine.db.prepare(
+                        "SELECT raw_id, ref FROM session_refs WHERE session_id = ? ORDER BY ord",
+                    ).all(sessionId) as { raw_id: string; ref: string }[];
+                    for (const row of entries) {
+                        if (row.raw_id !== "bili:ref-floor" && row.ref !== "BLOCKED" && !refs.has(row.ref)) refs.set(row.ref, row.raw_id);
+                    }
+                }
+                return refs.get(ref);
+            }) ?? null;
+        });
     }
 
     /** Load and hydrate a full `Session` in one read transaction (zero N+1 blob reads). */
@@ -377,35 +433,7 @@ export class SessionRepository {
             ? (domains.pluginSnapshot as CoreMessage[] | null) ?? undefined
             : tail?.pluginSnapshotSeqs ? resolve(tail.pluginSnapshotSeqs) : undefined;
 
-        // Hydrate contentStore (CCR)
-        let contentStore: MessageContentStore | undefined;
-        if (loaded.ccr.length > 0 || domains.contentStoreMeta) {
-            const metaCcr = domains.contentStoreMeta as
-                | { byRef?: MessageContentStore["byRef"]; orphanByHash?: Record<string, string> }
-                | undefined;
-            const byRef: MessageContentStore["byRef"] = metaCcr?.byRef ? { ...metaCcr.byRef } : {};
-            const byHash: Record<string, string> = { ...metaCcr?.orphanByHash };
-            for (const c of loaded.ccr) {
-                const existingEntry = byRef[c.ref];
-                const hash = existingEntry?.hash ?? c.contentHash.toString("hex");
-                if (!existingEntry) {
-                    byRef[c.ref] = {
-                        hash,
-                        rawId: state.messageRefs.byRef[c.ref] ?? c.ref,
-                        kind: c.kind,
-                        tokens: c.tokens,
-                        chars: c.chars,
-                        head: c.head,
-                    };
-                }
-                byHash[hash] = c.content;
-            }
-            contentStore = {
-                version: 1,
-                byRef,
-                byHash,
-            };
-        }
+        const contentStore = hydrateContentStore(loaded.ccr, domains.contentStoreMeta, ref => state.messageRefs.byRef[ref]);
 
         const savedMeta = (domains.meta && typeof domains.meta === "object" ? domains.meta : {}) as Session["meta"];
         const meta: Session["meta"] = {

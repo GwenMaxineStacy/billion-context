@@ -107,6 +107,9 @@ async function startMockWsUpstream(
 
 test("ResponsesWsUpstream: surfaces pre-output response.failed context overflow as HTTP 400 for #1195 refold", async () => {
     const mock = await startMockWsUpstream((ws) => {
+        // A stacked proxy may report activity while it is still preparing.
+        // Heartbeats must not commit a 200 or count as model output.
+        ws.send(JSON.stringify({ type: "ping" }));
         ws.send(JSON.stringify({ type: "response.created", response: { id: "resp_1", status: "in_progress" } }));
         ws.send(JSON.stringify({ type: "response.in_progress", response: { id: "resp_1", status: "in_progress" } }));
         ws.send(JSON.stringify({

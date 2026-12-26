@@ -10,7 +10,7 @@ import { drainPendingRetrievals, imageRescaleToolArmed } from "./store.js";
 import { imageRescaleMaxDim } from "./knobs.js";
 import { dehydrateOlderImagesResponsesItems } from "./image-dehydrate.js";
 import { applyImageRescaleItems } from "./image-rescale.js";
-import { executeProxyToolAsync, executeProxyToolWithLock, buildVisibilityMarker } from "./loop/core.js";
+import { executeProxyToolAsync, executeProxyToolWithLock, buildVisibilityMarker, type RequestOptions } from "./loop/core.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { mergeAdjacentConfigurationUpdates, responsesToCoreWithToolImages as responsesToCore } from "./responses-tool-output.js";
 import { type ResponseInputItem, type ResponsesRequestBody } from "acp-kernel/wire";
@@ -45,21 +45,6 @@ interface CompressLoopResponsesCtx {
     visibilityMarkers?: boolean;
 }
 
-interface RequestOptions {
-    url: string;
-    headers: Record<string, string>;
-    /** Final-stage wire transform (compat.roles, #552) — same contract as the
-     *  unified loop's RequestOptions.wireTransform. */
-    wireTransform?: (body: Record<string, unknown>) => Record<string, unknown>;
-    /** #1884: re-sign hook for the armed tunnel — same contract as the unified
-     *  loop's RequestOptions.resign (loop/core.ts): invoked with the outgoing
-     *  headers and the final round body right before egress. */
-    resign?: (headers: Record<string, string>, body: string | Buffer) => void;
-    /** #6003 phase 2: user egress-transform pipeline hook — runs after the round
-     *  body is built and before resign so the signature covers shipped bytes.
-     *  undefined when unconfigured (exact no-op). */
-    egress?: (body: string | Buffer) => Promise<string | Buffer>;
-}
 
 interface FunctionCallAccumulator {
     itemId: string;
@@ -295,7 +280,7 @@ export async function compressLoopResponsesJson(
             const lc = lastCompressSuffix(ctx.session.lastCompress);
             ctx.log(`[acp-proxy: responses upstream rejected replay (HTTP ${info.status}: ${info.detail.slice(0, 120)}); likely provider risk-control — retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}]`);
             loggerLog("warn", `[acp-compress-responses] upstream rejected replay (HTTP ${info.status}); retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}`);
-        }).catch((e) => {
+        }, requestOptions.onOverflow).catch((e) => {
             if (e instanceof UpstreamHttpError) {
                 const suffix = e.attempts > 1 ? ` after ${e.attempts} attempt(s)` : "";
                 ctx.log(`[acp-proxy: responses compress loop upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}]`);

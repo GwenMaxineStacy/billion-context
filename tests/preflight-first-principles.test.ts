@@ -14,7 +14,7 @@ import {
 } from "../src/server/preflight-admission.ts";
 import { coalescePreflightRanges } from "../src/preflight-coalesce.ts";
 import { classifyShadowForTest } from "../src/server/snapshot-render.ts";
-import { ResponsesWsSession } from "../src/responses-ws.ts";
+import { ResponsesWsSession, codexResponsesCodec, responsesCodec } from "../src/responses-ws.ts";
 import type { Session } from "../src/session.ts";
 import {
     recordCompressCommit,
@@ -233,20 +233,22 @@ test("context-analysis: stale compression >15m ago does not falsely claim 'usage
     }
 });
 
-test("responses-ws: ResponsesWsSession sends RFC 6455 ping keep-alive frames during slow silence and cleans up", async () => {
+for (const codec of [responsesCodec, codexResponsesCodec]) test(codec.name + " keeps idle turns alive without generating model events", async () => {
     const prevPing = process.env.BILI_WS_PING_INTERVAL_MS;
     process.env.BILI_WS_PING_INTERVAL_MS = "25";
     const server = http.createServer();
     const wss = new WebSocketServer({ server });
     let pingsReceived = 0;
     let sessionDone = false;
+    let heartbeats = 0;
+    let client: WebSocket | undefined;
 
     wss.on("connection", (ws, req) => {
         const session = new ResponsesWsSession({
             peer: ws,
             source: req,
             upstreamUrl: "http://127.0.0.1:1/backend-api/codex/responses",
-            codec: { id: "codex-responses", allowStreamFlag: true } as never,
+            codec,
             log: () => {},
             dispatch: async (_fakeReq, res) => {
                 // Keep turn silent for 120ms so at least 2 pings fire before completion.
@@ -265,11 +267,15 @@ test("responses-ws: ResponsesWsSession sends RFC 6455 ping keep-alive frames dur
         server.listen(0, "127.0.0.1");
         await once(server, "listening");
         const port = (server.address() as { port: number }).port;
-        const client = new WebSocket(`ws://127.0.0.1:${port}/backend-api/codex/responses`);
+        client = new WebSocket(`ws://127.0.0.1:${port}/backend-api/codex/responses`);
         client.on("ping", () => { pingsReceived++; });
         await once(client, "open");
         const completed = new Promise<string>((resolve) => {
-            client.on("message", (buf) => resolve(buf.toString("utf8")));
+            client!.on("message", buf => {
+                const text = buf.toString("utf8");
+                if (text === '{"type":"ping"}') ++heartbeats;
+                else resolve(text);
+            });
         });
         client.send(JSON.stringify({ type: "response.create", model: "gpt-test", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] }));
         const msg = await completed;
@@ -279,14 +285,15 @@ test("responses-ws: ResponsesWsSession sends RFC 6455 ping keep-alive frames dur
 
         // After completion, no further pings should fire.
         const countAfterEnd = pingsReceived;
+        assert.equal(heartbeats, codec === codexResponsesCodec ? pingsReceived : 0, "only Codex needs application activity");
         await new Promise((r) => setTimeout(r, 80));
         assert.equal(pingsReceived, countAfterEnd, "ping timer must stop cleanly on end()");
-
-        client.close();
-        wss.close();
-        server.close();
-        await once(server, "close");
+        assert.equal(heartbeats, codec === codexResponsesCodec ? countAfterEnd : 0);
     } finally {
+        client?.terminate();
+        for (const socket of wss.clients) socket.terminate();
+        wss.close();
+        await new Promise<void>(resolve => server.close(() => resolve()));
         if (prevPing === undefined) delete process.env.BILI_WS_PING_INTERVAL_MS;
         else process.env.BILI_WS_PING_INTERVAL_MS = prevPing;
     }

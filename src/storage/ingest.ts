@@ -31,7 +31,7 @@ import { refToIndex } from "../../kernel/src/refs.js";
 import { sha256Hex, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
 import { CcrLedgerRow, hydrateSlimCcrStore, isEmptyStateValue, slimCcrEnvelope, splitKstate } from "./slim.js";
 import { log as loggerLog } from "../logger.js";
-import { splitMediaContent, identityOfStoredContent } from "./identity.js";
+import { splitMediaContent, identityOfStoredContent, transcriptDigests } from "./identity.js";
 
 /**
  * Field order of the hydration merge output — DERIVED from mergeState itself
@@ -293,56 +293,19 @@ export function planIngest(session: LegacySessionLike, preserveExistingCcr?: boo
     return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs, preserveExistingCcr);
 }
 
-/** #3133 fast-path planner: build the ingest plan for a session whose
- *  stored tail is a VERIFIED trusted prefix — the sessions row's watermark
- *  names the absolute seq backing the LAST tail message at save time, and
- *  `trustedTailSeqs` is that save's persisted tailSeqs (same transaction
- *  wrote both, so they cannot disagree). Soundness of skipping rows 0..L-1:
- *  every one of them was part of the tail that set the watermark (rows
- *  written by that save), and the probe pins slot L-1 to row `watermark`
- *  with nothing above it — so this save only has to append tail[L..] at
- *  watermark+1, watermark+2, … Only messages PAST the trusted prefix pay
- *  stringify+hash; given the same log, finishPlan() emits every row family
- *  byte-identical to planIngest's. The store-state equivalence holds under
- *  a strict-append precondition (#4182): no message in tail[L..] may
- *  carry an ALREADY-STORED identity (msg_id + content_hash). The planner
- *  cannot see stored prefix identities — that is the point of skipping
- *  them — so a resent/replayed message (#3661-class: content-derived ids
- *  mean a resend IS the same identity) is appended as a fresh placeholder
- *  slot, and the RAW PLAN diverges from planIngest, which dedups it onto
- *  its existing seq via seqByIdentity. That divergence is by design,
- *  neutralized at the store layer: UnifiedStore.ingestSession's delta
- *  branch probes every new message's identity against the messages table
- *  inside its transaction (the strictly-append guard behind
- *  UNIQUE(session_id, msg_id, content_hash), SQLite + MySQL) and refuses
- *  the whole plan on any hit; the caller then runs the exact full path,
- *  whose dedup makes the COMMITTED store state equal to a pure full
- *  ingest's anyway. Cost of a violation: one refused delta attempt + one
- *  redundant full write — never wrong rows.
+/** #3133: a watermark identifies the last persisted row, not the whole
+ * transcript. A host may edit, splice or reorder interior messages while
+ * leaving both ends intact. Probe the ends cheaply, then hash the ordered
+ * incoming prefix as part of the same scan that prepares its next proof.
+ * The store compares this proof AND the pointer list under the writer lock.
+ * A mismatch (including a pre-upgrade row without a proof) falls through
+ * to a full identity remap. Only the boundary and new messages require
+ * row serialization. Reading mutable prefix fields is linear in their size.
  *
- *  A second, intra-plan facet of the #4182 divergence stays open: two NEW
- *  byte-identical messages inside the same tail share ONE content-derived
- *  identity, so both pass the stored-identity probe above; the UNIQUE
- *  constraint then silently skips the second insert, leaving its tailSeqs
- *  slot pointing at nothing — the read view drops that entry for one save
- *  cycle. The next save self-heals: the boundary probe finds no row at the
- *  new watermark, refuses the delta, and the exact full path re-dedups.
- *  Bounded and unusual-input-only; closing it (an intra-plan seen-set in
- *  the store guard) changes fallback behavior and is a separate decision.
- *
- *  Returns null (→ full ingest) when: a pluginSnapshot is present (its
- *  entries may dedup against the trusted prefix and renumber the log),
- *  the tail is absent or not longer than the trusted prefix (shrunk /
- *  rewound / folded-in-place), or the boundary identity disagrees with the
- *  tail slot at L-1 (edited/deleted/re-minted history). Interior edits
- *  BELOW the boundary are the watermark design's accepted trade-off — they
- *  never mis-attribute, only leave stale rows, and the sampled verify
- *  digest is the backstop. Exception (#3919): the HEAD slot (index 0) is
- *  additionally probed via `head` (id-only, zero serialization cost — core
- *  ids are content-derived, so a rewrite changes the id) so prefix rewrites
- *  fail the delta immediately instead of riding it for ≤ VERIFY_EVERY_
- *  INGESTS saves; deeper same-id byte drift below the boundary stays the
- *  sampled backstop's job. */
+ * The plan is tentative: stored and intra-batch collisions with existing
+ * identities also force full remapping in UnifiedStore.ingestSession.
+ * The anchor-only WS path supplies no old slots and has its own contract
+ * in planAnchoredDelta. It cannot certify a subsequent full resend. */
 export function planIngestDelta(
     session: LegacySessionLike,
     watermark: number,
@@ -405,15 +368,7 @@ export function planIngestDelta(
         }
         boundaryProbeIdentity = probeIdentity;
     }
-    // #3919 head probe: the positional assumption covers the whole trusted
-    // prefix, but historically only its LAST slot was vouched for — a
-    // rewrite of an older message below the boundary rode the delta until
-    // the sampled verify cleared the watermark ≤ VERIFY_EVERY_INGESTS saves
-    // later (in full mode those stale bytes could even be served from the
-    // index). Id-only compare: core ids are content-derived, so a rewrite
-    // changes the id at zero serialization cost per save; mismatch fails
-    // soft to the exact full path. Deeper same-id byte drift below the
-    // boundary stays the sampled backstop's job (trade-off unchanged).
+    // Optional cheap rejection before building the ordered prefix proof.
     if (head !== undefined && head !== null && trustedLen > 1 && tail[0].id !== head.msgId) return null;
     const byRawRef = session.state.messageRefs.byRaw;
     const log: LogEntry[] = [];
@@ -450,7 +405,7 @@ export function planIngestDelta(
     // holes included — folding removes log positions from the middle); the
     // delta path skips remapPlanToAbsolute by construction.
     const tailSeqs = [...trustedTailSeqs, ...appended];
-    const plan = finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs, preserveExistingCcr);
+    const plan = finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs, preserveExistingCcr, trustedLen);
     if (boundaryProbeIdentity !== undefined) plan.boundaryProbeIdentity = boundaryProbeIdentity;
     return plan;
 }
@@ -503,7 +458,7 @@ export function planAnchoredDelta(
     // #4804 anchored delta appends RAW tail messages onto the unified raw
     // transcript: tail_json MUST record tailFolded: false even if the resident
     // in-memory `session.lastMessages` had been folded between turns.
-    return finishPlan({ ...session, lastMessagesFolded: false }, byRawRef, log, pluginSnapshotSeqs, tailSeqs, preserveExistingCcr);
+    return finishPlan({ ...session, lastMessages: undefined, lastMessagesFolded: false }, byRawRef, log, pluginSnapshotSeqs, tailSeqs, preserveExistingCcr);
 }
 
 /** #7474 window re-anchor planner: the pf-window lane persists only the
@@ -566,6 +521,7 @@ function finishPlan(
     pluginSnapshotSeqs: number[] | null,
     tailSeqs: number[] | null,
     preserveExistingCcr?: boolean,
+    prefixLength?: number,
 ): IngestPlan {
     // Ref ledger: verbatim, ordered by the persisted map's key order.
     // Ghost ids (dead refs) have rows here and nowhere else — by design.
@@ -732,6 +688,7 @@ function finishPlan(
     // each in state_fields (see splitKstate).
     const { column: kstateColumn, rows: stateFields } = splitKstate(MERGE_STATE_FIELDS, kstateRaw);
 
+    const proof = session.lastMessages?.length ? transcriptDigests(session.lastMessages, prefixLength) : undefined;
     const sessionRow: SessionRow = {
         sessionId: session.id,
         // #4390: fork lineage into the unified row — the envelope's
@@ -762,14 +719,14 @@ function finishPlan(
         statsJson: JSON.stringify(session.stats),
         metadataJson: JSON.stringify(session.metadata),
         kstateJson: JSON.stringify(kstateColumn),
-        tailJson: JSON.stringify({ pluginSnapshotSeqs, tailSeqs, tailFolded: session.lastMessagesFolded === true }),
+        tailJson: JSON.stringify({ pluginSnapshotSeqs, tailSeqs, tailDigest: proof?.full, tailFolded: session.lastMessagesFolded === true }),
         // #6785 step 6: slim envelope — the column keeps key→hash only; the
         // original bytes live in the CAS behind ccr_entries and are re-fetched
         // on read (byte-identical by construction).
         ccrJson: session.contentStore && preserveExistingCcr !== true ? JSON.stringify(slimCcrEnvelope(session.contentStore)) : null,
     };
 
-    return { session: sessionRow, messages, blocks, deadRefs, refs, ccrEntries, stateFields, pluginSnapshotSeqs, tailSeqs };
+    return { ...(proof?.prefix ? { expectedPrefix: proof.prefix } : {}), session: sessionRow, messages, blocks, deadRefs, refs, ccrEntries, stateFields, pluginSnapshotSeqs, tailSeqs };
 }
 
 /** Rebuilds the legacy load view from unified rows alone. */

@@ -84,7 +84,7 @@ export class BlobCasStore {
         fileRelpath: string | null | undefined,
     ): Buffer {
         if (storageKind === "inline") {
-            if (!inlineData) return Buffer.alloc(0);
+            if (!inlineData) throw new Error("[storage-v2] missing inline blob bytes");
             const raw = Buffer.isBuffer(inlineData)
                 ? inlineData
                 : Buffer.from(inlineData.buffer, inlineData.byteOffset, inlineData.byteLength);
@@ -92,10 +92,9 @@ export class BlobCasStore {
         }
         if (storageKind === "file" && fileRelpath) {
             const abs = path.join(this.blobsDir, fileRelpath);
-            if (!existsSync(abs)) return Buffer.alloc(0);
             return decryptBytes(readFileSync(abs), this.encryptionKey);
         }
-        return Buffer.alloc(0);
+        throw new Error("[storage-v2] missing joined blob or file path");
     }
 
     /** Store bytes idempotently and return their raw 32-byte digest key. */
@@ -150,8 +149,11 @@ export class BlobCasStore {
 
     has(hash: Buffer | Uint8Array | string): boolean {
         const key = normalizeHash(hash);
-        const row = this.db.prepare("SELECT 1 AS ok FROM blobs WHERE hash = ?").get(key) as { ok: number } | undefined;
-        return row !== undefined;
+        const row = this.db.prepare("SELECT storage_kind, file_relpath, inline_data IS NOT NULL AS present FROM blobs WHERE hash = ?")
+            .get(key) as { storage_kind: string; file_relpath: string | null; present: number } | undefined;
+        if (!row) return false;
+        if (row.storage_kind === "inline") return row.present === 1;
+        return row.storage_kind === "file" && !!row.file_relpath && existsSync(path.join(this.blobsDir, row.file_relpath));
     }
 
     get(hash: Buffer | Uint8Array | string): Buffer | null {
@@ -161,7 +163,7 @@ export class BlobCasStore {
             .get(key) as BlobRow | undefined;
         if (!row) return null;
         if (row.storage_kind === "inline") {
-            if (!row.inline_data) return Buffer.alloc(0);
+            if (!row.inline_data) return null;
             const raw = Buffer.isBuffer(row.inline_data)
                 ? row.inline_data
                 : Buffer.from(row.inline_data.buffer, row.inline_data.byteOffset, row.inline_data.byteLength);
@@ -179,7 +181,8 @@ export class BlobCasStore {
             .prepare("SELECT storage_kind, file_relpath FROM blobs WHERE hash = ?")
             .get(key) as { storage_kind: string; file_relpath: string | null } | undefined;
         if (!row || row.storage_kind !== "file" || !row.file_relpath) return null;
-        return path.join(this.blobsDir, row.file_relpath);
+        const abs = path.join(this.blobsDir, row.file_relpath);
+        return existsSync(abs) ? abs : null;
     }
 
     /** Mark-and-sweep GC: deletes every `blobs` row not referenced by any
