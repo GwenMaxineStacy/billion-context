@@ -115,9 +115,13 @@ const XAI_RESPONSE_MISSING = /Response with id=\S+ not found/;
 
 function continuationRejected(error: JsonObject, status: unknown): boolean {
     if (error.code === "previous_response_not_found") return true;
-    if (status === 400 && (error.code === undefined || error.code === "invalid_request_error")) return true;
     const message = error.message;
-    if (status === 400 && isLateControlFrameError(error)) return true;
+    // Only replay on evidence that the continuation itself was rejected.
+    // A schema, model or control-frame error is unchanged by a full replay.
+    if (status === 400 && (error.code == null || error.code === "invalid_request_error" || error.code === "invalid_request")) {
+        if (error.param != null) return error.param === "previous_response_id";
+        if (typeof message === "string" && /\bprevious_response_id\b/i.test(message)) return true;
+    }
     return error.type === "api_error" && typeof message === "string" && XAI_RESPONSE_MISSING.test(message);
 }
 

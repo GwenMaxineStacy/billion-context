@@ -360,6 +360,35 @@ test("negative #2658: google framing paste while history is intact does NOT reba
     }
 });
 
+for (const google of [false, true]) {
+    test(`dsh: a fresh native checkpoint and an old quoted tag stay native on ${google ? "Google" : "Anthropic"}`, async () => {
+        const rig = google ? await startGoogleRig() : await startAnthropicRig();
+        const conv = "dshc-quoted-" + (google ? "gem" : "ant");
+        const quote = seedText(12) + ' quoted <bili-snapshot v1 conv="old"/>';
+        const body = (texts: string[], replay: boolean) => {
+            const isAssistant = (i: number) => replay ? i === 2 : i % 2 === 1;
+            return google ? {
+                model: MODEL_GOOGLE, generationConfig: { maxOutputTokens: 8192 },
+                contents: texts.map((text, i) => ({ role: isAssistant(i) ? "model" : "user", parts: [{ text }] })),
+            } : {
+                model: MODEL_ANTHROPIC, max_tokens: 8192, stream: true,
+                messages: texts.map((content, i) => ({ role: isAssistant(i) ? "assistant" : "user", content })),
+            };
+        };
+        try {
+            await seedAndFold(rig, conv, body(Array.from({ length: 14 }, (_, i) => i === 12 ? quote : seedText(i)), false));
+            const r = await fetch(rig.url, {
+                method: "POST", headers: dshHeaders(conv),
+                body: JSON.stringify(body([checkpointText(), quote, seedText(13)], true)),
+            });
+            assert.equal(r.status, 200);
+            await r.text();
+            assertRebased(conv, rig);
+            assert.notEqual(getSession(conv)!.metadata.dshAuthoredCheckpointLanded, true);
+        } finally { await rig.close(); }
+    });
+}
+
 test("negative #2658: google decimated history WITHOUT checkpoint framing stays on the existing paths", async () => {
     const rig = await startGoogleRig();
     const conv = "dshc-gem-nomarker";

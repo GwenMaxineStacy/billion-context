@@ -22,7 +22,7 @@ function completedFrame(id: string, output: Item[]): string {
     });
 }
 
-async function upstream() {
+async function upstream(failure?: Item) {
     const seen: Item[] = [];
     const server = http.createServer((_req, res) => { res.writeHead(404).end(); });
     const wss = new WebSocketServer({ server });
@@ -32,7 +32,7 @@ async function upstream() {
             const request = JSON.parse(raw.toString()) as Item;
             seen.push(request);
             if (typeof request.previous_response_id === "string") {
-                peer.send(JSON.stringify({
+                peer.send(JSON.stringify(failure ?? {
                     error: {
                         message: `gRPC error: Response with id=${request.previous_response_id} not found`,
                         type: "api_error",
@@ -54,6 +54,38 @@ async function upstream() {
         url: `http://127.0.0.1:${port}/v1/responses`,
         close: () => new Promise<void>(resolve => { wss.close(); server.close(() => resolve()); }),
     };
+}
+
+for (const [name, frame, retry] of [
+    ["bad schema", { type: "error", status: 400, error: { code: "invalid_request_error", param: "tools[0].parameters", message: "invalid schema" } }, false],
+    ["untyped invalid model", { status: 400, error: { message: "model is not available" } }, false],
+    ["conflicting structured evidence", { status: 400, error: { param: "tools", code: "invalid_request_error", message: "invalid schema property previous_response_id" } }, false],
+    ["explicit context error", { type: "error", status: 400, error: { code: "context_length_exceeded", message: "shorten the input or use previous_response_id" } }, false],
+    ["bad control frame", { type: "error", status: 400, error: { code: "invalid_request", message: "expected a response.create frame" } }, false],
+    ["typed unsupported continuation", { type: "error", status: 400, error: { code: "invalid_request_error", param: "previous_response_id", message: "unsupported" } }, true],
+    ["untyped stale id", { status: 400, error: { message: "invalid previous_response_id" } }, true],
+] as const) {
+    test(`delta 400 recovers only from a continuation error: ${name}`, { timeout: 15000 }, async () => {
+        const fake = await upstream(frame);
+        const transport = new ResponsesWsUpstream();
+        const send = (input: Item[]) => transport.fetch(fake.url, {
+            method: "POST", body: JSON.stringify({ model: "grok-4", input }), signal: AbortSignal.timeout(10000),
+        });
+        try {
+            await (await send([user("one")])).json();
+            const full = [user("one"), assistant("ok-1"), user("two")];
+            const second = await send(full);
+            assert.equal(fake.seen[1]?.previous_response_id, "resp_xai_1");
+            assert.equal(fake.seen.length, retry ? 3 : 2);
+            assert.equal(second.status, retry ? 200 : 400);
+            const response = await second.json() as Item;
+            if (retry) assert.deepEqual(fake.seen[2]?.input, full);
+            else assert.deepEqual(response.error, frame.error);
+        } finally {
+            transport.close();
+            await fake.close();
+        }
+    });
 }
 
 test("x.ai untyped response-not-found envelope resends the full request", { timeout: 15000 }, async () => {

@@ -25,9 +25,7 @@ import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeq
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../compress-breaker.js";
-import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
-import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
-import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
+import { absorbAbortedTurnGrowth, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, retrieveToolsFor } from "../compress-tool.js";
 import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
@@ -57,7 +55,7 @@ import { refreshIncomingImageIndexFromCores } from "../image-restore.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { reconcilePostTurnCompaction, reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./compaction-lifecycle.js";
+import { reconcileDshCheckpoint, reconcilePostTurnCompaction, reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./compaction-lifecycle.js";
 import { evaluateNudgePolicy, resolveInitialTakeoverConfig } from "./nudge-policy.js";
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
@@ -551,27 +549,14 @@ export async function prepareResponses(
         if ((codexLane || dshLane) && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
             const localGap = foldCoverage(coveredBeforeLocalCompact, canonicalMsgs.map((m) => m.id));
-            // #2621: pre-turn ref map for the dsh novelty gate — a freshly-landed
-            // checkpoint is a NEW id; historical quotes/replays hit old ids.
-            const knownIdsBeforeLocalCompact = new Set(Object.keys(session.state.messageRefs.byRaw));
-            // Never mistake bili's own echoed forge handoff (`echoReplaced`) for
-            // an irreversible native Codex compaction that wipes active blocks.
-            const codexHit = codexLane && !echoReplaced && carriesCodexLocalCompactionSummary(canonicalMsgs);
-            const dshHit = dshLane && (carriesDshLocalCompactionSummary(canonicalMsgs, knownIdsBeforeLocalCompact) || carriesBiliSnapshotCheckpoint(canonicalMsgs, knownIdsBeforeLocalCompact));
-            const dshAuthored = dshLane && carriesBiliSnapshotCheckpoint(canonicalMsgs, knownIdsBeforeLocalCompact);
-            if (localGap && (codexHit || dshHit)) {
+            // Use the same pre-turn ids for checkpoint novelty and authorship.
+            if (dshLane && localGap && reconcileDshCheckpoint(session, canonicalMsgs, new Set(Object.keys(session.state.messageRefs.byRaw)), log, localGap)) {
+                responsesRebased = true;
+            } else if (localGap && codexLane && !echoReplaced && carriesCodexLocalCompactionSummary(canonicalMsgs)) {
                 const missing = localGap.expected - localGap.matched;
-                const minMissing = dshHit ? DSH_LOCAL_COMPACTION_MIN_MISSING : CODEX_LOCAL_COMPACTION_MIN_MISSING;
-                if (missing >= minMissing && missing * 2 >= localGap.expected) {
-                    if (dshHit) {
-                        // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
-                        if (dshAuthored) session.metadata.dshAuthoredCheckpointLanded = true;
-                        recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
-                        log(dshAuthored ? "info" : "warn", `[${sessionId}] dsh ${dshAuthored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${localGap.matched}/${localGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${dshAuthored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
-                    } else {
-                        recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
-                        log("warn", `[${sessionId}] codex local auto-compaction detected (${localGap.matched}/${localGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372)`);
-                    }
+                if (missing >= CODEX_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= localGap.expected) {
+                    recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
+                    log("warn", `[${sessionId}] codex local auto-compaction detected (${localGap.matched}/${localGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372)`);
                     markNativeCompactionBoundary(session);
                     reconcileNativeCompactionBoundary(session);
                     responsesRebased = true;
@@ -1121,6 +1106,13 @@ export async function prepareResponses(
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
         if (err instanceof EgressInvariantFaultError) throw err;
+        // An anchored request only carries the new tail. A failed transform
+        // cannot fall through to the full-body pass-through below, even
+        // when the failure came from an unexpected transcript read error.
+        if (wsAnchoredPayload(req)) {
+            log("warn", `[${sessionId}] anchored transform failed (${err instanceof Error ? err.name : "unknown"}); refusing partial input`);
+            throw new SnapshotAnchorFallbackError("anchor-transform-failed");
+        }
         egressTurnRecorded = false;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];

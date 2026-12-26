@@ -255,10 +255,9 @@ export class SessionRepository {
             // Its plugin snapshot, however, is replaced by this save.
             ...(session.pluginSnapshot || preserveRawMessages ? { pluginSnapshot: session.pluginSnapshot ?? null } : {}),
             ...(session.lastMessagesFolded && !session.lastMessagesMediaSpilled && session.lastMessages?.length
-                ? { foldedTail: session.lastMessages } : {}),
+                ? { foldedTail: session.lastMessages, lastMessagesFolded: true } : {}),
             ...(Object.keys(orphanBlockContents).length > 0 ? { orphanBlocks: orphanBlockContents } : {}),
             ...(contentStoreMeta ? { contentStoreMeta } : {}),
-            ...(session.lastMessagesFolded ? { lastMessagesFolded: true } : {}),
         };
 
         const res = this.engine.commitTurn({
@@ -410,7 +409,7 @@ export class SessionRepository {
         const state = mergeState(mergedInput);
 
         // The v1 message table is an intern pool, not a serialized tail.
-        const tail = domains.tail as { tailSeqs?: number[] | null; pluginSnapshotSeqs?: number[] | null } | undefined;
+        const tail = domains.tail as { tailSeqs?: number[] | null; tailFolded?: boolean; pluginSnapshotSeqs?: number[] | null } | undefined;
         const stamps = domains.messageTimestamps as Record<number, number> | undefined;
         const messages = new Map<number, CoreMessage>();
         for (const m of loaded.messages) {
@@ -424,11 +423,17 @@ export class SessionRepository {
             if (!message) throw new Error(`[storage-v2] missing message ${sessionId}/${rid}`);
             return message;
         });
-        const migratedTail = tail && "tailSeqs" in tail;
-        // An idle fold is only a fallback if no authoritative raw rows exist.
-        const lastMessages = migratedTail
+        // Keep each view's provenance with its bytes. An idle save may
+        // replace foldedTail without changing either the v1 pointers or
+        // the raw v2 rows. A plugin-only intern pool is not a raw tail.
+        const migrated = tail && "tailSeqs" in tail;
+        const retained = migrated
             ? (tail.tailSeqs ? resolve(tail.tailSeqs) : undefined)
-            : messages.size ? [...messages.values()] : domains.foldedTail as CoreMessage[] | undefined;
+            : messages.size ? [...messages.values()] : undefined;
+        const lastMessages = retained ?? (domains.foldedTail as CoreMessage[] | undefined);
+        const folded = retained !== undefined
+            ? migrated && tail.tailFolded === true
+            : !!lastMessages?.length && domains.lastMessagesFolded === true;
         const pluginSnapshot = "pluginSnapshot" in domains
             ? (domains.pluginSnapshot as CoreMessage[] | null) ?? undefined
             : tail?.pluginSnapshotSeqs ? resolve(tail.pluginSnapshotSeqs) : undefined;
@@ -470,7 +475,7 @@ export class SessionRepository {
             ccrReconcilePending: true,
             ...(lastMessages ? { lastMessages } : {}),
             ...(pluginSnapshot ? { pluginSnapshot } : {}),
-            ...(domains.lastMessagesFolded === true && (migratedTail || !messages.size) ? { lastMessagesFolded: true } : {}),
+            ...(folded ? { lastMessagesFolded: true } : {}),
             ...(contentStore ? { contentStore } : {}),
             inFlight: 0,
             persisted: true,

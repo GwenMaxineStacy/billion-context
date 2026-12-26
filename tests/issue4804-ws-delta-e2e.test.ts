@@ -358,6 +358,33 @@ test("Responses history judge accounts for exact generated absorb instructions a
     }
 });
 
+test("a read error while rebuilding a delta never sends a prefixless request or commits a checkpoint", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    try {
+        await f.probe();
+        const id = String(completed(await f.turn([user("before-read-fault")])).id);
+        const store = getStore()!;
+        const before = f.rows.length;
+        let reads = 0;
+        const original = store.unifiedMessageRows;
+        store.unifiedMessageRows = () => { reads++; throw new Error("injected transcript reader failure"); };
+        let refused: Item[];
+        try {
+            refused = await f.continueTurn(id, [user("after-read-fault")]);
+        } finally { store.unifiedMessageRows = original; }
+        assert.ok(reads > 0);
+        assert.equal(f.rows.length, before, "the partial conversation cannot reach the upstream");
+        const error = refused.find(e => e.type === "error");
+        assert.equal(error?.status, 400, JSON.stringify(refused));
+        assert.equal((error.error as Item).code, "previous_response_not_found");
+        const again = await f.continueTurn(id, [user("second attempt")]);
+        assert.equal(again.find(e => e.type === "error")?.status, 400);
+        assert.equal(f.rows.length, before, "the stale checkpoint is gone");
+        completed(await f.turn([user("before-read-fault"), { type: "message", role: "assistant", content: [{ type: "output_text", text: "restored-echo" }] }, user("after-read-fault")]));
+        assert.ok(orderedIn(f.rows.at(-1)!, "before-read-fault", "restored-echo", "after-read-fault"));
+    } finally { await f.close(); }
+});
+
 test("#4804: an unknown checkpoint id gets the standard 400 and the full replay recovers losslessly", { timeout: 30000 }, async () => {
     const f = await fixture();
     try {

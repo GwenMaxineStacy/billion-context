@@ -26,11 +26,16 @@ import {
     isCodexHost,
 } from "../codex-compact.js";
 import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
+import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
+import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import {
     applyCompactionArchive,
+    coveredRealHistoryIds,
     detectUnannouncedHistoryRewrite,
+    foldCoverage,
     markCompactionBoundary,
     markDirty,
+    markNativeCompactionBoundary,
     reconcileNativeCompactionBoundary,
     resetSessionCompression,
     type Session,
@@ -110,6 +115,28 @@ export function shouldPreserveStateOnEmptyTurn(
     if (renderMsgs.length > 0 || originalMsgs.length > 0 || alreadyRebased) return false;
     if (session.state.blocks.some((b) => b.active)) return true;
     return Array.isArray(session.lastMessages) && session.lastMessages.length > 0;
+}
+
+// The coverage test, the novelty test and the author must refer to the
+// same input. A quoted tag on a retained message proves nothing about
+// the new checkpoint that displaced the missing part of the fold.
+export function reconcileDshCheckpoint(
+    session: Session,
+    incoming: readonly CoreMessage[],
+    knownBefore: ReadonlySet<string>,
+    log: (level: string, msg: string) => void,
+    gap = foldCoverage(coveredRealHistoryIds(session.state.blocks), incoming.map(m => m.id)),
+): boolean {
+    if (!gap) return false;
+    const missing = gap.expected - gap.matched;
+    if (missing < DSH_LOCAL_COMPACTION_MIN_MISSING || missing * 2 < gap.expected) return false;
+    const authored = carriesBiliSnapshotCheckpoint(incoming, knownBefore);
+    if (!authored && !carriesDshLocalCompactionSummary(incoming, knownBefore)) return false;
+    if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
+    recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${gap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+    log(authored ? "info" : "warn", `[${session.id}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${gap.matched}/${gap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+    markNativeCompactionBoundary(session);
+    return reconcileNativeCompactionBoundary(session);
 }
 
 interface PostTurnRewriteInput {

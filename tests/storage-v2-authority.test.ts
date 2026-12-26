@@ -327,6 +327,72 @@ test("v2 JSONL and a standalone backup include new bytes after migration", async
     assert.match((await runStorageRepairCommand({ dir })).text, /v2/);
 });
 
+test("an idle view cannot relabel a retained raw v1 tail as folded after migration", t => {
+    const { dir } = fixture(t, store => {
+        const s = createSession("raw-before-v2");
+        s.lastMessages = [msg("B"), msg("A"), msg("B")];
+        s.pluginSnapshot = [msg("A"), msg("E"), msg("C")];
+        store.ingestSession(planIngest(s as unknown as LegacySessionLike));
+    });
+    const repo = SessionRepository.open(dir);
+    try {
+        const s = repo.loadSession("raw-before-v2")!;
+        assert.deepEqual(s.lastMessages?.map(m => m.id), ["B", "A", "B"]);
+        assert.notEqual(s.lastMessagesFolded, true);
+        s.lastMessagesFolded = true;
+        s.lastMessages = [msg("idle")];
+        repo.saveSession(s);
+        const loaded = repo.loadSession(s.id)!;
+        assert.deepEqual(loaded.lastMessages?.map(m => m.id), ["B", "A", "B"]);
+        assert.notEqual(loaded.lastMessagesFolded, true, "raw rows remain writable");
+        loaded.lastMessages = [msg("next")];
+        repo.saveSession(loaded);
+        assert.deepEqual(repo.loadSession(s.id)?.lastMessages?.map(m => m.id), ["next"]);
+    } finally { repo.close(); }
+});
+
+test("a plugin-only v1 pool does not shadow an idle view or masquerade as a raw tail", t => {
+    const { dir } = fixture(t, store => {
+        const s = createSession("plugin-before-v2");
+        s.pluginSnapshot = [msg("plugin-only")];
+        store.ingestSession(planIngest(s as unknown as LegacySessionLike));
+    });
+    const repo = SessionRepository.open(dir);
+    try {
+        const s = repo.loadSession("plugin-before-v2")!;
+        assert.equal(s.lastMessages, undefined);
+        s.lastMessagesFolded = true;
+        s.lastMessages = [msg("idle")];
+        repo.saveSession(s);
+        const loaded = repo.loadSession(s.id)!;
+        assert.deepEqual(loaded.lastMessages, s.lastMessages);
+        assert.equal(loaded.lastMessagesFolded, true);
+        loaded.lastMessagesMediaSpilled = true;
+        repo.saveSession(loaded);
+        const spilled = repo.loadSession(s.id)!;
+        assert.equal(spilled.lastMessages, undefined);
+        assert.notEqual(spilled.lastMessagesFolded, true);
+        assert.deepEqual(spilled.pluginSnapshot?.map(m => m.id), ["plugin-only"]);
+    } finally { repo.close(); }
+});
+
+test("replacing a regrown tail retires only the displaced rows, even after rid diverges from position", t => {
+    const { dir } = fixture(t);
+    const repo = SessionRepository.open(dir);
+    try {
+        const s = createSession("regrown");
+        for (const ids of ["ABCD", "AB", "ABXY", "ABZY", "ABZY"]) {
+            s.lastMessages = Array.from(ids, id => msg(id));
+            repo.saveSession(s);
+            assert.deepEqual(repo.loadSession(s.id)?.lastMessages, s.lastMessages);
+        }
+        const all = repo.engine.db.prepare("SELECT msgid, retired_at FROM session_messages WHERE session_id = ? ORDER BY rid")
+            .all(s.id) as Array<{ msgid: string; retired_at: number | null }>;
+        assert.deepEqual(all.filter(row => row.retired_at !== null).map(row => row.msgid), ["C", "D", "X"]);
+        assert.equal(all.length, 7);
+    } finally { repo.close(); }
+});
+
 test("unchanged sparse rows retain their place beside a replaced message", (t) => {
     const { dir } = fixture(t);
     const repo = SessionRepository.open(dir);
