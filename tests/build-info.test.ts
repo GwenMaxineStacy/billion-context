@@ -11,10 +11,8 @@ import type { PinRecord } from "../src/update-pin.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distEntry = path.join(root, "dist", "index.js");
-// ci.yml runs `npm test` BEFORE `npm run build` — the two end-to-end tests
-// below need a built dist, so they skip when absent (same convention as
-// writeDshClientShim's "tests running before a build" no-op). The unit-level
-// BUILD_COMMIT tests still run everywhere.
+// The CI runner builds and stamps dist before the parallel phase. A direct
+// source-only test invocation can still lack a build.
 
 test("BUILD_COMMIT resolves to a short hash (dev checkout) or explicit unknown", () => {
     // In this repo's test environment the source tree IS a git checkout, so the
@@ -83,7 +81,9 @@ test("--version prints semver plus commit, then build time and channel", { skip:
     assert.match(lines[0], /^\d+\.\d+\.\d+ \([0-9a-f]{7,12}(-dirty)?\)$|^unknown$/);
     assert.ok(lines[0].startsWith(`${VERSION} `), `line 1 must lead with ${VERSION}: ${r.stdout}`);
     // Line 2: build time, stamped by scripts/write-build-info.mjs at build.
-    assert.ok(lines[1]?.startsWith("built "), `missing built line: ${r.stdout}`);
+    const stamp = JSON.parse(fs.readFileSync(path.join(root, "dist", "build-info.json"), "utf8"));
+    assert.ok(stamp.builtAt, "build must stamp the bundled entry");
+    assert.equal(lines[1]?.trimEnd(), buildLine(stamp), `missing or stale built line: ${r.stdout}`);
     // Line 3: where this copy came from (npm registry / git source / local).
     assert.ok(lines[2]?.startsWith("channel "), `missing channel line: ${r.stdout}`);
 });

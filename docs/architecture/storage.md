@@ -15,7 +15,7 @@ Each shared SQLite handle keeps its writer claim until process exit, including h
 
 ## Which bytes survive
 
-A fresh schema v12 `index.db` has three core tables and five egress tables. Enabling legacy projections adds twelve tables. Debug logging can add `egress_debug`. Opening an existing database preserves its tables. A session row alone cannot certify a complete transcript. Only use a verified message projection for a WS checkpoint or to release resident media. A separate verified image export can supply the original bytes.
+A fresh schema v12 `index.db` has three core tables and five egress tables. Enabling legacy projections adds twelve tables. Enabling egressPlane adds `egress_debug`, bringing the default count to nine with the plane enabled and twenty with it disabled. The separate v2 `bili.db` schema has twelve STRICT tables. Opening an existing database preserves its tables. A session row alone cannot certify a complete transcript. Only use a verified message projection for a WS checkpoint or to release resident media. A separate verified image export can supply the original bytes.
 
 To verify a folded snapshot, apply kernel pruning to the stored raw tail before aligning the newest retained messages. A generated summary must match exactly and can be matched only once. Missing rows and changed content still fail verification.
 

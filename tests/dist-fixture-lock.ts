@@ -8,7 +8,7 @@ import path from "node:path";
 // same path <packageRoot>/dist/agent/pi.js: the "-e injected" tests create an
 // empty stub when the checkout has no build, and the "refuses" tests rename
 // the file away (or rm it) to force absence. scripts/run-ci-tests.mjs runs
-// files with --test-concurrency 4 and the CI test job never builds dist/, so
+// files with --test-concurrency 4, so even with a prebuilt dist
 // the two files routinely overlap: one test's rename/rm lands inside a
 // concurrent test's runLaunch window, its fs.existsSync(piExt) check misses,
 // the -e injection is skipped, and the assertion fails (flaky red on PR

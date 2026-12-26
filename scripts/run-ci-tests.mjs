@@ -177,6 +177,11 @@ if (shard) {
 const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
 console.log("[ci-tests] pretest (kernel + pi-subagents build)");
 execFileSync(npmCmd, ["run", "pretest"], { cwd: root, stdio: "inherit", shell: process.platform === "win32" });
+// Build the CLI and its provenance together before any parallel test can
+// observe dist/. A standalone tsup from one suite cleans the stamp and
+// previously left the next suite (or a whole-phase retry) with a bare CLI.
+console.log("[ci-tests] build proxy and stamp once for the whole shard");
+execFileSync(npmCmd, ["run", "build:proxy"], { cwd: root, stdio: "inherit", shell: process.platform === "win32" });
 
 // Loader chain the suites depend on (storage-baseline preload #2671/#2803,
 // hermetic data roots #5107, CI zone-slot ports #3182, then tsx). Shared by

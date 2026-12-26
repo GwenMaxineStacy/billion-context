@@ -76,6 +76,17 @@ function anthropicImageMsg(id: string, b64: string, mediaType = "image/png"): Bi
     return { id, role: "user", contentType: "text", text: "[image]", rawAnthropicBlock: { type: "image", source: { type: "base64", media_type: mediaType, data: b64 } } };
 }
 
+test("text-only histories stay on the original arrays in both egress passes", async () => {
+    const { ctx } = ctxFor("rescale-text-only");
+    const items = Array.from({ length: 4096 }, (_, i) => ({
+        type: "message" as const, role: "user" as const,
+        content: [{ type: "input_text" as const, text: "history " + i }],
+    }));
+    const messages = responsesToCoreWithToolImages({ input: items }).msgs;
+    assert.ok(await applyImageRescalePass(messages, ctx) === messages, "core no-op must preserve the list");
+    assert.ok(await applyImageRescaleItems(items, ctx) === items, "wire no-op must preserve the list");
+});
+
 test("big image shrunk: anthropic standalone gets copied block + adjacent note message", async () => {
     const { session, ctx } = ctxFor("s-anth");
     session.state.messageRefs.byRaw["msg_img_1"] = "m12345";

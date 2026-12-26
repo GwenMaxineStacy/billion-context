@@ -9,6 +9,7 @@ import {
     REF_FLOOR_RAW_ID,
     reserveRefsThrough,
     resetSessionCompression,
+    snapshotMessages,
 } from "../src/session.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
@@ -177,9 +178,12 @@ test("orphan_blocks journal: trimmed resident blockContents do not trigger [dive
             session.blockContents.set("b1", { one: null, full: { text: "post-rebase b1 original", count: 1 } });
             session.state.messageRefs.byRaw["h_post_1"] = "m78418";
             session.state.messageRefs.byRef["m78418"] = "h_post_1";
-            session.lastMessages = [
+            // The 21st idle save left a folded resident view. The first raw
+            // request after a rebase replaces both the view and its provenance.
+            snapshotMessages(session, [
                 { id: "h_post_1", role: "user", contentType: "text", text: "post-rebase turn" },
-            ];
+            ]);
+            assert.equal(session.lastMessagesFolded, false);
 
             for (let i = 22; i <= 41; i++) {
                 session.stats.requests = i;
@@ -197,6 +201,9 @@ test("orphan_blocks journal: trimmed resident blockContents do not trigger [dive
         try {
             const orphans = db.prepare("SELECT block_id FROM orphan_blocks WHERE session_id = ?").all(session.id) as { block_id: string }[];
             assert.deepEqual(orphans, [], "resetSessionCompression must sweep stale pre-rebase orphan_blocks rows");
+            const live = db.prepare("SELECT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq")
+                .all(session.id) as { msg_id: string }[];
+            assert.deepEqual(live.map(row => row.msg_id), ["h_post_1"], "rebase stores the new raw tail, never the previous generation");
         } finally {
             db.close();
         }

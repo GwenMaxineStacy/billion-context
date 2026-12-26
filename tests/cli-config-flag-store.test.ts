@@ -43,8 +43,7 @@ const RELOCATED = path.join(ROOT, "relocated");
 const REPO = path.resolve(import.meta.dirname, "..");
 const ENTRY = path.join(REPO, "dist", "index.js");
 
-// The CI test job does not pre-build root dist (only kernel/ + pi-subagents/
-// pretest parity); build on demand like port-zone-live / claude-native.
+// Standalone runs may start without the stamped CI build.
 let distBuiltOnce = false;
 function ensureDistBuilt(): void {
     if (distBuiltOnce || existsSync(ENTRY)) return;

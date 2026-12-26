@@ -707,26 +707,28 @@ async function rescaleBareSidecar(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
  *  No-op (same array) when the feature is disabled or nothing qualifies. */
 export async function applyImageRescalePass(messages: BiliMessage[], ctx: RescaleCtx): Promise<BiliMessage[]> {
     if (!imageRescaleEnabled()) return messages;
-    const mapped = await Promise.all(
-        messages.map(async (m): Promise<BiliMessage[]> => {
-            // STRUCTURAL LOOP GUARD: a acp_read_original_image result carries the
-            // original bytes by design — re-shrinking it would recreate the #3266
-            // read→resend→re-shrink cycle. Zero state: the marker is the tool
-            // name on the message itself.
-            if (m.toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return [m];
-            let handled: BiliMessage[] | undefined;
+    // A recovery replay may carry hundreds of thousands of text messages.
+    // Never allocate a promise and a one-element array per message. Keep
+    // at most one decode live here and copy only at the first actual edit.
+    let out: BiliMessage[] | undefined;
+    for (let index = 0; index < messages.length; index++) {
+        const m = messages[index]!;
+        let handled: BiliMessage[] | undefined;
+        // Originals returned by the tool must survive the next encode (#3266).
+        if (m.toolName !== READ_ORIGINAL_IMAGE_TOOL_NAME) {
             if (m.rawAnthropicBlock !== undefined) handled = await rescaleAnthropic(m, ctx);
             else if (Array.isArray(m.rawGoogleParts)) handled = await rescaleGoogle(m, ctx);
             else if (m.rawResponseImagePart !== undefined) handled = await rescaleResponseImagePart(m, ctx);
             else if (m.rawResponsesItem !== undefined) handled = await rescaleResponsesItem(m, ctx);
             else if (m.rawOpenaiContentParts !== undefined || m.rawOpenaiContent !== undefined) handled = await rescaleOpenaiParts(m, ctx);
             else if (m.imageBase64 !== undefined) handled = await rescaleBareSidecar(m, ctx);
-            return handled ?? [m];
-        }),
-    );
-    const out: BiliMessage[] = [];
-    for (const group of mapped) out.push(...group);
-    return out;
+        }
+        if (handled) {
+            out ??= messages.slice(0, index);
+            for (const next of handled) out.push(next);
+        } else out?.push(m);
+    }
+    return out ?? messages;
 }
 
 // ---------------------------------------------------------------------------
@@ -806,76 +808,76 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
             nameByCallId.set(i.call_id, i.name);
         }
     }
-    return await Promise.all(
-        items.map(async (item) => {
-            const i = asPart(item);
-            // Structural loop guard, item form: an output answering a
-            // acp_read_original_image call carries the original image by design.
-            if (i && (i.type === "function_call_output" || i.type === "custom_tool_call_output")
-                && typeof i.call_id === "string"
-                && nameByCallId.get(i.call_id) === READ_ORIGINAL_IMAGE_TOOL_NAME) {
-                return item;
-            }
-            // Loop carrier message for acp_read_original_image: the original image
-            // rides an ephemeral user message (no call_id); exempt it structurally
-            // by its text marker so a re-request never shrinks the original again.
-            if (i?.type === "message" && Array.isArray(i.content)
-                && i.content.some((part) => {
-                    const p = asPart(part);
-                    return p?.type === "input_text" && typeof p.text === "string" && p.text.startsWith("[bili] 原图");
-                })) {
-                return item;
-            }
-            // Image-bearing shapes on the Responses wire: user/message items
-            // (content array) and tool outputs (output array — see
-            // responsesToolImageParts, which models both).
-            const partsKey = i?.type === "message" ? "content" : i?.type === "function_call_output" || i?.type === "custom_tool_call_output" ? "output" : undefined;
-            if (partsKey !== undefined && i !== undefined && Array.isArray(i[partsKey])) {
-                const parts = i[partsKey] as unknown[];
-                const callId = partsKey === "output" && typeof i.call_id === "string" ? i.call_id : undefined;
-                let ordinal = 0;
-                const partResults = await Promise.all(
-                    parts.map(async (part, index) => {
-                        const p = asPart(part);
-                        const next = asPart(parts[index + 1]);
-                        const alreadyAnnotated = next?.type === "input_text"
-                            && typeof next.text === "string"
-                            && next.text.startsWith("[bili][resized]");
-                        if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
-                            const d = parseDataUrl(p.image_url);
-                            if (d?.base64) ordinal++;
-                            if (d?.base64 && !alreadyAnnotated && !(partsKey === "output" && matchesOriginalImageReceipt(d.base64, parts))) {
-                                const slot = lookup?.(d.mediaType, d.base64, ordinal, callId);
-                                if (lookup && !slot) return [part];
-                                const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
-                                if (r) {
-                                    // The index may have been refreshed or pruned during encoding.
-                                    if (slot && (ctx.session.incomingImageIndex?.get(slot.ref)?.[slot.imgIndex - 1] !== slot.entry
-                                        || !spillAvailable(slot.entry))) return [part];
-                                    const ref = slot?.ref;
-                                    logCompression(ctx, ref, r);
-                                    return [
-                                        { ...p, image_url: `data:${r.mime};base64,${r.base64}` },
-                                        { type: "input_text", text: noteFor(ctx, ref, r, slot?.imgIndex) },
-                                    ];
-                                }
-                            }
+    // Keep occurrence counters and image lookups in wire order. Each copy
+    // below is made lazily, so even mixed histories skip text-only allocations.
+    let out: unknown[] | undefined;
+    for (let pos = 0; pos < items.length; pos++) {
+        const item = items[pos];
+        const i = asPart(item);
+        // Structural loop guard, item form: an output answering a
+        // acp_read_original_image call carries the original image by design.
+        if (i && (i.type === "function_call_output" || i.type === "custom_tool_call_output")
+            && typeof i.call_id === "string"
+            && nameByCallId.get(i.call_id) === READ_ORIGINAL_IMAGE_TOOL_NAME) {
+            continue;
+        }
+        // Loop carrier message for acp_read_original_image: the original image
+        // rides an ephemeral user message (no call_id); exempt it structurally
+        // by its text marker so a re-request never shrinks the original again.
+        if (i?.type === "message" && Array.isArray(i.content)
+            && i.content.some((part) => {
+                const p = asPart(part);
+                return p?.type === "input_text" && typeof p.text === "string" && p.text.startsWith("[bili] 原图");
+            })) {
+            continue;
+        }
+        // Image-bearing shapes on the Responses wire: user/message items
+        // (content array) and tool outputs (output array — see
+        // responsesToolImageParts, which models both).
+        const partsKey = i?.type === "message" ? "content" : i?.type === "function_call_output" || i?.type === "custom_tool_call_output" ? "output" : undefined;
+        if (partsKey !== undefined && i !== undefined && Array.isArray(i[partsKey])) {
+            const parts = i[partsKey] as unknown[];
+            const callId = partsKey === "output" && typeof i.call_id === "string" ? i.call_id : undefined;
+            let changed: unknown[] | undefined;
+            let ordinal = 0;
+            for (let index = 0; index < parts.length; index++) {
+                const part = parts[index];
+                const p = asPart(part);
+                const next = asPart(parts[index + 1]);
+                const alreadyAnnotated = next?.type === "input_text"
+                    && typeof next.text === "string"
+                    && next.text.startsWith("[bili][resized]");
+                if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
+                    const d = parseDataUrl(p.image_url);
+                    if (d?.base64) ordinal++;
+                    if (d?.base64 && !alreadyAnnotated && !(partsKey === "output" && matchesOriginalImageReceipt(d.base64, parts))) {
+                        const slot = lookup?.(d.mediaType, d.base64, ordinal, callId);
+                        if (lookup && !slot) { changed?.push(part); continue; }
+                        const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
+                        if (r) {
+                            // The index may have been refreshed or pruned during encoding.
+                            if (slot && (ctx.session.incomingImageIndex?.get(slot.ref)?.[slot.imgIndex - 1] !== slot.entry
+                                || !spillAvailable(slot.entry))) { changed?.push(part); continue; }
+                            const ref = slot?.ref;
+                            logCompression(ctx, ref, r);
+                            changed ??= parts.slice(0, index);
+                            changed.push(
+                                { ...p, image_url: `data:${r.mime};base64,${r.base64}` },
+                                { type: "input_text", text: noteFor(ctx, ref, r, slot?.imgIndex) },
+                            );
+                            continue;
                         }
-                        return [part];
-                    }),
-                );
-                let any = false;
-                const changed: unknown[] = [];
-                for (let index = 0; index < partResults.length; index++) {
-                    const group = partResults[index]!;
-                    if (group.length > 1 || group[0] !== parts[index]) any = true;
-                    changed.push(...group);
+                    }
                 }
-                if (any) return { ...i, [partsKey]: changed };
+                changed?.push(part);
             }
-            return item;
-        }),
-    );
+            if (changed) {
+                out ??= items.slice();
+                out[pos] = { ...i, [partsKey]: changed };
+            }
+        }
+    }
+    return out ?? items;
 }
 
 // ---------------------------------------------------------------------------

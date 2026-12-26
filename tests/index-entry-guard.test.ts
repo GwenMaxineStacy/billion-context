@@ -19,8 +19,7 @@ import { rmrf } from "./tmp-rm.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 
-// CI runs `npm test` before `npm run build`; exercise the BUILT entry (the
-// file hosts actually import) and build on demand when dist/ is absent.
+// CI builds the CLI before parallel tests. Allow standalone execution too.
 /** #3182 family: a STALE dist is worse than a missing one — the test then
  * exercises last week's product code and "fails" on fixes that exist (the
  * #3044 marked-replacement hang was exactly this). Rebuild when any src/

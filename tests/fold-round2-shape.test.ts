@@ -18,6 +18,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
+import { closeServers } from "./server-close-guard.js";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -96,7 +97,7 @@ test("#1592 chat fold round-2 renders the next turn's shape (no run separators, 
         log: false, debug: false, passthrough: false, autoUpdate: false,
         mitm: { enabled: false, domains: [] },
     } as never as ProxyOptions);
-    await once(server, "listening");
+    if (!server.listening) await once(server, "listening");
     const port = (server.address() as { port: number }).port;
     const url = `http://127.0.0.1:${port}/bili/http://127.0.0.1:${upPort}/v1/chat/completions`;
 
@@ -127,8 +128,7 @@ test("#1592 chat fold round-2 renders the next turn's shape (no run separators, 
             hist.push({ role: "tool", tool_call_id: `call_t${t}`, content: `total 8\n` + FILLER(200 + t, 9) });
         }
     } finally {
-        server.close(); server.closeIdleConnections?.(); upstream.close(); upstream.closeIdleConnections?.();
-        await Promise.allSettled([once(server, "close"), once(upstream, "close")]);
+        await closeServers([server, upstream], "fold-round2-shape");
     }
 
     // 1. coverage: enough bodies, at least two folds

@@ -914,7 +914,7 @@ function pushAll<T>(target: T[], items: readonly T[]): void {
 export function patchResponsesInput(
   projection: ResponsesProjection,
   messages: CoreMessage[],
-  renderToolResult?: (message: CoreMessage) => ResponseInputItem | undefined,
+  toolResults?: ReadonlyMap<CoreMessage, ResponseInputItem>,
 ): string | ResponseInputItem[] {
   if (projection.stringInput) {
     const original = projection.msgs.find(
@@ -934,7 +934,7 @@ export function patchResponsesInput(
         ? projection.stringInput.original
         : (next.text ?? "");
     }
-    return coreToResponses(messages, projection.customToolCallIds, renderToolResult);
+    return coreToResponses(messages, projection.customToolCallIds, toolResults);
   }
   const sourceById = new Map(
     projection.msgs.map((message) => [message.id, message]),
@@ -958,7 +958,7 @@ export function patchResponsesInput(
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]!;
     if (sourceById.has(message.id)) continue;
-    const generated = coreToResponses([message], projection.customToolCallIds, renderToolResult);
+    const generated = coreToResponses([message], projection.customToolCallIds, toolResults);
     if (generated.length === 0) continue;
     const target = nextSlotTarget[index]!;
     let bucket = insertions.get(target);
@@ -1028,7 +1028,7 @@ export function patchResponsesInput(
     const source = sourceById.get(slot.coreId);
     const next = nextById.get(slot.coreId);
     if (source && next) {
-      const override = next.contentType === "tool-result" ? renderToolResult?.(next) : undefined;
+      const override = next.contentType === "tool-result" ? toolResults?.get(next) : undefined;
       out.push(override ?? patchOriginalItem(slot.original, source, next));
     }
   });
@@ -1040,7 +1040,7 @@ export function patchResponsesInput(
 export function coreToResponses(
   messages: CoreMessage[],
   customToolCallIds: Set<string> = new Set(),
-  renderToolResult?: (message: CoreMessage) => ResponseInputItem | undefined,
+  toolResults?: ReadonlyMap<CoreMessage, ResponseInputItem>,
 ): ResponseInputItem[] {
   const out: ResponseInputItem[] = [];
   // #3642: canonical granularity splits one user item into one core per
@@ -1362,7 +1362,7 @@ export function coreToResponses(
     } else if (message.role === "tool") {
       // Render at this exact occurrence, before a copy severs raw object
       // identity. A call_id can be absent or re-used elsewhere in the log.
-      const override = renderToolResult?.(message);
+      const override = toolResults?.get(message);
       if (override) {
         out.push(override);
         continue;

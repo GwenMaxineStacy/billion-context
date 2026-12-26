@@ -28,7 +28,7 @@ const liveSkip = LIVE ? undefined : "set ACP_TEST_CLAUDE_NATIVE=1 (live proxy e2
 const root = path.resolve(import.meta.dirname, "..");
 const distCli = path.join(root, "dist", "index.js");
 
-// CI's test step runs before `npm run build` — build on demand.
+// Build on demand for a standalone invocation without the CI prebuild.
 /** #3182 family: a STALE dist is worse than a missing one — the test then
  * exercises last week's product code and "fails" on fixes that exist (the
  * #3044 marked-replacement hang was exactly this). Rebuild when any src/

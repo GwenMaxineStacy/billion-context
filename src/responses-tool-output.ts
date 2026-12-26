@@ -271,10 +271,23 @@ function groupUnboundSplitUserMessages(projection: ResponsesProjection, messages
     return out;
 }
 
+// Decode image-bearing results in the host. Give the pure wire codec only
+// data, keyed by the exact occurrence after grouping (call ids can repeat).
+function toolImageOverrides(messages: readonly CoreMessage[]): ReadonlyMap<CoreMessage, ResponseInputItem> | undefined {
+    let items: Map<CoreMessage, ResponseInputItem> | undefined;
+    for (const message of messages) {
+        if (message.contentType !== "tool-result") continue;
+        const item = rebuildToolImages(message);
+        if (item) (items ??= new Map()).set(message, item);
+    }
+    return items;
+}
+
 export function patchResponsesInputWithToolImages(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
     const voiced = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
     const bound = boundProjection(projection, voiced);
-    const input = patchResponsesInput(bound, groupUnboundSplitUserMessages(bound, voiced), rebuildToolImages);
+    const grouped = groupUnboundSplitUserMessages(bound, voiced);
+    const input = patchResponsesInput(bound, grouped, toolImageOverrides(grouped));
     return typeof input === "string" ? input : mergeAdjacentConfigurationUpdates(input);
 }
 
@@ -303,7 +316,7 @@ export function coreToResponsesWithToolImages(messages: CoreMessage[], customToo
     };
     const flushBatch = (): void => {
         if (batch.length === 0) return;
-        pushAll(out, coreToResponses(batch, customToolCallIds, rebuildToolImages));
+        pushAll(out, coreToResponses(batch, customToolCallIds, toolImageOverrides(batch)));
         batch = [];
     };
     for (const message of systemToUser(messages, (m) => isRenderedSummaryMessage(m))) {

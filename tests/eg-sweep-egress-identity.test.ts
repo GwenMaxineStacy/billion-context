@@ -1,10 +1,9 @@
 /**
  * eg 系列扫尾 (proposal discussions/7735, KDD #25) — the four fixes land as
  * ONE sweep:
- *   1. egress-mode table creation gate: a fresh eg-mode database gets EXACTLY
- *      the core trio (sessions/session_ext/kv_store) plus the four egress
- *      tables — none of the 12 legacy tables; a later open with the gate off
- *      converges them back in (probe-first, nothing ever dropped);
+ *   1. The core trio and five egress tables are always present. The plane
+ *      gate adds egress_debug, and legacyTables controls twelve more.
+ *      Reopening with a different setting adds tables without dropping any.
  *   2. the minimal identity row: the first armed request lands a sessions
  *      row (first row already carries metadata.egressAuthority=true) BEFORE
  *      the egress append and before any flush — idempotent per-turn upsert,
@@ -68,10 +67,10 @@ const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow"
 const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
 
 // ---------------------------------------------------------------------------
-// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 20)
+// A1: vary the legacy projection independently of the plane gate.
 // ---------------------------------------------------------------------------
 
-test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 12 back in", () => {
+test("A1: no legacy projection and plane off creates eight tables, then a legacy open adds twelve", () => {
     const dir = mkdtempSync(join(testRoot, "a1-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
@@ -84,6 +83,26 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
         assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
     } finally {
+        db.close();
+        rmBestEffort(dir);
+    }
+});
+
+test("A1c: plane on creates egress_debug and plane off preserves it while adding legacy tables", () => {
+    const saved = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    const dir = mkdtempSync(join(testRoot, "a1c-"));
+    const { db } = openSqliteDatabase(join(dir, "index.db"));
+    try {
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+        migrateSchema(db, { legacyTables: false });
+        const planeTables = [...EG_CORE_TABLES, "egress_debug"].sort();
+        assert.deepEqual(tablesOf(db), planeTables);
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+        migrateSchema(db, { legacyTables: true });
+        assert.deepEqual(tablesOf(db), [...planeTables, ...LEGACY_TABLES].sort());
+    } finally {
+        if (saved === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = saved;
         db.close();
         rmBestEffort(dir);
     }

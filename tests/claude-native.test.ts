@@ -1601,10 +1601,7 @@ async function rmHome(home: string): Promise<void> {
     }
 }
 
-// CI runs `npm test` BEFORE `npm run build` (ci.yml step order) — this test
-// exercises the BUILT artifact (the hook command claude actually runs), so
-// build on demand when dist/ is absent (tsup ~1s; dev checkouts usually
-// already have dist/ from a prior build).
+// CI stamps the proxy once per shard. Direct source runs may need to build it.
 /** #3182 family: a STALE dist is worse than a missing one — the test then
  * exercises last week's product code and "fails" on fixes that exist (the
  * #3044 marked-replacement hang was exactly this). Rebuild when any src/

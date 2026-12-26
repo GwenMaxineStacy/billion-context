@@ -37,7 +37,7 @@
 <path d="M685 358h30m-8 -7l8 7 -8 7" fill="none" stroke="#0e695d" stroke-width="2"/>
 <text x="815" y="365" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">+12 if legacy</text>
 <path d="M915 358h30m-8 -7l8 7 -8 7" fill="none" stroke="#0e695d" stroke-width="2"/>
-<text x="1045" y="365" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">+1 if debug</text>
+<text x="1045" y="365" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">+1 if plane on</text>
 </g>
 <g>
 <rect x="32" y="417" width="1136" height="80" rx="10" fill="#ffffff" stroke="#d6dfe8"/>

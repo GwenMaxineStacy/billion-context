@@ -304,10 +304,8 @@ class UpstreamRecorder {
 
 let rootDistEnsured = false;
 
-/** House pattern (tests/index-entry-guard.test.ts): CI runs tests before the
- *  package `npm run build`, so exercise the BUILT entry and build on demand
- *  when dist/ is absent or stale relative to src/. kernel/pi-subagents dists
- *  come from ci-pretest-cache (CI runs it via `npm run pretest`). */
+/** Direct invocations may not have run the CI prebuild. Check the kernel
+ *  and refresh a missing or stale CLI before exercising the built entry. */
 function ensureRootDist(): void {
     if (rootDistEnsured) return;
     rootDistEnsured = true;
