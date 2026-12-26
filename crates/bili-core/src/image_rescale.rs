@@ -11,13 +11,16 @@ use fast_image_resize::{images::Image, FilterType, PixelType, ResizeAlg, ResizeO
 use image::codecs::bmp::BmpEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder};
+use image::{ExtendedColorType, ImageEncoder, ImageReader, Limits};
 use rayon::prelude::*;
+use std::io::Cursor;
 
 const RESCALE_TRIGGER_BYTES: usize = 100 * 1024;
 const KEEP_RATIO: f64 = 0.8;
 const JPEG_QUALITY: u8 = 80;
 const PNG_HEAVY_BYTES: usize = 200 * 1024;
+const MAX_DECODE_EDGE: u32 = 16_384;
+const MAX_DECODE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RescaleRequest {
@@ -91,7 +94,33 @@ pub fn rescale_image(mime: &str, bytes: &[u8], max_dim: u32) -> Option<RescaleOu
         return None;
     }
 
-    let decoded = image::load_from_memory(bytes).ok()?;
+    // Probe header dimensions and enforce strict decode + RGBA8 expansion
+    // limits before decoding, preventing Gray8/1-bit bombs from expanding 4x
+    // inside `.to_rgba8()` across Rayon workers.
+    let probe_dims = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    let (pw, ph) = probe_dims;
+    if pw == 0 || ph == 0 || pw > MAX_DECODE_EDGE || ph > MAX_DECODE_EDGE {
+        return None;
+    }
+    let rgba_bytes = (pw as u64).checked_mul(ph as u64)?.checked_mul(4)?;
+    if rgba_bytes > MAX_DECODE_RGBA_BYTES {
+        return None;
+    }
+
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_RGBA_BYTES);
+    reader.limits(limits);
+
+    let decoded = reader.decode().ok()?;
     let rgba_img = decoded.to_rgba8();
     let ow = rgba_img.width();
     let oh = rgba_img.height();

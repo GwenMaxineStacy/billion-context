@@ -89,20 +89,26 @@ interface RescaledImage {
 interface EncodeCacheEntry {
     pending: Promise<RescaledImage | null>;
     bytes: number;
+    settled: boolean;
 }
 const encodeCache = new Map<string, EncodeCacheEntry>();
 let encodeCacheBytes = 0;
 let encodeCacheByteLimit = ENCODE_CACHE_MAX_BYTES;
 
 function trimEncodeCache(): void {
-    while (encodeCache.size > ENCODE_CACHE_MAX) {
-        const oldest = encodeCache.entries().next().value;
-        if (oldest === undefined) break;
-        encodeCache.delete(oldest[0]);
-        encodeCacheBytes -= oldest[1].bytes;
+    // Skip genuinely in-flight encodes (!entry.settled) so concurrent callers
+    // keep sharing one encode, while still enforcing ENCODE_CACHE_MAX on
+    // settled null (0-byte) failures so failed encodes cannot grow unbounded.
+    if (encodeCache.size > ENCODE_CACHE_MAX) {
+        let excess = encodeCache.size - ENCODE_CACHE_MAX;
+        for (const [hash, entry] of encodeCache) {
+            if (excess <= 0) break;
+            if (!entry.settled) continue;
+            encodeCache.delete(hash);
+            encodeCacheBytes -= entry.bytes;
+            excess--;
+        }
     }
-    // Pending encodes have no retained output yet. Keep their de-duplication
-    // entries while releasing the oldest completed payloads under pressure.
     for (const [hash, entry] of encodeCache) {
         if (encodeCacheBytes <= encodeCacheByteLimit) break;
         if (entry.bytes === 0) continue;
@@ -112,11 +118,16 @@ function trimEncodeCache(): void {
 }
 
 function cacheEncode(hash: string, pending: Promise<RescaledImage | null>): Promise<RescaledImage | null> {
-    const entry: EncodeCacheEntry = { pending, bytes: 0 };
+    const entry: EncodeCacheEntry = { pending, bytes: 0, settled: false };
     entry.pending = pending.then(result => {
+        entry.settled = true;
         // A cleared/evicted encode must not account bytes against a newer
         // entry with the same key, or resurrect itself after cache reset.
-        if (encodeCache.get(hash) !== entry || result === null) return result;
+        if (encodeCache.get(hash) !== entry) return result;
+        if (result === null) {
+            trimEncodeCache();
+            return result;
+        }
         const bytes = result.base64.length; // base64 is ASCII: one byte per character
         if (bytes > encodeCacheByteLimit) {
             // Serve the caller but retain no oversized result; smaller useful
@@ -128,6 +139,10 @@ function cacheEncode(hash: string, pending: Promise<RescaledImage | null>): Prom
         encodeCacheBytes += bytes;
         trimEncodeCache();
         return result;
+    }, err => {
+        entry.settled = true;
+        if (encodeCache.get(hash) === entry) encodeCache.delete(hash);
+        throw err;
     });
     encodeCache.set(hash, entry);
     trimEncodeCache();
@@ -168,6 +183,9 @@ interface PendingNativeRescale {
     reject: (err: unknown) => void;
 }
 
+const NATIVE_BATCH_MAX_ITEMS = 16;
+const NATIVE_BATCH_MAX_BYTES = 64 * 1024 * 1024;
+
 let pendingNativeRescales: PendingNativeRescale[] = [];
 let nativeBatchScheduled = false;
 
@@ -185,31 +203,51 @@ function scheduleNativeBatchRescale(
                 const batch = pendingNativeRescales;
                 pendingNativeRescales = [];
                 nativeBatchScheduled = false;
-                native
-                    .rescaleImagesBatchAsync(batch.map((b) => ({ mime: b.mime, data: b.data, maxDim: b.maxDim })))
-                    .then((outputs) => {
-                        for (let i = 0; i < batch.length; i++) {
-                            const r = outputs[i];
-                            if (!r) {
-                                batch[i]!.resolve(null);
-                            } else {
-                                batch[i]!.resolve({
-                                    base64: r.data.toString("base64"),
-                                    width: r.width,
-                                    height: r.height,
-                                    origWidth: r.origWidth,
-                                    origHeight: r.origHeight,
-                                    origBytes: r.origBytes,
-                                    newBytes: r.newBytes,
-                                    mime: r.mime,
-                                    fresh: true,
-                                });
+                // Partition into bounded chunks (<=16 images / <=64 MiB input)
+                // so cold multi-hundred-image bursts never duplicate gigabytes
+                // onto the Rust heap simultaneously, and guard sync N-API throws.
+                const chunks: PendingNativeRescale[][] = [];
+                let cur: PendingNativeRescale[] = [];
+                let curBytes = 0;
+                for (const item of batch) {
+                    if (cur.length > 0 && (cur.length >= NATIVE_BATCH_MAX_ITEMS || curBytes + item.data.byteLength > NATIVE_BATCH_MAX_BYTES)) {
+                        chunks.push(cur);
+                        cur = [];
+                        curBytes = 0;
+                    }
+                    cur.push(item);
+                    curBytes += item.data.byteLength;
+                }
+                if (cur.length > 0) chunks.push(cur);
+                void (async () => {
+                    for (const chunk of chunks) {
+                        try {
+                            const outputs = await native.rescaleImagesBatchAsync(
+                                chunk.map((b) => ({ mime: b.mime, data: b.data, maxDim: b.maxDim })),
+                            );
+                            for (let i = 0; i < chunk.length; i++) {
+                                const r = outputs[i];
+                                if (!r) {
+                                    chunk[i]!.resolve(null);
+                                } else {
+                                    chunk[i]!.resolve({
+                                        base64: r.data.toString("base64"),
+                                        width: r.width,
+                                        height: r.height,
+                                        origWidth: r.origWidth,
+                                        origHeight: r.origHeight,
+                                        origBytes: r.origBytes,
+                                        newBytes: r.newBytes,
+                                        mime: r.mime,
+                                        fresh: true,
+                                    });
+                                }
                             }
+                        } catch (err) {
+                            for (const item of chunk) item.reject(err);
                         }
-                    })
-                    .catch((err) => {
-                        for (const item of batch) item.reject(err);
-                    });
+                    }
+                })();
             });
         }
     });
@@ -296,9 +334,15 @@ async function rescaleImage(mediaType: string, b64: string, maxDim: number): Pro
         .update(":", "utf8")
         .update(b64, "utf8")
         .digest("hex");
-    let pending = encodeCache.get(hash)?.pending;
-    const cacheHit = pending !== undefined;
-    if (!pending) {
+    const cachedEntry = encodeCache.get(hash);
+    const cacheHit = cachedEntry !== undefined;
+    let pending: Promise<RescaledImage | null>;
+    if (cachedEntry !== undefined) {
+        // True LRU: promote accessed entry to most-recently-used position.
+        encodeCache.delete(hash);
+        encodeCache.set(hash, cachedEntry);
+        pending = cachedEntry.pending;
+    } else {
         pending = cacheEncode(hash, doRescale(mime, b64, origBytes, maxDim));
     }
     const result = await pending;
@@ -443,16 +487,18 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
         for (const part of content) {
             const p = asPart(part);
             if (p?.type === "image") {
-                imgIndex += 1;
                 const src = asPart(p.source);
-                if (src?.type === "base64" && typeof src.data === "string" && !matchesOriginalImageReceipt(src.data, content)) {
-                    const r = await rescaleImage(typeof src.media_type === "string" ? src.media_type : "image/png", src.data, ctx.maxDim);
-                    if (r) {
-                        any = true;
-                        logCompression(ctx, ref, r);
-                        changed.push({ ...p, source: { ...src, media_type: r.mime, data: r.base64 } });
-                        changed.push({ type: "text", text: noteFor(ctx, ref, r, imgIndex) });
-                        continue;
+                if (src?.type === "base64" && typeof src.data === "string") {
+                    imgIndex += 1;
+                    if (!matchesOriginalImageReceipt(src.data, content)) {
+                        const r = await rescaleImage(typeof src.media_type === "string" ? src.media_type : "image/png", src.data, ctx.maxDim);
+                        if (r) {
+                            any = true;
+                            logCompression(ctx, ref, r);
+                            changed.push({ ...p, source: { ...src, media_type: r.mime, data: r.base64 } });
+                            changed.push({ type: "text", text: noteFor(ctx, ref, r, imgIndex) });
+                            continue;
+                        }
                     }
                 }
             }
@@ -474,9 +520,9 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
         for (const part of parts) {
             const p = asPart(part);
             if (p?.type === "image_url") {
-                imgIndex += 1;
                 const url = asPart(p.image_url)?.url;
                 if (typeof url === "string" && url.startsWith("data:")) {
+                    imgIndex += 1;
                     const d = parseDataUrl(url);
                     if (d) {
                         const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
@@ -566,8 +612,9 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
     if (partsKey === undefined || !Array.isArray(item[partsKey])) return undefined;
     const content = item[partsKey] as unknown[];
     const changed: unknown[] = [];
-    let first: RescaledImage | undefined;
+    let anyRescaled = false;
     let imgIndex = 0;
+    const nonToolNotes: string[] = [];
     const ref = refFor(ctx.session, m.id);
     for (const part of content) {
         const p = asPart(part);
@@ -577,7 +624,7 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
             if (d && !(toolOutput && matchesOriginalImageReceipt(d.base64, content))) {
                 const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
                 if (r) {
-                    if (!first) first = r;
+                    anyRescaled = true;
                     logCompression(ctx, ref, r);
                     changed.push({ ...p, image_url: `data:${r.mime};base64,${r.base64}` });
                     if (toolOutput) {
@@ -586,6 +633,8 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
                         // joined input_text parts — keep the note inline right
                         // beside its shrunken image without collapsing parts.
                         changed.push({ type: "input_text", text: noteFor(ctx, ref, r, imgIndex) });
+                    } else {
+                        nonToolNotes.push(noteFor(ctx, ref, r, imgIndex));
                     }
                     // For non-tool message items, NO note part inside the item:
                     // coreToResponses' verbatim condition compares the item's
@@ -598,7 +647,7 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
         }
         changed.push(part);
     }
-    if (!first) return undefined;
+    if (!anyRescaled) return undefined;
     const copy: BiliMessage = { ...m, rawResponsesItem: { ...item, [partsKey]: changed } };
     if (toolOutput) {
         const joinedText = changed
@@ -608,7 +657,7 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
             .join("\n");
         return [{ ...copy, text: joinedText }];
     }
-    const noteMsg: BiliMessage = { id: `acp_imgnote_${m.id}`, role: "user", contentType: "text", text: noteFor(ctx, ref, first) };
+    const noteMsg: BiliMessage = { id: `acp_imgnote_${m.id}`, role: "user", contentType: "text", text: nonToolNotes.join("\n") };
     return [copy, noteMsg];
 }
 

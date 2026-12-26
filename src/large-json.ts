@@ -194,7 +194,13 @@ export function estimateJsonBytesBounded(value: unknown, limit: number): number 
     let total = 0;
     const stack: unknown[] = [value];
     while (stack.length > 0) {
-        const cur = stack.pop();
+        let cur = stack.pop();
+        if (cur !== null && typeof cur === "object") {
+            const maybeToJson = (cur as { toJSON?: unknown }).toJSON;
+            if (typeof maybeToJson === "function") {
+                cur = maybeToJson.call(cur);
+            }
+        }
         if (cur === null || cur === undefined) {
             total += 4;
         } else if (typeof cur === "string") {
@@ -210,11 +216,6 @@ export function estimateJsonBytesBounded(value: unknown, limit: number): number 
             if (total > limit) return limit + 1;
             for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
         } else if (typeof cur === "object") {
-            const maybeToJson = (cur as { toJSON?: unknown }).toJSON;
-            if (typeof maybeToJson === "function") {
-                stack.push(maybeToJson.call(cur));
-                continue;
-            }
             const entries = Object.entries(cur as Record<string, unknown>);
             total += 2;
             for (let i = entries.length - 1; i >= 0; i--) {

@@ -785,7 +785,7 @@ export function imageRescaleEnabled(): boolean {
  *  a typo'd 0/16 from degenerating every image to an icon. */
 export function imageRescaleMaxDim(): number {
     const v = tIntLoose("BILI_IMAGE_RESCALE_MAX_DIM", undefined);
-    return Number.isInteger(v) && v >= 128 ? v : IMAGE_RESCALE_DEFAULT_MAX_DIM;
+    return Number.isInteger(v) && v >= 128 ? Math.min(16384, v) : IMAGE_RESCALE_DEFAULT_MAX_DIM;
 }
 
 // --- diagnostics & debug surface (was ACP_DUMP_*/BILI_DUMP_*/ACP_RENDER_NONE etc.) ---
