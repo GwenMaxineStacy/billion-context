@@ -4281,6 +4281,7 @@ export class SessionStore {
             return;
         }
         this.foldResidentTail(session);
+        this.durabilityArms.delete(session.id);
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
         this.dropResidentContentStore(session);
@@ -4901,6 +4902,7 @@ export class SessionStore {
         // #5506: the fork record is durable here (envelope or unified row) — prove its metadata
         this.noteMetaFp(session.id, record.metadata ?? {});
         this.foldResidentTail(session);
+        this.durabilityArms.delete(session.id);
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
         this.dropResidentContentStore(session);

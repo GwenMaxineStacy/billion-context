@@ -42,13 +42,15 @@ import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
-import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
+import { egressPlaneGateOn, imageRescaleMaxDim, imageRetentionMaxImages, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { serializeBodySafe } from "../large-json.js";
+import { dehydrateOlderImagesCore } from "../image-dehydrate.js";
 import { applyImageRescalePass } from "../image-rescale.js";
+import { refreshIncomingImageIndexFromCores } from "../image-restore.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectOpenaiTool, injectTool } from "./inject.js";
@@ -702,9 +704,16 @@ export async function prepareOpenai(
             attachedRetrievals = snapshotPendingRetrievals(session);
             if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
         }
+        // Rolling old-image dehydration (outbound copies only; originals stay
+        // indexed on disk for lossless acp_read_original_image restore).
+        const toolArmedForImages = imageRescaleToolArmed(session);
+        if (originalMessages.length > 0 && imageRetentionMaxImages() > 0) {
+            session.incomingImageIndex = refreshIncomingImageIndexFromCores(originalMessages, session.state, sessionId, session.incomingImageIndex);
+        }
+        const dehydratedMessages = dehydrateOlderImagesCore(processedMessages as BiliMessage[], { session, sessionId, log, toolArmed: toolArmedForImages });
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
-        const egressMessages = await applyImageRescalePass(processedMessages as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
+        const egressMessages = await applyImageRescalePass(dehydratedMessages, { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: toolArmedForImages });
         // #4166: re-voice ONLY bili's own summary carriers (isRenderedSummaryMessage).
         // Client-origin mid system/developer messages (DSH tool_addition and
         // friends) are conversation data — they re-emit verbatim through the

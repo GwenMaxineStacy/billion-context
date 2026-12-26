@@ -49,8 +49,9 @@ import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
 import { reconcilePluginFoldCallIds } from "../plugin.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
-import { egressPlaneGateOn, imageRescaleEnabled, imageRescaleMaxDim, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone } from "../knobs.js";
+import { egressPlaneGateOn, imageRescaleEnabled, imageRescaleMaxDim, imageRetentionMaxImages, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore, getStore } from "../persist.js";
+import { dehydrateOlderImagesResponsesItems } from "../image-dehydrate.js";
 import { applyImageRescaleItems } from "../image-rescale.js";
 import { refreshIncomingImageIndexFromCores } from "../image-restore.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, modelVisibleTools } from "./budget.js";
@@ -83,6 +84,7 @@ export async function prepareResponses(
     billingUpstream?: string,
     decide?: DecideConfig,
     codexTakeoverArmed = false,
+    codexTakeoverCatchupDone = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
@@ -779,6 +781,9 @@ export async function prepareResponses(
                 compactForm === "prompt" &&
                 config.modelContextLimit > 0 &&
                 uncoveredTextTokens >= config.modelContextLimit;
+            const takeoverStaleBacklog =
+                config.modelContextLimit > 0 &&
+                uncoveredTextTokens >= config.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO;
             if (promptForgeStaleBacklog && compactIntercepts && isCodexHost(req.headers)) {
                 log("warn", `[${sessionId}] codex compact (prompt form) NOT forged: unfolded history (~${uncoveredTextTokens} tok) exceeds window (${config.modelContextLimit}) — forging stale block summaries would discard unsummarized turns; forwarding through overflow-refold pipeline`);
             }
@@ -790,12 +795,15 @@ export async function prepareResponses(
                 session.state.blocks.some((b) => b.active);
             const nativeTakeoverCatchUp =
                 codexTakeoverArmed &&
+                codexTakeoverCatchupDone &&
+                !takeoverStaleBacklog &&
                 session.state.blocks.some((b) => b.active);
+            const gateReady = codexCompactGate(session, config.modelContextLimit, true);
             if (!promptForgeStaleBacklog
                 && compactIntercepts
                 && isCodexHost(req.headers)
-                && (codexCompactGate(session, config.modelContextLimit, true)
-                    || promptCaughtUpWithBlocks
+                && (gateReady
+                    || (!codexTakeoverArmed && promptCaughtUpWithBlocks)
                     || nativeTakeoverCatchUp)) {
                 const summaries = boundForgeSummaries(session.state.blocks);
                 const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
@@ -891,13 +899,12 @@ export async function prepareResponses(
         }
         rebuiltInput = patchResponsesInput(projection, laneCore);
         if (Array.isArray(rebuiltInput)) rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
-        // #3400: the Responses steady path rebuilds items from the RAW parsed
-        // input (patchOriginalItem), so BiliMessage-level modifications never
-        // reach it — rescale at item level instead. Outbound copies only.
-        // Refresh the incoming-image index against the post-processTurn refs
-        // first so newly arriving Turn-T images already resolve their mNNNNN
-        // ref (preventing Turn T size-only -> Turn T+1 armed-ref cache flip).
-        if (!isCompactionTrigger && imageRescaleEnabled() && Array.isArray(rebuiltInput)) {
+        // #3400 + rolling old-image dehydration: the Responses steady path
+        // rebuilds items from RAW parsed input, so dehydrate and rescale at
+        // item level on outbound copies only. Refresh the incoming-image index
+        // against post-processTurn refs first so Turn-T images already carry
+        // their mNNNNN ref for lossless restore and stable prefix caching.
+        if (!isCompactionTrigger && Array.isArray(rebuiltInput) && (imageRetentionMaxImages() > 0 || imageRescaleEnabled())) {
             if (originalMessages.length > 0) {
                 session.incomingImageIndex = refreshIncomingImageIndexFromCores(
                     originalMessages,
@@ -906,7 +913,25 @@ export async function prepareResponses(
                     session.incomingImageIndex,
                 );
             }
-            rebuiltInput = (await applyImageRescaleItems(rebuiltInput as unknown[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) })) as ResponseInputItem[];
+            const toolArmedForImages = imageRescaleToolArmed(session);
+            if (imageRetentionMaxImages() > 0) {
+                rebuiltInput = dehydrateOlderImagesResponsesItems(rebuiltInput as unknown[], {
+                    session,
+                    sessionId,
+                    log,
+                    toolArmed: toolArmedForImages,
+                    originalMessages,
+                }) as ResponseInputItem[];
+            }
+            if (imageRescaleEnabled()) {
+                rebuiltInput = (await applyImageRescaleItems(rebuiltInput as unknown[], {
+                    session,
+                    sessionId,
+                    log,
+                    maxDim: imageRescaleMaxDim(),
+                    toolArmed: toolArmedForImages,
+                })) as ResponseInputItem[];
+            }
         }
         // Fallback path: when the echo did NOT come back this turn (client
         // dropped it / restarted), the history-borne handoff is absent and the
@@ -1235,6 +1260,7 @@ export function prepareResponsesCompact(
     config: Config,
     log: (level: string, msg: string) => void,
     codexTakeoverArmed = false,
+    codexTakeoverCatchupDone = false,
 ): Prepared {
     ++session.stats.requests;
     // #6539 KDD #17: the msgid carriers ride the body on the PLUGIN-lane
@@ -1297,17 +1323,43 @@ export function prepareResponsesCompact(
         session.state = turn.state;
         adoptContentStore(session, turn.contentStore);
         transformOk = true;
-        if ((compactMode === "takeover" || codexTakeoverArmed) && !session.state.blocks.some((b) => b.active)) {
-            // Expose the projected messages & minted refs to handle.ts's
-            // catch-up preflight fold so `bili` folds into reversible SQLite
+        if (projection.msgs.length > 0 && imageRetentionMaxImages() > 0) {
+            session.incomingImageIndex = refreshIncomingImageIndexFromCores(projection.msgs, session.state, session.id, session.incomingImageIndex);
+        }
+        const needsCatchupFirst =
+            !gatePre &&
+            (codexTakeoverArmed || takeoverWithoutBlocks) &&
+            !codexTakeoverCatchupDone;
+        if (needsCatchupFirst) {
+            // Expose the projected messages, minted refs, and projection to
+            // handle.ts's catch-up preflight + emergency image dehydration so
+            // `bili` folds any unsummarized backlog into reversible SQLite
             // blocks first and re-enters prepareResponsesCompact to forge locally.
             return {
                 ...base,
                 originalMessages: projection.msgs,
                 processedMessages: turn.messages,
+                responsesProjection: projection,
             };
         }
-        if (!codexTakeoverArmed && !codexCompactGate(session, config.modelContextLimit, transformOk)) {
+        let uncoveredCompactTextTokens = 0;
+        if (config.modelContextLimit > 0 && projection.msgs.length > 0) {
+            const coveredIds = new Set<string>();
+            for (const b of session.state.blocks) {
+                if (!b.active) continue;
+                for (const id of b.effectiveMessageIds) coveredIds.add(id);
+            }
+            const uncovered = coveredIds.size > 0
+                ? projection.msgs.filter((m) => !coveredIds.has(m.id))
+                : projection.msgs;
+            uncoveredCompactTextTokens = estimateCoreMessages(uncovered);
+        }
+        const takeoverReadyToForge =
+            codexTakeoverArmed &&
+            codexTakeoverCatchupDone &&
+            session.state.blocks.some((b) => b.active) &&
+            !(config.modelContextLimit > 0 && uncoveredCompactTextTokens >= config.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO);
+        if (!takeoverReadyToForge && !codexCompactGate(session, config.modelContextLimit, transformOk)) {
             session.state = prevState;
             session.contentStore = prevStore;
             session.contentStoreDirty = prevStoreDirty;
@@ -1323,6 +1375,15 @@ export function prepareResponsesCompact(
             return base;
         }
         output = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(output));
+        if (imageRetentionMaxImages() > 0 && Array.isArray(output)) {
+            output = dehydrateOlderImagesResponsesItems(output as unknown[], {
+                session,
+                sessionId: session.id,
+                log,
+                toolArmed: imageRescaleToolArmed(session),
+                originalMessages: projection.msgs,
+            }) as ResponseInputItem[];
+        }
         snapshotMessages(session, projection.msgs);
         markDirty(session);
         log("info", `[${session.id}] codex compact intercepted (endpoint); forged history with ${output.length} item(s), upstream not contacted`);

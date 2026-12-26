@@ -294,8 +294,11 @@ export async function handleConfigPut(
     const hasPassthrough = Object.prototype.hasOwnProperty.call(body, "passthrough");
     const hasDsh = Object.prototype.hasOwnProperty.call(body, "dsh");
     const hasBilling = Object.prototype.hasOwnProperty.call(body, "billing");
+    const hasImageRescaleMaxDim = Object.prototype.hasOwnProperty.call(body, "imageRescaleMaxDim");
+    const hasImageRetentionMaxImages = Object.prototype.hasOwnProperty.call(body, "imageRetentionMaxImages");
+    const hasCodexCompact = Object.prototype.hasOwnProperty.call(body, "codexCompact");
     const hasFile = Object.prototype.hasOwnProperty.call(body, "file");
-    if (!hasProviders && !hasProxy && !hasMode && !hasCompress && !hasPassthrough && !hasDsh && !hasBilling && !hasFile) return sendError(res, 400, "expected providers, upstream proxy, compress, billing, passthrough, or the full config file");
+    if (!hasProviders && !hasProxy && !hasMode && !hasCompress && !hasPassthrough && !hasDsh && !hasBilling && !hasImageRescaleMaxDim && !hasImageRetentionMaxImages && !hasCodexCompact && !hasFile) return sendError(res, 400, "expected providers, upstream proxy, compress, billing, passthrough, image settings, codexCompact, or the full config file");
     // Raw whole-file save (web config card): validate the known fields exactly like the
     // structured payload, then replace the ENTIRE config — preserving unknown keys such
     // as promptPack/ccr that per-field PUTs cannot touch.
@@ -370,6 +373,23 @@ export async function handleConfigPut(
         }
         if (next.passthrough !== undefined && next.passthrough !== null && typeof next.passthrough !== "boolean") return sendError(res, 400, "passthrough must be a boolean or null");
         if (next.passthrough === true && passthroughState(process.env).source === "env") return sendError(res, 409, "passthrough is forced by the ACP_PASSTHROUGH environment variable (or --passthrough flag); unset it and restart to change here");
+        if (next.imageRescaleMaxDim !== undefined && next.imageRescaleMaxDim !== null) {
+            const d = next.imageRescaleMaxDim;
+            if (typeof d !== "number" || !Number.isInteger(d) || d < 128 || d > 16384) {
+                return sendError(res, 400, "imageRescaleMaxDim must be an integer between 128 and 16384");
+            }
+        }
+        if (next.imageRetentionMaxImages !== undefined && next.imageRetentionMaxImages !== null) {
+            const n = next.imageRetentionMaxImages;
+            if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 1000) {
+                return sendError(res, 400, "imageRetentionMaxImages must be an integer between 0 and 1000");
+            }
+        }
+        if (next.codexCompact !== undefined && next.codexCompact !== null) {
+            if (typeof next.codexCompact !== "string" || !["intercept", "takeover", "pass"].includes(next.codexCompact.trim().toLowerCase())) {
+                return sendError(res, 400, 'codexCompact must be "intercept", "takeover", or "pass"');
+            }
+        }
         // #3666: dsh.* settings were removed — whole-file saves preserve any
         // leftover dsh keys verbatim (the load path warns once that they are
         // ignored), so there is nothing to validate or reconcile here.
@@ -477,6 +497,22 @@ export async function handleConfigPut(
         return sendError(res, 400, "dsh.* settings were removed (#3651): dsh native compaction is refused unconditionally — delete the key(s) from your config");
     }
 
+    if (hasImageRescaleMaxDim) {
+        if (body.imageRescaleMaxDim !== null && (typeof body.imageRescaleMaxDim !== "number" || !Number.isInteger(body.imageRescaleMaxDim) || body.imageRescaleMaxDim < 128 || body.imageRescaleMaxDim > 16384)) {
+            return sendError(res, 400, "imageRescaleMaxDim must be an integer between 128 and 16384 (or null to reset)");
+        }
+    }
+    if (hasImageRetentionMaxImages) {
+        if (body.imageRetentionMaxImages !== null && (typeof body.imageRetentionMaxImages !== "number" || !Number.isInteger(body.imageRetentionMaxImages) || body.imageRetentionMaxImages < 0 || body.imageRetentionMaxImages > 1000)) {
+            return sendError(res, 400, "imageRetentionMaxImages must be an integer between 0 and 1000 (or null to reset)");
+        }
+    }
+    if (hasCodexCompact) {
+        if (body.codexCompact !== null && (typeof body.codexCompact !== "string" || !["intercept", "takeover", "pass"].includes(body.codexCompact.trim().toLowerCase()))) {
+            return sendError(res, 400, 'codexCompact must be "intercept", "takeover", or "pass" (or null to reset)');
+        }
+    }
+
     const config = readConfig();
     if (hasProviders) config.providers = rawProviders;
     if (hasProxy) {
@@ -496,6 +532,18 @@ export async function handleConfigPut(
         if (billing && Object.keys(billing.prices).length > 0) config.billing = billing;
         else delete config.billing;
     }
+    if (hasImageRescaleMaxDim) {
+        if (body.imageRescaleMaxDim === null) delete config.imageRescaleMaxDim;
+        else config.imageRescaleMaxDim = body.imageRescaleMaxDim;
+    }
+    if (hasImageRetentionMaxImages) {
+        if (body.imageRetentionMaxImages === null) delete config.imageRetentionMaxImages;
+        else config.imageRetentionMaxImages = body.imageRetentionMaxImages;
+    }
+    if (hasCodexCompact) {
+        if (body.codexCompact === null) delete config.codexCompact;
+        else config.codexCompact = (body.codexCompact as string).trim().toLowerCase();
+    }
     try {
         atomicWriteConfig(config);
         onChanged?.();
@@ -508,6 +556,9 @@ export async function handleConfigPut(
     if (hasCompress) changed.push("compress");
     if (hasBilling) changed.push("billing");
     if (hasPassthrough) changed.push("passthrough");
+    if (hasImageRescaleMaxDim) changed.push("imageRescaleMaxDim");
+    if (hasImageRetentionMaxImages) changed.push("imageRetentionMaxImages");
+    if (hasCodexCompact) changed.push("codexCompact");
     log("info", `[acp-web] configuration updated (${changed.join(", ") || "none"})`);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, providers: hasProviders && rawProviders ? Object.keys(rawProviders).length : undefined }));

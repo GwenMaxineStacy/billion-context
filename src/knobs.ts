@@ -779,13 +779,28 @@ export function imageRescaleEnabled(): boolean {
     return loadConfigFile().imageRescale !== false;
 }
 
-/** BILI_IMAGE_RESCALE_MAX_DIM > IMAGE_RESCALE_DEFAULT_MAX_DIM. Longest-edge
- *  target of the rescale pass (fit-inside, never upscale). Env-only by design
- *  (#3400 spec): the config file carries just the on/off key. Floor 128 keeps
- *  a typo'd 0/16 from degenerating every image to an icon. */
+/** BILI_IMAGE_RESCALE_MAX_DIM > imageRescaleMaxDim > 1600. Longest-edge target
+ *  of the rescale pass (fit-inside, never upscale). Hot-reloadable via config
+ *  file; floor 128 keeps a typo'd 0/16 from degenerating every image to an
+ *  icon. */
 export function imageRescaleMaxDim(): number {
-    const v = tIntLoose("BILI_IMAGE_RESCALE_MAX_DIM", undefined);
+    const v = tIntLoose("BILI_IMAGE_RESCALE_MAX_DIM", loadConfigFile().imageRescaleMaxDim);
     return Number.isInteger(v) && v >= 128 ? Math.min(16384, v) : IMAGE_RESCALE_DEFAULT_MAX_DIM;
+}
+
+const IMAGE_RETENTION_DEFAULT_MAX_IMAGES = 16;
+
+/** BILI_IMAGE_RETENTION_MAX_IMAGES > imageRetentionMaxImages > 16.
+ *  Maximum number of older SEEN images retained inline on the wire before
+ *  older seen images are auto-dehydrated into lossless local pointers
+ *  (`acp_read_original_image` / local spill path). Unseen trailing images
+ *  (after the last assistant turn) and `acp_read_original_image` receipts
+ *  are never dehydrated. 0 disables rolling dehydration. */
+export function imageRetentionMaxImages(): number {
+    const v = tIntLoose("BILI_IMAGE_RETENTION_MAX_IMAGES", loadConfigFile().imageRetentionMaxImages);
+    if (!Number.isInteger(v)) return IMAGE_RETENTION_DEFAULT_MAX_IMAGES;
+    if (v <= 0) return 0;
+    return Math.min(1000, v);
 }
 
 // --- diagnostics & debug surface (was ACP_DUMP_*/BILI_DUMP_*/ACP_RENDER_NONE etc.) ---

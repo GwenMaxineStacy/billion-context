@@ -19,6 +19,7 @@ import { coreToAnthropic } from "acp-kernel/wire";
 import { ABSORB_TOOL_NAME, COMPRESS_TOOL_NAME } from "../compress-tool.js";
 import { effectiveAbsorbConfig, isProxyToolFor } from "../absorb.js";
 import { drainPendingRetrievals, imageRescaleToolArmed } from "../store.js";
+import { dehydrateOlderImagesCore, dehydrateOlderImagesResponsesItems } from "../image-dehydrate.js";
 import { applyImageRescalePass, applyImageRescaleItems } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
 import { type RewriteCtx } from "../stream.js";
@@ -757,11 +758,18 @@ export async function* runCompressLoop(
     // holding what it held. Already-shrunken images hit the hash cache and
     // pass through byte-identical (deterministic encoder), so repeated calls
     // never perturb the upstream prefix cache.
-    const rescaleForEncode = async (messages: CoreMessage[]): Promise<BiliMessage[]> =>
-        applyImageRescalePass(messages as BiliMessage[], { session: ctx.session, sessionId: ctx.session.id, log: (lvl, msg) => ctx.log(`[${lvl}] ${msg}`), maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(ctx.session) });
+    const rescaleForEncode = async (messages: CoreMessage[]): Promise<BiliMessage[]> => {
+        const toolArmed = imageRescaleToolArmed(ctx.session);
+        const loopLog = (lvl: string, msg: string) => ctx.log(`[${lvl}] ${msg}`);
+        const dehydrated = dehydrateOlderImagesCore(messages as BiliMessage[], { session: ctx.session, sessionId: ctx.session.id, log: loopLog, toolArmed });
+        return applyImageRescalePass(dehydrated, { session: ctx.session, sessionId: ctx.session.id, log: loopLog, maxDim: imageRescaleMaxDim(), toolArmed });
+    };
     const rescaleResponsesBody = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
         if (ctx.protocol !== "responses" || !Array.isArray(body.input)) return body;
-        const input = await applyImageRescaleItems(body.input, { session: ctx.session, sessionId: ctx.session.id, log: (lvl, msg) => ctx.log(`[${lvl}] ${msg}`), maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(ctx.session) });
+        const toolArmed = imageRescaleToolArmed(ctx.session);
+        const loopLog = (lvl: string, msg: string) => ctx.log(`[${lvl}] ${msg}`);
+        const dehydrated = dehydrateOlderImagesResponsesItems(body.input, { session: ctx.session, sessionId: ctx.session.id, log: loopLog, toolArmed, originalMessages: ctx.messages });
+        const input = await applyImageRescaleItems(dehydrated, { session: ctx.session, sessionId: ctx.session.id, log: loopLog, maxDim: imageRescaleMaxDim(), toolArmed });
         return input === body.input ? body : { ...body, input };
     };
     const buildThreadBody = async (extra: CoreMessage[]): Promise<Record<string, unknown> | undefined> => {

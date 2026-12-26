@@ -118,7 +118,7 @@ function summaryEvent(text: string): string {
     });
 }
 
-async function withHarness(opts: { mode?: string; firstTurnTokens: number; strictCompactionIds?: boolean; firstTurnCompresses?: boolean }, fn: (h: Harness) => Promise<void>): Promise<void> {
+async function withHarness(opts: { mode?: string; firstTurnTokens: number; strictCompactionIds?: boolean; firstTurnCompresses?: boolean; failSummaries?: boolean }, fn: (h: Harness) => Promise<void>): Promise<void> {
     const bodies: string[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -127,6 +127,11 @@ async function withHarness(opts: { mode?: string; firstTurnTokens: number; stric
             const raw = Buffer.concat(chunks).toString("utf8");
             bodies.push(raw);
             if (isPreflightSummaryBody(raw)) {
+                if (opts.failSummaries) {
+                    res.writeHead(500, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ error: { message: "summary failed" } }));
+                    return;
+                }
                 res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
                 res.end(summaryEvent("CATCHUP-SUMMARY: consolidated earlier working context for native compact takeover without forwarding the compaction request; retaining task state, files, and verification details for later resumption."));
                 return;
@@ -341,7 +346,7 @@ test("e2e E2 (trigger form): intercept + ACP not keeping up (≥90%) → forward
     });
 });
 
-test("e2e E2 (trigger form): takeover + ACP not keeping up (≥90%) → not forged over stale backlog", async () => {
+test("e2e E2 (trigger form): takeover + active block ≥90% runs catch-up fold before forging, and falls back without stale forge if catch-up fails", async () => {
     await withHarness({ mode: "takeover", firstTurnTokens: 15000 }, async (h) => {
         const afterSetup = await setupCompressedSession(h);
         const s = listSessions().find((x) => x.meta.label === SESSION)!;
@@ -353,9 +358,22 @@ test("e2e E2 (trigger form): takeover + ACP not keeping up (≥90%) → not forg
         });
         assert.equal(r2.status, 200);
         const text = await r2.text();
-        assert.ok(!text.includes("fc_bili_"), "must not forge a stale summary over unsummarized backlog");
-        assert.ok(!text.includes("resp_bili_"), "must not emit a forged response id");
-        assert.ok(h.bodies.length >= afterSetup + 1, "stale-backlog takeover request reaches upstream instead of fast-path forging");
+        const forwarded = h.bodies.slice(afterSetup);
+        assert.ok(forwarded.length >= 1 && forwarded.every(isPreflightSummaryBody), "catch-up preflight ran; compaction_trigger never sent upstream");
+        assert.ok(text.includes("fc_bili_") && text.includes("CATCHUP-SUMMARY"), "forged summary includes caught-up backlog, never stale-only");
+    });
+    await withHarness({ mode: "takeover", firstTurnTokens: 15000, failSummaries: true }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+        const r2 = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...bigConversation(), { type: "compaction_trigger" }] }),
+        });
+        assert.equal(r2.status, 200);
+        const text = await r2.text();
+        assert.ok(!text.includes("fc_bili_"), "must not forge a stale summary when catch-up failed");
+        assert.ok(!text.includes("resp_bili_"), "must not emit a forged response id when catch-up failed");
+        assert.ok(h.bodies.slice(afterSetup).some((b) => b.includes("compaction_trigger")), "failed catch-up falls back to upstream compaction_trigger");
     });
 });
 
@@ -611,7 +629,7 @@ test("e2e #332 (endpoint form): intercept + gate preconditions fail → raw body
     });
 });
 
-test("e2e #332 (endpoint form): takeover + stale unsummarized backlog → raw body forwarded, no stale forge", async () => {
+test("e2e #332 (endpoint form): takeover + active block ≥90% runs catch-up fold before forging, and falls back verbatim when catch-up fails", async () => {
     await withHarness({ mode: "takeover", firstTurnTokens: 15000 }, async (h) => {
         const afterSetup = await setupCompressedSession(h);
         const before = listSessions().find((x) => x.meta.label === SESSION)!;
@@ -632,9 +650,29 @@ test("e2e #332 (endpoint form): takeover + stale unsummarized backlog → raw bo
         });
         assert.equal(r2.status, 200);
         const text = await r2.text();
-        assert.ok(!text.includes("fc_bili_"), "must not forge a stale summary over unsummarized backlog");
-        assert.equal(h.bodies.length, afterSetup + 1, "endpoint compact forwarded to upstream");
-        assert.equal(h.bodies[h.bodies.length - 1], rawBody, "upstream received the exact bytes sent");
+        const forwarded = h.bodies.slice(afterSetup);
+        assert.ok(forwarded.length >= 1 && forwarded.every(isPreflightSummaryBody), "catch-up preflight ran; /responses/compact never sent upstream");
+        assert.ok(text.includes("CATCHUP-SUMMARY"), "forged endpoint history carries caught-up block summary");
+    });
+    await withHarness({ mode: "takeover", firstTurnTokens: 15000, failSummaries: true }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+        const rawBody = JSON.stringify({
+            model: "gpt-resp",
+            stream: false,
+            session_id: SESSION,
+            instructions: "You are the test coding agent.",
+            input: bigConversation(),
+        });
+        const r2 = await fetch(h.compactUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: rawBody,
+        });
+        assert.equal(r2.status, 200);
+        const text = await r2.text();
+        assert.ok(!text.includes("fc_bili_"), "must not forge a stale summary when catch-up failed");
+        assert.ok(h.bodies.length > afterSetup, "fallback reached upstream");
+        assert.equal(h.bodies[h.bodies.length - 1], rawBody, "upstream received exact bytes on fallback");
     });
 });
 // Audit §2.2.1: a session that reaches Codex's native compact threshold with

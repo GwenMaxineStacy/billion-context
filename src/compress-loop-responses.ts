@@ -8,6 +8,7 @@ import { extractResponsesTextTriggers, MUTATING_PROXY_TOOLS } from "./compress-t
 import { log as loggerLog } from "./logger.js";
 import { drainPendingRetrievals, imageRescaleToolArmed } from "./store.js";
 import { imageRescaleMaxDim } from "./knobs.js";
+import { dehydrateOlderImagesResponsesItems } from "./image-dehydrate.js";
 import { applyImageRescaleItems } from "./image-rescale.js";
 import { executeProxyToolAsync, executeProxyToolWithLock, buildVisibilityMarker } from "./loop/core.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
@@ -198,6 +199,15 @@ export async function compressLoopResponsesJson(
             return current;
         }
         let inputItems: ResponseInputItem[] = Array.isArray(requestBody.input) ? [...requestBody.input] : [];
+        const loopToolArmed = imageRescaleToolArmed(ctx.session);
+        const loopLog = (lvl: string, msg: string) => ctx.log(`[${lvl}] ${msg}`);
+        inputItems = dehydrateOlderImagesResponsesItems(inputItems, {
+            session: ctx.session,
+            sessionId: ctx.session.id,
+            log: loopLog,
+            toolArmed: loopToolArmed,
+            originalMessages: ctx.messages,
+        }) as ResponseInputItem[];
         // #3400: the loop re-request resends the client's RAW input items (big
         // images intact) — run the same egress pass the steady path applies so
         // the upstream keeps seeing the identical downscaled bytes (the shared
@@ -205,9 +215,9 @@ export async function compressLoopResponsesJson(
         inputItems = (await applyImageRescaleItems(inputItems, {
             session: ctx.session,
             sessionId: ctx.session.id,
-            log: (lvl, msg) => ctx.log(`[${lvl}] ${msg}`),
+            log: loopLog,
             maxDim: imageRescaleMaxDim(),
-            toolArmed: imageRescaleToolArmed(ctx.session),
+            toolArmed: loopToolArmed,
         })) as ResponseInputItem[];
         if (extracted.clean.trim()) {
             inputItems.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: extracted.clean }] });

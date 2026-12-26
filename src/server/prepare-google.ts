@@ -39,9 +39,11 @@ import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generatio
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
-import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
+import { egressPlaneGateOn, imageRescaleMaxDim, imageRetentionMaxImages, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore } from "../persist.js";
+import { dehydrateOlderImagesCore } from "../image-dehydrate.js";
 import { applyImageRescalePass } from "../image-rescale.js";
+import { refreshIncomingImageIndexFromCores } from "../image-restore.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
 import { estimateCoreMessages } from "../core-estimate.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -447,9 +449,16 @@ export async function prepareGoogle(
             attachedRetrievals = snapshotPendingRetrievals(session);
             if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
         }
+        // Rolling old-image dehydration (outbound copies only; originals stay
+        // indexed on disk for lossless acp_read_original_image restore).
+        const toolArmedForImages = imageRescaleToolArmed(session);
+        if (originalMessages.length > 0 && imageRetentionMaxImages() > 0) {
+            session.incomingImageIndex = refreshIncomingImageIndexFromCores(originalMessages, session.state, sessionId, session.incomingImageIndex);
+        }
+        const dehydratedMessages = dehydrateOlderImagesCore(processedMessages as BiliMessage[], { session, sessionId, log, toolArmed: toolArmedForImages });
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
-        let egressMessages = await applyImageRescalePass(processedMessages as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
+        let egressMessages = await applyImageRescalePass(dehydratedMessages, { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: toolArmedForImages });
         // #7398 all-lanes (ruling 7439-4): the pre-injection core is captured
         // here; the egress authority seam (egress-lane-io) runs after the
         // system is assembled below, so the recorded system row is the

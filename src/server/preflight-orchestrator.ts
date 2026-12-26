@@ -1,5 +1,5 @@
 import http from "node:http";
-import { defaultPrompts, type CompressionCore, type Config, type CoreMessage } from "acp-kernel";
+import { defaultPrompts, estimateMessageMediaMass, type CompressionCore, type Config, type CoreMessage } from "acp-kernel";
 import { resignApig } from "../apig-resign.js";
 import { noteClientAbort } from "../cache-ledger.js";
 import { resolveCodexHome } from "../client-config.js";
@@ -12,7 +12,8 @@ import { AUTO_FOLD_MIN_BENEFIT_TOKENS, AUTO_FOLD_TARGET_MIN } from "../external-
 import { AUTO_FOLD_BACKOFF_MS, armAutoFoldBackoff, autoFoldEngaged, autoFoldFloor, externalQueueDroppedAll } from "../external-summary-surface.js";
 import { epochConfirmPending } from "../fold-reconcile.js";
 import { resolveImageBilling } from "../image-tokens.js";
-import { limitsMaxMessages, preflightHoldGraceMs as knobPreflightHoldGraceMs } from "../knobs.js";
+import { emergencyDehydrateSessionImages } from "../image-dehydrate.js";
+import { imageRetentionMaxImages, limitsMaxMessages, preflightHoldGraceMs as knobPreflightHoldGraceMs } from "../knobs.js";
 import { parseJsonBodySafe } from "../large-json.js";
 import { maskUrlForLog } from "../log-mask.js";
 import { describeCoreTextDuplication, preflightCompress, type PreflightDeps, type PreflightResult } from "../preflight.js";
@@ -277,9 +278,9 @@ export async function preflightCompressIfNeeded(
     // single source of truth for that size (#1493) — armFailureShrink measures
     // the same quantity so a no-usage failure can't arm lastInputTokens to raw-
     // history scale and fire preflight on a payload that actually fits.
-    const { textEstimate, overheadEstimate, imageTokens } = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
-    const measuredWire = responsesPreflightMeter(prepared, limit);
-    const wireMeter = measuredWire && measuredWire.tokens > measuredWire.fuseWindow ? measuredWire : undefined;
+    let { textEstimate, overheadEstimate, imageTokens } = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
+    let measuredWire = responsesPreflightMeter(prepared, limit);
+    let wireMeter = measuredWire && measuredWire.tokens > measuredWire.fuseWindow ? measuredWire : undefined;
     // #553: anonymous requests resolve their session by prefix affinity. After
     // an ACP compression breaks the chain hash, the client's replay mints a NEW
     // session id (a fork) whose lastInputTokens is 0 — yet it carries the full
@@ -377,33 +378,50 @@ export async function preflightCompressIfNeeded(
     // with a cross-model billing scale (currentCalibrationFactor).
     const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
     const kOrigin = session.stats.calibratedEstimateOrigin;
-    const calibratedText = applyEstimateCalibration(textEstimate + overheadEstimate, kFactor, kOrigin, currentOrigin);
-    const calibratedPayload = calibratedText + imageTokens;
-    const tokenCount = unknownBaseline
-        ? estimateCoreMessagesUpper(prepared.processedMessages) + overheadEstimate + imageTokens
-        : Math.max(baselineFloor, calibratedPayload);
-    // #1843 dual-channel accounting: the trigger runs on the TEXT channel —
-    // text vs `target − imageReserve`. Exact algebraic rewrite of the old
-    // total-view trigger: subtracting the constant reserve from both sides of
-    // max(B, T + R) >= C gives max(B − R, T) >= C − R, and flooring the
-    // baseline projection at zero only matters when C − R < 0 — a case where
-    // the old trigger fired unconditionally anyway (images alone clear the
-    // whole window). Which requests fire is unchanged; what changes is what
-    // can MOVE the decision: an image-estimate error (±15x on non-pixel-tile
-    // upstreams, #1800) can no longer arm preflight over a text payload that
-    // fits, nor keep it armed after the text has been folded down.
-    const textChannel = unknownBaseline
-        ? estimateCoreMessagesUpper(prepared.processedMessages) + overheadEstimate
-        : calibratedText;
-    const compressionTarget = compactionTakeover
-        ? Math.max(1, Math.min(baseCompressionTarget, Math.floor(Math.max(textChannel, 2) * 0.5)))
-        : baseCompressionTarget;
-    const textBudget = Math.max(0, compressionTarget - imageTokens);
-    const decisionTrigger = Math.max(Math.max(0, baselineFloor - imageTokens), textChannel);
-    const growthWorthIt = !growthArmed || imageTokens >= compressionTarget || decisionTrigger - textBudget >= AUTO_FOLD_MIN_BENEFIT_TOKENS;
-    const triggerFires = compactionTakeover
-        ? (textChannel > 0 || imageTokens > 0)
-        : (wireMeter !== undefined || growthWorthIt && (imageTokens >= compressionTarget || decisionTrigger >= textBudget));
+    const recomputeTriggerMetrics = (p: Prepared) => {
+        const bd = outboundPayloadBreakdown(p, opts, route, req.url ?? "");
+        const mw = responsesPreflightMeter(p, limit);
+        const wm = mw && mw.tokens > mw.fuseWindow ? mw : undefined;
+        const cText = applyEstimateCalibration(bd.textEstimate + bd.overheadEstimate, kFactor, kOrigin, currentOrigin);
+        const cPayload = cText + bd.imageTokens;
+        const tCount = unknownBaseline
+            ? estimateCoreMessagesUpper(p.processedMessages) + bd.overheadEstimate + bd.imageTokens
+            : Math.max(baselineFloor, cPayload);
+        const tChan = unknownBaseline
+            ? estimateCoreMessagesUpper(p.processedMessages) + bd.overheadEstimate
+            : cText;
+        const cTarget = compactionTakeover
+            ? Math.max(1, Math.min(baseCompressionTarget, Math.floor(Math.max(tChan, 2) * 0.5)))
+            : baseCompressionTarget;
+        const tBudget = Math.max(0, cTarget - bd.imageTokens);
+        const dTrig = Math.max(Math.max(0, baselineFloor - bd.imageTokens), tChan);
+        const gWorth = !growthArmed || bd.imageTokens >= cTarget || dTrig - tBudget >= AUTO_FOLD_MIN_BENEFIT_TOKENS;
+        const fires = compactionTakeover
+            ? (tChan > 0 || bd.imageTokens > 0)
+            : (wm !== undefined || (gWorth && (bd.imageTokens >= cTarget || dTrig >= tBudget)));
+        textEstimate = bd.textEstimate;
+        overheadEstimate = bd.overheadEstimate;
+        imageTokens = bd.imageTokens;
+        measuredWire = mw;
+        wireMeter = wm;
+        calibratedText = cText;
+        calibratedPayload = cPayload;
+        tokenCount = tCount;
+        textChannel = tChan;
+        compressionTarget = cTarget;
+        textBudget = tBudget;
+        decisionTrigger = dTrig;
+        triggerFires = fires;
+    };
+    let calibratedText = 0;
+    let calibratedPayload = 0;
+    let tokenCount = 0;
+    let textChannel = 0;
+    let compressionTarget = baseCompressionTarget;
+    let textBudget = 0;
+    let decisionTrigger = 0;
+    let triggerFires = false;
+    recomputeTriggerMetrics(prepared);
     // #2283 sub-defect 2: pair upstream billing with the same-payload local estimate on
     // EVERY request (not only when preflight triggers) — the offline data source for the
     // chars/4 deviation distribution behind the #2273 RC2 calibration decision.
@@ -436,6 +454,45 @@ export async function preflightCompressIfNeeded(
         }
     }
     if (limit <= 0 || !model || !triggerFires) return prepared;
+    // Emergency zero-LLM-cost old-image dehydration: when historical seen
+    // images alone exceed 35% of the window (e.g. 50-200 screenshots re-exposed
+    // after a WS reconnect), advance the dehydration watermark to keep only the
+    // newest <=4 seen images and rebuild before spending LLM preflight rounds.
+    const retentionMax = imageRetentionMaxImages();
+    if (
+        retentionMax > 0 &&
+        imageTokens > Math.floor(limit * 0.35) &&
+        prepared.originalMessages.length > 0 &&
+        !prepared.sidePassthrough
+    ) {
+        const emergencyKeep = Math.min(retentionMax, 4);
+        const dehydrated = await runWithStateLock(() =>
+            emergencyDehydrateSessionImages(session, prepared.originalMessages, emergencyKeep, log),
+        );
+        if (dehydrated.advanced) {
+            const rebuilt = await runWithStateLock(async () => {
+                const p = await runPrepare();
+                session.stats.requests -= 1;
+                return p;
+            });
+            prepared = rebuilt;
+            if (rebuilt.codexForge !== undefined) {
+                log("info", `[${session.id}] emergency old-image dehydration archived ${dehydrated.archivedCount} image(s) and forged local Codex compaction reply`);
+                return prepared;
+            }
+            recomputeTriggerMetrics(prepared);
+            if (!compactionTakeover && !wireMeter && calibratedPayload < compressionTarget) {
+                const rebuiltMsgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+                const rebuiltTextSize = estimateCoreMessages(rebuiltMsgs) + overheadEstimate;
+                await runWithStateLock(() => {
+                    recordEstimateMeter(session, rebuiltTextSize);
+                    setPostRebuildAnchor(session, rebuiltTextSize + imageTokens);
+                });
+                log("info", `[${session.id}] emergency old-image dehydration brought payload under target (~${Math.round(calibratedPayload)}/${compressionTarget}, images ~${imageTokens}) with 0 LLM preflight calls`);
+                return prepared;
+            }
+        }
+    }
     // One-shot fold gate: proxy-driven preflight folding gets exactly ONE
     // effective attempt per session lifecycle. Once the session has been
     // compressed by bili (a committed fold) or its fold attempt was aborted
@@ -774,6 +831,21 @@ export async function preflightCompressIfNeeded(
         // main forward); undefined for unsigned traffic.
         const preflightResignCtx = inboundResignCredential(req.headers, opts, upstreamUrl);
         const responsesProjection = prepared.responsesProjection;
+        const entryMediaMsgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+        let entryMediaMass = 0;
+        for (const m of entryMediaMsgs) entryMediaMass += estimateMessageMediaMass(m).tokens;
+        const measureImageReserve: PreflightDeps["measureImageReserve"] =
+            prepared.protocol === "responses" && responsesProjection
+                ? (view) => imageReserveFor(session, "responses", { input: patchResponsesInput(responsesProjection, view) }, opts, route?.rewrittenUrl ?? upstreamUrl)
+                : entryMediaMass > 0 && imageTokens > 0
+                    ? (view) => {
+                        let viewMass = 0;
+                        for (const m of view) viewMass += estimateMessageMediaMass(m).tokens;
+                        if (viewMass <= 0) return 0;
+                        if (viewMass >= entryMediaMass) return imageTokens;
+                        return Math.round(imageTokens * (viewMass / entryMediaMass));
+                    }
+                    : undefined;
         const preflightDeps: PreflightDeps = {
             core,
             session,
@@ -799,9 +871,7 @@ export async function preflightCompressIfNeeded(
             signal: clientAbort.signal,
             log,
             imageReserve: imageTokens,
-            measureImageReserve: prepared.protocol === "responses" && responsesProjection
-                ? (view) => imageReserveFor(session, "responses", { input: patchResponsesInput(responsesProjection, view) }, opts, route?.rewrittenUrl ?? upstreamUrl)
-                : undefined,
+            measureImageReserve,
             wireOverhead: overheadEstimate,
             entryTextEstimate: textEstimate + overheadEstimate,
             imageArbitration,
@@ -961,6 +1031,22 @@ export async function preflightCompressIfNeeded(
         // No block landed: judge the same prepared wire with the same scoped
         // calibration used at entry, including its raw-body fallback. A fresh
         // core-only estimate can reject fitting requests or admit oversized ones.
+        if (
+            compactionTakeover &&
+            !result.failure &&
+            session.state.blocks.some((b) => b.active) &&
+            calibratedPayload < limit * CODEX_COMPACT_HEALTH_RATIO
+        ) {
+            const rebuilt = await runWithStateLock(async () => {
+                const p = await runPrepare();
+                session.stats.requests -= 1;
+                return p;
+            });
+            if (rebuilt.codexForge !== undefined) {
+                log("info", `[${session.id}] codex takeover verified history already caught up (~${Math.round(calibratedPayload)}/${limit}); forged local Codex compaction reply in ${Date.now() - started}ms`);
+                return rebuilt;
+            }
+        }
         fits = unknownBaseline ? result.fitsWindow : payloadFitsWindow;
     }
     const f = result.failure;

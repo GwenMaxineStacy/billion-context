@@ -2037,6 +2037,7 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.foldEpochConfirmPending;
     delete session.metadata.codexForgedSummaries;
     delete session.metadata.codexForgedEchoPresent;
+    delete session.metadata.imageDehydrateWatermarkRefSeq;
     clearFoldReconcileEpochMetadata(session.metadata);
     session.incomingImageIndex = undefined;
     session.retrieveCountsByRef = undefined;

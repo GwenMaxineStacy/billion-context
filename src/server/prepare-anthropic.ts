@@ -40,9 +40,11 @@ import { anthropicToolsCarryCacheControl, computeAnthropicMessageMarks, countAnt
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
-import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
+import { egressPlaneGateOn, imageRescaleMaxDim, imageRetentionMaxImages, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore } from "../persist.js";
+import { dehydrateOlderImagesCore } from "../image-dehydrate.js";
 import { applyImageRescalePass } from "../image-rescale.js";
+import { refreshIncomingImageIndexFromCores } from "../image-restore.js";
 import { isAutoModeClassifier } from "../auto-mode-forge.js";
 import { countSystemAndToolsTokens, projectThinkingMass } from "./budget.js";
 import { effectiveAbsorbBlock } from "./prepare-responses.js";
@@ -623,9 +625,16 @@ export async function prepareAnthropic(
         } else {
             clientCacheControls = cacheControls;
         }
+        // Rolling old-image dehydration (outbound copies only; originals stay
+        // indexed on disk for lossless acp_read_original_image restore).
+        const toolArmedForImages = imageRescaleToolArmed(session);
+        if (originalMessages.length > 0 && imageRetentionMaxImages() > 0) {
+            session.incomingImageIndex = refreshIncomingImageIndexFromCores(originalMessages, session.state, sessionId, session.incomingImageIndex);
+        }
+        const dehydratedMessages = dehydrateOlderImagesCore(processedMessages as BiliMessage[], { session, sessionId, log, toolArmed: toolArmedForImages });
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
-        let egressMessages = await applyImageRescalePass(processedMessages as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
+        let egressMessages = await applyImageRescalePass(dehydratedMessages, { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: toolArmedForImages });
         // #7398 all-lanes (ruling 7439-4): the egress round-trip for this
         // lane runs AFTER injectSystem below — the recorded system row must
         // be the lane's OUTBOUND system, post-injection (a pre-injection

@@ -3355,6 +3355,7 @@ async function handleRequest(
             // (preflight) followed by the rebuilt prepare forges the freshly
             // folded blocks instead of forwarding the native request.
             let codexTakeoverArmed = false;
+            let codexTakeoverCatchupDone = false;
             // #5683: this round's merged three-level compress settings, captured
             // so the post-prepare gate stamp below can read the policy knobs.
             let preparedCs: CompressSettings | undefined;
@@ -3572,13 +3573,13 @@ async function handleRequest(
                         : protocol === "openai"
                           ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide)
                           : pureChainContinuation
-                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed)
+                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed, codexTakeoverCatchupDone)
                             : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
-                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, codexTakeoverArmed);
+                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed, codexTakeoverCatchupDone)
+                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, codexTakeoverArmed, codexTakeoverCatchupDone);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
@@ -3623,23 +3624,28 @@ async function handleRequest(
                 if (isCodexCompactTrigger) {
                     const mode = codexCompactMode();
                     const gatePre = codexCompactGatePre(session, reqConfig.modelContextLimit);
+                    const takeoverWithBlocks = mode === "takeover" && !gatePre && session.state.blocks.some((b) => b.active);
+                    const takeoverWithoutBlocks = mode === "takeover" && !session.state.blocks.some((b) => b.active);
                     codexTakeoverArmed =
                         codexCompactIntercepts(mode) &&
                         isCodexHost(req.headers) &&
-                        codexNativeCompactTakeover(
+                        (codexNativeCompactTakeover(
                             session,
                             reqConfig.modelContextLimit,
                             codexAutoCompactLimit(requestModel, resolveCodexHome(process.env)),
-                        );
-                    const takeoverWithoutBlocks = mode === "takeover" && !session.state.blocks.some((b) => b.active);
+                        ) || takeoverWithBlocks || takeoverWithoutBlocks);
                     const withStateLock = <T>(fn: () => T | Promise<T>): Promise<T> => withSessionLock(session, fn);
-                    if (codexCompactIntercepts(mode) && (gatePre || codexTakeoverArmed || takeoverWithoutBlocks)) {
+                    if (codexCompactIntercepts(mode) && (gatePre || codexTakeoverArmed)) {
                         prepared = await withStateLock(runPrepare);
-                        if ((codexTakeoverArmed || takeoverWithoutBlocks) && prepared && !prepared.codexForge) {
+                        if (codexTakeoverArmed && prepared && !prepared.codexForge) {
+                            const runPrepareAfterCatchup = async (): Promise<Prepared> => {
+                                codexTakeoverCatchupDone = true;
+                                return await runPrepare();
+                            };
                             const pfT0 = performance.now();
                             const catchup = await preflightCompressIfNeeded(
                                 prepared,
-                                runPrepare,
+                                runPrepareAfterCatchup,
                                 req,
                                 bodyBuffer,
                                 res,
@@ -3679,7 +3685,7 @@ async function handleRequest(
                     const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
                     const normalized = replaced + dropped > 0;
                     const forwardBody = normalized ? serializeJsonToBuffer({ ...original, input: items }) : rawCompactBuf;
-                    const why = mode === "pass" ? "BILI_CODEX_COMPACT=pass" : !gatePre && !codexTakeoverArmed && !takeoverWithoutBlocks ? "gate preconditions not met" : "transform/forge failed";
+                    const why = mode === "pass" ? "BILI_CODEX_COMPACT=pass" : !gatePre && !codexTakeoverArmed ? "gate preconditions not met" : "transform/forge failed";
                     log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why}) — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
                     // Schedule native compaction rebase on upstream 2xx so billion-context
                     // cleanly takes over the post-compaction conversation instead of staying
@@ -3710,15 +3716,19 @@ async function handleRequest(
                     // one-wall-per-request window the preflight folds on.
                     reqConfig = { ...reqConfig, modelContextLimit: overflowWindow, bandBaseLimit: Math.min(reqConfig.bandBaseLimit ?? Number.MAX_SAFE_INTEGER, overflowWindow) };
                 }
+                const compactModePE = codexCompactMode();
+                const gatePrePE = codexCompactGatePre(session, reqConfig.modelContextLimit);
+                const takeoverWithBlocksPE = compactModePE === "takeover" && !gatePrePE && session.state.blocks.some((b) => b.active);
+                const takeoverWithoutBlocksPE = compactModePE === "takeover" && !session.state.blocks.some((b) => b.active);
                 codexTakeoverArmed =
                     (isCodexCompactPrompt || responsesCompact) &&
-                    codexCompactIntercepts(codexCompactMode()) &&
+                    codexCompactIntercepts(compactModePE) &&
                     isCodexHost(req.headers) &&
-                    codexNativeCompactTakeover(
+                    (codexNativeCompactTakeover(
                         session,
                         reqConfig.modelContextLimit,
                         codexAutoCompactLimit(requestModel, resolveCodexHome(process.env)),
-                    );
+                    ) || takeoverWithBlocksPE || takeoverWithoutBlocksPE);
                 const withStateLock = <T>(fn: () => T | Promise<T>): Promise<T> => withSessionLock(session, fn);
                 prepared = await withStateLock(async () => {
                     const p = await runPrepare();
@@ -3795,15 +3805,21 @@ async function handleRequest(
                     codexCompactIntercepts(compactModeNow) &&
                     isCodexHost(req.headers);
                 const needsStrictCompactTakeover =
-                    (codexTakeoverArmed || (compactModeNow === "takeover" && !session.state.blocks.some((b) => b.active))) &&
+                    codexTakeoverArmed &&
                     !prepared.codexForge &&
                     isCodexHost(req.headers) &&
                     (isCodexCompactPrompt || responsesCompact);
                 if (!countTokens && (!responsesCompact || needsStrictCompactTakeover) && !prepared.codexForge && !prepared.threadsLane) {
+                    const runPrepareForPreflight = needsStrictCompactTakeover
+                        ? async (): Promise<Prepared> => {
+                            codexTakeoverCatchupDone = true;
+                            return await runPrepare();
+                        }
+                        : runPrepare;
                     const pfT0 = performance.now();
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
-                        runPrepare,
+                        runPrepareForPreflight,
                         req,
                         bodyBuffer,
                         res,
@@ -3829,63 +3845,69 @@ async function handleRequest(
                     );
                     preflightElapsedMs += performance.now() - pfT0;
                     if (isPreflightFailFast(outcome)) {
-                        // #301: the payload still overflows the window and
-                        // preflight could not fix it — answer with a
-                        // structured error instead of forwarding.
-                        // #7376: this is the only egress decision point for the
-                        // main payload. preflightCompressIfNeeded (above) runs
-                        // to completion BEFORE forward() is ever reached (below,
-                        // only when this branch is NOT taken) — it is a local
-                        // token-estimate + fold computation with no upstream I/O
-                        // for the MAIN body, so a fail-fast verdict means the
-                        // main payload was never sent upstream. The only egress
-                        // during preflight is the separate, smaller
-                        // summarization call (external summary chain) — a
-                        // different request, not the fail-fasted payload. The
-                        // "NOT forwarded" wording is therefore always true.
-                        if (respondFailFast && outcome.respond && !res.destroyed) {
-                            if (res.headersSent) {
-                                // #568: the hold already committed 200 early — the status
-                                // can no longer change, so deliver the same error in-band
-                                // (protocol error event for SSE, identical JSON body for
-                                // non-stream) instead of a status code we lost.
-                                if (prepared!.stream) {
-                                    emitPreflightError(res, prepared!.commandcode ? "commandcode" : prepared!.protocol, { message: outcome.message, retryable: outcome.retryable }, (m) => log("warn", m));
+                        if (needsStrictCompactTakeover && outcome.status !== 0 && !res.headersSent) {
+                            log("warn", `[${session.id}] codex native compact takeover catch-up failed (${outcome.message}); falling back to upstream native compaction`);
+                            prepared.resetAfterSuccess = true;
+                        } else {
+                            // #301: the payload still overflows the window and
+                            // preflight could not fix it — answer with a
+                            // structured error instead of forwarding.
+                            // #7376: this is the only egress decision point for the
+                            // main payload. preflightCompressIfNeeded (above) runs
+                            // to completion BEFORE forward() is ever reached (below,
+                            // only when this branch is NOT taken) — it is a local
+                            // token-estimate + fold computation with no upstream I/O
+                            // for the MAIN body, so a fail-fast verdict means the
+                            // main payload was never sent upstream. The only egress
+                            // during preflight is the separate, smaller
+                            // summarization call (external summary chain) — a
+                            // different request, not the fail-fasted payload. The
+                            // "NOT forwarded" wording is therefore always true.
+                            if (respondFailFast && outcome.respond && !res.destroyed) {
+                                if (res.headersSent) {
+                                    // #568: the hold already committed 200 early — the status
+                                    // can no longer change, so deliver the same error in-band
+                                    // (protocol error event for SSE, identical JSON body for
+                                    // non-stream) instead of a status code we lost.
+                                    if (prepared!.stream) {
+                                        emitPreflightError(res, prepared!.commandcode ? "commandcode" : prepared!.protocol, { message: outcome.message, retryable: outcome.retryable }, (m) => log("warn", m));
+                                    } else {
+                                        try {
+                                            res.end(JSON.stringify({
+                                                error: {
+                                                    type: "server_error",
+                                                    code: "preflight_compress_failed",
+                                                    message: outcome.message,
+                                                    retryable: outcome.retryable,
+                                                },
+                                            }));
+                                        } catch { /* client gone */ }
+                                    }
                                 } else {
-                                    try {
-                                        res.end(JSON.stringify({
-                                            error: {
-                                                type: "server_error",
-                                                code: "preflight_compress_failed",
-                                                message: outcome.message,
-                                                retryable: outcome.retryable,
-                                            },
-                                        }));
-                                    } catch { /* client gone */ }
+                                    // Retry-After on the 503 (rate-limited) path: gives
+                                    // well-behaved clients a backoff signal instead of
+                                    // hammering the rate-limited upstream (#301).
+                                    res.writeHead(outcome.status, {
+                                        "content-type": "application/json",
+                                        ...(outcome.status === 503 ? { "retry-after": "30" } : {}),
+                                    });
+                                    res.end(JSON.stringify({
+                                        error: {
+                                            type: "server_error",
+                                            code: "preflight_compress_failed",
+                                            message: outcome.message,
+                                            retryable: outcome.retryable,
+                                        },
+                                    }));
                                 }
-                            } else {
-                                // Retry-After on the 503 (rate-limited) path: gives
-                                // well-behaved clients a backoff signal instead of
-                                // hammering the rate-limited upstream (#301).
-                                res.writeHead(outcome.status, {
-                                    "content-type": "application/json",
-                                    ...(outcome.status === 503 ? { "retry-after": "30" } : {}),
-                                });
-                                res.end(JSON.stringify({
-                                    error: {
-                                        type: "server_error",
-                                        code: "preflight_compress_failed",
-                                        message: outcome.message,
-                                        retryable: outcome.retryable,
-                                    },
-                                }));
                             }
+                            const rawEstTok = typeof session.metadata.rawInputTokens === "number" ? session.metadata.rawInputTokens : undefined;
+                            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, { estTokens: rawEstTok, preflightMs: preflightElapsedMs });
+                            return null;
                         }
-                        const rawEstTok = typeof session.metadata.rawInputTokens === "number" ? session.metadata.rawInputTokens : undefined;
-                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, { estTokens: rawEstTok, preflightMs: preflightElapsedMs });
-                        return null;
+                    } else {
+                        prepared = outcome;
                     }
-                    prepared = outcome;
                     if (prepared.codexForge) {
                         // Catch-up preflight folded the stale backlog and runPrepare()
                         // forged the compaction locally — not a native passthrough compact.

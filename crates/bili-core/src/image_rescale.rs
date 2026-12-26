@@ -65,6 +65,14 @@ fn encode_png(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+fn encode_png_dense(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity((w as usize * h as usize) / 2);
+    PngEncoder::new_with_quality(&mut buf, CompressionType::Default, PngFilter::Adaptive)
+        .write_image(rgba, w, h, ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(buf)
+}
+
 fn encode_jpeg(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
     for px in rgba.chunks_exact(4) {
@@ -149,14 +157,25 @@ pub fn rescale_image(mime: &str, bytes: &[u8], max_dim: u32) -> Option<RescaleOu
     };
 
     let threshold = (orig_bytes as f64 * KEEP_RATIO) as usize;
-    let same_buf = match norm_mime {
+    let mut same_buf = match norm_mime {
         "image/jpeg" => encode_jpeg(&rgba, tw, th)?,
         "image/png" => encode_png(&rgba, tw, th)?,
         "image/bmp" => encode_bmp(&rgba, tw, th)?,
         _ => return None,
     };
 
-    let same_wins = same_buf.len() < threshold;
+    let mut same_wins = same_buf.len() < threshold;
+    // Fast/Sub PNG is 3-4x quicker for common screenshots, but complex
+    // alpha-bearing PNGs (where JPEG fallback is forbidden to preserve alpha)
+    // can miss KEEP_RATIO under Fast/Sub when Default/Adaptive easily wins.
+    if norm_mime == "image/png" && !same_wins {
+        if let Some(dense_buf) = encode_png_dense(&rgba, tw, th) {
+            if dense_buf.len() < same_buf.len() {
+                same_buf = dense_buf;
+                same_wins = same_buf.len() < threshold;
+            }
+        }
+    }
     let mut out: Option<Vec<u8>> = if same_wins { Some(same_buf.clone()) } else { None };
     let mut out_mime = norm_mime;
 

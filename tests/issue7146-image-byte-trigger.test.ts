@@ -6,6 +6,7 @@ import { defaultConfig } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../src/config.js";
 import { applyImageRescaleItems, applyImageRescalePass, clearRescaleEncodeCache } from "../src/image-rescale.js";
+import { loadNativeCore } from "../src/native/loader.js";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { _setForTest as setRegistryForTest } from "../src/registry.js";
 import { createSession, peekSession } from "../src/session.js";
@@ -14,9 +15,12 @@ import { startFakeUpstream } from "./wire-contract-fakes.js";
 
 const pngImage = new Jimp({ width: 256, height: 256, color: 0x3070a0ff });
 const png = await pngImage.getBuffer("image/png", { deflateLevel: 0 });
-const pngExpected = await (await Jimp.read(png)).getBuffer("image/png");
+const nativeCore = loadNativeCore();
+const nativePng = nativeCore ? (await nativeCore.rescaleImagesBatchAsync([{ mime: "image/png", data: png, maxDim: 1600 }]))[0] : null;
+const pngExpected = nativePng ? nativePng.data : await (await Jimp.read(png)).getBuffer("image/png");
 const pngBase64 = png.toString("base64");
 const pngExpectedBase64 = pngExpected.toString("base64");
+const pngExpectedKb = Math.round(pngExpected.length / 1024);
 
 function context(id: string) {
     const session = createSession(id);
@@ -65,7 +69,7 @@ for (const carrier of carriers) {
         assert.deepEqual([decoded.width, decoded.height], [256, 256]);
         assert.deepEqual(decoded.bitmap.data, pngImage.bitmap.data);
         assert.equal(JSON.stringify(input), before);
-        assert.match(JSON.stringify(output), /now 256×256 \(1KB\), original 256×256 \(256KB\)/);
+        assert.match(JSON.stringify(output), new RegExp(`now 256×256 \\(${pngExpectedKb}KB\\), original 256×256 \\(256KB\\)`));
     });
 }
 
@@ -93,7 +97,8 @@ test("#7146 within-limit JPEG uses the existing quality and keep-smaller policy"
         pixels.bitmap.data[i + 3] = 255;
     }
     const original = await pixels.getBuffer("image/jpeg", { quality: 100 });
-    const expected = await (await Jimp.read(original)).getBuffer("image/jpeg", { quality: 80 });
+    const nativeJpeg = nativeCore ? (await nativeCore.rescaleImagesBatchAsync([{ mime: "image/jpeg", data: original, maxDim: 1600 }]))[0] : null;
+    const expected = nativeJpeg ? nativeJpeg.data : await (await Jimp.read(original)).getBuffer("image/jpeg", { quality: 80 });
     assert.ok(original.length > 100 * 1024);
     assert.ok(expected.length < original.length * 0.8);
     const message = anthropicMessage(original.toString("base64"), "image/jpeg");

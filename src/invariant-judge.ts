@@ -169,6 +169,9 @@ interface JudgeOptions {
 
 const RESCALE_NOTE_PREFIX = "[bili][resized] ";
 const RESCALE_NOTE_LINE_RE = /(?:^|\r?\n)\[bili\]\[resized\] [^\r\n]*/g;
+const ARCHIVED_IMAGE_NOTE_PREFIX = "[bili][archived-image] ";
+const ARCHIVED_IMAGE_NOTE_LINE_RE = /(?:^|\r?\n)\[bili\]\[archived-image\] [^\r\n]*/g;
+const IMAGE_PLACEHOLDER_LINE_RE = /(?:^|\r?\n)\[image\](?=\r?\n|$)/g;
 
 function rawNormText(m: CoreMessage): string {
   // #3938 PR-D closure: normalize by the SAME artifact set the outbound
@@ -441,6 +444,24 @@ function isSanctionedLineFormStubTwin(a: CoreMessage, b: CoreMessage): boolean {
   return /(^|\s)m\d{1,7}(?:[\s–—-]+m\d{1,7})?(\s|$)/.test(header);
 }
 
+// Directional structural proof that outbound `b` is a sanctioned old-image
+// dehydration twin of inbound `a`: `b` MUST carry `[bili][archived-image] `
+// and every non-image text line on `a` and `b` must match after removing
+// `[bili][archived-image] ...` from `b` and `[image]` placeholders from `a`.
+// Any arbitrary text rewrite still fails equality and stays flagged.
+function isArchivedImageTwin(a: CoreMessage, b: CoreMessage): boolean {
+  const rawB = rawNormText(b);
+  if (!rawB.includes(ARCHIVED_IMAGE_NOTE_PREFIX)) return false;
+  const strippedB = rawB
+    .replace(ARCHIVED_IMAGE_NOTE_LINE_RE, "")
+    .replace(RESCALE_NOTE_LINE_RE, "")
+    .trim();
+  const normA = normText(a);
+  if (normA === strippedB) return true;
+  const strippedA = normA.replace(IMAGE_PLACEHOLDER_LINE_RE, "").trim();
+  return strippedA === strippedB;
+}
+
 // Identity is content-primary: tool-call ids are re-minted on re-projection
 // (#2821) while bytes stay identical, so a differing toolCallId never vetoes a
 // content-equal pair (order-centric, KDD#11). toolName stays a hard gate.
@@ -449,6 +470,7 @@ function stableEqual(a: CoreMessage, b: CoreMessage): boolean {
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
   if (a.contentType === "tool-result" && isCcrStoredResult(b)) return true; // #4186 G2
   if (isTruncatedTwin(a, b)) return true; // #4186 G3
+  if (isArchivedImageTwin(a, b)) return true; // rolling old-image dehydration
   if (a.contentType === "tool-call" && isCompressToolName(a.toolName) && isCompressToolName(b.toolName)) {
     if (isSanctionedCompressTwin(a, b)) return true; // #4401/#5866 array form
     if (isSanctionedLineFormStubTwin(a, b)) return true; // #8153 line-form retirement

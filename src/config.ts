@@ -2612,6 +2612,10 @@ type FileConfig = {
     decompressTmpCap?: number;
     /** Image rescale egress pass on/off (#3400) — env BILI_IMAGE_RESCALE (default: on). */
     imageRescale?: boolean;
+    /** Longest-edge target (px, 128..16384) for egress image downscaling — env BILI_IMAGE_RESCALE_MAX_DIM wins (default: 1600). */
+    imageRescaleMaxDim?: number;
+    /** Max older SEEN images kept inline on wire before rolling auto-dehydration (0 = disabled, 1..1000) — env BILI_IMAGE_RETENTION_MAX_IMAGES wins (default: 16). */
+    imageRetentionMaxImages?: number;
     /** #6003 phase 2: user-registerable egress body-rewrite plugins. Each entry:
      *  `{ id?, module, enabled?, priority?, match? }` where `module` is an ESM file
      *  (relative paths resolve against this config file's directory) whose default
@@ -2670,7 +2674,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     // #2030 subsystem blocks:
     "network", "persist", "sessions", "plugin", "update", "diagnostics",
     "fakeCompletion", "codexCompact", "ccrRetrievalTtlMs", "decompressTmpCap",
-    "autoModeForge", "imageRescale", "guardrails",
+    "autoModeForge", "imageRescale", "imageRescaleMaxDim", "imageRetentionMaxImages", "guardrails",
     // #3376:
     "cacheKeepalive",
     // #6003 phase 2: user-registerable egress body-rewrite pipeline.

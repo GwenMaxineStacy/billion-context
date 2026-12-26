@@ -3,6 +3,7 @@ import {
     defaultCountTokens,
     effectiveMessageChars,
     effectiveMessageTokens,
+    estimateMessageMediaMass,
     hasMediaPayload,
     viableRanges,
     type CompressionCore,
@@ -2216,7 +2217,13 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // measured under a prior wider-window model, which keeps the floorless
         // roundText path.
         const armedBaseline = deps.session.stats.lastInputTokensSource === "overflow-arm";
-        if (armedBaseline ? decisionTokens < textTarget : roundText < textTarget) {
+        const candidateRangesForFit = viableRanges(turn.nudge?.compressibleRanges ?? []);
+        const imageOverflowFoldable =
+            imageReserve >= limit * 0.5 &&
+            result.payloadEstimate + viewDeltaCorrection >= limit &&
+            candidateRangesForFit.length > 0 &&
+            imageSavingBound(candidateRangesForFit, turn.messages) > 0;
+        if (!imageOverflowFoldable && (armedBaseline ? decisionTokens < textTarget : roundText < textTarget)) {
             // #4288: the walk ends in a fit-forward — the caller's gate judges
             // on the same floorless payloadEstimate and forwards. The final
             // verdict below must not stamp an exhausted/failure verdict over
@@ -2449,9 +2456,18 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             deps.log("info", `[preflight] coalesced ${ranges.length} fragmented range(s) into ${coalesced.ranges.length} batch range(s)`);
         }
         const tierOf = (r: (typeof coalesced.ranges)[number]): number => (zoneBoundary !== null && refNum(r.endRef) > zoneBoundary ? 2 : 1);
+        const { refToIdx: sortRefToIdx } = refMaps(messages, deps.session.state);
+        const rangeImageMass = (r: { startRef: string; endRef: string }): number => {
+            const si = sortRefToIdx.get(r.startRef);
+            const ei = sortRefToIdx.get(r.endRef);
+            if (si === undefined || ei === undefined || si > ei) return 0;
+            let mass = 0;
+            for (let i = si; i <= ei; i++) mass += estimateMessageMediaMass(messages[i]!).tokens;
+            return mass;
+        };
         const ordered = [...coalesced.ranges].sort((a, b) =>
             tierOf(a) - tierOf(b) ||
-            (tierOf(a) === 1 ? b.tokens - a.tokens : 0) ||
+            (tierOf(a) === 1 ? (b.tokens + rangeImageMass(b)) - (a.tokens + rangeImageMass(a)) : 0) ||
             refNum(a.startRef) - refNum(b.startRef));
         if (!foldOrderLogged && ordered.length > 0) {
             foldOrderLogged = true;
