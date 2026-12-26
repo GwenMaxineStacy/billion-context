@@ -24,7 +24,6 @@ import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_
 import { BILI_TUNNEL_HEADER } from "./tunnel-guard.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings, sseEventData } from "./sse-util.js";
 import type { WsBridgeCodec, WsBridgeContext, WsBridgeSession } from "./ws-bridge.js";
-import { UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
 import { SKIP_SSE_KEEPALIVE_PROP } from "./transport/response-sink.js";
 
 type JsonObject = Record<string, unknown>;
@@ -439,9 +438,17 @@ class ResponsesWsOutput {
         const output = new Map<number, unknown>([...this.items].map(([index, value]) => [index, value.item]));
         const indexes = new Map([...this.items].flatMap(([index, value]) => typeof value.item.id === "string" ? [[value.item.id, index] as const] : []));
         if (Array.isArray(response.output)) {
+            let nextIndex = this.items.size > 0 ? Math.max(...this.items.keys()) + 1 : 0;
             response.output.forEach((item: unknown, index: number) => {
                 const slot = object(item) && typeof item.id === "string" ? indexes.get(item.id) : undefined;
-                output.set(slot ?? index, item);
+                if (slot !== undefined) {
+                    output.set(slot, item);
+                } else if (!output.has(index)) {
+                    output.set(index, item);
+                    if (index >= nextIndex) nextIndex = index + 1;
+                } else {
+                    output.set(nextIndex++, item);
+                }
             });
         }
         return { ...response, output: [...output].sort(([a], [b]) => a - b).map(([, item]) => item) };
@@ -593,7 +600,7 @@ export class ResponsesWsHistory {
             (chained && prior?.anchorOnly === true) ||
             turnBytes > this.checkpointLimitBytes ||
             nextChainBytes > this.checkpointLimitBytes ||
-            nextChainDepth > MAX_WS_CHECKPOINT_CHAIN_DEPTH;
+            (opts?.tailSig !== undefined && nextChainDepth > MAX_WS_CHECKPOINT_CHAIN_DEPTH);
 
         if (wantsAnchorOnly) {
             if (preservedPrefix && preservedPrefixBytes > MAX_WS_PRESERVED_PREFIX_BYTES) {
@@ -987,14 +994,21 @@ export class ResponsesWsUpstream {
                 else reject(error);
             };
             const failed = (event: Event): void => {
+                const code = closeCode(event);
                 const phase = receivedEvents > 0 ? "stream" : "await-first-event";
-                this.log("warn", `upstream failed phase=${phase} event=${event.type} close_code=${closeCode(event)} received_events=${receivedEvents}`);
+                this.log("warn", `upstream failed phase=${phase} event=${event.type} close_code=${code} received_events=${receivedEvents}`);
+                // Only genuinely pre-event, non-oversize disconnects are safe to
+                // replay (and feed ALERT_KINDS / circuit breaker via ECONNRESET).
+                // Never replay after upstream accepted/started generation
+                // (receivedEvents > 0, e.g. response.created buffered in preamble)
+                // or on 1009 Message Too Big (must fail fast to extractWsOversizeError).
+                const transportCode = receivedEvents === 0 && code !== 1009 ? "ECONNRESET" : undefined;
                 fail(new ResponsesWsUpstreamError(
-                    `Responses WebSocket upstream disconnected before completion (close_code=${closeCode(event)}, received_events=${receivedEvents})`,
-                    closeCode(event),
+                    `Responses WebSocket upstream disconnected before completion (close_code=${code}, received_events=${receivedEvents})`,
+                    code,
                     phase,
                     receivedEvents,
-                    settled ? undefined : UPSTREAM_FIRST_BYTE_TIMEOUT_CODE,
+                    transportCode,
                 ), "upstream-disconnect");
             };
             const aborted = (): void => {
@@ -1011,6 +1025,8 @@ export class ResponsesWsUpstream {
                     if (bare && !settled) {
                         if (retryFull && continuationRejected(bare.error, bare.frame.status)) {
                             retryFull = false;
+                            receivedEvents = 0;
+                            preamble.length = 0;
                             this.resetHistory("continuation-rejected");
                             this.log("debug", "upstream retry reason=continuation-rejected action=resend-full");
                             sendCreate(body);
@@ -1067,6 +1083,7 @@ export class ResponsesWsUpstream {
                         }
                         if (retryFull && continuationRejected(error, frame.status)) {
                             retryFull = false;
+                            receivedEvents = 0;
                             preamble.length = 0;
                             this.resetHistory("continuation-rejected");
                             this.log("debug", "upstream retry reason=continuation-rejected action=resend-full");
@@ -1595,16 +1612,56 @@ export class ResponsesWsSession implements WsBridgeSession {
                         body: serializeBodySafe(body),
                         signal: warmupSignal,
                     });
-                    if (response.body === null) {
-                        const text = await response.text();
+                    const ct = (response.headers.get("content-type") ?? "").toLowerCase();
+                    if (response.body === null || !response.ok || !ct.includes("text/event-stream")) {
+                        let text = "";
+                        if (response.body !== null) {
+                            const r = response.body.getReader();
+                            const dec = new TextDecoder();
+                            try {
+                                for (;;) {
+                                    const { done, value } = await r.read();
+                                    text += done ? dec.decode() : dec.decode(value, { stream: true });
+                                    if (text.length > warmupCap) throw new Error("Warmup output buffer limit exceeded");
+                                    if (done) break;
+                                }
+                            } finally {
+                                try { r.releaseLock(); } catch {}
+                            }
+                        } else {
+                            text = await response.text();
+                        }
                         if (!response.ok) {
                             this.history.clear();
-                            sendFrame(text || errorFrame("probe_failed", "Warmup failed", response.status >= 400 ? response.status : 502));
+                            const status = response.status >= 400 ? response.status : 502;
+                            let details: unknown;
+                            try { details = JSON.parse(text); } catch { details = undefined; }
+                            if (!object(details)) {
+                                sendFrame(errorFrame("probe_failed", text.trim().slice(0, 500) || "Warmup failed", status));
+                            } else if (details.type === "error" && object(details.error)) {
+                                sendFrame(JSON.stringify({ ...details, status: typeof details.status === "number" ? details.status : status }));
+                            } else {
+                                const rawErr = details.error;
+                                const detailText = typeof details.detail === "string" ? details.detail : "";
+                                const errObj: Record<string, unknown> = object(rawErr)
+                                    ? rawErr
+                                    : typeof rawErr === "string"
+                                        ? { code: "probe_failed", message: detailText !== "" && detailText !== rawErr ? `${rawErr}: ${detailText}` : rawErr }
+                                        : { code: "probe_failed", message: typeof details.message === "string" ? details.message : "Warmup failed" };
+                                sendFrame(JSON.stringify({ ...details, type: "error", status, error: errObj }));
+                            }
                             return;
                         }
                         try {
                             const parsedResp = JSON.parse(text) as unknown;
-                            if (object(parsedResp) && parsedResp.status === "completed") this.history.commit(body, parsedResp);
+                            if (object(parsedResp)) {
+                                const respObj = parsedResp.type === "response.completed" && object(parsedResp.response)
+                                    ? parsedResp.response
+                                    : parsedResp.status === "completed"
+                                        ? parsedResp
+                                        : undefined;
+                                if (respObj) this.history.commit(body, respObj);
+                            }
                         } catch { /* non-JSON warmup body */ }
                         sendFrame(text);
                         return;

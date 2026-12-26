@@ -616,10 +616,10 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                         rawToolChunks.push({ json, parsed: obj });
                         emittedDeltaOnThisChunk = true;
                         if (rcOut !== null && rcOut.length > 0) {
-                            yield { kind: "reasoning", delta: rcOut } as ParsedStreamEvent;
+                            yield { kind: "reasoning", delta: rcOut, rawHandled: true } as ParsedStreamEvent;
                         }
                         if (ctOut !== null && ctOut.length > 0) {
-                            yield { kind: "text", delta: ctOut } as ParsedStreamEvent;
+                            yield { kind: "text", delta: ctOut, rawHandled: true } as ParsedStreamEvent;
                         }
                         if (!finishReason) continue;
                     } else {
@@ -632,8 +632,8 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                             const hasText = ctOut !== null && ctOut.length > 0;
                             const hasReason = rcOut !== null && rcOut.length > 0;
                             if (hasReason && hasText) {
-                                yield { kind: "reasoning", delta: rcOut!, raw: fwd } as ParsedStreamEvent;
-                                yield { kind: "text", delta: ctOut! } as ParsedStreamEvent;
+                                yield { kind: "reasoning", delta: rcOut!, rawHandled: true } as ParsedStreamEvent;
+                                yield { kind: "text", delta: ctOut!, raw: fwd } as ParsedStreamEvent;
                                 emittedDeltaOnThisChunk = true;
                             } else if (hasReason) {
                                 yield { kind: "reasoning", delta: rcOut!, raw: fwd } as ParsedStreamEvent;

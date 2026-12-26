@@ -143,8 +143,9 @@ class ResponseSink {
                 }
                 for (const tail of this.v1Framer.finish()) {
                     if (tail.trim().length === 0) continue;
-                    const wrapped = this.v1EmittedSse || /(^|\n)\s*data:/.test(tail)
-                        ? wrapV1SseFrame(tail)
+                    const isSse = this.v1EmittedSse || /(^|\n)\s*data:/.test(tail);
+                    const wrapped = isSse
+                        ? wrapV1SseFrame(tail) + "\n\n"
                         : wrapV1ResponseJson(tail);
                     out += wrapped;
                 }

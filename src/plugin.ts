@@ -5167,16 +5167,18 @@ export async function pipePluginResponsesWithStrip(
      *  client's assembled item stays the one it already holds. */
     const rewriteRetryIds = (ev: Record<string, unknown>): void => {
         if (!inRetry) return;
-        const matchesFirstRetryItem = (id: unknown): boolean =>
-            heldItemId !== undefined && (retryFirstItemId === undefined || id === retryFirstItemId);
-        if (matchesFirstRetryItem(ev["item_id"])) {
+        const matchesFirstRetryItem = (id: unknown, itemType?: unknown): boolean =>
+            retryAbsorbedFirstOpen &&
+            heldItemId !== undefined &&
+            (retryFirstItemId !== undefined ? id === retryFirstItemId : itemType === "message");
+        if (matchesFirstRetryItem(ev["item_id"], typeof ev["type"] === "string" && ev["type"].startsWith("response.output_text") ? "message" : undefined)) {
             ev["item_id"] = heldItemId;
             if (heldOutputIndex !== undefined) ev["output_index"] = heldOutputIndex;
         }
         const item = ev["item"];
         if (item && typeof item === "object") {
             const irec = item as Record<string, unknown>;
-            if (matchesFirstRetryItem(irec["id"])) {
+            if (matchesFirstRetryItem(irec["id"], irec["type"])) {
                 irec["id"] = heldItemId;
                 if (heldOutputIndex !== undefined && ev["output_index"] !== undefined) ev["output_index"] = heldOutputIndex;
             }
@@ -5190,7 +5192,7 @@ export async function pipePluginResponsesWithStrip(
             for (const outItem of output) {
                 if (outItem && typeof outItem === "object") {
                     const orec = outItem as Record<string, unknown>;
-                    if (matchesFirstRetryItem(orec["id"])) orec["id"] = heldItemId;
+                    if (matchesFirstRetryItem(orec["id"], orec["type"])) orec["id"] = heldItemId;
                 }
             }
         }

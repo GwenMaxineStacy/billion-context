@@ -2941,6 +2941,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             let text = Buffer.from(buf).toString("utf8");
             try {
                 let json = JSON.parse(text) as Record<string, unknown>;
+                let responsesLoopHandled = false;
                 if (prepared.protocol === "responses" && prepared.responsesTextProtocol) {
                     const requestBody = parseJsonBodySafe(wireBody) as Record<string, unknown>;
                     const requestHeaders = buildForwardHeaders(headers);
@@ -2951,6 +2952,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         requestBody,
                         { url: upstreamUrl, headers: requestHeaders, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", requestHeaders) },
                     );
+                    responsesLoopHandled = true;
                 }
                 // #5957: non-stream Anthropic runs the same proxy-tool loop as
                 // the stream path — the one-shot rewriter alone ended the client
@@ -3022,7 +3024,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 if (prepared.protocol === "openai") {
                     await rewriteOpenaiJsonResponseWithLock(json, ctx, withActiveLock, clientAbort.signal);
                 } else if (prepared.protocol === "responses") {
-                    await rewriteResponsesJsonResponseWithLock(json, ctx, withActiveLock, clientAbort.signal);
+                    if (!responsesLoopHandled) {
+                        await rewriteResponsesJsonResponseWithLock(json, ctx, withActiveLock, clientAbort.signal);
+                    }
                 } else if (prepared.protocol === "google") {
                     await rewriteGoogleJsonResponseWithLock(json, ctx, clientAbort.signal);
                 } else {

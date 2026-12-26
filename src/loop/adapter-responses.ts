@@ -147,6 +147,7 @@ export function createResponsesAdapter(
 ): CompressLoopAdapter {
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
+    const emittedSyntheticMessageIds: string[] = [];
     let responseObj: Record<string, unknown> | null = null;
     let terminalRaw: Buffer | null = null;
     let terminalKind: string | null = null;
@@ -216,6 +217,7 @@ export function createResponsesAdapter(
             responseObj = null;
             terminalRaw = null;
             terminalKind = null;
+            emittedSyntheticMessageIds.length = 0;
             const pending = new Map<string, FunctionCallBuffer>();
             // #6056: resolve a buffered ACP function_call by its event identifiers.
             // The primary key is the item id, but Copilot rotates function_call item
@@ -367,6 +369,33 @@ export function createResponsesAdapter(
                         const itemName = typeof item.name === "string" ? item.name : "";
                         if ((itemType === "function_call" || itemType === "custom_tool_call") && itemName && isProxyToolName(itemName)) {
                             return;
+                        }
+                        if (itemType === "message" && suppressTextLifecycle) {
+                            // Strip text-protocol <acp_compress> triggers so raw trigger
+                            // markup never survives in response.completed.output checkpoints.
+                            if (typeof item.content === "string") {
+                                const cleaned = extractResponsesTextTriggers(item.content).clean;
+                                if (cleaned.trim() === "" && item.content.trim() !== "") return;
+                                item.content = cleaned;
+                            } else if (Array.isArray(item.content)) {
+                                let hadNonEmptyText = false;
+                                let hasRemainingContent = false;
+                                const cleanedParts: unknown[] = [];
+                                for (const part of item.content) {
+                                    if (typeof part === "object" && part !== null && (part as Record<string, unknown>).type === "output_text" && typeof (part as Record<string, unknown>).text === "string") {
+                                        const origText = (part as Record<string, unknown>).text as string;
+                                        if (origText.trim() !== "") hadNonEmptyText = true;
+                                        const cleaned = extractResponsesTextTriggers(origText).clean;
+                                        if (cleaned.trim() !== "") hasRemainingContent = true;
+                                        cleanedParts.push({ ...(part as Record<string, unknown>), text: cleaned });
+                                    } else {
+                                        hasRemainingContent = true;
+                                        cleanedParts.push(part);
+                                    }
+                                }
+                                if (hadNonEmptyText && !hasRemainingContent) return;
+                                item.content = cleanedParts;
+                            }
                         }
                         if (itemType === "message" && round > 1 && !suppressTextLifecycle) {
                             const origId = typeof item.id === "string" ? item.id : "";
@@ -750,14 +779,25 @@ export function createResponsesAdapter(
                     yield* settleNamelessDiag();
                     terminalKind = "incomplete";
                     terminalRaw = rawBuf;
+                    const incResp = (obj.response as Record<string, unknown> | undefined);
+                    const incUsage = incResp?.usage as Record<string, unknown> | undefined;
+                    if (incUsage) {
+                        const pd = incUsage.input_tokens_details as Record<string, unknown> | undefined;
+                        yield {
+                            kind: "usage",
+                            inputTokens: typeof incUsage.input_tokens === "number" ? incUsage.input_tokens : undefined,
+                            outputTokens: typeof incUsage.output_tokens === "number" ? incUsage.output_tokens : undefined,
+                            cachedTokens: typeof pd?.cached_tokens === "number" ? pd.cached_tokens : undefined,
+                        } as ParsedStreamEvent;
+                    }
                     // #2904: a max-output truncation that left nothing visible is
                     // degenerate too (budget spent on reasoning before any
                     // prose/tool call). The completed branch already warns; the
                     // incomplete one did not — that gap is why #2904's
                     // reasoning-only length turns logged no degenerate signal.
-                    const incDetails = (obj.response as Record<string, unknown> | undefined)?.incomplete_details as Record<string, unknown> | undefined;
+                    const incDetails = incResp?.incomplete_details as Record<string, unknown> | undefined;
                     maybeWarnDegenerate(typeof incDetails?.reason === "string" ? incDetails.reason : "incomplete");
-                    yield { kind: "done", finishReason: "incomplete" } as ParsedStreamEvent;
+                    yield { kind: "done", finishReason: "incomplete", thinking: sawReasoning } as ParsedStreamEvent;
                 } else if (type === "response.failed" || type === "response.error") {
                     yield* flushFilter();
                     yield* settleNamelessDiag();
@@ -818,7 +858,9 @@ export function createResponsesAdapter(
         },
 
         emitText(delta) {
-            return buildMessageItemSequence(proxyMessageItemId(outputIndex), outputIndex++, delta);
+            const id = proxyMessageItemId(outputIndex);
+            if (suppressTextLifecycle) emittedSyntheticMessageIds.push(id);
+            return buildMessageItemSequence(id, outputIndex++, delta);
         },
 
         emitToolCall(call) {
@@ -857,6 +899,18 @@ export function createResponsesAdapter(
             let resp = responseObj
                 ? ({ ...responseObj } as Record<string, unknown>)
                 : { id: `resp-proxy-${Date.now()}`, status: "completed", output: [] };
+            if (suppressTextLifecycle && emittedSyntheticMessageIds.length > 0 && Array.isArray(resp.output)) {
+                let synthIdx = 0;
+                resp = {
+                    ...resp,
+                    output: (resp.output as unknown[]).map((rawItem) => {
+                        if (typeof rawItem === "object" && rawItem !== null && (rawItem as Record<string, unknown>).type === "message" && synthIdx < emittedSyntheticMessageIds.length) {
+                            return { ...(rawItem as Record<string, unknown>), id: emittedSyntheticMessageIds[synthIdx++] };
+                        }
+                        return rawItem;
+                    }),
+                };
+            }
             if (opts?.usage) {
                 const usage: Record<string, unknown> = {
                     ...(typeof (resp as Record<string, unknown>).usage === "object"

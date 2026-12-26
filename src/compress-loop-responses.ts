@@ -140,19 +140,34 @@ async function surfaceProxyJson(
         }
         if (ctx.visibilityMarkers !== false) markers.push(buildVisibilityMarker(call.name, result));
     }
-    if (markers.length === 0) return current;
-    const out = Array.isArray(current.output) ? [...(current.output as unknown[])] : [];
-    const markerItem = { type: "message", id: `msg_acp_proxy_${Date.now()}_${markers.length}`, role: "assistant", content: [{ type: "output_text", text: markers.join("\n") }] };
-    // #766: append AFTER a function_call wedges the marker between the call and
-    // its output once the client records it → strict backends reject ("No tool
-    // output found"). Insert before the first tool call so pairs stay adjacent.
-    let insertAt = out.length;
-    for (let i = 0; i < out.length; i++) {
-        const t = (out[i] as { type?: string })?.type;
-        if (t === "function_call" || t === "custom_tool_call") { insertAt = i; break; }
+    const executedCallIds = new Set(proxyCalls.map((c) => c.callId));
+    const rawOut = Array.isArray(current.output) ? [...(current.output as unknown[])] : [];
+    const out = rawOut.filter((item) => {
+        if (typeof item !== "object" || item === null) return true;
+        const rec = item as Record<string, unknown>;
+        if (rec.type !== "function_call" && rec.type !== "custom_tool_call") return true;
+        if (typeof rec.call_id === "string" && executedCallIds.has(rec.call_id)) return false;
+        if (typeof rec.name === "string" && isProxyToolFor(rec.name, ctx.session, ctx.config)) return false;
+        return true;
+    });
+    const hasRemainingRealCalls = out.some((item) => {
+        const t = (item as { type?: string } | null)?.type;
+        return t === "function_call" || t === "custom_tool_call";
+    });
+    if (markers.length > 0) {
+        const markerItem = { type: "message", id: `msg_acp_proxy_${Date.now()}_${markers.length}`, role: "assistant", content: [{ type: "output_text", text: markers.join("\n") }] };
+        // #766: append AFTER a function_call wedges the marker between the call and
+        // its output once the client records it → strict backends reject ("No tool
+        // output found"). Insert before the first tool call so pairs stay adjacent.
+        let insertAt = out.length;
+        for (let i = 0; i < out.length; i++) {
+            const t = (out[i] as { type?: string })?.type;
+            if (t === "function_call" || t === "custom_tool_call") { insertAt = i; break; }
+        }
+        out.splice(insertAt, 0, markerItem);
     }
-    out.splice(insertAt, 0, markerItem);
-    return { ...current, output: out };
+    const nextStatus = !hasRemainingRealCalls && current.status === "requires_action" ? "completed" : current.status;
+    return { ...current, ...(nextStatus !== undefined ? { status: nextStatus } : {}), output: out };
 }
 
 export async function compressLoopResponsesJson(

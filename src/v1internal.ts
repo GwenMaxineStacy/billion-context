@@ -212,7 +212,7 @@ export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStre
                 if (tail.length > 0) pushSse(tail, controller);
                 for (const frame of framer.finish()) {
                     if (frame.trim().length > 0) {
-                        controller.enqueue(encoder.encode(unwrapV1SseFrame(frame)));
+                        controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
                     }
                 }
                 return;
@@ -220,7 +220,7 @@ export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStre
             buf += tail;
             if (buf.trim().length === 0) return;
             if (mode === "json") controller.enqueue(encoder.encode(unwrapV1ResponseJson(buf.trim())));
-            else controller.enqueue(encoder.encode(unwrapV1SseFrame(buf)));
+            else controller.enqueue(encoder.encode(unwrapV1SseFrame(buf) + "\n\n"));
         },
     }));
 }
