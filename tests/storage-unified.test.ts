@@ -421,11 +421,12 @@ test("resolveStorageWalJournalSizeLimit: env wins, garbage falls through, file t
 function alignedLegacyDigest(caseDir: string, meta: { protocol: string; id: string }, seqByRawId: Map<string, number>): string {
     const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-legacy-oracle-"));
     try {
-        fs.cpSync(caseDir, path.join(legacyDir, "case"), { recursive: true });
-        // Remove any unified sidecar so the legacy store serves the files.
-        for (const f of fs.readdirSync(path.join(legacyDir, "case"))) {
-            if (f.startsWith("index.db") || f.endsWith(".lock")) fs.rmSync(path.join(path.join(legacyDir, "case"), f), { force: true });
-        }
+        // The oracle needs only the envelopes. Never copy the live database,
+        // WAL or per-open presence directory into a different session root.
+        fs.cpSync(caseDir, path.join(legacyDir, "case"), {
+            recursive: true,
+            filter: src => !path.basename(src).startsWith("index.db") && !src.endsWith(".lock"),
+        });
         const prev = process.env.BILI_STORAGE_UNIFIED;
         process.env.BILI_STORAGE_UNIFIED = "legacy";
         let store: InstanceType<typeof SessionStore> | null = null;

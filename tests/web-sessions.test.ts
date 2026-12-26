@@ -330,6 +330,8 @@ withSessionsDir("session detail exposes decompress usage counters (#3671 directi
 });
 
 withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)", async (dir) => {
+    // The shared default pins its WAL until process exit (#8167).
+    process.env.BILI_SESSIONS_DIR = path.join(dir, "default");
     const saved: Array<string | undefined> = [process.env.BILI_STORAGE_UNIFIED, process.env.BILI_ENCRYPTION_KEY];
     const setEnv = (unified: string | undefined, key: string | undefined) => {
         if (unified === undefined) delete process.env.BILI_STORAGE_UNIFIED; else process.env.BILI_STORAGE_UNIFIED = unified;
@@ -359,8 +361,8 @@ withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)
         setEnv(saved[0], saved[1]);
     }
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ dir, enabled: true }));
     assert.equal((await buildSessionDetail("sm-default"))?.storageMode, "shadow", "explicit shadow stamps shadow");
     assert.equal((await buildSessionDetail("sm-full"))?.storageMode, "full");
     // #3818: per-leg stores mean the blocked leg's file is genuinely
@@ -370,6 +372,7 @@ withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)
     process.env.BILI_ENCRYPTION_KEY = "00".repeat(32);
     try {
         _resetDiskCacheForTest();
+        _setStoreForTest(new SessionStore({ dir, enabled: true }));
         assert.equal((await buildSessionDetail("sm-blocked"))?.storageMode, "legacy", "blocked-by-encryption writes no db copy → stamps legacy");
     } finally {
         if (saved[1] === undefined) delete process.env.BILI_ENCRYPTION_KEY; else process.env.BILI_ENCRYPTION_KEY = saved[1]!;
@@ -1432,14 +1435,15 @@ const mkBlock = (blockId: string, compressedTokens: number, active: boolean, top
 });
 
 withSessionsDir("R2.2 parity: full-mode list from the unified index matches the legacy file walk", async (dir) => {
+    process.env.BILI_SESSIONS_DIR = path.join(dir, "default");
     const store = new SessionStore({ dir, debounceMs: 0, enabled: true }); // legacy (suite baseline)
     const s = makeSession("r22-parity", { protocol: "openai", title: "Parity Title", label: "r22-parity" }, { requests: 4, inputTokens: 1000, cachedTokens: 250, outputTokens: 80, tokensSaved: 999, contextTokens: 600 });
     s.state.blocks.push(mkBlock("b1", 1000, true, "First topic"), mkBlock("b2", 500, true), mkBlock("b3", 9999, false));
     await store.writeNow(s);
     store.closeQuietly();
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ dir, enabled: true }));
     const legacyList = await buildSessionList();
     assert.equal(legacyList.length, 1, "legacy walk baseline");
     const legacyRow = legacyList[0];
@@ -1455,6 +1459,7 @@ withSessionsDir("R2.2 parity: full-mode list from the unified index matches the 
         assert.ok(booted.has("r22-parity"), "organic import on first boot");
         importer.closeQuietly();
         _resetDiskCacheForTest();
+        _setStoreForTest(new SessionStore({ dir, enabled: true }));
         const fullList = await buildSessionList();
         assert.equal(fullList.length, 1, "unified list row count");
         const row = fullList[0];
@@ -1482,6 +1487,7 @@ withSessionsDir("R2.2 parity: full-mode list from the unified index matches the 
 });
 
 withFullMode("R2.2 file-less rows: web list and detail survive a vanished legacy JSON", async (dir) => {
+    process.env.BILI_SESSIONS_DIR = path.join(dir, "default");
     const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
     const s = makeSession("r22-fileless", { protocol: "openai", title: "Fileless" }, { requests: 2, inputTokens: 500, cachedTokens: 100, contextTokens: 300 });
     s.state.blocks.push(mkBlock("b1", 2500, true, "Only topic"));
@@ -1496,8 +1502,8 @@ withFullMode("R2.2 file-less rows: web list and detail survive a vanished legacy
             try { rmSync(path.join(dir, f), { force: true }); } catch { /* gone */ }
         }
     }
-    _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ dir, enabled: true }));
 
     const list = await buildSessionList();
     const row = list.find((x) => x.id === "r22-fileless");

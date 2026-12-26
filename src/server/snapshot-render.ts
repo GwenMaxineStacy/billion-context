@@ -526,12 +526,12 @@ export class SnapshotAnchorFallbackError extends Error {
 
 /** Non-enumerable envelope property the WS session layer stamps onto the
  *  request BEFORE dispatch when it short-circuited a delta continuation:
- *  the identitySig of the LAST core message of the exact body dispatched.
+ *  the wsTailSignature of the LAST core message of the exact body dispatched.
  *  Same-process handoff only — never serialized, never seen by other lanes. */
 export const WS_ANCHORED_REQ_PROP = Symbol.for("bili.wsAnchored");
 
 interface WsAnchoredPayload {
-    /** identitySig of the last converted message of the dispatched body —
+    /** wsTailSignature of the last converted message of the dispatched body —
      *  must equal the sig of the transcript's last row (buildAnchoredView). */
     tailSig: string;
 }
@@ -622,8 +622,8 @@ export function buildAnchoredView(session: Session, tailMsgs: BiliMessage[], pro
     if (!store) return { ok: false, reason: "store-unavailable" };
     const last = rows[rows.length - 1];
     // Targeted single-row read: pin the transcript's last row to the turn body
-    // that produced it. identitySig parity — the same converter ran on both
-    // sides (inbound body vs stored row bytes), so equality is byte-exact.
+    // that produced it. Bind the occurrence and call id as well as identitySig
+    // so a byte-identical earlier tool result cannot stand in for this one.
     const line = store.unifiedMessageRows(session.id, [last.msgId])?.find((r) => r.msgId === last.msgId && r.seq === last.seq);
     const probeMsg = line ? parseRow(line.content, line.seq) : null;
     if (!probeMsg) return { ok: false, reason: "row-unparsable" };

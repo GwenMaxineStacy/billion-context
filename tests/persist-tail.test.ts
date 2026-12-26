@@ -60,8 +60,7 @@ function withBlock(s: Session): void {
 }
 
 function readRecord(dir: string): Record<string, unknown> {
-    const proto = readdirSync(dir, { withFileTypes: true }).find((d) => d.isDirectory() && d.name !== ".bili-migration-286.done")?.name;
-    assert.ok(proto, "no protocol dir written");
+    const proto = "openai";
     const file = readdirSync(path.join(dir, proto!)).find((f) => f.endsWith(".json"));
     assert.ok(file, "no session file written");
     const envelope = JSON.parse(readFileSync(path.join(dir, proto!, file!), "utf8")) as { payload: Record<string, unknown> };

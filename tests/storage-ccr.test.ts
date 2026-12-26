@@ -1,10 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _setStoreForTest, relPathFor } from "../src/persist.ts";
 import { contentStoreOf } from "../src/store.ts";
 import { Session } from "../src/session.ts";
 import { createContentStore, createInitialState } from "acp-kernel";
@@ -48,10 +47,7 @@ function makeCcr() {
 }
 
 function sidecarPath(dir: string, id: string, origin = "http://up:1"): string {
-    const proto = readdirSync(dir, { withFileTypes: true }).find((d) => d.isDirectory() && d.name !== ".bili-migration-286.done")?.name;
-    assert.ok(proto, "no protocol dir");
-    const hash = createHash("sha256").update(id, "utf8").digest("hex").slice(0, 24);
-    return path.join(dir, proto!, `up_${hash}.content-store.json`);
+    return path.join(dir, relPathFor(id, "openai", origin).replace(/\.json$/, ".content-store.json"));
 }
 
 test("ccr: full mode ingests the LIVE store and serves it after the sidecar is gone (#2960 ③)", async () => {

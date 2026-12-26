@@ -6,27 +6,23 @@
 >
 > **Live document (owner ruling 2026-11-08).** A PR that changes a module boundary, a depicted data flow, a table, a lane, or a wire path MUST update the affected page(s), diagram(s), and this hub table in the same PR. CI enforces the mechanical parts (`tools/check-architecture-docs.mjs`); the rule text lives in [AGENTS.md](../AGENTS.md) "Documentation Layout".
 
-## Overall architecture (as of 2026-11-08, master, storage schema v11)
+## Request and storage paths
 
 ![Overall architecture](./architecture/assets/architecture-current.en.svg)
 (bitmap fallback: [architecture-current.en.png](./architecture/assets/architecture-current.en.png))
 
-How to read it:
-
-- **Left → right is one model request.** Host lanes (dsh / pi / opencode / codex / bare proxy clients) carry identity already (session id in headers; plugin lanes carry per-element host msgid in the envelope — #5842 collectors). Ingress adapters (`prepare-*`) normalize the wire, `lane-decisions` routes the request to one of four lanes by request shape × sticky session binding, the lanes hand the canonical cores to the **acp-kernel** compression engine (fold judgment / summaries / ref ledger — the kernel is never rewritten by host work), egress mapping (`coreTo*`) re-serializes for the four wires, and the model endpoint answers.
-- **The indigo band is the single SQLite file** (schema v11): the row-level source of truth. Twelve table chips + the red **kstate JSON** chip.
-- **The three red boxes on the right are the structural pain points** that the #5643 evolution (snapshot-table compression foundation) targets: state living in three places, host identity never landing on disk, and fastpaths patching their own slices instead of one unified snapshot table. The bottom strip states the evolution target (six-stage fixed chain, one storage source of truth) — it is a *proposal* (#5643), not yet built.
+A host supplies messages and session identity. The protocol adapter prepares the turn and the kernel assigns references and projects folds. The relay submits the resulting wire body. A plugin acknowledgement, a Responses checkpoint and a storage commit each prove a different fact.
 
 ## Module ledger
 
 | Module | One line | Pages | Status |
 |---|---|---|---|
-| `storage` | Unified SQLite: table family, kstate, checkpoints, GC | [storage.md](./architecture/storage.md) · [zh](./architecture/storage.zh-CN.md) · [ja](./architecture/storage.ja.md) | ✅ |
+| `storage` | SQLite ownership, migration and projections | [storage.md](./architecture/storage.md) · [zh](./architecture/storage.zh-CN.md) · [ja](./architecture/storage.ja.md) | ✅ |
 | `pipeline` | Request pipeline (handle / prepare-* / relay / inject) | [pipeline.md](./architecture/pipeline.md) · [zh](./architecture/pipeline.zh-CN.md) · [ja](./architecture/pipeline.ja.md) | ✅ |
 | `lanes` | Host lanes (dsh / pi / opencode / codex / bare proxy + lane-decisions; Pi Anthropic full-request compatibility) | [lanes.md](./architecture/lanes.md) · [zh](./architecture/lanes.zh-CN.md) · [ja](./architecture/lanes.ja.md) | ✅ |
 | `kernel` | Compression engine (acp-kernel: folds, summaries, ref ledger) | [kernel.md](./architecture/kernel.md) · [zh](./architecture/kernel.zh-CN.md) · [ja](./architecture/kernel.ja.md) | ✅ |
 | `identity` | Session & message identity (session id, persona fork, msgid channels) | [identity.md](./architecture/identity.md) · [zh](./architecture/identity.zh-CN.md) · [ja](./architecture/identity.ja.md) | ✅ |
-| `fastpaths` | Fastpaths (incremental lane, v5 watermark, D-lane snapshot render) | [fastpaths.md](./architecture/fastpaths.md) · [zh](./architecture/fastpaths.zh-CN.md) · [ja](./architecture/fastpaths.ja.md) | ✅ |
+| `fastpaths` | Verified continuations and full replay | [fastpaths.md](./architecture/fastpaths.md) · [zh](./architecture/fastpaths.zh-CN.md) · [ja](./architecture/fastpaths.ja.md) | ✅ |
 | `webui` | Web panel & admin surface | [webui.md](./architecture/webui.md) · [zh](./architecture/webui.zh-CN.md) · [ja](./architecture/webui.ja.md) | ✅ |
 | `update` | Self-update, advisory, plugin install | [update.md](./architecture/update.md) · [zh](./architecture/update.zh-CN.md) · [ja](./architecture/update.ja.md) | ✅ |
 

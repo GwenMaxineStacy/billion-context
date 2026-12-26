@@ -111,7 +111,7 @@ test("#3040 failed-open surface: status+overview report degraded; diagnostics bl
         delete process.env.BILI_STORAGE_UNIFIED;
         delete process.env.BILI_ENCRYPTION_KEY;
         recordEngineBootstrap({ status: "failed", detail: "ECONNREFUSED registry.npmjs.org" });
-        store = new SessionStore({ dir: process.env.BILI_SESSIONS_DIR, enabled: true });
+        store = new SessionStore({ dir: path.join(base, "private"), enabled: true });
         // 2026-10-30 policy change: an unfulfillable unified ask makes BOOT REFUSE
         // (the refusing test below spawns the real throw), so this in-process facet
         // pins the PRE-DEATH wire surface via the exact seam the shadow layer calls
@@ -186,7 +186,7 @@ test("#3040 healthy sidecar and explicit legacy: no degraded flag (banner stays 
         resetSeams();
         delete process.env.BILI_STORAGE_UNIFIED;
         delete process.env.BILI_ENCRYPTION_KEY;
-        store = new SessionStore({ dir: process.env.BILI_SESSIONS_DIR, enabled: true });
+        store = new SessionStore({ dir: path.join(base, "private"), enabled: true });
         _setStoreForTest(store);
         const upstreamPort = await freePort();
         const proxy = await startServer(makeOpts(upstreamPort));
@@ -235,7 +235,7 @@ test("#3040 BILI_ENCRYPTION_KEY opt-out is intentional: reported, never warned",
         resetSeams();
         process.env.BILI_STORAGE_UNIFIED = "1";
         process.env.BILI_ENCRYPTION_KEY = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-        store = new SessionStore({ dir: process.env.BILI_SESSIONS_DIR, enabled: true });
+        store = new SessionStore({ dir: path.join(base, "private"), enabled: true });
         _setStoreForTest(store);
         const upstreamPort = await freePort();
         const proxy = await startServer(makeOpts(upstreamPort));

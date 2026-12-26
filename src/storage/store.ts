@@ -18,8 +18,8 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, fstatSync, writeFileSync, appendFileSync, readFileSync, readSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
-import { claimV1, liveWriterPid } from "./writer-presence.js";
+import { basename, dirname, join, relative } from "node:path";
+import { claimV1, liveWriterPid, sameStorageDir } from "./writer-presence.js";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
 import { renderCoreId } from "../msgid-pin.js";
@@ -716,7 +716,7 @@ export class UnifiedStore {
     private releaseDecrement: ReturnType<SqliteDatabase["prepare"]> | null = null;
     private releaseDelete: ReturnType<SqliteDatabase["prepare"]> | null = null;
 
-    private constructor(db: SqliteDatabase, engine: SqliteEngineName, engineSource: SqliteEngineSource, lockPath: string | null, foreignLockHolder: { pid: number } | null, dbPath: string, walJournalSizeLimitBytes: number) {
+    private constructor(db: SqliteDatabase, engine: SqliteEngineName, engineSource: SqliteEngineSource, lockPath: string | null, foreignLockHolder: { pid: number } | null, dbPath: string, walJournalSizeLimitBytes: number, sharedTopology: boolean) {
         this.db = db;
         this.engine = engine;
         this.engineSource = engineSource;
@@ -727,7 +727,7 @@ export class UnifiedStore {
         // #8167: the shared-topology class is a static fact about the PATH
         // (is this the dir every peer's sessionsDir() resolves to?), never a
         // probe for live peers — see the field comment above.
-        this.sharedTopology = relative(dbPath, join(sessionsDir(), "index.db")) === "";
+        this.sharedTopology = sharedTopology;
         // KDD #25: probe the legacy group ONCE per open (it is created
         // atomically, so one table answers for all twelve); a fault means
         // "assume present" (pre-gate behavior — every query stays live).
@@ -795,7 +795,7 @@ export class UnifiedStore {
         // #8167: is THIS open at the shared sessions dir (the one path every
         // peer resolves by default)? Failure paths below close the handle
         // only when NO peer can be sharing the WAL — see close().
-        const sharedHere = relative(path, join(sessionsDir(), "index.db")) === "";
+        const sharedHere = relative(basename(path), "index.db") === "" && sameStorageDir(dirname(path), sessionsDir());
         const { db, engine: used, source } = openSqliteDatabase(path, engine);
         // The pre-migration quick_check below runs BEFORE the storagePragmas
         // loop installs the connection's busy handler — on a bare handle the
@@ -1037,7 +1037,7 @@ export class UnifiedStore {
             throw err;
         }
         const walLimit = opts?.walJournalSizeLimitBytes ?? WAL_JOURNAL_SIZE_LIMIT;
-        const store = new UnifiedStore(db, used, source, lockPath, foreignLockHolder, path, walLimit);
+        const store = new UnifiedStore(db, used, source, lockPath, foreignLockHolder, path, walLimit, sharedHere);
         if (foreignLockHolder !== null) store.noteForeignWriterSeen(foreignLockHolder.pid);
         if (bootVerdictFresh) store.noteIntegrityOk();
         // #3250: converge the frames an unclean exit left behind (SIGKILL /
@@ -1119,7 +1119,7 @@ export class UnifiedStore {
         const { db, engine, source } = openSqliteDatabase(this.dbPath, this.engine, { readOnly: true });
         try {
             db.exec("PRAGMA query_only = ON; BEGIN DEFERRED");
-            const reader = new UnifiedStore(db, engine, source, null, null, this.dbPath, this.walJournalSizeLimitBytes);
+            const reader = new UnifiedStore(db, engine, source, null, null, this.dbPath, this.walJournalSizeLimitBytes, this.sharedTopology);
             return await read(reader);
         } finally {
             db.close(); // read-only close: rolls back the transaction; cannot delete shared state (#8167)
@@ -1176,8 +1176,19 @@ export class UnifiedStore {
             // safe — and required: it releases the handle for the caller's
             // cleanup (Windows cannot delete a file a live handle pins,
             // #2771/#4347; closeQuietly's contract, persist.ts).
-            this.db.close();
+            try { this.db.close(); }
+            catch (err) {
+                // Until the handle is closed maintenance must still see us.
+                this.closed = false;
+                throw err;
+            }
         }
+        try { this.refreshIntegrityOnClose(); }
+        catch (err) { loggerLog("warn", `[storage] close-time integrity cache skipped: ${String(err)}`); }
+        finally { this.releaseOwnership(); }
+    }
+
+    private refreshIntegrityOnClose(): void {
         // #4609: a clean close of a VERIFIED store refreshes the PASS memo onto
         // post-checkpoint stats so the next boot skips the rescan. FAIL verdicts
         // are alarm-only by owner policy (2026-10-30) and are never cached,
@@ -1206,6 +1217,9 @@ export class UnifiedStore {
                 loggerLog("info", `[storage] skipping the close-time integrity-cache refresh for ${this.dbPath}: a live foreign writer was seen during this lifetime — the file may have changed outside this process's verified writes, so the next boot re-scans fresh (#7156)`);
             }
         }
+    }
+
+    private releaseOwnership(): void {
         // #4175: release the ownership lockfile on a clean close so the next
         // open in another process is not told a dead pid holds it. #8167:
         // only a lockfile that still records US may be unlinked — the file
@@ -4364,12 +4378,8 @@ export class UnifiedStore {
      *  journal frames the peer still reads (the #7156 "2nd reference to
      *  page" signature is exactly what that produces); the cost is that the
      *  file does not shrink below the peer's read horizon until the peer
-     *  exits and a later vacuum truncates. Known limit (same as the #7156
-     *  integrity-cache gate): detection is best-effort dual-evidence, so a
-     *  FIRST writer cannot see a LATER peer in the lockfile — the
-     *  unconditional fix for the delete class is the #8167 hard exit
-     *  (shared-topology close(): no db.close() while the WAL may be
-     *  shared; private stores close normally). */
+     *  exits and a later vacuum truncates. A peer may appear after admission,
+     *  so the checkpoint still probes the lock and per-open writer claims. */
     vacuum(mode: "full" | "incremental"): void {
         if (mode === "incremental") {
             this.db.exec("PRAGMA incremental_vacuum");
@@ -4377,6 +4387,7 @@ export class UnifiedStore {
         }
         let lastErr: unknown;
         for (let attempt = 0; attempt < 3; attempt++) {
+            this.assertFullVacuumAllowed();
             try {
                 this.db.exec("VACUUM");
                 this.safeWalTruncate("VACUUM");
@@ -4389,6 +4400,13 @@ export class UnifiedStore {
             }
         }
         throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+    }
+
+    private assertFullVacuumAllowed(): void {
+        const writer = this.activeForeignWriter();
+        if (writer !== null) {
+            throw new Error(`[#4612] full VACUUM refused: another process (pid ${writer}) is actively writing this database. Stop the other process and retry, or use vacuum:"incremental".`);
+        }
     }
 
     /** #3901/#3463: single append-only archive log — one JSON line per
@@ -4791,12 +4809,7 @@ export class UnifiedStore {
         // 14 GB db). Refuse up front with an actionable error instead of silently
         // contending. Incremental / no-vacuum sweeps are short transactions — the
         // existing busy_timeout handling covers them.
-        if (opts.vacuum === "full") {
-            const writer = this.activeForeignWriter();
-            if (writer !== null) {
-                throw new Error(`[#4612] gc full VACUUM refused: another process (pid ${writer}) is actively writing this database — the rewrite holds the exclusive write lock across the whole pass and would starve the peer's writes until its storage layer degrades; stop the other process (or wait for it to exit) and retry, or use vacuum:"incremental"`);
-            }
-        }
+        if (opts.vacuum === "full") this.assertFullVacuumAllowed();
         const now = opts.now ?? Date.now();
         let archived = 0;
         let contentRowsDeleted = 0;

@@ -105,7 +105,7 @@ function withSessionsDir<T>(name: string, fn: (dir: string) => Promise<T>): void
     test(name, async () => {
         const dir = mkdtempSync(path.join(tmpdir(), "bili-3199-"));
         const prev = process.env.BILI_SESSIONS_DIR;
-        process.env.BILI_SESSIONS_DIR = dir;
+        process.env.BILI_SESSIONS_DIR = path.join(dir, "default");
         try {
             await fn(dir);
         } finally {
@@ -208,8 +208,8 @@ withShadowMode("#3199 T1: shadow list adopts fresh rows without decoding; stale/
         state: stateWith([mkBlock("bu1", 2000, true, "Unrecorded topic")]),
     }), "utf8");
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ dir, enabled: true }));
 
     const list = await buildSessionList();
     assert.deepEqual(list.map((x) => x.id).sort(), ["s3199-fresh", "s3199-stale", "s3199-unrecorded"], "ghost row dropped, unrecorded file listed");

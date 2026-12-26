@@ -139,6 +139,7 @@ test("#4612: detects a writer that started AFTER us via the lockfile fresh-read 
         // (every opener does, #4175) — the open-time snapshot cannot see it.
         fs.writeFileSync(`${dbPath}.lock`, JSON.stringify({ pid: dummy.pid, boot: Date.now() }));
         assert.equal(store.activeForeignWriter(), dummy.pid, "fresh lockfile read catches the later opener");
+        assert.throws(() => store.vacuum("full"), /another process \(pid \d+\)/, "sessions rm uses the direct vacuum path");
         assert.throws(
             () => store.gc({ archiveAfterDays: 0, archiveDir: path.join(dir, "archive"), vacuum: "full" }),
             /another process \(pid \d+\)/,

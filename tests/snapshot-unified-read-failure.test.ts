@@ -12,7 +12,7 @@ process.env.BILI_SESSIONS_DIR = path.join(root, "sessions");
 process.env.XDG_STATE_HOME = path.join(root, "state");
 process.env.XDG_CACHE_HOME = path.join(root, "cache");
 
-const { getStore, unifiedKvActive } = await import("../src/persist.js");
+const { SessionStore, _setStoreForTest, unifiedKvActive } = await import("../src/persist.js");
 const affinity = await import("../src/affinity-persist.js");
 const { prefixAffinity } = await import("../src/prefix-affinity.js");
 
@@ -28,7 +28,8 @@ const writers = [
         add: (id: string) => { prefixAffinity.importSnapshot([affinityEntry(id)]); },
     },
 ];
-const store = getStore();
+const store = new SessionStore({ dir: path.join(root, "private"), enabled: true });
+_setStoreForTest(store);
 await store.ready();
 assert.equal(unifiedKvActive(), true, "exercise the real unified SQLite store");
 const read = store.getKvAsync.bind(store);

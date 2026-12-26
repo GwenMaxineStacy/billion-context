@@ -26,7 +26,7 @@
 //    any private path keep the normal close (releases the handle: Windows
 //    cannot delete a pinned file, #2771/#4347). Both classes asserted below.
 import assert from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as path from "node:path";
@@ -326,6 +326,42 @@ test("#8167: shared-topology close() is a hard exit — the WAL survives a local
     assert.equal(row.n, 4, "WAL tail replayed on the next open");
     raw.close();
     store2.close();
+});
+
+test("#8167: a directory junction to the shared store preserves its WAL", (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "bili-8167-real-"));
+    const alias = dir + "-link";
+    const before = process.env.BILI_SESSIONS_DIR;
+    t.after(() => {
+        if (before === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = before;
+        rmSync(alias, { force: true, recursive: true });
+        try { rmSync(dir, { force: true, recursive: true }); } catch { /* Windows pins the shared handle */ }
+    });
+    symlinkSync(dir, alias, "junction");
+    process.env.BILI_SESSIONS_DIR = dir;
+    const store = UnifiedStore.open(path.join(alias, "index.db"));
+    store.ingestSession(planIngest(seed8167("shared-alias")), undefined, { completeLog: true });
+    store.close();
+    assert.ok(existsSync(path.join(dir, "index.db-wal")));
+});
+
+test("a failed private close keeps its writer claim until a successful retry", t => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "bili-retry-close-"));
+    const file = path.join(dir, "index.db");
+    const store = UnifiedStore.open(file);
+    const db = (store as unknown as { db: { close(): void } }).db;
+    const original = db.close.bind(db);
+    t.after(() => {
+        try { original(); } catch { /* already closed */ }
+        rmSync(dir, { recursive: true, force: true });
+    });
+    db.close = () => { throw new Error("injected close failure"); };
+    assert.throws(() => store.close(), /injected close failure/);
+    assert.equal(liveWriterPid(file), process.pid);
+    db.close = original;
+    store.close();
+    assert.equal(liveWriterPid(file), null);
 });
 
 test("#8167: a private-path store keeps the normal close — WAL reclaimed, handle released", (t) => {

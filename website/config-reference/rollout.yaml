@@ -94,22 +94,22 @@ entries:
     desc_ja: "true または {enabled: true} で有効化。数値や percent 単独の指定は無効。egress プレーン — 新しい経路全体の**単一スイッチ**(#7398/#7439；退役した egressOpLog/egressServeLog の二キーを置き換え)。ON：全 wire レーン（OpenAI/Anthropic/Responses/Google）が毎ターン送信会話ビューをスパース op（I/D/U）として egress_state/egress_flow デュアルテーブルに記録 — 行は**自己完結**（メッセージバイトが同行する；コンテンツ CAS を経由しない、裁定 7439-1）— 送信コアメッセージ部分を op ログから復元し再構築、構造によりバイト一致（行内バイトはパイプライン自身の最終 core JSON）；ピン留め済みプラグインレーンは加えてサーバー権威を取得 — カーネル入力をフローからリプレイ（裁定 7439-3/5）。有界の遡行ラダーで最新の健全ログ点に回復；再構築不能行（バイト欠落/空、未知 role）、ログ破損、プローブ失敗のいずれかで**そのターン全体**をレガシーチェーンにデグレード — 部分的な swap は絶対にしない、クライアントを権威にしない。system ブロックは両経路でライブ構築のまま（プレフィックスキャッシュアンカー規律）。SQLite レーンのみ；タイトル生成/圧縮のサイドリクエストは除外。デフォルトはオフ。レガシー経路、0 行、機能前とバイト一致。第 2 回（KDD #23）：egress-on セッションでは `messages` テーブルは**遅延投影**——ターンごとの ingest なし、pin チャネルは op ログの I 行を解決、セッション JSON エンベロープはブートストラップで凍結——ターンごとのコストは台帳サイズに関係なく O（ライブウィンドウ）のまま（10w 累計実測 638 ms p50；常駐ガード：`tests/egress-bench.test.ts`、PR #6785 ドキュメント §6）。"
   - key: rollout.features.pluginDeltaResend
     type: "boolean | number"
-    default: "100 (egress plane only)"
-    default_zh: "100（仅 egress 平面开启时生效）"
+    default: "100 (compatibility key)"
+    default_zh: "100（兼容项）"
     env: BILI_ROLLOUT_PLUGIN_DELTA_RESEND
     group: behavior
-    desc_en: "Delta resend — the tail-slice form of the full-resend watermark lane: steady plugin-lane turns send x-bili-pf-delta: 1 + body.messages = ONLY the new elements (L = T − stampT, no prefix); the server rebuilds the view from the stashed prefix cores plus the parsed tail (same hit provenance as the full lane). ANY unsatisfiable claim (count/body/tail-ids width mismatch, anchor-chain break after a known list, rollout off) returns 400 pf_delta_reanchor + x-bili-msgid-mode: full and the client resends that turn in full form — one-round convergence, never a silent misparse. Enabled by default only when the egress plane is on and the client requests delta. Set BILI_ROLLOUT_PLUGIN_DELTA_RESEND=0 to disable it."
-    desc_zh: "Delta 重发——全量重发水位快路径的尾切片形态:稳态轮发 x-bili-pf-delta: 1 + body.messages = **只有**新元素(L = T − stampT,无前置);服务端用钉存前缀核 + 解析出的尾部重建视图(与全量车道同源的命中可证)。任何不成立的声明(count/body/tail-ids 宽度不符、已知清单后锚链断裂、灰度关)返回 400 pf_delta_reanchor + x-bili-msgid-mode: full,客户端当轮改发全量形态——一轮收敛,绝不静默错解。默认开启，仅 egress 平面已开启且客户端请求 delta 时生效。设 BILI_ROLLOUT_PLUGIN_DELTA_RESEND=0 可关闭。"
-    desc_ja: "Delta 再送 — フルリセンドウォーターマークレーンのテールスライス形態：定常プラグインレーンのターンは `x-bili-pf-delta: 1` + body.messages = 新要素のみ（L = T − stampT、プレフィックスなし）を送る；サーバーはスタッシュ済みプレフィックスコアとパース済みテールからビューを再構築する（フルレーンと同一のヒット由来）。満たせない主張（count/body/tail-ids 幅の不一致、既知リスト後のアンカーチェーン破断、ロールアウトオフ）は 400 `pf_delta_reanchor` + `x-bili-msgid-mode: full` を返し、クライアントはそのターンをフルフォームで再送する — 1ラウンドで収束、静かな誤パースは絶対にしない。既定で有効。egress プレーンがオンでクライアントが delta を要求する場合にのみ適用。BILI_ROLLOUT_PLUGIN_DELTA_RESEND=0 で無効化。"
+    desc_en: "The old PF rollout keys remain in the registry. The current server strips `x-bili-pf-delta` and has no corresponding delta decoder. Clients must use a supported protocol. The presence of a key cannot establish that the server accepts a truncated body."
+    desc_zh: "注册表仍保留旧 PF 开关。当前服务端会剥离 `x-bili-pf-delta`，没有与之对应的增量解码逻辑。客户端要使用受支持的协议，不能仅凭存在配置项就截短请求体。"
+    desc_ja: "旧 PF キーは登録されています。現在のサーバーは `x-bili-pf-delta` を取り除き、これに対応する差分を復号しません。キーの存在だけで本文を省略せず、サポートされる経路を利用してください。"
   - key: rollout.features.pluginFullResendWatermark
     type: "boolean | number"
-    default: "0 (default off since 2026-11-29; the 2026-11-22 GA is retracted after #7960)"
-    default_zh: "0(2026-11-29 起默认关;2026-11-22 的 GA 因 #7960 收回)"
+    default: "0 (compatibility key)"
+    default_zh: "0（兼容项）"
     env: BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK
     group: behavior
-    desc_en: "Full-resend watermark fastpath (#5403/#5418): plugin-lane chat-completions turns whose previous response carried an x-bili-pf-seq stamp assert the resent prefix via the echoed count (structural scan, no full parse); on a hit the pipeline consumes stashed canonical prefix cores plus only the new tail window (byte-identical outbound provenance; ANY doubt falls back to the untouched full-parse path per turn and re-stamps, five credited misses hold the lane for one hour). Requires the client to echo the stamp back as x-bili-pf-count (dsh/pi/opencode/omp do; unadapted lanes never hit). Default OFF again (owner ruling 2026-11-29, #7960): after the GA (owner ruling 2026-11-22, PR #6785; the 5% grey ran since 2026-11-02), one-shot host injections left a stale seed the 8-element head check cannot see -> orphaned tool 400s; PR #7962 fixes that shape only, so the fastpath stays off until detection widens. Opt in with `true` (or a percent) / env = 1. See technical-notes.md “Full-resend watermark fastpath”."
-    desc_zh: "全量重发水位快路径(#5403/#5418):插件车道 chat-completions 回合若上一轮响应盖有 x-bili-pf-seq,则用回声计数声明重发前缀(结构扫描,不做全量解析);命中时管线只消费钉存的前缀核 + 新增尾巴窗口(出站字节同源可证;任何疑点当轮回退未动过的全量解析路径并重新盖戳,连续五次计名失配将车道按住一小时)。需客户端把戳回声为 x-bili-pf-count(适配的车道回带;其余车道不会命中)。**2026-11-29 起默认关**(owner 裁定,#7960):GA(owner 裁定 2026-11-22,PR #6785;5% 灰度自 2026-11-02)之后,宿主一次性注入留下的过期种子超出 8 元素 head 检查的可见范围 → 孤儿 tool 400;PR #7962 只修这一种形状,检测面扩宽前保持关闭。`true`(或百分比)/ env = 1 开启;快速配置三态开关不变。见 technical-notes.zh-CN.md「全量重发水位快路径」。"
-    desc_ja: "フルリセンドウォーターマークファストパス (#5403/#5418)：前回のレスポンスに `x-bili-pf-seq` スタンプを持っていたプラグインレーンのチャットコンプリートターンでは、エコーされたカウントにより再送信プレフィックスをアサートする（構造スキャン、フルパースなし）；ヒット時にパイプラインはスタッシュされた正規プレフィックスコアと新しいテールウィンドウのみを消費する（バイト同一の送信プロベナンス；疑義がある場合はターンごとに未変更のフルパースパスにフォールバックし再スタンプ、5回のクレジットミスでレーンを1時間保持）。クライアントがスタンプを `x-bili-pf-count` としてエコーバックすることを要求（dsh/pi/opencode/omp は対応；未適応レーンはヒットしない）。**2026-11-29 以降デフォルトOFF**（オーナー裁定、#7960）：GA（オーナー裁定 2026-11-22、PR #6785；5%グレーは2026-11-02より運用）後、ホストのワンショット注入が8要素 head チェックの可視範囲を越えて古いシードを残し → 孤児 tool 400。PR #7962 はその形状のみを修正するため、検出が拡大するまでOFFを維持。`true`（またはパーセンテージ）/ 環境変数 = 1 でオン；クイック設定の3状態スイッチは不変。`technical-notes.md` の「Full-resend watermark fastpath」を参照。"
+    desc_en: "The old PF rollout keys remain in the registry. The current server strips `x-bili-pf-delta` and has no corresponding delta decoder. Clients must use a supported protocol. The presence of a key cannot establish that the server accepts a truncated body."
+    desc_zh: "注册表仍保留旧 PF 开关。当前服务端会剥离 `x-bili-pf-delta`，没有与之对应的增量解码逻辑。客户端要使用受支持的协议，不能仅凭存在配置项就截短请求体。"
+    desc_ja: "旧 PF キーは登録されています。現在のサーバーは `x-bili-pf-delta` を取り除き、これに対応する差分を復号しません。キーの存在だけで本文を省略せず、サポートされる経路を利用してください。"
   - key: rollout.features.passDshExtensions
     type: "boolean | number"
     default: "0 (off = intercept)"

@@ -1,6 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+
+/** Shared WAL protection and in-place cutover must agree through junctions. */
+export function sameStorageDir(a: string, b: string): boolean {
+    if (relative(a, b) === "") return true;
+    try { return relative(realpathSync.native(a), realpathSync.native(b)) === ""; }
+    catch (err) {
+        // An explicit private open need not have a default sessions directory.
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw err;
+    }
+}
 
 function alive(pid: number): boolean {
     if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;

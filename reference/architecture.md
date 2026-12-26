@@ -205,6 +205,7 @@ billion-context/
 │   │   ├── snap.ts               #   Snapshot-plane storage primitives: l1_world stage-0 ledger, fold_journal rows, egress_snapshot cache (#5874 v2)
 │   │   ├── sqlite-errors.ts      #   Corruption-shaped SQLite error classification + win32 open hints (#5108)
 │   │   ├── store.ts              #   UnifiedStore: index.db (WAL) + content blobs, one txn per mutation
+│   │   └── writer-presence.ts    #   Per-open v1 writer claims and exclusive maintenance for repair and migration
 │   ├── transport/                # Decoupled streaming transport primitives (zero compression imports)
 │   │   ├── response-sink.ts      #   Unified ResponseSink composing Watchdog -> Keepalive -> V1Framer -> HTTP (zero res.write monkey-patches)
 │   │   └── stream-passthrough.ts #   Pure zero-compression streaming pump (pipeReadableToResponse)

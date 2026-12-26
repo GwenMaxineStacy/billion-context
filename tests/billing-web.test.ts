@@ -57,7 +57,8 @@ for (const mode of ["legacy", "shadow"] as const) {
         const previousDir = process.env.BILI_SESSIONS_DIR;
         const previousMode = process.env.BILI_STORAGE_UNIFIED;
         const dir = mkdtempSync(path.join(tmpdir(), "bili-disk-prices-"));
-        process.env.BILI_SESSIONS_DIR = dir;
+        // Keep the injected disposable store private (#8167).
+        process.env.BILI_SESSIONS_DIR = path.join(dir, "default");
         process.env.BILI_STORAGE_UNIFIED = mode;
         _resetDiskCacheForTest();
         t.after(() => {

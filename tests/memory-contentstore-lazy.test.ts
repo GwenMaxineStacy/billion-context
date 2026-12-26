@@ -285,8 +285,7 @@ test("a fork-child store (copy only in the parent envelope, nothing of its own l
 // --- helpers ---------------------------------------------------------------
 
 function readSidecar(dir: string): { byRef: Record<string, unknown>; byHash: Record<string, string> } {
-    const proto = readdirSync(dir, { withFileTypes: true }).find((d) => d.isDirectory())?.name;
-    assert.ok(proto, "no protocol dir written");
+    const proto = "openai";
     const file = readdirSync(path.join(dir, proto!)).find((f) => f.endsWith(".content-store.json"));
     assert.ok(file, "no .content-store.json sidecar written");
     const j = JSON.parse(readFileSync(path.join(dir, proto!, file!), "utf8")) as { byRef?: Record<string, unknown>; byHash?: Record<string, string> };

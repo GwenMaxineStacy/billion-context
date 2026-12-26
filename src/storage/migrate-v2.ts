@@ -5,7 +5,7 @@ import type { BlockStatus } from "acp-kernel";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName } from "./driver.js";
 import { StorageEngine } from "./engine.js";
 import { UnifiedStore } from "./store.js";
-import { claimV1, liveWriterPid } from "./writer-presence.js";
+import { claimV1, liveWriterPid, sameStorageDir } from "./writer-presence.js";
 import { resolveCcrContentStore } from "./ingest.js";
 import type { CcrLedgerRow } from "./slim.js";
 
@@ -638,7 +638,7 @@ function migrateOffline(opts: MigrateV1ToV2Options): MigrationReport {
         // For an in-place cutover reserve the writer slot through publication.
         // Keep the version probe on the original read-only connection. The
         // reservation performs no writes and its close rolls it back.
-        const inPlace = path.relative(opts.targetDir, path.dirname(path.resolve(opts.legacyIndexPath))) === "";
+        const inPlace = sameStorageDir(opts.targetDir, path.dirname(path.resolve(opts.legacyIndexPath)));
         const reservation = inPlace ? openSqliteDatabase(opts.legacyIndexPath, opts.engine).db : undefined;
         try {
             reservation?.exec("BEGIN IMMEDIATE");
