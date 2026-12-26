@@ -30,7 +30,7 @@ import test from "node:test";
 process.env.BILI_CONFIG_FILE = path.join(mkdtempSync(path.join(tmpdir(), "bili-ws-delta-anchor-")), "no-config.json");
 
 import type { BiliMessage } from "acp-kernel/wire";
-import { buildAnchoredView, wsTailSignature, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "../src/server/snapshot-render.ts";
+import { buildAnchoredView, setWsCommitTailSig, wsTailSignature, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "../src/server/snapshot-render.ts";
 import { responsesToCoreWithToolImages } from "../src/responses-tool-output.ts";
 import { _setStoreForTest, type SessionStore } from "../src/persist.ts";
 import { ResponsesWsHistory, ResponsesWsSession, WS_PRE_PARSED_BODY_PROP } from "../src/responses-ws.ts";
@@ -169,7 +169,7 @@ async function readBody(req: http.IncomingMessage): Promise<Item> {
     return JSON.parse(Buffer.concat(chunks).toString()) as Item;
 }
 
-function makeSession(dispatch: (req: http.IncomingMessage, res: Item & StubRes) => Promise<void>) {
+function makeSession(dispatch: (req: http.IncomingMessage, res: Item & StubRes) => Promise<void>, prepared = true) {
     const socket = new net.Socket();
     const sent: Item[] = [];
     const context = {
@@ -179,7 +179,12 @@ function makeSession(dispatch: (req: http.IncomingMessage, res: Item & StubRes) 
         upstreamUrl: "https://example.invalid/responses",
         log: () => {},
         instanceId: "test-instance",
-        dispatch,
+        // The fake dispatch stands in for prepareResponses, including its
+        // explicit transcript stamp. A raw relay does not issue one.
+        dispatch: async (req: http.IncomingMessage, res: Item & StubRes) => {
+            await dispatch(req, res);
+            if (prepared) setWsCommitTailSig(req, "test-transcript-tail");
+        },
     } as unknown as WsBridgeContext;
     const session = new ResponsesWsSession(context);
     return { session, sent, shutdown: () => { session.shutdown("test-finished"); socket.destroy(); } };
@@ -193,6 +198,27 @@ const assistantOut = (text: string): Item => ({ type: "message", id: `om_${Math.
 const completedTurn = (id: string, output: Item[]): Item => ({ id, status: "completed", output });
 const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 const frame = (fields: Item): Buffer => Buffer.from(JSON.stringify({ type: "response.create", model: "synthetic", ...fields }));
+
+test("#4804 session: a raw relay cannot authorize delta by returning a convertible body", async () => {
+    const turns: Item[] = [];
+    const s = makeSession(async (req, res) => {
+        turns.push(await readBody(req));
+        assert.equal(Object.getOwnPropertySymbols(req).includes(WS_ANCHORED_REQ_PROP), false);
+        res.response = completedTurn(`cp-${turns.length}`, [assistantOut("echo")]);
+    }, false);
+    try {
+        s.session.onMessage(frame({ input: [userItem("first")] }), false);
+        await tick();
+        s.session.onMessage(frame({ previous_response_id: "cp-1", input: [userItem("second")] }), false);
+        await tick();
+        assert.equal(turns.length, 2);
+        const input = turns[1].input as Item[];
+        assert.equal(input.length, 3);
+        assert.deepEqual(input[0], userItem("first"));
+        assert.deepEqual(input[2], userItem("second"));
+        assert.deepEqual(s.sent.filter(e => e.error), []);
+    } finally { s.shutdown(); }
+});
 
 test("#4804 session: eligible delta short-circuits to echo+tail with the anchor stamp", async () => {
     const turns: Array<{ body: Item; anchored: boolean }> = [];

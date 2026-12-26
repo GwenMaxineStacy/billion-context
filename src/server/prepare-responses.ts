@@ -85,6 +85,10 @@ export async function prepareResponses(
     codexTakeoverCatchupDone = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
+    const wsAnchored = wsAnchoredPayload(req);
+    // Registration or a remembered binding can select plugin mode even
+    // without a handshake marker. Plugins own their complete input.
+    if (wsAnchored && pluginMode) throw new SnapshotAnchorFallbackError("anchor-plugin-switch");
     const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
     const stream = parsed.stream === true;
     // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
@@ -244,7 +248,7 @@ export async function prepareResponses(
                 ...buildTriggerForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream),
             };
             const tailSig = transcriptTailSig(session);
-            if (tailSig) setWsCommitTailSig(req, tailSig);
+            if (tailSig && !pluginMode) setWsCommitTailSig(req, tailSig);
             log("info", `[${sessionId}] codex compact intercepted (trigger form fast-path); forged ${stream ? "SSE" : "JSON"} with ${summaries.length} block summary(s), upstream not contacted`);
             return {
                 body: "",
@@ -363,7 +367,6 @@ export async function prepareResponses(
         // delta would restart identical tool results at ordinal zero and
         // alias both the historical ref and the wire layout slot. A re-prepare
         // must use the same prefix, even after the first pass saved the delta.
-        const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;
         const cachedAnchored = wsAnchored ? getCachedAnchoredTurn(req) : undefined;
         const prefix = wsAnchored && !cachedAnchored ? buildAnchoredView(session, [], wsAnchored.tailSig) : undefined;
         if (prefix && !prefix.ok) throw new SnapshotAnchorFallbackError(prefix.reason);
@@ -701,7 +704,7 @@ export async function prepareResponses(
                 snapFlush = await SessionStore.flushOrSkip(session);
             }
             const lastDeltaMsg = deltaMsgs[deltaMsgs.length - 1];
-            if (lastDeltaMsg) setWsCommitTailSig(req, wsTailSignature(lastDeltaMsg));
+            if (lastDeltaMsg && !pluginMode) setWsCommitTailSig(req, wsTailSignature(lastDeltaMsg));
         }
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
@@ -1109,7 +1112,7 @@ export async function prepareResponses(
         // An anchored request only carries the new tail. A failed transform
         // cannot fall through to the full-body pass-through below, even
         // when the failure came from an unexpected transcript read error.
-        if (wsAnchoredPayload(req)) {
+        if (wsAnchored) {
             log("warn", `[${sessionId}] anchored transform failed (${err instanceof Error ? err.name : "unknown"}); refusing partial input`);
             throw new SnapshotAnchorFallbackError("anchor-transform-failed");
         }
@@ -1250,6 +1253,7 @@ export async function prepareResponses(
     return {
         body: sentBody,
         parsedBody: rebuilt,
+        ...(wsAnchored ? { wsRenderedFrom: wsAnchored.tailSig } : {}),
         session,
         processedMessages,
         originalMessages,

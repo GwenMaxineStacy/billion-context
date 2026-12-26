@@ -19,7 +19,7 @@ import { resolveCodexHome } from "../client-config.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError, LARGE_DECODED_ADMISSION_BYTES } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
 import { bodyMightCarryImages, buildIncomingImageIndex, parsedBodyMightCarryImages, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
-import { wsAnchoredPayload } from "./snapshot-render.js";
+import { SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countNewBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, listSessions, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
@@ -440,7 +440,17 @@ async function handleRequest(
     // downstream stage (admin gate, /bili/ tunnel admission, protocol detection)
     // sees the same origin-form request a direct connection would send. Must run
     // before handleAdminRoute so the admin gate judges the stripped path.
+    // The WS transport may have removed the entire conversation prefix
+    // before side routing, compact policy or plugin identity was known.
+    // Only a body reconstructed from that prefix can go upstream.
+    const checkWsInput = (body: string | Buffer, prepared: Prepared | null): void => {
+        const anchor = wsAnchoredPayload(req);
+        if (anchor && !prepared?.codexForge && (prepared?.wsRenderedFrom !== anchor.tailSig || prepared.body !== body)) {
+            throw new SnapshotAnchorFallbackError("anchor-not-rendered");
+        }
+    };
     const forwardAfterLocalPrepare: typeof forward = (...args) => {
+        checkWsInput(args[3], args[4]);
         // #5794: DecodedRequestAdmission bounds concurrent local decode +
         // prepare/ingest work, NOT multi-minute upstream LLM streaming wait.
         // Release the slot as soon as local processing hands off to upstream
@@ -4061,6 +4071,7 @@ async function handleRequest(
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
                           const next = await withTurnPipelineLock(session.id, () => runPreparedPipeline!(false, realWindow, true));
                           if (!next || bodiesEqual(next.body, pendingForward.body)) return null;
+                          checkWsInput(next.body, next.prepared);
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;
                           return next;

@@ -21,6 +21,7 @@ import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { peekSession } from "../src/session.ts";
+import { queuePluginRegister } from "../src/plugin.ts";
 import { patchResponsesInputWithToolImages, responsesToCoreWithToolImages } from "../src/responses-tool-output.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { validateCodexResponsesWsCreate } from "./wire-contract-fakes.ts";
@@ -119,8 +120,9 @@ async function fixture(repeatTool = false, media = false, onRequest?: (sid: stri
     const turn = (input: Item[], client: WebSocket = peer): Promise<Item[]> => exchange(frame(input), client);
     const continueTurn = (previousResponseId: string, input: Item[], client: WebSocket = peer): Promise<Item[]> => exchange(frame(input, { previous_response_id: previousResponseId }), client);
     const peer = await openPeer();
+    const send = (input: Item[], extra: Item) => exchange(frame(input, extra), peer);
     peer.on("error", e => console.error("[TEST-CLIENT-ERR]", e.message));
-    return { rows, sid, proxy, peer, turn, probe, frame, continueTurn, openPeer, close: async () => {
+    return { rows, sid, proxy, peer, turn, probe, frame, continueTurn, send, openPeer, close: async () => {
         peer.terminate();
         for (const client of wss.clients) client.terminate();
         await Promise.all([new Promise<void>(resolve => proxy.close(() => resolve())), new Promise<void>(resolve => upstream.close(() => resolve()))]);
@@ -357,6 +359,50 @@ test("Responses history judge accounts for exact generated absorb instructions a
         await f.close();
     }
 });
+
+for (const lane of ["registered", "warmup", "after-side"] as const) {
+    test(`WS ${lane} continues from the complete checkpoint without a transcript shortcut`, { timeout: 30000 }, async () => {
+        const f = await fixture();
+        try {
+            await f.probe();
+            if (lane === "registered") queuePluginRegister(f.sid, "mcp", true);
+            const initial = [user("never-lose-this-prefix")];
+            const first = completed(await f.send(initial, lane === "after-side" ? { max_output_tokens: 24 } : {}));
+            const second = completed(await f.send([user("after-the-prefix")], {
+                previous_response_id: first.id,
+                ...(lane === "warmup" ? { generate: false } : { max_output_tokens: 2048 }),
+            }));
+            assert.ok(orderedIn(f.rows.at(-1)!, "never-lose-this-prefix", "ok-2", "after-the-prefix"));
+            if (lane === "registered") assert.equal(peekSession(f.sid)?.metadata.pluginAgent, "mcp");
+            completed(await f.continueTurn(String(second.id), [user("still-here")]));
+            assert.ok(orderedIn(f.rows.at(-1)!, "never-lose-this-prefix", "ok-2", "after-the-prefix", "still-here"));
+        } finally { await f.close(); }
+    });
+}
+
+for (const lane of ["late-registration", "side", "compact"] as const) {
+    test(`WS delta switching to ${lane} cannot bypass prefix reconstruction`, { timeout: 30000 }, async () => {
+        const f = await fixture();
+        try {
+            await f.probe();
+            const original = [user("before-switch")];
+            const first = completed(await f.turn(original));
+            const rowsBefore = getStore().unifiedMessageIdRows(f.sid)?.map(r => r.msgId);
+            assert.ok(rowsBefore?.length);
+            if (lane === "late-registration") queuePluginRegister(f.sid, "mcp", true);
+            const tail = lane === "compact" ? [{ type: "compaction_trigger" }] : [user("after-switch")];
+            const fields = lane === "side" ? { max_output_tokens: 24 } : {};
+            const before = f.rows.length;
+            const refusal = await f.send(tail, { ...fields, previous_response_id: first.id });
+            assert.equal(f.rows.length, before, "a raw relay must never see a local delta");
+            assert.equal(refusal.at(-1)?.status, 400);
+            assert.equal((refusal.at(-1)?.error as Item)?.code, "previous_response_not_found");
+            assert.deepEqual(getStore().unifiedMessageIdRows(f.sid)?.map(r => r.msgId), rowsBefore);
+            completed(await f.send([...original, ...first.output as Item[], ...tail], fields));
+            assert.ok(orderedIn(f.rows.at(-1)!, "before-switch", "ok-2", lane === "compact" ? "compaction_trigger" : "after-switch"));
+        } finally { await f.close(); }
+    });
+}
 
 test("a read error while rebuilding a delta never sends a prefixless request or commits a checkpoint", { timeout: 30000 }, async () => {
     const f = await fixture();

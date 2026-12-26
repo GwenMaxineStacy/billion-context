@@ -5,7 +5,6 @@ import {
     extractResponsesPreservedPrefix,
     partitionResponsesPreservedPrefix,
     responsesPreservedDirectiveKey,
-    type ResponsesRequestBody,
 } from "acp-kernel/wire";
 import { WebSocket as UpstreamWebSocket, type Dispatcher } from "undici";
 import WebSocket from "ws";
@@ -14,8 +13,7 @@ import { inspectContextOverflow } from "./util.js";
 import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
-import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
-import { wsTailSignature, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, wsCommitTailSig } from "./server/snapshot-render.js";
+import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, wsCommitTailSig } from "./server/snapshot-render.js";
 import { estimateJsonBytes, estimateJsonBytesBounded, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe, serializeJsonToBuffer } from "./large-json.js";
 import { abortRequest, interruptRequest } from "./request-abort.js";
 export { estimateJsonBytes };
@@ -406,19 +404,6 @@ const ECHOABLE_OUTPUT_ITEM_TYPES = new Set([
     "compaction",
     "compaction_summary",
 ]);
-
-/** #4804: wsTailSignature of the LAST core message of a converted body (null when
- *  it converts to nothing or fails — the next delta then takes the legacy
- *  path). The same converter runs on the stored-row side, so parity is exact. */
-function computeTailSig(body: JsonObject): string | null {
-    try {
-        const { msgs } = responsesToCoreWithToolImages(body as ResponsesRequestBody);
-        const last = msgs[msgs.length - 1];
-        return last ? wsTailSignature(last) : null;
-    } catch {
-        return null;
-    }
-}
 
 class ResponsesWsOutput {
     private items = new Map<number, { item: JsonObject; bytes: number }>();
@@ -1586,6 +1571,8 @@ export class ResponsesWsSession implements WsBridgeSession {
             const continuedId = typeof frame.previous_response_id === "string" ? frame.previous_response_id : undefined;
             const deltaEligible =
                 (featureEnabled("wsDeltaContinuation") || cp?.anchorOnly === true) &&
+                // Warmups go directly to the transport without a transcript render.
+                frame.generate !== false &&
                 !this.context.source.headers["x-bili-plugin"] &&
                 cp !== undefined &&
                 continuedId !== undefined &&
@@ -1810,11 +1797,13 @@ export class ResponsesWsSession implements WsBridgeSession {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {
-                    const canAnchor = getStore()?.unifiedReads?.() === true;
-                    const stampedTailSig = canAnchor ? wsCommitTailSig(req) : undefined;
+                    // Only preparation knows whether this lane can rebuild a
+                    // transcript. A signature computed from raw input would
+                    // also certify side requests that never wrote any rows.
+                    const stampedTailSig = getStore()?.unifiedReads?.() === true ? wsCommitTailSig(req) : undefined;
                     if (commitBody !== undefined) {
                         this.history.commit(commitBody, res.response, {
-                            tailSig: canAnchor ? stampedTailSig ?? computeTailSig(commitBody) ?? undefined : undefined,
+                            tailSig: stampedTailSig,
                             continuedId: deltaContinuation?.id,
                             tail: deltaContinuation?.tail,
                             preservedPrefix: dispatchPreservedPrefix,

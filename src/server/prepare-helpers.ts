@@ -94,6 +94,8 @@ export type Prepared = {
     responsesTextProtocol?: boolean;
     resetAfterSuccess?: boolean;
     responsesProjection?: ResponsesProjection;
+    /** Prior transcript tail used to render this body from a local WS delta. */
+    wsRenderedFrom?: string;
     responsesForgedSummaries?: readonly string[];
     anthropicSystem?: AnthropicRequestBody["system"];
     anthropicBillingBlock?: { type: "text"; text: string };
