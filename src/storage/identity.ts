@@ -119,22 +119,68 @@ function splitDataUrlMedia(
 
 export function splitMediaContent(content: string): { content: string; hash: string; media: { hash: string; bytes: string }[] } {
     const media: { hash: string; bytes: string }[] = [];
+    const byHash = new Map<string, string>();
+    const addMedia = (bytes: string): string => {
+        const mediaHash = sha256Hex(bytes);
+        if (!byHash.has(mediaHash)) {
+            byHash.set(mediaHash, bytes);
+            media.push({ hash: mediaHash, bytes });
+        }
+        return mediaHash;
+    };
     let split = content;
-    if (content.includes("\"imageBase64\"")) {
-        let parsed: { imageBase64?: unknown };
+    const hasTopB64 = content.includes("\"imageBase64\"");
+    const hasAnthropicB64 = content.includes("\"rawAnthropicBlock\"") && content.includes("\"data\"");
+    const hasGoogleB64 = content.includes("\"rawGoogleParts\"") && content.includes("\"inlineData\"");
+    if (hasTopB64 || hasAnthropicB64 || hasGoogleB64) {
+        let parsed: Record<string, unknown> | undefined;
         try {
-            parsed = JSON.parse(content) as { imageBase64?: unknown };
+            const raw = JSON.parse(content) as unknown;
+            if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
         } catch {
-            parsed = undefined as unknown as { imageBase64?: unknown };
+            parsed = undefined;
         }
         if (parsed) {
-            const bytes = parsed.imageBase64;
-            if (typeof bytes === "string" && bytes.length > 0) {
-                const mediaHash = sha256Hex(bytes);
-                parsed.imageBase64 = { $media: mediaHash };
-                split = JSON.stringify(parsed);
-                media.push({ hash: mediaHash, bytes });
+            let mutated = false;
+            if (typeof parsed.imageBase64 === "string" && parsed.imageBase64.length > 0) {
+                parsed.imageBase64 = { $media: addMedia(parsed.imageBase64) };
+                mutated = true;
             }
+            // Split bare base64 payloads inside rawAnthropicBlock (image/document/tool_result)
+            // so Anthropic messages deduplicate media into CAS instead of bloating content.bytes.
+            if (parsed.rawAnthropicBlock && typeof parsed.rawAnthropicBlock === "object" && !Array.isArray(parsed.rawAnthropicBlock)) {
+                const ab = parsed.rawAnthropicBlock as Record<string, unknown>;
+                const splitSource = (obj: unknown): void => {
+                    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+                    const src = (obj as Record<string, unknown>).source;
+                    if (src && typeof src === "object" && !Array.isArray(src)) {
+                        const srec = src as Record<string, unknown>;
+                        if (typeof srec.data === "string" && srec.data.length >= MIN_MEDIA_URL_SPLIT_BYTES) {
+                            srec.data = { $media: addMedia(srec.data) };
+                            mutated = true;
+                        }
+                    }
+                };
+                splitSource(ab);
+                if (Array.isArray(ab.content)) {
+                    for (const part of ab.content) splitSource(part);
+                }
+            }
+            // Split bare base64 payloads inside rawGoogleParts[].inlineData.data.
+            if (Array.isArray(parsed.rawGoogleParts)) {
+                for (const part of parsed.rawGoogleParts) {
+                    if (!part || typeof part !== "object" || Array.isArray(part)) continue;
+                    const inline = (part as Record<string, unknown>).inlineData;
+                    if (inline && typeof inline === "object" && !Array.isArray(inline)) {
+                        const irec = inline as Record<string, unknown>;
+                        if (typeof irec.data === "string" && irec.data.length >= MIN_MEDIA_URL_SPLIT_BYTES) {
+                            irec.data = { $media: addMedia(irec.data) };
+                            mutated = true;
+                        }
+                    }
+                }
+            }
+            if (mutated) split = JSON.stringify(parsed);
         }
     }
     // #4069: raw wire sidecars (rawOpenaiContent / rawOpenaiContentParts /
@@ -143,7 +189,6 @@ export function splitMediaContent(content: string): { content: string; hash: str
     // data URL. Swap every sufficiently large payload for its CAS hash, mime
     // prefix and JSON structure untouched, so hydration is byte-identical.
     if (split.includes(BASE64_SEP)) {
-        const byHash = new Map(media.map((m) => [m.hash, m.bytes]));
         split = splitDataUrlMedia(split, media, byHash);
     }
     return { content: split, hash: sha256Hex(split), media };

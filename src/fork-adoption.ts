@@ -263,19 +263,32 @@ export function planForkAdoption(
 /** Seed a fresh fork session from the plan. Copy-on-fork: every value is a
  *  clone; the parent session is never touched. */
 export function applyForkAdoption(session: Session, plan: ForkAdoptionPlan, parent: Session): void {
+    const existingBlockIds = new Set(session.state.blocks.map((b) => b.blockId));
     for (const b of plan.blocks) {
+        if (existingBlockIds.has(b.blockId)) continue;
+        existingBlockIds.add(b.blockId);
         session.state.blocks.push(b);
         const content = parent.blockContents.get(b.blockId);
         if (content) session.blockContents.set(b.blockId, structuredClone(content));
     }
     for (const [raw, ref] of Object.entries(plan.refs.byRaw)) {
-        if (!(raw in session.state.messageRefs.byRaw)) session.state.messageRefs.byRaw[raw] = ref;
+        if (raw in session.state.messageRefs.byRaw) continue;
+        // Preserve messageRefs bijection: never map raw -> ref if the child
+        // already assigned `ref` to a different raw message.
+        if (ref !== BLOCKED_REF && ref in session.state.messageRefs.byRef && session.state.messageRefs.byRef[ref] !== raw) {
+            continue;
+        }
+        session.state.messageRefs.byRaw[raw] = ref;
         // #2620: byRef must never hold the kernel BLOCKED sentinel (shared by many
         // protected messages) — reserve byRaw only; mirrors planForkAdoption above.
-        if (ref !== BLOCKED_REF && !(ref in session.state.messageRefs.byRef)) session.state.messageRefs.byRef[ref] = raw;
+        if (ref !== BLOCKED_REF) session.state.messageRefs.byRef[ref] = raw;
     }
     for (const [ref, tokens] of Object.entries(plan.tokenSnapshot)) {
         if (!(ref in session.state.tokenSnapshot)) session.state.tokenSnapshot[ref] = tokens;
+    }
+    if (parent.state.deadRefs?.length) {
+        const mergedDead = new Set([...(session.state.deadRefs ?? []), ...parent.state.deadRefs]);
+        session.state.deadRefs = [...mergedDead];
     }
     session.state.nextBlockId = Math.max(session.state.nextBlockId, plan.nextBlockId);
     session.state.nextRunId = Math.max(session.state.nextRunId, plan.nextRunId);
@@ -450,14 +463,9 @@ export async function maybeAdoptForkBlocks(args: {
         return;
     }
     applyForkAdoption(session, plan, parent);
-    // #3351 discipline: close the derived-blocks gate ONLY on real block
-    // adoption — the boot-sweep retry door stays open otherwise.
-    session.metadata.derivedBlocksAdopted = true;
-    persistForkLineageNow(session, log);
-    log("info", `[fork-adoption] session ${session.id} adopted ${plan.adoptedActive} block(s) (~${plan.adoptedTokens} tokens, refs up to ${plan.maxRef || "n/a"}) from parent ${parentId} across fork (#629)`);
     // #1341: carry the originals behind the refs the fork now advertises as
-    // retrievable — covered messages of the adopted blocks ∪ refs cited by
-    // placeholder-shaped incoming messages (their originals left the view).
+    // retrievable BEFORE persistForkLineageNow so CCR is persisted atomically
+    // alongside the adopted blocks and lineage receipt.
     const wanted = new Set([...Object.keys(plan.refs.byRef), ...citedPlaceholderRefs(incomingMsgs)]);
     const storeSlice = cloneStoreForRefs(contentStoreOf(parent), wanted);
     if (storeSlice) {
@@ -465,6 +473,11 @@ export async function maybeAdoptForkBlocks(args: {
         const n = Object.keys(storeSlice.byRef).length;
         log("info", `[fork-adoption] session ${session.id} adopted ${n} CCR content-store entr${n === 1 ? "y" : "ies"} for the covered/cited refs from parent ${parentId} (#1341)`);
     }
+    // #3351 discipline: close the derived-blocks gate ONLY on real block
+    // adoption — the boot-sweep retry door stays open otherwise.
+    session.metadata.derivedBlocksAdopted = true;
+    persistForkLineageNow(session, log);
+    log("info", `[fork-adoption] session ${session.id} adopted ${plan.adoptedActive} block(s) (~${plan.adoptedTokens} tokens, refs up to ${plan.maxRef || "n/a"}) from parent ${parentId} across fork (#629)`);
 }
 
 /** Outcome of an inheritance attempt (#3351): lets the caller tell "blocks
@@ -632,75 +645,75 @@ export async function reconcileDerivedLineage(
 ): Promise<number> {
     const { log, adoptionEnabled } = opts;
     if (!adoptionEnabled) return 0;
-    let adopted = 0;
-    for (const s of sessions) {
-        // A closed gate must not consume the marker either, so a session stays
-        // eligible if the operator turns adoption on and restarts.
-        const parentId: unknown = s.metadata.derivedFromSessionId;
-        if (typeof parentId !== "string") continue;
-        if (parentId === s.id) continue;
-        if (s.state.blocks.length > 0) continue;
-        if (s.metadata.derivedBlocksAdopted === true) continue;
+    const byId = new Map(sessions.map((s) => [s.id, s]));
+    const MAX_HOPS = 8;
+    let totalAdopted = 0;
+    for (let pass = 0; pass < MAX_HOPS; pass++) {
+        let passAdopted = 0;
+        for (const s of sessions) {
+            // A closed gate must not consume the marker either, so a session stays
+            // eligible if the operator turns adoption on and restarts.
+            const parentId: unknown = s.metadata.derivedFromSessionId;
+            if (typeof parentId !== "string") continue;
+            if (parentId === s.id) continue;
+            if (s.state.blocks.length > 0) continue;
+            if (s.metadata.derivedBlocksAdopted === true) continue;
 
-        let parent = peekSession(parentId);
-        if (!parent) {
-            parent = (await getStore().loadAsync(parentId, {
-                protocol: s.meta.protocol,
-                upstreamOrigin: s.meta.upstreamOrigin,
-            })) ?? undefined;
-        }
-        if (!parent) {
-            // Evicted before it was persisted — or restored later. Leave the
-            // marker unset and retry on the next boot rather than closing the
-            // door on a parent that may reappear.
-            log("info", `[lineage-reconcile] ${s.id} records parent ${parentId}, which is not on disk; will retry next boot`);
-            continue;
-        }
-        if (parent.state.blocks.length === 0) {
-            // Nothing to adopt now. Leave the marker unset: the parent may fold
-            // later, and in a multi-hop lineage an intermediate parent may adopt
-            // after this one was visited.
-            log("info", `[lineage-reconcile] ${s.id}: parent ${parentId} has no blocks to adopt yet; will retry next boot`);
-            continue;
-        }
-
-        const incomingIds = new Set(Object.keys(s.state.messageRefs.byRaw));
-        if (incomingIds.size === 0) {
-            // Leave the marker unset: this session has served no request yet, so
-            // its first request is still the real reconciliation point (the weak
-            // derived path adopts from the parent then). Closing the gate here
-            // would defeat that path.
-            log("info", `[lineage-reconcile] ${s.id}: no refs to match parent ${parentId} against; deferring to the first request`);
-            continue;
-        }
-
-        try {
-            const plan = planForkAdoption(parent, incomingIds, { seedAllRefs: true });
-            if (plan.adoptedActive === 0) {
-                // Nothing fully present. Do NOT set the marker: in a multi-hop
-                // lineage P→C→G the sweep may not have reached C yet, and a
-                // straddled block becomes fully-present once the child grows.
-                // Retry on the next boot — the plan is cheap.
-                log("info", `[lineage-reconcile] ${s.id}: parent ${parentId} has nothing fully present yet (${plan.straddled} block(s) straddle the fork); will retry next boot`);
+            let parent = byId.get(parentId) ?? peekSession(parentId);
+            if (!parent) {
+                parent = (await getStore().loadAsync(parentId, {
+                    protocol: s.meta.protocol,
+                    upstreamOrigin: s.meta.upstreamOrigin,
+                })) ?? undefined;
+            }
+            if (!parent) {
+                if (pass === 0) {
+                    log("info", `[lineage-reconcile] ${s.id} records parent ${parentId}, which is not on disk; will retry next boot`);
+                }
                 continue;
             }
-            applyForkAdoption(s, plan, parent);
-            const wanted = new Set(Object.keys(plan.refs.byRef));
-            const storeSlice = cloneStoreForRefs(contentStoreOf(parent), wanted);
-            if (storeSlice) {
-                adoptContentStore(s, storeSlice);
+            if (parent.state.blocks.length === 0) {
+                // In multi-hop lineages P->C->G, C may adopt on this pass so G
+                // resolves on the next pass without needing another restart.
+                if (pass === 0) {
+                    log("info", `[lineage-reconcile] ${s.id}: parent ${parentId} has no blocks to adopt yet; will retry next boot`);
+                }
+                continue;
             }
-            s.metadata.derivedFrom ??= parent.id;
-            s.metadata.derivedFromSessionId = parent.id;
-            s.metadata.derivedBlocksAdopted = true;
-            adopted++;
-            log("info", `[lineage-reconcile] ${s.id} adopted ${plan.adoptedActive} block(s) (~${plan.adoptedTokens} tokens, ${plan.straddled} straddled) from parent ${parent.id} (#2807)`);
-        } catch (e) {
-            // Transient (a corrupt parent file): leave the marker unset so a
-            // later boot can still try, but never let one bad session abort the
-            // whole sweep.
-            log("warn", `[lineage-reconcile] ${s.id}: adoption from parent ${parent.id} failed (${e instanceof Error ? e.message : String(e)}); continuing`);
+
+            const incomingIds = new Set(Object.keys(s.state.messageRefs.byRaw));
+            if (incomingIds.size === 0) {
+                if (pass === 0) {
+                    log("info", `[lineage-reconcile] ${s.id}: no refs to match parent ${parentId} against; deferring to the first request`);
+                }
+                continue;
+            }
+
+            try {
+                const plan = planForkAdoption(parent, incomingIds, { seedAllRefs: true });
+                if (plan.adoptedActive === 0) {
+                    if (pass === 0) {
+                        log("info", `[lineage-reconcile] ${s.id}: parent ${parentId} has nothing fully present yet (${plan.straddled} block(s) straddle the fork); will retry next boot`);
+                    }
+                    continue;
+                }
+                applyForkAdoption(s, plan, parent);
+                const wanted = new Set(Object.keys(plan.refs.byRef));
+                const storeSlice = cloneStoreForRefs(contentStoreOf(parent), wanted);
+                if (storeSlice) {
+                    adoptContentStore(s, storeSlice);
+                }
+                s.metadata.derivedFrom ??= parent.id;
+                s.metadata.derivedFromSessionId = parent.id;
+                s.metadata.derivedBlocksAdopted = true;
+                passAdopted++;
+                totalAdopted++;
+                log("info", `[lineage-reconcile] ${s.id} adopted ${plan.adoptedActive} block(s) (~${plan.adoptedTokens} tokens, ${plan.straddled} straddled) from parent ${parent.id} (#2807)`);
+            } catch (e) {
+                log("warn", `[lineage-reconcile] ${s.id}: adoption from parent ${parent.id} failed (${e instanceof Error ? e.message : String(e)}); continuing`);
+            }
         }
+        if (passAdopted === 0) break;
     }
-    return adopted;
+    return totalAdopted;
 }

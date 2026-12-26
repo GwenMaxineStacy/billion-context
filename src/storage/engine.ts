@@ -168,9 +168,17 @@ interface CommitTurnInput {
     opPayload?: Buffer | string | null;
     upsertMessages?: readonly V2MessageInput[];
     retireRids?: readonly number[];
+    /** Delete/retire `session_messages` with `rid >= retireAfterRid` (full snapshot sync). */
+    retireAfterRid?: number;
     upsertBlocks?: readonly V2BlockInput[];
+    /** Replace the session's `session_blocks` set with `upsertBlocks` (removes dropped blocks). */
+    replaceBlocks?: boolean;
     upsertCcr?: readonly V2CcrInput[];
+    /** Replace the session's `session_ccr` set with `upsertCcr` (removes cleared CCR rows). */
+    replaceCcr?: boolean;
     upsertRefs?: readonly V2RefInput[];
+    /** Replace the session's `session_refs` set with `upsertRefs` (removes pruned refs & prevents ord-shift PK collisions). */
+    replaceRefs?: boolean;
     stateDomains?: Readonly<Record<string, unknown>>;
     conversationBinding?: { namespace: string; conversationId: string } | null;
 }
@@ -391,6 +399,27 @@ export class StorageEngine {
                 }
             }
 
+            if (input.retireAfterRid !== undefined) {
+                this.db
+                    .prepare("DELETE FROM session_messages WHERE session_id = ? AND rid >= ?")
+                    .run(s.id, input.retireAfterRid);
+            }
+
+            if (input.replaceBlocks) {
+                const keepIds = new Set((input.upsertBlocks ?? []).map((b) => b.blockId));
+                if (keepIds.size === 0) {
+                    this.db.prepare("DELETE FROM session_blocks WHERE session_id = ?").run(s.id);
+                } else {
+                    const existingIds = this.db
+                        .prepare("SELECT block_id FROM session_blocks WHERE session_id = ?")
+                        .all(s.id) as Array<{ block_id: string }>;
+                    const delBlk = this.db.prepare("DELETE FROM session_blocks WHERE session_id = ? AND block_id = ?");
+                    for (const row of existingIds) {
+                        if (!keepIds.has(row.block_id)) delBlk.run(s.id, row.block_id);
+                    }
+                }
+            }
+
             if (input.upsertBlocks && input.upsertBlocks.length > 0) {
                 const blkStmt = this.db.prepare(`
                     INSERT INTO session_blocks (
@@ -430,6 +459,21 @@ export class StorageEngine {
                 }
             }
 
+            if (input.replaceCcr) {
+                const keepRefs = new Set((input.upsertCcr ?? []).map((c) => c.ref));
+                if (keepRefs.size === 0) {
+                    this.db.prepare("DELETE FROM session_ccr WHERE session_id = ?").run(s.id);
+                } else {
+                    const existingRefs = this.db
+                        .prepare("SELECT ref FROM session_ccr WHERE session_id = ?")
+                        .all(s.id) as Array<{ ref: string }>;
+                    const delCcr = this.db.prepare("DELETE FROM session_ccr WHERE session_id = ? AND ref = ?");
+                    for (const row of existingRefs) {
+                        if (!keepRefs.has(row.ref)) delCcr.run(s.id, row.ref);
+                    }
+                }
+            }
+
             if (input.upsertCcr && input.upsertCcr.length > 0) {
                 const ccrStmt = this.db.prepare(`
                     INSERT INTO session_ccr (
@@ -448,16 +492,35 @@ export class StorageEngine {
                 }
             }
 
-            if (input.upsertRefs && input.upsertRefs.length > 0) {
+            if (input.replaceRefs) {
+                this.db.prepare("DELETE FROM session_refs WHERE session_id = ?").run(s.id);
+                if (input.upsertRefs && input.upsertRefs.length > 0) {
+                    const insRef = this.db.prepare(`
+                        INSERT INTO session_refs (session_id, ord, raw_id, ref, ref_num, dead_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    `);
+                    for (const r of input.upsertRefs) {
+                        insRef.run(s.id, r.ord, r.rawId, r.ref, r.refNum ?? null, r.deadAt ?? null);
+                    }
+                }
+            } else if (input.upsertRefs && input.upsertRefs.length > 0) {
+                // Guard against dual PK(session_id, ord) + UNIQUE(session_id, raw_id)
+                // collisions when an incoming ref reuses an existing `ord` with a
+                // different `raw_id` or shifts an existing `raw_id` to a new `ord`.
+                const delByOrd = this.db.prepare("DELETE FROM session_refs WHERE session_id = ? AND ord = ? AND raw_id != ?");
+                const delByRaw = this.db.prepare("DELETE FROM session_refs WHERE session_id = ? AND raw_id = ? AND ord != ?");
                 const refStmt = this.db.prepare(`
                     INSERT INTO session_refs (session_id, ord, raw_id, ref, ref_num, dead_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_id, raw_id) DO UPDATE SET
+                        ord     = excluded.ord,
                         ref     = excluded.ref,
                         ref_num = COALESCE(excluded.ref_num, session_refs.ref_num),
                         dead_at = COALESCE(excluded.dead_at, session_refs.dead_at)
                 `);
                 for (const r of input.upsertRefs) {
+                    delByOrd.run(s.id, r.ord, r.rawId);
+                    delByRaw.run(s.id, r.rawId, r.ord);
                     refStmt.run(s.id, r.ord, r.rawId, r.ref, r.refNum ?? null, r.deadAt ?? null);
                 }
             }
@@ -654,6 +717,57 @@ export class StorageEngine {
             .prepare("SELECT data_json FROM session_state WHERE session_id = ? AND domain = ?")
             .get(sessionId, domain) as { data_json: string } | undefined;
         return row ? this.decodeJsonField<T>(row.data_json) : null;
+    }
+
+    /** Narrow read of only `session_blocks` + joined summary/detail blobs for
+     *  on-demand `blockContents` hydration without decoding messages or CCR. */
+    getSessionBlocks(sessionId: string): V2BlockRecord[] {
+        const blkRows = this.db
+            .prepare(`
+                SELECT k.block_id, k.run_id, k.tier, k.status, k.start_seq, k.end_seq,
+                       k.summary_hash, k.detail_hash, k.compressed_tokens, k.survived_count, k.created_at,
+                       bs.storage_kind AS sum_kind, bs.inline_data AS sum_inline, bs.file_relpath AS sum_path,
+                       bd.storage_kind AS det_kind, bd.inline_data AS det_inline, bd.file_relpath AS det_path
+                FROM session_blocks k
+                LEFT JOIN blobs bs ON bs.hash = k.summary_hash
+                LEFT JOIN blobs bd ON bd.hash = k.detail_hash
+                WHERE k.session_id = ?
+                ORDER BY k.created_at ASC, k.block_id ASC
+            `)
+            .all(sessionId) as Array<Record<string, unknown>>;
+        return blkRows.map((r) => {
+            const summaryHash = Buffer.from(r.summary_hash as Uint8Array);
+            const detailHash = r.detail_hash ? Buffer.from(r.detail_hash as Uint8Array) : null;
+            return {
+                blockId: String(r.block_id),
+                runId: String(r.run_id),
+                tier: Number(r.tier),
+                status: r.status as BlockStatus,
+                startSeq: r.start_seq === null ? null : Number(r.start_seq),
+                endSeq: r.end_seq === null ? null : Number(r.end_seq),
+                summaryHash,
+                summary: this.blobs
+                    .decodeJoinedRow(
+                        r.sum_kind as string | null,
+                        r.sum_inline as Uint8Array | Buffer | null,
+                        r.sum_path as string | null,
+                    )
+                    .toString("utf8"),
+                detailHash,
+                detail: detailHash
+                    ? this.blobs
+                          .decodeJoinedRow(
+                              r.det_kind as string | null,
+                              r.det_inline as Uint8Array | Buffer | null,
+                              r.det_path as string | null,
+                          )
+                          .toString("utf8")
+                    : null,
+                compressedTokens: Number(r.compressed_tokens),
+                survivedCount: Number(r.survived_count),
+                createdAt: Number(r.created_at),
+            };
+        });
     }
 
     /** Zero-copy fork: clones session rows (including ref ledger) up to

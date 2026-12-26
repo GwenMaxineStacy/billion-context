@@ -48,6 +48,7 @@ import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
 import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
+import { hasLargeMediaSidecars, stripLargeMediaSidecars } from "./image-note.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
 import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
 
@@ -638,12 +639,17 @@ export class SessionStore {
      *  to re-materialize them before the sidecar closes: pure-SQLite mode has
      *  no JSON envelope fallback, so a held session read after closeQuietly
      *  would hit "database is not open" and lose metadata/blockContents. */
-    private readonly droppedResidentSessions = new Set<WeakRef<Session>>();
+    private readonly droppedResidentSessions = new Map<string, WeakRef<Session>>();
     /** Sessions whose egress projection is frozen (metadata.egressAuthority &&
      *  egressPlaneGateOn). Remembered by id so the answer survives a folded
      *  metadata proxy — checking isDroppedMetadata must not flip frozen → false
      *  and let the idle spill thin the frozen session into self-invalidation. */
     private readonly egressFrozenIds = new Set<string>();
+    /** Reference to the latest raw `session.lastMessages` array already
+     *  ingested into the unified SQLite store, so pure-SQLite sessions can
+     *  release multi-GB inline media sidecars without waiting for debounced
+     *  metadata/stats saves. */
+    private readonly ingestedRawTailRef = new Map<string, CoreMessage[]>();
     private readonly debounceMs: number;
 
     constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow; v2?: boolean }) {
@@ -687,10 +693,10 @@ export class SessionStore {
         const wantV2 =
             this.enabled &&
             opts?.shadow === undefined &&
-            storageMode !== "legacy" &&
             (opts?.v2 === true ||
-                unifiedSelectionIsV2(process.env, fileStorageUnified()) ||
-                existsSync(join(this.sessionsDir, "bili.db")));
+                (storageMode !== "legacy" &&
+                    (unifiedSelectionIsV2(process.env, fileStorageUnified()) ||
+                        existsSync(join(this.sessionsDir, "bili.db")))));
         if (wantV2) {
             try {
                 this.v2Repo = SessionRepository.open(this.sessionsDir, {
@@ -982,6 +988,13 @@ export class SessionStore {
         // file-walk: there JSON is the truth base. #4942: on network backends
         // the sidecar attaches asynchronously and the sync facade misses by
         // design — enumerate through the async twins instead.
+        if (this.v2Repo !== undefined) {
+            for (const id of this.v2Repo.listSessionIds()) {
+                if (out.has(id)) continue;
+                const session = this.loadSync(id);
+                if (session) out.set(id, session);
+            }
+        }
         if (this.shadow?.readsUnified || this.networkFullExpected) {
             if (this.networkFullExpected) await this.ready();
             for (const id of await this.unionIds()) {
@@ -1017,6 +1030,13 @@ export class SessionStore {
         // file-based: bounded boot is the cold-start triage path for huge
         // legacy trees. #4942: network backends enumerate through the async
         // twins (the sync facade misses by design there).
+        if (this.v2Repo !== undefined) {
+            for (const id of this.v2Repo.listSessionIds()) {
+                if (out.has(id)) continue;
+                const session = this.loadSync(id);
+                if (session) out.set(id, session);
+            }
+        }
         if (this.shadow?.readsUnified || this.networkFullExpected) {
             if (this.networkFullExpected) await this.ready();
             for (const id of await this.unionIds()) {
@@ -1181,15 +1201,18 @@ export class SessionStore {
         // #4942: network backends pre-warm through the async twins under the
         // SAME budget (the sync facade misses by design there); newest-first
         // ordering comes from unionIds.
-        if (this.shadow?.readsUnified || this.networkFullExpected) {
+        if (this.v2Repo !== undefined || this.shadow?.readsUnified || this.networkFullExpected) {
             if (this.networkFullExpected) await this.ready();
             let warmBytes = 0;
             for (const item of warm) warmBytes += item.bytes;
-            for (const id of await this.unionIds()) {
+            const candidateIds = this.v2Repo !== undefined
+                ? this.v2Repo.listSessionIds()
+                : await this.unionIds();
+            for (const id of candidateIds) {
                 if (out.size >= limits.maxSessions) break;
                 if (warmBytes >= limits.maxBytes) break;
                 if (out.has(id)) continue;
-                if (this.stateFileOnDisk(id)) continue;
+                if (this.v2Repo === undefined && this.stateFileOnDisk(id)) continue;
                 const session = await this.loadAsync(id);
                 if (!session) continue;
                 const bytes = this.estimateDecodedBytes(session);
@@ -1650,6 +1673,13 @@ export class SessionStore {
      *  point. */
     async removeSession(id: string): Promise<{ envelopeFound: boolean; unifiedHadRows: boolean }> {
         this.durabilityArms.delete(id); // #6780 P0 (review F5): no arm for a dead session
+        if (this.v2Repo !== undefined) {
+            const unifiedHadRows = this.v2Repo.deleteSession(id);
+            const files = await this.findSessionFiles(id);
+            await this.removeSessionFiles(id);
+            this.forgetSessionTracking(id);
+            return { envelopeFound: files.length > 0, unifiedHadRows };
+        }
         // Resolve identity from whichever side knows it: the unified row
         // carries protocol+origin even when the JSON tree is already gone,
         // and the envelope carries them when only the tree survives.
@@ -2227,6 +2257,9 @@ export class SessionStore {
     ): { metadata?: Record<string, unknown>; blockContents?: Record<string, BlockContent> } | null {
         if (this.residentFieldsForBuild?.id === id) return this.residentFieldsForBuild.fields;
         if (!this.enabled) return null;
+        if (this.v2Repo !== undefined) {
+            return this.v2Repo.readResidentFields(id, fields);
+        }
         const indexed = this.shadow?.readsUnified ? this.shadow.readResidentFieldsFor(id, fields) : null;
         // In pure-SQLite mode (writerOffActive), the SQLite index IS the sole
         // persistent copy: skip touching stale legacy JSON envelopes on disk.
@@ -2285,6 +2318,9 @@ export class SessionStore {
      *  never schedules a save (no #408 clamp-rewrite side effect). */
     loadStateForSearch(id: string): CompressionState | null {
         if (!this.enabled) return null;
+        if (this.v2Repo !== undefined) {
+            return this.v2Repo.loadSession(id)?.state ?? null;
+        }
         if (this.shadow?.readsUnified) {
             const view = this.loadUnified(id);
             if (view) return mergeState(view.state as unknown as Parameters<typeof mergeState>[0]);
@@ -3486,6 +3522,9 @@ export class SessionStore {
                             preserveStoredRawTail: this.shadowPreserveStoredRawTail(session),
                             preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
                         });
+                    if (tail && tail.length > 0 && this.shadow) {
+                        this.ingestedRawTailRef.set(session.id, tail);
+                    }
                 }
                 this.noteOwnCommit(session.id, record);
                 return record;
@@ -3776,6 +3815,24 @@ export class SessionStore {
                     preserveStoredRawTail: this.shadowPreserveStoredRawTail(session),
                     preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
                 });
+            if (tail && tail.length > 0) {
+                this.ingestedRawTailRef.set(session.id, tail);
+                // Pure-SQLite mode: raw messages + CAS media blobs are durable
+                // in index.db now. Release multi-MB inline media sidecars from
+                // `session.lastMessages` immediately so 500–1,000 image turns
+                // do not pin gigabytes of duplicate base64 across a long stream.
+                if (
+                    this.writerOffActive() &&
+                    this.shadow.readsUnified &&
+                    !this.shadow.stats.disabled &&
+                    hasLargeMediaSidecars(tail)
+                ) {
+                    const folded = boundedFoldedSnapshot(session);
+                    session.lastMessages = folded ? stripResidentMediaSidecars(folded) : folded;
+                    session.lastMessagesFolded = true;
+                    invalidateSessionWeight(session);
+                }
+            }
             this.noteOwnCommit(session.id, record);
             this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
         } catch (err) {
@@ -4166,8 +4223,31 @@ export class SessionStore {
         if (this.egressProjectionFrozen(session)) {
             if (session.lastMessages && session.lastMessages.length > 0) {
                 session.lastMessages = stripResidentMediaSidecars(session.lastMessages);
-                invalidateSessionWeight(session);
             }
+            if (this.enabled && this.shadow?.readsUnified === true && !this.shadow.stats.disabled) {
+                const existing = session.blockContents;
+                if (existing instanceof LazyBlockContents) {
+                    existing.drop();
+                } else if (existing.size > 0) {
+                    const meta = session.meta ?? undefined;
+                    const lazy = new LazyBlockContents(session.id, meta, (id, m) => {
+                        return this.loadResidentFields(id, m ?? {}, { blockContents: true })?.blockContents ?? null;
+                    });
+                    lazy.drop();
+                    session.blockContents = lazy;
+                    this.trackDroppedResidentSession(session);
+                }
+                if (session.contentStore && !isDroppedContentStore(session.contentStore) && !session.contentStoreDirty && !contentStorePinned() && Object.keys(session.contentStore.byRef).length > 0 && this.contentStoreLanded(session.id, session.meta ?? undefined)) {
+                    const meta = session.meta ?? undefined;
+                    session.contentStore = lazyContentStore(
+                        session.id,
+                        (id) => this.unifiedCcrFor(id) ?? this.contentStoreById(id, { protocol: meta?.protocol, upstreamOrigin: meta?.upstreamOrigin }),
+                        new Set(Object.keys(session.contentStore.byRef)),
+                    );
+                    this.trackDroppedResidentSession(session);
+                }
+            }
+            invalidateSessionWeight(session);
             return;
         }
         // Disk-proof gate: durableRevision EQUAL to the live epoch means every
@@ -4176,7 +4256,27 @@ export class SessionStore {
         // anything newer keeps them resident until its own save settles.
         // (convergeToDisk and the drop internals are untouched — invariant #3:
         // stampOwnWrite always precedes any drop, as here.)
-        if (this.durableRevision.get(session.id) !== (session.revisionEpoch ?? 0)) return;
+        // Even when a trailing stats-only `markDirty` bumped `revisionEpoch`
+        // ahead of `durableRevision`, pure-SQLite mode can immediately fold &
+        // strip `session.lastMessages` as soon as the session goes idle once
+        // this exact array has already been ingested into SQLite.
+        if (
+            this.durableRevision.get(session.id) !== (session.revisionEpoch ?? 0)
+        ) {
+            if (
+                this.writerOffActive() &&
+                this.shadow?.readsUnified === true &&
+                !this.shadow.stats.disabled &&
+                session.lastMessages &&
+                session.lastMessages.length > 0 &&
+                session.lastMessagesFolded !== true &&
+                this.ingestedRawTailRef.get(session.id) === session.lastMessages
+            ) {
+                this.foldResidentTail(session);
+                invalidateSessionWeight(session);
+            }
+            return;
+        }
         this.foldResidentTail(session);
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
@@ -4278,10 +4378,13 @@ export class SessionStore {
         this.maybeCutForkBase(session);
         this.noteDurable(session.id, proofRevision);
         this.lastSaveLanded.set(session.id, true);
-        this.foldResidentTail(session);
-        this.dropResidentBlockContents(session);
-        this.dropResidentMetadata(session);
-        this.dropResidentContentStore(session);
+        if ((session.revisionEpoch ?? 0) === (proofRevision ?? 0)) {
+            this.foldResidentTail(session);
+            this.dropResidentBlockContents(session);
+            this.dropResidentMetadata(session);
+            this.dropResidentContentStore(session);
+            invalidateSessionWeight(session);
+        }
         this.drainFlushWaiters(session.id, true);
     }
 
@@ -4379,6 +4482,7 @@ export class SessionStore {
         // Never thin a session while a request references its resident view.
         if (session !== undefined && session.inFlight > 0) return false;
         if (session !== undefined && this.egressProjectionFrozen(session)) return false;
+        if (this.v2Repo !== undefined) return true;
         if (!this.writerOffActive()) return true;
         return this.shadow?.readsUnified === true && !this.shadow.stats.disabled;
     }
@@ -4493,11 +4597,11 @@ export class SessionStore {
      *  re-materialize them while the sidecar is still open. */
     private trackDroppedResidentSession(session: Session): void {
         if (this.droppedResidentSessions.size > 64) {
-            for (const ref of this.droppedResidentSessions) {
-                if (ref.deref() === undefined) this.droppedResidentSessions.delete(ref);
+            for (const [sid, ref] of this.droppedResidentSessions) {
+                if (ref.deref() === undefined) this.droppedResidentSessions.delete(sid);
             }
         }
-        this.droppedResidentSessions.add(new WeakRef(session));
+        this.droppedResidentSessions.set(session.id, new WeakRef(session));
     }
 
     /** Pure-SQLite mode has no JSON-envelope fallback: a dropped resident field
@@ -4505,7 +4609,7 @@ export class SessionStore {
      *  touch and lose metadata/blockContents. Re-materialize them while the
      *  sidecar still answers, before close/flush tears it down. */
     private rehydrateDroppedResidentSessions(): void {
-        for (const ref of this.droppedResidentSessions) {
+        for (const ref of this.droppedResidentSessions.values()) {
             const session = ref.deref();
             if (!session) continue;
             try {
@@ -4537,6 +4641,7 @@ export class SessionStore {
         this.writerOffPending.delete(id);
         this.durabilityArms.delete(id);
         this.egressFrozenIds.delete(id);
+        this.ingestedRawTailRef.delete(id);
         this.ownCommit.delete(id);
         this.staleWarnAt.delete(id);
         this.frozenNoticeAt.delete(id);
@@ -4546,11 +4651,19 @@ export class SessionStore {
         this.legacyAliases.delete(id);
         this.preoomPending.delete(id);
         this.deferredPostSnapshot.delete(id);
+        this.droppedResidentSessions.delete(id);
     }
 
     /** Active session IDs currently persisted in the unified SQLite index
      *  (empty when unified storage is disabled or unavailable). */
     unifiedActiveSessionIds(): string[] {
+        if (this.v2Repo !== undefined) {
+            try {
+                return this.v2Repo.listSessionIds();
+            } catch {
+                return [];
+            }
+        }
         if (!this.shadow || this.shadow.stats.disabled) return [];
         try {
             return this.shadow.listSessionIds();
@@ -4621,6 +4734,29 @@ export class SessionStore {
      *  failure for a never-persisted session or it is lost permanently). */
     flushSync(session: Session): boolean {
         this.consumePendingLedgerAlign(session); // #5608-D: before any serialization
+        if (this.v2Repo !== undefined) {
+            if (!this.enabled) return true;
+            this.writerOffPending.delete(session.id);
+            const proofRevision = session.revisionEpoch;
+            try {
+                this.v2Repo.saveSession(session);
+                this.noteMetaFp(session.id, this.persistedMetadataView(session));
+                this.noteDurable(session.id, proofRevision);
+                this.lastSaveLanded.set(session.id, true);
+                this.foldResidentTail(session);
+                this.dropResidentBlockContents(session);
+                this.dropResidentMetadata(session);
+                this.dropResidentContentStore(session);
+                invalidateSessionWeight(session);
+                this.sessionCommitListener?.(session.id);
+                this.drainFlushWaiters(session.id, true);
+                return true;
+            } catch (err) {
+                this.log("error", `[persist] v2 flushSync failed for ${session.id}: ${String(err)}`);
+                this.drainFlushWaiters(session.id, false);
+                return false;
+            }
+        }
         if (!this.saveContentStore(session)) return false;
         this.tryRecoverSidecar(); // #5188: eviction-time flushes are also a recovery opportunity
         const frozen = this.envelopeFrozen(session.id);
@@ -4704,6 +4840,22 @@ export class SessionStore {
 
     async persistForkSession(parentId: string, session: Session): Promise<void> {
         await this.ready();
+        if (this.v2Repo !== undefined) {
+            if (!this.enabled) return;
+            const proofRevision = session.revisionEpoch;
+            this.v2Repo.forkSession(parentId, session.id);
+            this.v2Repo.saveSession(session);
+            this.noteMetaFp(session.id, this.persistedMetadataView(session));
+            this.noteDurable(session.id, proofRevision);
+            this.lastSaveLanded.set(session.id, true);
+            this.foldResidentTail(session);
+            this.dropResidentBlockContents(session);
+            this.dropResidentMetadata(session);
+            this.dropResidentContentStore(session);
+            invalidateSessionWeight(session);
+            this.sessionCommitListener?.(session.id);
+            return;
+        }
         const record = buildRecord(session, this.liveStorageStamp);
         // No child ingest may precede this transaction: its first identities
         // must inherit the parent's absolute ledger, including retired slots.
@@ -4763,6 +4915,7 @@ export class SessionStore {
         await this.flushScheduledSaves();
         await this.store.flushAll();
         this.rehydrateDroppedResidentSessions();
+        this.v2Repo?.close();
         this.shadow?.close();
     }
 
@@ -4843,7 +4996,7 @@ export class SessionStore {
      *  removed (2026-10-30 owner policy — index writes are never abandoned,
      *  so there is nothing to fall back FROM anymore). */
     private writerOffActive(): boolean {
-        return this.jsonWriterOff && this.shadow !== undefined;
+        return this.jsonWriterOff && (this.shadow !== undefined || this.v2Repo !== undefined);
     }
 
     /** #4323: per-session envelope freeze (escalated structural drift, see
@@ -5361,32 +5514,7 @@ function boundedFoldedSnapshot(session: Session): CoreMessage[] | undefined {
 }
 
 function stripResidentMediaSidecars(messages: CoreMessage[]): CoreMessage[] {
-    let changed = false;
-    const out = messages.map((m) => {
-        const rec = m as unknown as Record<string, unknown>;
-        if (
-            rec.rawResponsesItem === undefined &&
-            rec.rawResponseImagePart === undefined &&
-            rec.rawAnthropicBlock === undefined &&
-            rec.rawOpenaiContentParts === undefined &&
-            rec.rawOpenaiContent === undefined &&
-            rec.rawGoogleParts === undefined &&
-            !(typeof rec.imageBase64 === "string" && rec.imageBase64.length > 4096)
-        ) {
-            return m;
-        }
-        changed = true;
-        const copy = { ...rec };
-        delete copy.rawResponsesItem;
-        delete copy.rawResponseImagePart;
-        delete copy.rawAnthropicBlock;
-        delete copy.rawOpenaiContentParts;
-        delete copy.rawOpenaiContent;
-        delete copy.rawGoogleParts;
-        if (typeof copy.imageBase64 === "string" && copy.imageBase64.length > 4096) delete copy.imageBase64;
-        return copy as unknown as CoreMessage;
-    });
-    return changed ? out : messages;
+    return stripLargeMediaSidecars(messages);
 }
 
 function epermAlertThreshold(): number {

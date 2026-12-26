@@ -3,7 +3,7 @@ import path from "node:path";
 import { resolveCodexHome } from "./client-config.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const MAX_HEAD_BYTES = 64 * 1024;
+const MAX_HEAD_BYTES = 512 * 1024;
 const MAX_ROLLOUT_FILES = 4000;
 const MAX_DIRS = 400;
 
@@ -40,6 +40,9 @@ function walkRollouts(root: string, sessionId: string, out: string[], budget: { 
     } catch {
         return;
     }
+    // Scan newest date-partitioned subdirectories (YYYY/MM/DD) first so recent
+    // rollouts are found before hitting MAX_DIRS / MAX_ROLLOUT_FILES on old trees.
+    entries.sort((a, b) => b.name.localeCompare(a.name));
     for (const entry of entries) {
         if (entry.isDirectory()) {
             if (++budget.dirs > MAX_DIRS) return;

@@ -214,7 +214,7 @@ function openNodeSqlite(path: string, readOnly = false): SqliteDatabase {
     let depth = 0;
     const begin = (readOnly: boolean) => db.exec(depth === 0 ? (readOnly ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE") : `SAVEPOINT sp${depth}`);
     const commit = () => db.exec(depth === 1 ? "COMMIT" : `RELEASE sp${depth - 1}`);
-    const rollback = () => db.exec(depth === 1 ? "ROLLBACK" : `ROLLBACK TO sp${depth - 1}`);
+    const rollback = () => db.exec(depth === 1 ? "ROLLBACK" : `ROLLBACK TO sp${depth - 1}; RELEASE sp${depth - 1}`);
     const transaction = <T>(fn: () => T, readOnly: boolean): T => {
         if (db.getAutoCommit?.() === false && depth === 0) {
             // Already inside an outer transaction driven directly by

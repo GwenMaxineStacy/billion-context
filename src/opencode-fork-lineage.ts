@@ -32,7 +32,7 @@ const require = createRequire(import.meta.url);
 // engines allow Node ≥ 20, so load it lazily and treat absence as "no lineage".
 // @types/node has no node:sqlite declarations, so a minimal structural type.
 type SqliteStatement = { get(...params: unknown[]): unknown };
-type SqliteDatabase = { prepare(sql: string): SqliteStatement; close(): void };
+type SqliteDatabase = { exec?(sql: string): void; prepare(sql: string): SqliteStatement; close(): void };
 type SqliteModule = { DatabaseSync: new (filePath: string, options?: { readOnly?: boolean }) => SqliteDatabase };
 
 let sqliteModule: SqliteModule | undefined | null = null; // null = not yet tried
@@ -78,41 +78,84 @@ function candidateDbPaths(): string[] {
 }
 
 // Per-session fork parent: a session's fork parent never changes, so cache
-// both hits and misses (a miss means "not an opencode fork in any candidate
-// DB" — re-querying would just re-read the same immutable row).
+// confirmed hits and confirmed misses with bounded LRU eviction. Transient
+// SQLite lock/IO errors are NEVER negative-cached.
+const FORK_PARENT_CACHE_MAX = 2048;
 const forkParentCache = new Map<string, string | undefined>();
 
 function cacheAndReturn(sessionId: string, value: string | undefined): string | undefined {
+    if (forkParentCache.has(sessionId)) forkParentCache.delete(sessionId);
+    else if (forkParentCache.size >= FORK_PARENT_CACHE_MAX) {
+        const oldest = forkParentCache.keys().next().value;
+        if (oldest !== undefined) forkParentCache.delete(oldest);
+    }
     forkParentCache.set(sessionId, value);
     return value;
 }
 
-/**
- * Look up the fork parent recorded in opencode's `session_v2` table for the
- * given session id. Returns the parent session id, or undefined when the
- * lineage is unavailable (not an opencode fork, DB missing, no node:sqlite,
- * …). The caller must still verify the parent is a session this proxy knows.
- */
-export function opencodeForkParent(sessionId: string): string | undefined {
-    if (forkParentCache.has(sessionId)) return forkParentCache.get(sessionId);
-    const sqlite = loadSqlite();
-    if (sqlite === undefined) return cacheAndReturn(sessionId, undefined);
+function queryDirectParent(sessionId: string, sqlite: SqliteModule): { parent: string | undefined; hadError: boolean; queriedAny: boolean } {
+    let hadError = false;
+    let queriedAny = false;
     for (const dbPath of candidateDbPaths()) {
         let db: SqliteDatabase | undefined;
         try {
             db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+            try { db.exec?.("PRAGMA busy_timeout = 1000"); } catch { /* ignore on read-only mock */ }
             const row = db.prepare("SELECT fork_session_id FROM session_v2 WHERE id = ?").get(sessionId) as { fork_session_id?: string | null } | undefined;
+            queriedAny = true;
             const parent = row?.fork_session_id;
             if (typeof parent === "string" && parent.length > 0 && parent !== sessionId) {
-                return cacheAndReturn(sessionId, parent);
+                return { parent, hadError: false, queriedAny: true };
             }
         } catch {
+            hadError = true;
             // DB missing/locked/table absent — try the next candidate
         } finally {
             try { db?.close(); } catch { /* ignore close errors */ }
         }
     }
-    return cacheAndReturn(sessionId, undefined);
+    return { parent: undefined, hadError, queriedAny };
+}
+
+function directForkParent(sessionId: string): string | undefined {
+    if (forkParentCache.has(sessionId)) {
+        const hit = forkParentCache.get(sessionId);
+        // LRU promote
+        forkParentCache.delete(sessionId);
+        forkParentCache.set(sessionId, hit);
+        return hit;
+    }
+    const sqlite = loadSqlite();
+    if (sqlite === undefined) return cacheAndReturn(sessionId, undefined);
+    const { parent, hadError, queriedAny } = queryDirectParent(sessionId, sqlite);
+    if (parent !== undefined) return cacheAndReturn(sessionId, parent);
+    // Only negative-cache when at least one DB queried cleanly with zero errors.
+    if (queriedAny && !hadError) return cacheAndReturn(sessionId, undefined);
+    return undefined;
+}
+
+/**
+ * Look up the fork parent recorded in opencode's `session_v2` table for the
+ * given session id. When `isKnown` is supplied, walks multi-hop fork chains
+ * up to depth 8 to return the nearest ancestor known to this proxy (falling
+ * back to the direct parent if none is known). Returns undefined when the
+ * lineage is unavailable (not an opencode fork, DB missing, no node:sqlite,
+ * …). The caller must still verify the parent is a session this proxy knows.
+ */
+export function opencodeForkParent(sessionId: string, isKnown?: (id: string) => boolean): string | undefined {
+    const first = directForkParent(sessionId);
+    if (first === undefined || isKnown === undefined) return first;
+    if (isKnown(first)) return first;
+    const seen = new Set<string>([sessionId, first]);
+    let cur = first;
+    for (let hop = 2; hop <= 8; hop++) {
+        const next = directForkParent(cur);
+        if (next === undefined || seen.has(next)) break;
+        if (isKnown(next)) return next;
+        seen.add(next);
+        cur = next;
+    }
+    return first;
 }
 
 /** Test seam: clear the per-process caches (candidate DB paths, per-session

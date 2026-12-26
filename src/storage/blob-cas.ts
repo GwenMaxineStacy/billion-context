@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import path from "node:path";
 import { decryptBytes, encryptBytes } from "../encrypt.js";
 import type { SqliteDatabase } from "./driver.js";
@@ -11,6 +11,9 @@ export const INLINE_BLOB_THRESHOLD_BYTES = 64 * 1024;
 
 /** Stale temp files older than 5 minutes are safe to sweep during GC. */
 const STALE_TMP_MS = 5 * 60 * 1000;
+/** Grace window protecting newly written external blobs from a concurrent sweep
+ *  between atomic rename and SQLite `blobs` row commit. */
+const ORPHAN_FILE_GRACE_MS = 30 * 1000;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 
 function normalizeHash(hash: Buffer | Uint8Array | string): Buffer {
@@ -266,6 +269,13 @@ export class BlobCasStore {
                     if (HEX_64_RE.test(entry.name) && !liveRelpaths.has(rel)) {
                         try {
                             const st = statSync(abs);
+                            // Guard against racing a concurrent put() that just renamed
+                            // the external file before its SQLite row committed.
+                            if (now - st.mtimeMs < ORPHAN_FILE_GRACE_MS) continue;
+                            const rechecked = this.db
+                                .prepare("SELECT 1 AS ok FROM blobs WHERE file_relpath = ?")
+                                .get(rel) as { ok: number } | undefined;
+                            if (rechecked !== undefined) continue;
                             rmSync(abs, { force: true });
                             orphanFilesDeleted++;
                             reclaimedBytes += st.size;
@@ -285,7 +295,16 @@ export class BlobCasStore {
         const dir = path.dirname(absPath);
         mkdirSync(dir, { recursive: true });
         const tmp = `${absPath}.tmp.${process.pid}.${Date.now()}`;
-        writeFileSync(tmp, bytes);
+        const fd = openSync(tmp, "w", 0o600);
+        try {
+            let off = 0;
+            while (off < bytes.length) {
+                off += writeSync(fd, bytes, off, bytes.length - off);
+            }
+            fsyncSync(fd);
+        } finally {
+            closeSync(fd);
+        }
         try {
             renameSync(tmp, absPath);
         } catch (err) {

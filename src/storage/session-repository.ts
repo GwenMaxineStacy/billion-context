@@ -144,8 +144,8 @@ export class SessionRepository {
                 runId: b.runId ?? "r1",
                 tier: b.tier ?? 1,
                 status: blockStatusOf(b),
-                startSeq: b.startRef ? refToIndex(b.startRef) : null,
-                endSeq: b.endRef ? refToIndex(b.endRef) : null,
+                startSeq: typeof b.startSeq === "number" ? b.startSeq : null,
+                endSeq: typeof b.endSeq === "number" ? b.endSeq : null,
                 summary: b.summary ?? "",
                 detail: JSON.stringify(detailPayload),
                 compressedTokens: b.compressedTokens ?? 0,
@@ -230,9 +230,13 @@ export class SessionRepository {
             now,
             opKind: "save",
             upsertMessages,
+            retireAfterRid: msgs.length,
             upsertBlocks,
+            replaceBlocks: true,
             upsertCcr,
+            replaceCcr: true,
             upsertRefs,
+            replaceRefs: true,
             stateDomains,
         });
         session.persisted = true;
@@ -285,7 +289,10 @@ export class SessionRepository {
                 }
             }
         }
-        if ((!Array.isArray(mergedInput.blocks) || mergedInput.blocks.length === 0) && hydratedBlocks.length > 0) {
+        // Only fall back to relational session_blocks when kstate itself did not
+        // persist a `blocks` array (e.g. legacy migrated rows); an explicit empty
+        // `kstate.blocks: []` (post-compaction reset) must never be resurrected.
+        if (!Array.isArray(mergedInput.blocks) && hydratedBlocks.length > 0) {
             mergedInput.blocks = hydratedBlocks;
         }
 
@@ -402,6 +409,53 @@ export class SessionRepository {
             pendingRetrievals: [],
             revisionEpoch: 0,
         };
+    }
+
+    /** Narrow on-demand read of dropped resident fields (`metadata` and/or
+     *  `blockContents`) without hydrating messages or CCR payloads. */
+    readResidentFields(
+        sessionId: string,
+        fields: { metadata?: boolean; blockContents?: boolean },
+    ): { metadata?: Record<string, unknown>; blockContents?: Record<string, BlockContent> } | null {
+        if (!this.engine.hasSession(sessionId)) return null;
+        const out: { metadata?: Record<string, unknown>; blockContents?: Record<string, BlockContent> } = {};
+        if (fields.metadata) {
+            const meta = this.engine.getStateDomain<Record<string, unknown>>(sessionId, "metadata");
+            out.metadata = meta && typeof meta === "object" ? { ...meta } : {};
+        }
+        if (fields.blockContents) {
+            const contents: Record<string, BlockContent> = {};
+            for (const blk of this.engine.getSessionBlocks(sessionId)) {
+                if (!blk.detail) continue;
+                try {
+                    const det = JSON.parse(blk.detail) as { content?: BlockContent; one?: string };
+                    if (det.content) {
+                        contents[blk.blockId] = det.content;
+                    } else if (typeof det.one === "string") {
+                        contents[blk.blockId] = {
+                            one: { text: det.one, count: 1 },
+                            full: { text: blk.summary, count: 1 },
+                        };
+                    }
+                } catch {
+                    /* ignore malformed detail */
+                }
+            }
+            const orphans = this.engine.getStateDomain<Record<string, BlockContent>>(sessionId, "orphanBlocks");
+            if (orphans && typeof orphans === "object") {
+                for (const [bid, bc] of Object.entries(orphans)) {
+                    if (!(bid in contents) && bc && typeof bc === "object" && "full" in bc) {
+                        contents[bid] = bc;
+                    }
+                }
+            }
+            out.blockContents = contents;
+        }
+        return out;
+    }
+
+    listSessionIds(): string[] {
+        return this.engine.listSessions({ limit: 100_000, includeArchived: true }).map((s) => s.id);
     }
 
     hasSession(sessionId: string): boolean {

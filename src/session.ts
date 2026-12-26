@@ -1726,9 +1726,9 @@ const publishingForks = new Set<string>();
 // backends, or a fork could silently clobber a DB-only child row.
 export async function publishForkSession(session: Session, parentId: string): Promise<void> {
     if (publishingForks.has(session.id)) throw new Error("child fork publication in progress");
-    if (sessions.has(session.id) || (await getStore().loadAsync(session.id))) throw new Error("child session already exists");
     publishingForks.add(session.id);
     try {
+        if (sessions.has(session.id) || (await getStore().loadAsync(session.id))) throw new Error("child session already exists");
         makeResidentRoom(sessionWeight(session));
         await getStore().persistForkSession(parentId, session);
         session.persisted = getStore().enabled;

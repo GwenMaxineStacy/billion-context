@@ -34,7 +34,7 @@ import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planAnchoredDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent, stripVolatileWireItemMetadata } from "./identity.js";
-import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
+import { egressBlockContentsFromReplay, rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
@@ -1079,7 +1079,12 @@ export class UnifiedShadow {
                         const replay = max > 0
                             ? store.egressBlockReplay(id, max)
                             : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
-                        Object.assign(view.state, rebuildEgressKstateOverlay(replay, store.egressStateView(id)));
+                        Object.assign(view.state, rebuildEgressKstateOverlay(replay, store.egressStateView(id), store.egressBlockIdFloor(id)));
+                        if (replay.blocks.size > 0) {
+                            for (const [bid, content] of egressBlockContentsFromReplay(replay.blocks)) {
+                                view.blockContents.set(bid, content);
+                            }
+                        }
                     } catch (err) {
                         loggerLog("warn", `[storage] egress kstate rebuild failed for ${id} (${String(err)}) — stored kstate kept`);
                     }
@@ -1122,6 +1127,17 @@ export class UnifiedShadow {
                         if (blocks.length < VIEW_READ_BATCH_SIZE) break;
                     }
                     mergeOrphanBlockContents(contents, JSON.stringify(store.getOrphanViews(id) ?? {}));
+                    const max = store.egressBlockMaxSeq(id);
+                    if (max > 0) {
+                        try {
+                            const replay = store.egressBlockReplay(id, max);
+                            for (const [bid, content] of egressBlockContentsFromReplay(replay.blocks)) {
+                                contents.set(bid, content);
+                            }
+                        } catch {
+                            /* corrupt egress block log: keep legacy contents */
+                        }
+                    }
                     result.blockContents = contents;
                 }
                 return result;

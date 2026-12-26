@@ -82,6 +82,15 @@ function canonicalizeWithContext(value: unknown, key: string | undefined): unkno
 function canonicalScalar(value: unknown, key: string | undefined): unknown {
     if (key === "biliVersion" && typeof value === "string") return "__VER__";
     if (typeof value === "number" && Number.isFinite(value) && value > 1_600_000_000_000) return "__TS__";
+    if ((key === "lastReductionKey" || key === "reductionKey") && typeof value === "string") {
+        const colon = value.lastIndexOf(":");
+        if (colon >= 0) {
+            const num = Number(value.slice(colon + 1));
+            if (Number.isFinite(num) && num > 1_600_000_000_000) {
+                return `${value.slice(0, colon)}:__TS__`;
+            }
+        }
+    }
     if (typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) return "__UUID__";
     return value;
 }

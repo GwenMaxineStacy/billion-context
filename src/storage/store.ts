@@ -37,6 +37,7 @@ import {
     egressFork,
     egressMaterializeState,
     egressMessageHighWater,
+    invalidateEgressViewCache,
     EgressStateCorruptError,
     type EgressOp,
     type EgressViewRow,
@@ -2663,15 +2664,39 @@ export class UnifiedStore {
             }
             const goneRefIds: string[] = [];
             const touchedRefs: RefRow[] = [];
+            let ordShiftDetected = false;
             for (const r of input.refs) {
                 const o = oldRefs.get(r.rawId);
-                if (!o || o.ord !== r.ord || o.ref !== r.ref || o.refNum !== r.refNum) {
+                if (!o) {
                     touchedRefs.push(r);
+                } else if (o.ord !== r.ord || o.ref !== r.ref || o.refNum !== r.refNum) {
+                    if (o.ord !== r.ord) ordShiftDetected = true;
+                    touchedRefs.push(r);
+                    oldRefs.delete(r.rawId);
                 } else {
                     oldRefs.delete(r.rawId); // matched and unmodified — consume it
                 }
             }
             for (const rawId of oldRefs.keys()) goneRefIds.push(rawId);
+            if (ordShiftDetected) {
+                // Any surviving raw_id changing `ord` can collide mid-batch with
+                // a still-live neighbour's `(session_id, ord)` PK — replace the
+                // session's refs atomically inside the current transaction.
+                this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(s.sessionId);
+                const colsPerRow = 5;
+                const perChunk = Math.floor(REF_STMT_MAX_PARAMS / colsPerRow);
+                for (let i = 0; i < input.refs.length; i += perChunk) {
+                    const rows = input.refs.slice(i, i + perChunk);
+                    const params: unknown[] = [];
+                    for (const r of rows) params.push(s.sessionId, r.ord, r.rawId, r.ref, r.refNum);
+                    this.db
+                        .prepare(
+                            "INSERT INTO refs (session_id, ord, raw_id, ref, ref_num) VALUES " +
+                                rows.map(() => "(?, ?, ?, ?, ?)").join(", "),
+                        )
+                        .run(...params);
+                }
+            } else {
             if (goneRefIds.length > 0) {
                 const perChunk = REF_STMT_MAX_PARAMS - 1; // reserve the leading session_id slot
                 for (let i = 0; i < goneRefIds.length; i += perChunk) {
@@ -2698,6 +2723,7 @@ export class UnifiedStore {
                         )
                         .run(...params);
                 }
+            }
             }
             this.refsSyncMemo.set(s.sessionId, {
                 digest: refsDigest,
@@ -3376,6 +3402,7 @@ export class UnifiedStore {
     egressStateTruncateAfter(sessionId: string, opSeq: number): number {
         return this.db.transaction(() => {
             const b = this.db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sessionId, opSeq);
+            invalidateEgressViewCache(this.db, sessionId);
             egressMaterializeState(this.db, sessionId, egressStateAt(this.db, sessionId, opSeq), Date.now());
             return Number(b.changes);
         });
@@ -3399,12 +3426,37 @@ export class UnifiedStore {
         this.db.transaction(() => {
             this.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(sessionId);
+            invalidateEgressViewCache(this.db, sessionId);
             // #7577: the block lifecycle log rides the same session — delete it too.
             this.deleteEgressBlockOps(sessionId);
             // egress_usage event stream + its materialized stats row.
             egressUsageDelete(this.db, sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, USAGE_STAT_KEY);
         });
+    }
+
+    /** Highest numeric `bN` / `rN` suffixes ever issued in `egress_block_flow`
+     *  (including reaped D rows) so cold-load kstate rebuild never reuses IDs. */
+    egressBlockIdFloor(sessionId: string): { maxBlockNum: number; maxRunNum: number } {
+        const rows = this.db
+            .prepare("SELECT block_id, payload FROM egress_block_flow WHERE session_id = ?")
+            .all(sessionId) as Array<{ block_id: string; payload: string }>;
+        let maxBlockNum = 0;
+        let maxRunNum = 0;
+        for (const r of rows) {
+            if (typeof r.block_id === "string" && r.block_id.startsWith("b")) {
+                const bn = Number.parseInt(r.block_id.slice(1), 10);
+                if (Number.isFinite(bn) && bn > maxBlockNum) maxBlockNum = bn;
+            }
+            if (typeof r.payload === "string" && r.payload.includes("\"runId\"")) {
+                const m = /"runId"\s*:\s*"r(\d+)"/.exec(r.payload);
+                if (m) {
+                    const rn = Number.parseInt(m[1]!, 10);
+                    if (Number.isFinite(rn) && rn > maxRunNum) maxRunNum = rn;
+                }
+            }
+        }
+        return { maxBlockNum, maxRunNum };
     }
 
     /** Egress usage event stream (8th egress table, owner ruling 2026-11-27):
@@ -3525,6 +3577,26 @@ export class UnifiedStore {
                 ms >= 100 || row.busy > 0 ? "info" : "debug",
                 `[storage] periodic WAL checkpoint at ingest ${tickIngest}: busy=${row.busy} log=${row.log} checkpointed=${row.checkpointed} took=${ms}ms`,
             );
+            // When every WAL frame has already been checkpointed (busy=0 and
+            // log==checkpointed) and no foreign bili process is sharing this
+            // DB (#8167/#7156), reclaim oversized (>64 MiB) sparse WAL files
+            // left behind by a large burst transaction so disk/stat overhead
+            // does not stay pinned at 250+ MiB forever.
+            if (row.busy === 0 && row.log === row.checkpointed && this.activeForeignWriter() === null) {
+                let walBytes = 0;
+                try {
+                    walBytes = statSync(`${this.dbPath}-wal`).size;
+                } catch { /* absent */ }
+                if (walBytes > 64 * 1024 * 1024) {
+                    const t1 = performance.now();
+                    this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+                    const truncMs = Math.round(performance.now() - t1);
+                    loggerLog(
+                        "info",
+                        `[storage] truncated idle oversize WAL (${formatDbSize(walBytes)} -> 0 B) at ingest ${tickIngest} took=${truncMs}ms`,
+                    );
+                }
+            }
         } catch (err) {
             loggerLog("debug", `[storage] periodic WAL checkpoint failed at ingest ${tickIngest}: ${String(err)}`);
         }
@@ -5871,15 +5943,48 @@ export class UnifiedStore {
         let out = content;
         if (out.includes("\"$media\"")) {
             try {
-                const parsed = JSON.parse(out) as { imageBase64?: unknown };
-                const slot = parsed.imageBase64;
-                if (slot !== null && typeof slot === "object" && typeof (slot as { $media?: unknown }).$media === "string") {
-                    const bytes = this.getContent((slot as { $media: string }).$media);
-                    if (typeof bytes === "string" && bytes.length > 0) {
-                        parsed.imageBase64 = bytes;
-                        out = JSON.stringify(parsed);
+                const parsed = JSON.parse(out) as Record<string, unknown>;
+                let mutated = false;
+                const hydrateLeaf = (slot: unknown): string | undefined => {
+                    if (slot !== null && typeof slot === "object" && !Array.isArray(slot) && typeof (slot as { $media?: unknown }).$media === "string") {
+                        const bytes = this.getContent((slot as { $media: string }).$media);
+                        if (typeof bytes === "string" && bytes.length > 0) return bytes;
+                    }
+                    return undefined;
+                };
+                const topBytes = hydrateLeaf(parsed.imageBase64);
+                if (topBytes !== undefined) {
+                    parsed.imageBase64 = topBytes;
+                    mutated = true;
+                }
+                if (parsed.rawAnthropicBlock && typeof parsed.rawAnthropicBlock === "object" && !Array.isArray(parsed.rawAnthropicBlock)) {
+                    const ab = parsed.rawAnthropicBlock as Record<string, unknown>;
+                    const hydrateSource = (obj: unknown): void => {
+                        if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+                        const src = (obj as Record<string, unknown>).source;
+                        if (src && typeof src === "object" && !Array.isArray(src)) {
+                            const srec = src as Record<string, unknown>;
+                            const b = hydrateLeaf(srec.data);
+                            if (b !== undefined) { srec.data = b; mutated = true; }
+                        }
+                    };
+                    hydrateSource(ab);
+                    if (Array.isArray(ab.content)) {
+                        for (const part of ab.content) hydrateSource(part);
                     }
                 }
+                if (Array.isArray(parsed.rawGoogleParts)) {
+                    for (const part of parsed.rawGoogleParts) {
+                        if (!part || typeof part !== "object" || Array.isArray(part)) continue;
+                        const inline = (part as Record<string, unknown>).inlineData;
+                        if (inline && typeof inline === "object" && !Array.isArray(inline)) {
+                            const irec = inline as Record<string, unknown>;
+                            const b = hydrateLeaf(irec.data);
+                            if (b !== undefined) { irec.data = b; mutated = true; }
+                        }
+                    }
+                }
+                if (mutated) out = JSON.stringify(parsed);
             } catch {
                 // fall through: raw-sidecar pass below still runs
             }
