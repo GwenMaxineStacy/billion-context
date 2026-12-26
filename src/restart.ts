@@ -57,6 +57,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { cacheDir } from "./paths.js";
 import { closeLogger, log, type Logger } from "./logger.js";
 import { flushAllSessions, totalInFlight } from "./session.js";
+import { wsBridgeActiveCount } from "./ws-bridge.js";
 import { flushConversations } from "./plugin.js";
 import { flushPrefixAffinity } from "./affinity-persist.js";
 import { flushResignPending } from "./apig-resign.js";
@@ -230,7 +231,8 @@ type SelfRestartResult = { ok: boolean; error?: string; childPid?: number };
  */
 export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRestartResult> {
     const { server, host, port, log } = deps;
-    const countInFlight = deps.inFlightProvider ?? totalInFlight;
+    const baseInFlight = deps.inFlightProvider ?? totalInFlight;
+    const countInFlight = (): number => baseInFlight() + wsBridgeActiveCount(server);
     const settleMs = deps.settleMs ?? SETTLE_MS;
     const readyTimeoutMs = deps.readyTimeoutMs ?? READY_TIMEOUT_MS;
 

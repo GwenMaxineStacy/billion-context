@@ -417,23 +417,46 @@ export function renderForgedSummary(block: Pick<CompressionBlock, "summary" | "t
 const MAX_FORGED_SUMMARIES = 16;
 const MAX_FORGED_SUMMARY_CHARS = 32_000;
 
-// The forged compaction item is opaque to the model and codex truncates its
-// history to [compaction_item, tail…], so the kernel deactivates the blocks
-// covering the truncated prefix on the next replay and their summaries would
-// vanish from the model's view. Capture them (kernel render format) at forge
-// time; the server re-injects them into the developer message every turn
-// (endpoint-form semantics). Append-only + exact-text dedup + consumed-block
-// supersession + bounded cap: a second forge accumulates new active summaries,
-// drops summaries of blocks explicitly consumed by an active higher-tier block,
-// and bounds total entries/chars by dropping the oldest entries.
-export function mergeForgedSummaries(existing: string[] | undefined, blocks: readonly CompressionBlock[]): string[] {
-    // Drop previously captured summaries belonging to blocks that an active
-    // higher-tier block has explicitly superseded via directBlockIds.
-    const consumedIds = new Set<string>();
+/** Collect all block IDs transitively superseded by any currently active block
+ *  (T1 -> T2 -> T3 chains) so stale ancestor summaries never survive re-injection. */
+function collectTransitivelySupersededIds(blocks: readonly CompressionBlock[]): Set<string> {
+    const byId = new Map<string, CompressionBlock>();
+    for (const block of blocks) byId.set(block.blockId, block);
+    const consumed = new Set<string>();
+    const queue: string[] = [];
     for (const block of blocks) {
         if (!block.active) continue;
-        for (const cid of block.directBlockIds ?? []) consumedIds.add(cid);
+        for (const cid of block.directBlockIds ?? []) {
+            if (!consumed.has(cid)) {
+                consumed.add(cid);
+                queue.push(cid);
+            }
+        }
     }
+    while (queue.length > 0) {
+        const id = queue.pop()!;
+        const child = byId.get(id);
+        if (!child) continue;
+        for (const grandId of child.directBlockIds ?? []) {
+            if (!consumed.has(grandId)) {
+                consumed.add(grandId);
+                queue.push(grandId);
+            }
+        }
+    }
+    return consumed;
+}
+
+/** Normalize, deduplicate, prune transitively superseded entries, and enforce
+ *  `(MAX_FORGED_SUMMARIES, MAX_FORGED_SUMMARY_CHARS)` on BOTH read/hydration
+ *  and write paths so legacy persisted sessions with 49+ captured summaries
+ *  immediately self-heal instead of re-injecting 53K+ tokens every turn. */
+export function normalizeForgedSummaries(
+    existing: readonly string[] | undefined,
+    blocks: readonly CompressionBlock[],
+    opts?: { includeActive?: boolean },
+): string[] {
+    const consumedIds = collectTransitivelySupersededIds(blocks);
     const supersededTexts = new Set<string>();
     if (consumedIds.size > 0) {
         for (const block of blocks) {
@@ -442,15 +465,46 @@ export function mergeForgedSummaries(existing: string[] | undefined, blocks: rea
             }
         }
     }
-    const merged = existing
-        ? existing.filter((text) => !supersededTexts.has(text))
-        : [];
+    const activeOrdered: string[] = [];
+    const activeSet = new Set<string>();
     for (const block of blocks) {
         if (!block.active) continue;
         const rendered = renderForgedSummary(block);
-        if (!merged.includes(rendered)) merged.push(rendered);
+        if (!activeSet.has(rendered)) {
+            activeSet.add(rendered);
+            activeOrdered.push(rendered);
+        }
     }
-    // Enforce bounded count + total char budget, preserving the newest entries.
+    const historical: string[] = [];
+    const seen = new Set<string>();
+    if (existing) {
+        for (const text of existing) {
+            if (typeof text !== "string" || text.length === 0) continue;
+            if (supersededTexts.has(text) || seen.has(text)) continue;
+            // Place currently-active blocks after older historical-only entries
+            // so FIFO cap eviction always drops stale retired entries before
+            // evicting live active blocks.
+            if (activeSet.has(text)) continue;
+            seen.add(text);
+            historical.push(text);
+        }
+    }
+    const merged: string[] = [...historical];
+    if (opts?.includeActive) {
+        for (const rendered of activeOrdered) {
+            if (!seen.has(rendered)) {
+                seen.add(rendered);
+                merged.push(rendered);
+            }
+        }
+    } else if (existing) {
+        for (const text of existing) {
+            if (activeSet.has(text) && !supersededTexts.has(text) && !seen.has(text)) {
+                seen.add(text);
+                merged.push(text);
+            }
+        }
+    }
     while (merged.length > MAX_FORGED_SUMMARIES) {
         merged.shift();
     }
@@ -460,4 +514,27 @@ export function mergeForgedSummaries(existing: string[] | undefined, blocks: rea
         totalChars -= dropped.length;
     }
     return merged;
+}
+
+/** Bounded active-block summary payload for trigger/prompt-form Codex forges. */
+export function boundForgeSummaries(blocks: readonly CompressionBlock[]): string[] {
+    const active = blocks.filter((b) => b.active).map((b) => b.summary);
+    while (active.length > MAX_FORGED_SUMMARIES) active.shift();
+    let totalChars = active.reduce((sum, s) => sum + s.length, 0);
+    while (active.length > 1 && totalChars > MAX_FORGED_SUMMARY_CHARS) {
+        const dropped = active.shift()!;
+        totalChars -= dropped.length;
+    }
+    return active;
+}
+
+// The forged compaction item is opaque to the model and codex truncates its
+// history to [compaction_item, tail…], so the kernel deactivates the blocks
+// covering the truncated prefix on the next replay and their summaries would
+// vanish from the model's view. Capture them (kernel render format) at forge
+// time; the server re-injects them into the developer message every turn
+// (endpoint-form semantics). Append-only + exact-text dedup + transitive
+// consumed-block supersession + bounded cap.
+export function mergeForgedSummaries(existing: string[] | undefined, blocks: readonly CompressionBlock[]): string[] {
+    return normalizeForgedSummaries(existing, blocks, { includeActive: true });
 }

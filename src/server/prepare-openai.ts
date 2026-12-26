@@ -582,6 +582,7 @@ export async function prepareOpenai(
         await yieldToEventLoop();
         let willInjectNudge = false;
         let emergencyPressureHeld = false;
+        let decideTier1Arm = false;
         emptyTurnPreserved = shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, openaiRebased || dshRebased || codexRebased);
         if (emptyTurnPreserved) {
             log("info", `[${sessionId}] zero-message openai request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
@@ -660,7 +661,8 @@ export async function prepareOpenai(
             decide,
             messages: renderMsgs,
         });
-        const { decideTier1Arm, decideFallbackOverride } = nudgePolicy;
+        const { decideFallbackOverride } = nudgePolicy;
+        decideTier1Arm = nudgePolicy.decideTier1Arm;
         emergencyPressureHeld = nudgePolicy.emergencyPressureHeld;
         willInjectNudge = nudgePolicy.willInjectNudge;
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
@@ -809,6 +811,7 @@ export async function prepareOpenai(
             nudge,
             willInjectNudge,
             emergencyPressureHeld,
+            decideTier1Arm,
             decide,
             nudgeMeta: willInjectNudge && nudge ? nudgeDebugMeta(nudge, rebuiltMessages) : undefined,
             log,

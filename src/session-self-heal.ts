@@ -123,7 +123,11 @@ function readTakeoverEpoch(session: Session): TakeoverEpoch {
     };
 }
 
-function syncTakeoverEpoch(session: Session, epoch: TakeoverEpoch): void {
+function syncTakeoverEpoch(session: Session, epoch: TakeoverEpoch): boolean {
+    const prevEpochRaw = session.metadata["epoch"];
+    const prevSelfHealRaw = session.metadata["selfHeal"];
+    const prevEpochJson = prevEpochRaw === undefined ? "" : JSON.stringify(prevEpochRaw);
+    const prevSelfHealJson = prevSelfHealRaw === undefined ? "" : JSON.stringify(prevSelfHealRaw);
     // Persist `metadata.epoch` whenever any takeover state is non-default
     // (generation > 0, active selfHeal, non-zero streaks, or recorded reduction
     // fingerprint), keeping untouched generation-0 default sessions clean.
@@ -147,6 +151,9 @@ function syncTakeoverEpoch(session: Session, epoch: TakeoverEpoch): void {
     } else {
         delete session.metadata["selfHeal"];
     }
+    const nextEpochJson = session.metadata["epoch"] === undefined ? "" : JSON.stringify(session.metadata["epoch"]);
+    const nextSelfHealJson = session.metadata["selfHeal"] === undefined ? "" : JSON.stringify(session.metadata["selfHeal"]);
+    return prevEpochJson !== nextEpochJson || prevSelfHealJson !== nextSelfHealJson;
 }
 
 const SELF_HEAL_POLICY: TakeoverPolicy = {
@@ -292,8 +299,11 @@ export function resetSelfHeal(session: Session): void {
     seenBiliToolUseKeys.delete(session);
 }
 
-/** Evaluate one prepared round through the pure `stepTakeover` state machine. */
-export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInputs, log: LogFn): void {
+/** Evaluate one prepared round through the pure `stepTakeover` state machine.
+ *  Returns true when persisted self-heal/epoch metadata changed (callers in
+ *  `server/handle.ts` mark the session dirty so `session-self-heal.ts` stays
+ *  acyclic with `session.ts`). */
+export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInputs, log: LogFn): boolean {
     const now = Date.now();
     const pluginBound = typeof session.metadata["pluginAgent"] === "string";
     const nudgeDelivered = inputs.nudgeDelivered ?? inputs.nudgeActive;
@@ -315,7 +325,7 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
         },
         SELF_HEAL_POLICY,
     );
-    syncTakeoverEpoch(session, res.epoch);
+    const changed = syncTakeoverEpoch(session, res.epoch);
 
     switch (res.transition) {
         case "suppress-expired":
@@ -339,6 +349,7 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
         default:
             break;
     }
+    return changed;
 }
 
 /** #5527: every location on the wire where a host may declare tools —

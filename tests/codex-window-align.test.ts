@@ -91,7 +91,7 @@ async function post(rig: Rig, session: string, model: string, codex: boolean, cl
     const headers: Record<string, string> = {
         "content-type": "application/json",
         "x-acp-session": session,
-        "x-bili-plugin": "test-agent",
+        "x-bili-plugin": codex ? "codex" : "test-agent",
     };
     if (codex) headers["user-agent"] = CODEX_UA;
     if (clientWindow !== undefined) headers["x-bili-plugin-context-window"] = String(clientWindow);

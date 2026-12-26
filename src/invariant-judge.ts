@@ -51,7 +51,8 @@
 // input; the runtime wrapper records events only and never blocks traffic.
 
 import { parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
-import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "acp-kernel/wire";
+import { openaiToCore, anthropicToCore, googleToCore } from "acp-kernel/wire";
+import { responsesToCoreWithToolImages as responsesToCore } from "./responses-tool-output.js";
 import { log as loggerLog } from "./logger.js";
 import { parseJsonBodySafe } from "./large-json.js";
 import { invariantJudgeEnabled } from "./knobs.js";
@@ -727,10 +728,13 @@ export function judgeInboundOutbound(
       j = found + 1;
     }
 
-    // Carrier pinning (I2): a non-carrier element sitting before the fold carrier
-    // that exceeds the matched frozen prefix means the anchor drifted.
-    if (folded && sumIdx > matched) {
-      for (let k = matched; k < sumIdx; k++) {
+    // Carrier pinning (I2): a non-carrier element sitting AFTER the last matched
+    // frozen-prefix item (`j`) and BEFORE the fold carrier (`sumIdx`) means the
+    // anchor drifted. Starting at `j` (exit index after the last matched item)
+    // instead of `matched` (count of matched items) avoids false-positiving on
+    // matched prefix items shifted by earlier exempt reasoning/carrier/separator items.
+    if (folded && sumIdx > j) {
+      for (let k = j; k < sumIdx; k++) {
         const x = exit[k];
         if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k)) continue;
         violations.push({ kind: "carrier-drift", index: -1, detail: `element before fold carrier at outbound[${k}]: ${fp(x)}` });
@@ -842,9 +846,10 @@ export function activeBlockCoveredIds(state: CompressionState | null | undefined
 // ref re-minting, ordering repairs). Same codec on both sides ⇒ directly
 // comparable and wire-neutral, which is also what makes cross-wire work.
 function parseExitCores(body: string | Buffer | undefined, protocol: string | undefined, parsed?: Record<string, unknown> | null): CoreMessage[] | null {
-  if (!body || !protocol) return null;
+  if ((!body && parsed == null) || !protocol) return null;
   let value: unknown = parsed;
-  if (value === undefined) {
+  if (value == null) {
+    if (!body) return null;
     try { value = parseJsonBodySafe(body); } catch { return null; }
   }
   try {

@@ -328,7 +328,7 @@ export async function prepareGoogle(
         if (!isTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
             const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
-            if (dshGap && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
+            if (dshGap && (carriesDshLocalCompactionSummary(msgs, knownRefsBefore) || carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore))) {
                 const missing = dshGap.expected - dshGap.matched;
                 if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
                     // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
@@ -361,6 +361,7 @@ export async function prepareGoogle(
         await yieldToEventLoop();
         let willInjectNudge = false;
         let emergencyPressureHeld = false;
+        let decideTier1Arm = false;
         emptyTurnPreserved = shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, googleRebased || dshRebased);
         if (emptyTurnPreserved) {
             log("info", `[${sessionId}] zero-message google request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
@@ -411,14 +412,15 @@ export async function prepareGoogle(
             decide,
             messages: renderMsgs,
         });
-        const { decideTier1Arm, decideFallbackOverride } = nudgePolicy;
+        const { decideFallbackOverride } = nudgePolicy;
+        decideTier1Arm = nudgePolicy.decideTier1Arm;
         emergencyPressureHeld = nudgePolicy.emergencyPressureHeld;
         willInjectNudge = nudgePolicy.willInjectNudge;
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = stripKernelSummaries(turn.messages, turn.state);
-        if (!dshRebased) {
+        if (!googleRebased && !dshRebased) {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
                 recordConflict(session, "id-churn-adoption", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known; fold-reconcile re-anchored every covered id (0 unmatched) — bili-side id re-mint across builds (#3642), not a client rewrite — no compaction boundary (#4131)`);
@@ -534,6 +536,7 @@ export async function prepareGoogle(
             nudge,
             willInjectNudge,
             emergencyPressureHeld,
+            decideTier1Arm,
             decide,
             includeSummaryBudgetNote: false,
             log,

@@ -164,7 +164,7 @@ import {
 } from "./knobs.js";
 import { BILI_HOP_HEADER, anthropicBetaContextWindow, capRegistryWindowByStandard, expandedContextSuffixWindow, LAUNCHER_MODEL_WINDOWS, LAUNCHER_MODEL_MAX_OUTPUTS, launcherContextWindow, launcherMaxOutput, parseLauncherModelWindows, windowSourceLogged } from "./server/context-window.js";
 import { connectionNamedHeaders, NO_IDENTITY_MESSAGE, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
-import { forceCloseWebSockets, installWebSocketBridge } from "./ws-bridge.js";
+import { forceCloseWebSockets, installWebSocketBridge, wsBridgeActiveCount } from "./ws-bridge.js";
 import { codexResponsesCodec, responsesCodec } from "./responses-ws.js";
 import { demoteGate, hasLeakedBiliToolsOnly, isSideRequest, outputBudgetField, resolveSideLane, restoreOutputBudget, SIDE_REQUEST_MAX_TOKENS, sideRequestGuard, stripLeakedBiliTools } from "./server/side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, dshCompactionRefusal, isDshCompactionCall } from "./server/dsh-compaction-guard.js";
@@ -666,7 +666,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         const connRec = connRecords.get(req.socket);
         if (connRec) {
             connRec.requests++;
-            res.on("finish", () => { connRec.lastResponseEndAt = Date.now(); });
+            if (req.headers["x-bili-ws-lane"] === undefined) {
+                res.on("finish", () => { connRec.lastResponseEndAt = Date.now(); });
+            }
         }
         try {
             await handle(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx);
@@ -790,7 +792,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // built-in fast-fallback (e.g. Codex) that need a clean 426 to switch to
     // HTTP POST immediately.
     server.on("upgrade", (req, socket, head) => {
-        if (wsUpgrade(req, socket, head)) return;
+        if (wsUpgrade(req, socket, head)) {
+            const rec = connRecords.get(socket as net.Socket);
+            if (rec) rec.upgraded = true;
+            return;
+        }
         log("info", `[ws] rejected ${req.method} ${maskUrlsInText(req.url ?? "")} host=${req.headers.host ? maskHostPortForLog(req.headers.host) : "?"} with 426`);
         socket.on("error", () => {}); // client may vanish mid-write; don't let ECONNRESET crash the process
         const body = JSON.stringify({ error: "WebSocket upgrades are not supported; use HTTP POST" });
@@ -854,6 +860,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         lingerBackstopAt: number | null;
         /** #2895: the self-restart force-close owns this socket — classify as intentional (never ABORTIVE) and bypass the post-response linger arm. */
         restartForced: boolean;
+        /** Upgraded to a WebSocket connection; must bypass HTTP post-response linger. */
+        upgraded: boolean;
     }
     const connRecords = new Map<net.Socket, ConnRecord>();
     let connSeq = 0;
@@ -920,7 +928,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 return origDestroy(err);
             }
             if (armed) return socket;
-            if (err || rec.errored !== null || rec.drainArmed || !rec.secured || !rec.ended || rec.lastResponseEndAt === null) {
+            if (err || rec.upgraded || rec.errored !== null || rec.drainArmed || !rec.secured || !rec.ended || rec.lastResponseEndAt === null) {
                 return origDestroy(err);
             }
             // Peer closed first: its FIN already proved delivery, so the destroy
@@ -961,6 +969,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             paired: null,
             lingerBackstopAt: null,
             restartForced: false,
+            upgraded: false,
         };
         connRecords.set(socket, rec);
         if (socket instanceof tls.TLSSocket) {
@@ -1728,7 +1737,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             process.exit(0);
         })();
     };
+    let drainFinished = false;
     const finishDrain = (): void => {
+        if (drainFinished) return;
+        drainFinished = true;
         void (async () => {
             await withExitDeadline("conversation/session flushes", (async () => {
                 await flushConversations();
@@ -1836,7 +1848,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // A closed embedded server must not retain signal-driven shutdown of the
     // hosting process. Port-claim retries can close and re-listen this server.
     installProcessHandlers();
-    server.on("close", () => { defaultSummarizationCoordinator.shutdown(); removeProcessHandlers(); });
+    server.on("close", () => {
+        if (shuttingDown) defaultSummarizationCoordinator.shutdown();
+        removeProcessHandlers();
+    });
     // Launcher children have no console and TerminateProcess leaves no room
     // for a flush (#414): they watch the launcher pid and run the graceful
     // path themselves when it disappears (≤2s after the parent exits).

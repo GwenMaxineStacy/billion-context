@@ -488,6 +488,7 @@ async function handleRequest(
     // reception + parse + processTurn + rebuild/serialize, i.e. everything bili
     // does before handing off. inboundBytes stays the raw wire size (pre-decode).
     const reqT0 = performance.now();
+    let preflightElapsedMs = 0;
     let inboundBytes = 0;
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
@@ -2590,7 +2591,9 @@ async function handleRequest(
         // sticky binding keeps pluginAgent defined on headerless zombie
         // requests, and restoring on that would clear the degrade one round
         // after arming it (the session never actually degraded).
-        if (pluginAgent !== undefined) pluginLaneRestore(session, pluginAgentHeader(req.headers) !== undefined, log);
+        if (pluginAgent !== undefined && pluginLaneRestore(session, pluginAgentHeader(req.headers) !== undefined, log)) {
+            markDirty(session);
+        }
         // #2268: pi-subagents children whose role allowlist grants none of the ACP
         // context tools are served through the proxy-style channel instead of pure
         // plugin mode (mechanism + scope: src/server/pi-subagent-channel.ts).
@@ -3627,6 +3630,7 @@ async function handleRequest(
                     if (codexCompactIntercepts(mode) && (gatePre || codexTakeoverArmed || takeoverWithoutBlocks)) {
                         prepared = await withStateLock(runPrepare);
                         if ((codexTakeoverArmed || takeoverWithoutBlocks) && prepared && !prepared.codexForge) {
+                            const pfT0 = performance.now();
                             const catchup = await preflightCompressIfNeeded(
                                 prepared,
                                 runPrepare,
@@ -3650,6 +3654,7 @@ async function handleRequest(
                                 true,
                                 withStateLock,
                             );
+                            preflightElapsedMs += performance.now() - pfT0;
                             if (!isPreflightFailFast(catchup)) {
                                 prepared = catchup;
                             }
@@ -3722,7 +3727,7 @@ async function handleRequest(
                     }
                     if (!selfHealRoundDone && p.nudge !== undefined) {
                         selfHealRoundDone = true;
-                        evaluateSelfHealRound(session, {
+                        if (evaluateSelfHealRound(session, {
                             pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined,
                             biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol),
                             nudgeActive: p.nudgeOutcome === "injected" || p.nudgeOutcome === "gated",
@@ -3730,7 +3735,9 @@ async function handleRequest(
                             nudgeGated: p.nudgeOutcome === "gated",
                             biliToolUses: countNewBiliToolUses(session, p.processedMessages),
                             degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),
-                        }, log);
+                        }, log)) {
+                            markDirty(session);
+                        }
                     }
                     storeUnpromptedGate(session, {
                         nudgeInjected: p.nudgeOutcome === "injected",
@@ -3787,6 +3794,7 @@ async function handleRequest(
                     isCodexHost(req.headers) &&
                     (isCodexCompactPrompt || responsesCompact);
                 if (!countTokens && (!responsesCompact || needsStrictCompactTakeover) && !prepared.codexForge && !prepared.threadsLane) {
+                    const pfT0 = performance.now();
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
                         runPrepare,
@@ -3813,6 +3821,7 @@ async function handleRequest(
                         needsStrictCompactTakeover,
                         withStateLock,
                     );
+                    preflightElapsedMs += performance.now() - pfT0;
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and
                         // preflight could not fix it — answer with a
@@ -3866,7 +3875,8 @@ async function handleRequest(
                                 }));
                             }
                         }
-                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
+                        const rawEstTok = typeof session.metadata.rawInputTokens === "number" ? session.metadata.rawInputTokens : undefined;
+                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, { estTokens: rawEstTok, preflightMs: preflightElapsedMs });
                         return null;
                     }
                     prepared = outcome;
@@ -4022,8 +4032,9 @@ async function handleRequest(
                     runPreparedPipeline = undefined;
                 };
                 try {
+                    const rawEstTok = typeof session.metadata.rawInputTokens === "number" ? session.metadata.rawInputTokens : undefined;
                     await forwardAfterLocalPrepare(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
-                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound);
+                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound, { estTokens: rawEstTok, preflightMs: preflightElapsedMs });
                     }, releaseRequestInput);
                 } finally {
                     // Transport failures and locally forged replies can return

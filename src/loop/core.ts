@@ -469,7 +469,9 @@ export async function* runCompressLoop(
     adapter: CompressLoopAdapter,
     systemPrompt: string,
     signal?: AbortSignal,
+    stopAfterRoundSignal?: AbortSignal,
 ): AsyncGenerator<Buffer> {
+    const stopLoopAfterRound = (): boolean => Boolean(signal?.aborted || stopAfterRoundSignal?.aborted);
     let replyPart = 0;
     let replyKind: "text" | "reasoning" | undefined;
     const recordReplyText = (kind: "text" | "reasoning", text: string) => {
@@ -572,15 +574,18 @@ export async function* runCompressLoop(
                     textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, wireBodyStr),
                     host: ctx.imageLearn.host,
                     fp: ctx.imageLearn.fp,
+                    model: requestModel,
                 });
             }
         }
         if (typeof wireBodyStr !== "string" || !ctx.protocol || wireShedRewrote) {
             clearCalibrationPair(ctx.session);
         } else {
+            const loopBilling = ctx.imageLearn?.fp.startsWith("bytes:") ? "bytes" : "pixels";
+            const loopCap = ctx.imageLearn ? Number.parseInt(ctx.imageLearn.fp.split(":")[1] ?? "0", 10) || 0 : 0;
             const loopImageTokens = wireShedRewrote
-                ? imageTokensInRawBody(ctx.protocol, wireBodyStr)
-                : imageTokensInParsedBody(ctx.protocol, wireObj);
+                ? imageTokensInRawBody(ctx.protocol, wireBodyStr, loopBilling, loopCap)
+                : imageTokensInParsedBody(ctx.protocol, wireObj, loopBilling, loopCap);
             noteCalibrationPair(ctx.session, {
                 estimate: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, wireBodyStr),
                 imageTokens: loopImageTokens,
@@ -792,7 +797,7 @@ export async function* runCompressLoop(
 
     try {
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
-            if (signal?.aborted) break;
+            if (stopLoopAfterRound()) break;
             let assistantText = "";
             let assistantReasoning = "";
             const roundParts: RoundPart[] = [];
@@ -1069,7 +1074,7 @@ export async function* runCompressLoop(
                     (!forwardedVisible && (!forwardedFraming || ctx.protocol === "openai" || ctx.protocol === "anthropic")) &&
                     calls.length === 0 &&
                     !(ctx.textProtocol && assistantText.length > 0) &&
-                    !signal?.aborted &&
+                    !stopLoopAfterRound() &&
                     !truncationRetried &&
                     !unsignedThinkingBarsRefetch &&
                     // #2701: on a threads-continue turn a byte-identical re-send
@@ -1139,7 +1144,7 @@ export async function* runCompressLoop(
                     !ctx.textProtocol &&
                     assistantText.length > 0 &&
                     calls.length === 0 &&
-                    !signal?.aborted &&
+                    !stopLoopAfterRound() &&
                     !continuationRetried &&
                     // #2501: text before the open thinking block — same poisoned-block
                     // hazard as the blind shape; refuse and fall through to the error.
@@ -1194,7 +1199,7 @@ export async function* runCompressLoop(
                     // forwardedVisible: they need forwarded-not-parsed semantics.)
                     assistantText.trim().length === 0 &&
                     calls.length === 0 &&
-                    !signal?.aborted
+                    !stopLoopAfterRound()
                 ) {
                     degenerateRetried = true;
                     ctx.log(`[acp-loop] round ${round}: degenerate terminal turn (completed, zero visible output); retrying once with continuation nudge (#732/#821)`);
@@ -1270,7 +1275,7 @@ export async function* runCompressLoop(
                     // design, not a stalled handoff; retrying it breaks the
                     // compaction (the retry complies too → #870 error).
                     !requestExpectsProseSummary(lastUserSummaryInstruction(coreMessages)) &&
-                    !signal?.aborted
+                    !stopLoopAfterRound()
                 ) {
                     degenerateRetried = true;
                     if (stalledTail === "announce") {
@@ -1582,15 +1587,18 @@ export async function* runCompressLoop(
                         // append-only and would carry them forever.
                     }
                 }
-                // #1097: retrieval injections ride the same re-request channel
-                // as the ack pairs above — ack first, full text second. Their
-                // ids (acp_retrieved_*) are structurally excluded from ref
-                // assignment, so they never consume message numbers.
-                for (const injection of drainPendingRetrievals(ctx.session)) {
-                    coreMessages.push(injection);
-                    // #2701: retrieval injections carry full retrieved text the
-                    // model must see — deliverable on a threads turn via the delta.
-                    if (threadContinue) threadDelta.push(injection);
+                const reRequest = proxyResults.length > 0 && realCalls === 0;
+                // #1097: only drain pendingRetrievals when we are ACTUALLY
+                // re-requesting in this turn (realCalls === 0); when real tool
+                // calls run in parallel, keep pendingRetrievals queued for the
+                // next turn so retrieved content is never silently discarded.
+                if (reRequest) {
+                    for (const injection of drainPendingRetrievals(ctx.session)) {
+                        coreMessages.push(injection);
+                        // #2701: retrieval injections carry full retrieved text the
+                        // model must see — deliverable on a threads turn via the delta.
+                        if (threadContinue) threadDelta.push(injection);
+                    }
                 }
                 const anyCompressFailed = proxyResults.some(
                     (pr) => (pr.name === "compress" || pr.name === "decompress") && proxyToolResultFailed(pr.result),
@@ -1729,15 +1737,23 @@ export async function* runCompressLoop(
                 }
                 sigs.forEach((s) => failedSigs.add(s));
                 // Splice the retry body: strip THIS round's ephemeral failure
-                // frames (they must never reach upstream — #1548/#4186).
+                // frames (including any orphan reasoning frame from this round
+                // so visibilityMarkers=false never ships a reasoning-only
+                // assistant turn before the user correction hint).
                 const dropIds = new Set<string>();
                 for (const pr of failedMutating) {
                     dropIds.add(`acp_loop_r${round}_asst_tc_${pr.callId}`);
                     dropIds.add(`acp_loop_r${round}_tool_${pr.callId}`);
                 }
+                const roundReasoningPrefix = `acp_loop_r${round}_reasoning`;
                 let kept = 0;
                 coreMessages.forEach((message) => {
-                    if (!dropIds.has(message.id)) coreMessages[kept++] = message;
+                    if (
+                        !dropIds.has(message.id) &&
+                        !(typeof message.id === "string" && message.id.startsWith(roundReasoningPrefix))
+                    ) {
+                        coreMessages[kept++] = message;
+                    }
                 });
                 coreMessages.length = kept;
                 if (ctx.visibilityMarkers === false) {
@@ -1773,7 +1789,7 @@ export async function* runCompressLoop(
 
             ctx.log(`[acp-loop] round ${round}: proxy tool executed; re-requesting so the model sees the result`);
 
-            if (signal?.aborted) break;
+            if (stopLoopAfterRound()) break;
 
             // #2701: threads-continue turns build the delta-shaped body (see
             // buildLoopRequestBody); legacy full-rebuild otherwise.

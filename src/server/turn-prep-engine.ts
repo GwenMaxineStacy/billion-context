@@ -90,6 +90,9 @@ interface ResolveTurnNudgeOptions {
     nudge: NudgeDecision | undefined;
     willInjectNudge: boolean;
     emergencyPressureHeld: boolean;
+    /** Pre-evaluated tier-1 decide arm from `evaluateNudgePolicy` (already gates
+     *  out `tokenCriticalOverride` AND `mediaCriticalOverride`). */
+    decideTier1Arm?: boolean;
     decide?: DecideConfig;
     /** Optional pre-nudge metadata for `emitNudgeInjected` debug telemetry. */
     nudgeMeta?: NudgeDebugMeta;
@@ -133,6 +136,7 @@ export async function resolveTurnNudge(params: ResolveTurnNudgeOptions): Promise
         nudge,
         willInjectNudge,
         emergencyPressureHeld,
+        decideTier1Arm,
         decide,
         nudgeMeta,
         includeSummaryBudgetNote = true,
@@ -147,7 +151,11 @@ export async function resolveTurnNudge(params: ResolveTurnNudgeOptions): Promise
 
     const sessionId = session.id;
     const externalOn = externalSummaryEnabled(config);
-    const useDecide = decide !== undefined && nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1;
+    const useDecide = decide !== undefined && (
+        decideTier1Arm !== undefined
+            ? decideTier1Arm
+            : (nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1)
+    );
 
     if (useDecide && ladderMode(session.metadata) === "fallback") {
         consumeFallback(session.metadata);

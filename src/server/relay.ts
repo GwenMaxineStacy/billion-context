@@ -951,11 +951,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         }
     }
     // #7587: make telemetry-bloat visible at the point where the final bytes
-    // are known. Parsing every request would be wasteful, so this runs only
-    // for debug sessions or oversized bodies — exactly the cases where the
-    // breakdown pays for itself.
+    // are known. Only re-stringify full object fields in debug mode (for normal
+    // multi-hundred-MiB image turns, calling JSON.stringify(input) just for an
+    // info log line wastes hundreds of ms and allocates a second 185 MiB string).
     const wireBytes = typeof wireBody === "string" ? Buffer.byteLength(wireBody) : wireBody.byteLength;
-    if (opts.debug || wireBytes >= 1024 * 1024) {
+    if (opts.debug || (wireBytes >= 1024 * 1024 && wireBytes <= 8 * 1024 * 1024)) {
         try {
             const sizes = formatForwardFieldSizes(prepared?.parsedBody ?? parseJsonBodySafe(wireBody));
             if (sizes) log("info", `[${prepared?.session.id ?? "passthrough"}] [forward] field sizes: ${sizes}`);
@@ -1111,6 +1111,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, overheadInput),
                 host: upstreamHost(learnUpstream),
                 fp: `${imageBillingFor(opts, learnUpstream)}:${imageTokenCapFor(opts, learnUpstream)}`,
+                model: prepared.model ?? prepared.google?.model ?? (typeof prepared.session.metadata?.lastModel === "string" ? prepared.session.metadata.lastModel : undefined),
             });
         }
     }
@@ -1209,13 +1210,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             calibrated: scaledText !== est.textOverhead,
         });
         // #5952: the calibration pair for THIS send — the final wire text
-        // estimate (no image reserve) + the image reserve of the same body,
-        // so the settle that bills this body trains the text multiplier only
-        // from text-only evidence, even when a concurrent request overwrote
-        // the shared prepare slot in between.
+        // estimate (no image reserve) + the stable non-EMA image prior of the
+        // same body, so adjacent-turn delta calibration matches identical image
+        // turns even while learnedImageCosts updates.
         noteCalibrationPair(prepared.session, {
             estimate: est.textOverhead,
-            imageTokens: est.imageTokens,
+            imageTokens: est.imagePriorTokens,
             origin: normalizeUpstreamOrigin(upstreamUrl),
             model: typeof sentParsed?.model === "string" && sentParsed.model !== "" ? sentParsed.model : (prepared.model ?? prepared.google?.model),
         });
@@ -1401,7 +1401,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         });
         noteCalibrationPair(prepared.session, {
             estimate: acceptedEst.textOverhead,
-            imageTokens: acceptedEst.imageTokens,
+            imageTokens: acceptedEst.imagePriorTokens,
             origin: normalizeUpstreamOrigin(upstreamUrl),
             model: typeof acceptedParsed?.model === "string" && acceptedParsed.model !== "" ? acceptedParsed.model : (prepared.model ?? prepared.google?.model),
         });
@@ -1416,11 +1416,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (nImages > 0) {
             const learnUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             const msgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+            const acceptedModel = typeof acceptedParsed?.model === "string" && acceptedParsed.model !== ""
+                ? acceptedParsed.model
+                : (prepared.model ?? prepared.google?.model ?? (typeof prepared.session.metadata?.lastModel === "string" ? prepared.session.metadata.lastModel : undefined));
             noteForwardedImageFacts(prepared.session, {
                 nImages,
                 textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, acceptedParsed ?? acceptedBody),
                 host: upstreamHost(learnUpstream),
                 fp: `${imageBillingFor(opts, learnUpstream)}:${imageTokenCapFor(opts, learnUpstream)}`,
+                model: acceptedModel,
             });
         }
     };
@@ -1966,7 +1970,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                             }
                         }
                     }
-                } catch {
+                } catch (err) {
+                    log("warn", `[${s.id}] context overflow refold failed (#1195): ${err instanceof Error ? err.message : String(err)}`);
                     // The most recent buffered rejection answers below.
                 }
             }
@@ -2799,7 +2804,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     adoptContentStore(pRewrite.session, turn.contentStore);
                     const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(pRewrite.session, turn.messages).tokens);
                     const withSubagents = attachSubagentSessions(viewed, pRewrite.session);
-                    const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_"));
+                    const records = current.filter((m) => typeof m.id === "string" && (m.id.startsWith("acp_loop_") || m.id.startsWith("acp_retrieved_")));
                     const outBase = [...stripKernelSummaries(withSubagents as BiliMessage[], turn.state), ...(records as BiliMessage[])] as BiliMessage[];
                     const out = outBase;
                     const dropped = pRewrite.dropReasoning ? pRewrite.dropReasoning(out) : out;
@@ -2828,6 +2833,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
                 systemPrompt,
+                clientAbort.signal,
                 loopAbort.signal,
             );
             let protocolFragmentWarned = false;
@@ -2971,7 +2977,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 captureHandoffJson(reply, prepared.protocol, json);
                 reply?.save();
                 res.end(JSON.stringify(json));
-            } catch {
+            } catch (err) {
+                log("warn", `[${prepared.session.id}] non-streaming response rewriter failed; serving raw upstream body: ${err instanceof Error ? err.message : String(err)}`);
                 res.end(text);
             }
         } finally {

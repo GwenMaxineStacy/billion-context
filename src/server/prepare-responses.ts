@@ -25,14 +25,14 @@ import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeq
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../compress-breaker.js";
-import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, retrieveToolsFor } from "../compress-tool.js";
 import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
-import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, retrieveToolName } from "../store.js";
+import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, retrieveToolName, snapshotPendingRetrievals } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { externalSummaryEnabled } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
@@ -43,8 +43,8 @@ import { estimateCoreMessages, estimateCoreMessagesUpper } from "../core-estimat
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
-import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_FORGED_HANDOFF_HEADER, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
-import { estimateJsonBytes, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
+import { boundForgeSummaries, buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, normalizeForgedSummaries, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_FORGED_HANDOFF_HEADER, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
+import { estimateJsonBytes, estimateJsonBytesBounded, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
 import { reconcilePluginFoldCallIds } from "../plugin.js";
@@ -279,6 +279,7 @@ export async function prepareResponses(
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let attachedRetrievals: PendingRetrieval[] = [];
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -618,6 +619,7 @@ export async function prepareResponses(
         await yieldToEventLoop();
         let willInjectNudge = false;
         let emergencyPressureHeld = false;
+        let decideTier1Arm = false;
         emptyTurnPreserved = !wsAnchored && shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, responsesRebased);
         if (emptyTurnPreserved) {
             log("info", `[${sessionId}] zero-message responses request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
@@ -722,7 +724,8 @@ export async function prepareResponses(
             healthWindow: codexLane && codexCompactIntercepts() ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined,
             messages: renderMsgs,
         });
-        const { decideTier1Arm, decideFallbackOverride } = nudgePolicy;
+        const { decideFallbackOverride } = nudgePolicy;
+        decideTier1Arm = nudgePolicy.decideTier1Arm;
         emergencyPressureHeld = nudgePolicy.emergencyPressureHeld;
         willInjectNudge = nudgePolicy.willInjectNudge;
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
@@ -788,11 +791,15 @@ export async function prepareResponses(
                 && (codexCompactGate(session, config.modelContextLimit, true)
                     || promptCaughtUpWithBlocks
                     || nativeTakeoverCatchUp)) {
-                const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
+                const summaries = boundForgeSummaries(session.state.blocks);
                 const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
                 const captured = mergeForgedSummaries(prevForged, session.state.blocks);
                 if (captured.length !== (prevForged?.length ?? 0) || captured.some((s, i) => s !== prevForged?.[i])) {
                     session.metadata.codexForgedSummaries = captured;
+                    markDirty(session);
+                }
+                if (compactForm === "prompt") {
+                    session.metadata.codexPromptForgeLanded = true;
                     markDirty(session);
                 }
                 const est = processedMessages.length > 0
@@ -847,6 +854,13 @@ export async function prepareResponses(
         }
         if (emergencyPressureHeld && nudgeOutcome === undefined) nudgeOutcome = "gated";
         }
+        // [#1271/#1343] plugin mode CCR retrieval parity with Anthropic/OpenAI/Google.
+        if (pluginMode && ccrEnabled(session)) {
+            reconcileReloadedRetrievals(session);
+            pruneExpiredRetrievals(session);
+            attachedRetrievals = snapshotPendingRetrievals(session);
+            if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
+        }
         // #7398 all-lanes (ruling 7439-4): serve this turn's outbound core
         // from the egress op-log before the item rebuild — the recorded bytes
         // are this session's server truth. Compaction-generation turns
@@ -897,7 +911,8 @@ export async function prepareResponses(
         // prompt-form compaction summaries.
         const historyCarriesForgedHandoff =
             echoReplaced ||
-            canonicalMsgs.some((m) => (m.text ?? "").includes(CODEX_FORGED_HANDOFF_HEADER));
+            canonicalMsgs.some((m) => (m.text ?? "").includes(CODEX_FORGED_HANDOFF_HEADER)) ||
+            (session.metadata.codexPromptForgeLanded === true && carriesCodexLocalCompactionSummary(canonicalMsgs));
         if (!wsAnchored && compactForm === undefined) {
             if (historyCarriesForgedHandoff) {
                 session.metadata.codexForgedEchoPresent = true;
@@ -908,9 +923,15 @@ export async function prepareResponses(
         const suppressForgedInjection =
             historyCarriesForgedHandoff ||
             (wsAnchored !== undefined && session.metadata.codexForgedEchoPresent === true);
-        const forgedSummaries = suppressForgedInjection
-            ? []
-            : (session.metadata.codexForgedSummaries as string[] | undefined) ?? [];
+        const rawForged = session.metadata.codexForgedSummaries as string[] | undefined;
+        let forgedSummaries: string[] = [];
+        if (!suppressForgedInjection && Array.isArray(rawForged) && rawForged.length > 0) {
+            forgedSummaries = normalizeForgedSummaries(rawForged, session.state.blocks);
+            if (forgedSummaries.length !== rawForged.length || forgedSummaries.some((s, i) => s !== rawForged[i])) {
+                session.metadata.codexForgedSummaries = forgedSummaries;
+                markDirty(session);
+            }
+        }
         injectedForgedSummaries = forgedSummaries;
         // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
         const tagsOnlyPrompt = !compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt() && !knobRenderNone()
@@ -981,6 +1002,7 @@ export async function prepareResponses(
             nudge,
             willInjectNudge,
             emergencyPressureHeld,
+            decideTier1Arm,
             decide,
             log,
             buildSideBody: (ranges) => {
@@ -1047,7 +1069,7 @@ export async function prepareResponses(
     const rebuilt: ResponsesRequestBody = { ...parsed, input: rebuiltInput, tools: toolsOut };
     warnResponsesReasoningPairs(Array.isArray(rebuiltInput) ? rebuiltInput : [], log, sessionId);
     if (!isCompactionTrigger) {
-        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", { systemText: (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", { systemText: responsesDevContent ?? (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     }
     // Route with the upstream THIS request goes to — session.meta.upstreamOrigin
     // is first-wins and would keep injecting pck toward a relay we switched
@@ -1144,7 +1166,7 @@ export async function prepareResponses(
     // #564/#2627: ONE serialization of the outbound body. The same string is
     // both what we send and what the separator manifest binds to, so the claims
     // can never be attributed to a body that differs by even one byte.
-    const sentBody: string | Buffer = estimateJsonBytes(rebuilt) > SAFE_WHOLE_STRING_BYTES
+    const sentBody: string | Buffer = estimateJsonBytesBounded(rebuilt, SAFE_WHOLE_STRING_BYTES + 1) > SAFE_WHOLE_STRING_BYTES
         ? serializeJsonToBuffer(rebuilt)
         : JSON.stringify(rebuilt);
     const separatorManifest = typeof sentBody === "string"
@@ -1165,6 +1187,7 @@ export async function prepareResponses(
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
         ...(injectedForgedSummaries.length > 0 ? { responsesForgedSummaries: injectedForgedSummaries } : {}),
+        ...(attachedRetrievals.length > 0 ? { attachedRetrievals } : {}),
         // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
         // this ack (op_seq + element count) — unparseable/absent → re-create.
         responseExtraHeaders: (() => {

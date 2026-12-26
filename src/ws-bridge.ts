@@ -28,6 +28,8 @@ export interface WsBridgeSession {
     onMessage(data: Buffer, binary: boolean): void;
     /** The client socket closed; release session-owned resources. */
     onClose(code: number): void;
+    /** True when an exchange or warmup is actively in flight on this socket. */
+    isBusy?(): boolean;
     /** Begin graceful drain for server shutdown. When an exchange is actively in
      *  flight, refuse new turns, let the active turn finish delivering its
      *  terminal frame, then clean up and invoke `onDrained` (returning `true`).
@@ -89,11 +91,19 @@ export interface WsBridgeCodec {
 }
 
 const forceCloseByServer = new WeakMap<http.Server, () => void>();
+const activeCountByServer = new WeakMap<http.Server, () => number>();
 
 /** Immediately terminate all live/draining WebSocket sessions attached to
  *  `server` (used by hard shutdown backstops after graceful drain expires). */
 export function forceCloseWebSockets(server: http.Server): void {
     forceCloseByServer.get(server)?.();
+}
+
+/** Count active (busy/draining) WebSocket sessions attached to `server`,
+ *  including `generate: false` warmups and pre-`acquireInFlight` turns so
+ *  `performSelfRestart` never force-closes active WS work prematurely. */
+export function wsBridgeActiveCount(server: http.Server): number {
+    return activeCountByServer.get(server)?.() ?? 0;
 }
 
 const WS_DRAIN_CLOSE_GRACE_MS = 500;
@@ -150,6 +160,13 @@ export function installWebSocketBridge(
         for (const peer of wss.clients) peer.terminate();
     };
     forceCloseByServer.set(server, forceCloseAll);
+    activeCountByServer.set(server, () => {
+        let active = draining.size;
+        for (const { session } of sessions) {
+            if (typeof session.isBusy === "function" && session.isBusy()) active += 1;
+        }
+        return active;
+    });
     const origCloseAllConnections = server.closeAllConnections?.bind(server);
     if (origCloseAllConnections !== undefined) {
         server.closeAllConnections = () => {
@@ -181,9 +198,17 @@ export function installWebSocketBridge(
         }
         return close(callback);
     };
+    server.on("listening", () => {
+        // Re-arm WS upgrades if the server re-listens after a port-ladder retry
+        // or an aborted performSelfRestart (`resumeListening`).
+        closing = false;
+    });
     server.on("close", () => {
+        // Terminate any remaining WS sockets, but keep the `{ noServer: true }`
+        // WebSocketServer instance intact so a subsequent `server.listen(...)`
+        // (port-ladder retry or aborted self-restart) does not brick all future
+        // WebSocket upgrades for the lifetime of the process.
         forceCloseAll();
-        wss.close();
     });
     return (source, socket, head) => {
         const admitted = isLoopbackAddress(source.socket.remoteAddress);
@@ -235,11 +260,12 @@ export function installWebSocketBridge(
                 peer.on("close", (code: number) => {
                     session.onClose(code);
                     sessions.delete(entry);
+                    draining.delete(entry);
                 });
                 peer.on("message", (data: Buffer, binary: boolean) => session.onMessage(data, binary));
             });
-        })().catch(() => {
-            log("warn", `[${codec.name}] upgrade failed`);
+        })().catch((err) => {
+            log("warn", `[${codec.name}] upgrade failed: ${err instanceof Error ? err.message : String(err)}`);
             if (!socket.destroyed) socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         }).finally(() => {
             forgetPending();
