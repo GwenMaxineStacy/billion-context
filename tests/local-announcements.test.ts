@@ -170,6 +170,7 @@ test("dismiss instance: process memory only, store untouched, always-mode ignore
 
 test("mergedNotices: local shadows built-in on equal id, priority sorts the list", () => {
     clear();
+    fs.writeFileSync(path.join(root, "cfg.json"), JSON.stringify({ rollout: { features: { pluginFullResendWatermark: 30 } } }));
     drop("shadow.json", base({ id: PCK_NOTICE_ID, kind: "warning", title: "本地覆盖内置提示", priority: 90 }));
     const m = mergedNotices(process.env);
     assert.equal(m.filter((n) => n.id === PCK_NOTICE_ID).length, 1, "shadowed builtin must not double-render");

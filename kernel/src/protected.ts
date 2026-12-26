@@ -1,6 +1,7 @@
 import { ExchangeIds, ToolExchanges, hasExchange } from "./tool-pairs.js";
 import type { Config, CoreMessage } from "./types.js";
-import { SUMMARY_HEADER } from "./prune.js";
+import { isRetrievedMessage, SUMMARY_HEADER } from "./prune.js";
+import type { BiliMessage } from "./wire/bili-message.js";
 import {
   extractImageMedia,
   isPlainTextMidHistorySystemItem,
@@ -333,15 +334,24 @@ export function lastUserAnchor(
   covered: ReadonlySet<string>,
   config: Pick<Config, "messagePathOf">,
 ): CoreMessage | undefined {
+  let image: BiliMessage | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i]!;
+    const msg: BiliMessage = messages[i]!;
+    // Stay within this exact wire item. A separate image-only request
+    // must never reach back to a different question for its anchor.
+    if (image && (msg.wireIndex !== image.wireIndex || msg.role !== "user")) break;
     if (msg.role !== "user") continue;
+    if (isRetrievedMessage(msg)) continue;
     if (typeof msg.text === "string" && msg.text.startsWith(SUMMARY_HEADER)) continue;
     if (covered.has(msg.id)) continue;
     if (virtualToolPathOf(msg, config) !== undefined) continue;
+    if (msg.imagePart && msg.wireIndex !== undefined) {
+      image ??= msg;
+      continue;
+    }
     return msg;
   }
-  return undefined;
+  return image;
 }
 
 export function isMessageProtected(

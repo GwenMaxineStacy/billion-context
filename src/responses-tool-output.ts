@@ -43,7 +43,7 @@ function outputText(parts: ResponseContentPart[]): string {
     return parts.filter((part) => part.type === "input_text").map((part) => part.text).join("\n");
 }
 
-export function responsesToCoreWithToolImages(body: ResponsesRequestBody, options?: { prefixIds?: Iterable<string> }): ResponsesProjection {
+export function responsesToCoreWithToolImages(body: ResponsesRequestBody, options?: Parameters<typeof responsesToCore>[1]): ResponsesProjection {
     const projection = responsesToCore(body, options);
     // The layout supplies exact source ownership, including duplicate images.
     // Keep it on the core while it survives rendering; never guess ownership
@@ -274,17 +274,8 @@ function groupUnboundSplitUserMessages(projection: ResponsesProjection, messages
 export function patchResponsesInputWithToolImages(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
     const voiced = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
     const bound = boundProjection(projection, voiced);
-    const input = patchResponsesInput(bound, groupUnboundSplitUserMessages(bound, voiced));
-    if (typeof input === "string") return input;
-    const byOriginal = new Map<unknown, ResponseInputItem>();
-    const byCall = new Map<string, ResponseInputItem>();
-    for (const message of voiced) {
-        const rebuilt = rebuildToolImages(message);
-        if (!rebuilt) continue;
-        byOriginal.set((message as BiliMessage).rawResponsesItem, rebuilt);
-        byCall.set(`${rebuilt.type}:${message.toolCallId ?? ""}`, rebuilt);
-    }
-    return mergeAdjacentConfigurationUpdates(input.map((item) => byOriginal.get(item) ?? byCall.get(`${item.type}:${item.call_id ?? ""}`) ?? item));
+    const input = patchResponsesInput(bound, groupUnboundSplitUserMessages(bound, voiced), rebuildToolImages);
+    return typeof input === "string" ? input : mergeAdjacentConfigurationUpdates(input);
 }
 
 // #1999: same pre-codec re-voicing as patchResponsesInputWithToolImages above.
@@ -312,7 +303,7 @@ export function coreToResponsesWithToolImages(messages: CoreMessage[], customToo
     };
     const flushBatch = (): void => {
         if (batch.length === 0) return;
-        pushAll(out, coreToResponses(batch, customToolCallIds));
+        pushAll(out, coreToResponses(batch, customToolCallIds, rebuildToolImages));
         batch = [];
     };
     for (const message of systemToUser(messages, (m) => isRenderedSummaryMessage(m))) {
@@ -325,12 +316,6 @@ export function coreToResponsesWithToolImages(messages: CoreMessage[], customToo
             continue;
         }
         flushPending();
-        const rebuilt = rebuildToolImages(message);
-        if (rebuilt) {
-            flushBatch();
-            out.push(rebuilt);
-            continue;
-        }
         if (isRevoicedSummary) {
             flushBatch();
             pushAll(out, coreToResponses([message], customToolCallIds));

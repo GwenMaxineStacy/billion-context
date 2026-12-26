@@ -9,13 +9,15 @@
 
 Every writable v1 open publishes a unique claim in `index.db.opens` before it checks for maintenance. The first process also holds the compatibility file `index.db.lock`. Other writers can outlive it. An offline repair or migration must exclude every participating writer. Stop older processes too, since they may only know the compatibility file.
 
-A default shared store, including one reached through a directory junction, leaves the SQLite handle for process teardown to protect the shared WAL. Private stores close the handle. A failed private close retains the claim for retry. Full `VACUUM` checks for another process on admission and on each attempt. An incremental vacuum is available for online work.
+Each shared SQLite handle keeps its writer claim until process exit, including handles reached via junctions. A private handle releases its claim after a successful close. Full `VACUUM` checks all other writer handles on admission and before each attempt, including those in the same process. Use incremental vacuum for online work.
 
 `src/storage/writer-presence.ts` · `src/storage/store.ts` · `src/storage-backup-repair.ts`
 
 ## Which bytes survive
 
 A fresh schema v12 `index.db` has three core tables and five egress tables. Enabling legacy projections adds twelve tables. Debug logging can add `egress_debug`. Opening an existing database preserves its tables. A session row alone cannot certify a complete transcript. Only use a verified message projection for a WS checkpoint or to release resident media. A separate verified image export can supply the original bytes.
+
+To verify a folded snapshot, apply kernel pruning to the stored raw tail before aligning the newest retained messages. A generated summary must match exactly and can be matched only once. Missing rows and changed content still fail verification.
 
 Before publishing `bili.db` in place, migration checks source ownership, rejects unsupported egress data, reserves the SQLite write slot and rechecks the data version. Publication uses a hard link and refuses to replace a destination. Filesystems without hard links cannot publish through this path.
 

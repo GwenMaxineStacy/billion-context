@@ -45,10 +45,8 @@
  *   P1 (owner 2026-11-29): a stamped session never silently degrades to
  *      content-hash ids. An envelope turn whose entries lack a usable id
  *      FAILS the turn (400) — there is no h_ fallback in this protocol.
- *      (The client-side escape hatch is different: a 400
- *      `envelope_malformed` PERMANENTLY disables the session in the
- *      client's state machine, which then runs the legacy full-resend
- *      lane — an explicit one-way degrade, never a silent h_.)
+ *      The envelope client forgets the ack on failure. The next turn
+ *      sends create and the host can report the fault via lastError.
  *   Ruling 7439-5: the envelope rides the SAME authority seam as the
  *      pinned 2x2 lanes (egressPlane gate + stage-0 pin + op-log record).
  *      It is a transport, not a third identity system — the ledger stores
@@ -56,8 +54,7 @@
  *
  * GATE: egressPlane AND the `pluginEnvelope` rollout (default 0 — the
  * envelope only exists once the egress plane is on; a gate-off server
- * 400s loud on a present field so a drifting client resets to the legacy
- * lane instead of leaking a message-less body upstream).
+ *  rejects a present field with HTTP 400 before dispatch).
  */
 
 import type { BiliMessage } from "acp-kernel/wire";
@@ -99,8 +96,7 @@ const ENV_MAX_ENTRIES = 8192;
 /** Validate an entry as an OpenAI WIRE message (v5). Loud on anything
  *  uncarrable (P1: fail the turn, never record what the ledger cannot
  *  serve back). A v4 core-shaped entry (no `content`) is a
- *  client/server version skew → 400 malformed → the client disables the
- *  session and the legacy lane takes over (self-healing skew). */
+ *  client/server version mismatch and receives a 400 malformed response. */
 function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: string): void {
     const role = m.role;
     if (role === "system" || role === "developer") {
@@ -123,11 +119,8 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
 
 /** The reject class the lane catch rethrows and the server funnel maps to
  *  a hard 400 (x-bili-env-fault: malformed|reanchor|egress_identity).
- *  `envelope_reanchor` recovery = one create; `envelope_malformed` recovery
- *  = the client permanently disables the session (legacy lane) — see the v5
- *  header. `egress_identity` (#8098: a content-derived id minted into a
- *  host-id session, or a wire id reused for a different message) recovery =
- *  forget the ack, next turn re-sends `create` — the ledger is untouched. */
+ *  The client drops the pending ack for every failure. The next turn uses
+ *  create. A malformed request may need a configuration or version fix. */
 export class EnvelopeRejectError extends Error {
     constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity", detail: string) {
         super(`${sessionId}: ${fault} — ${detail}`);

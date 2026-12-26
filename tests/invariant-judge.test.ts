@@ -432,6 +432,18 @@ test("#4241 POS bug-repro: covered region replaced by server view + intact tail 
   assert.equal(v.folded, true);
 });
 
+test("render: locate a repeated tail against the suffix without hiding an insertion or a rewrite", () => {
+  const prefix = [mk("user", "text", "continue"), ...Array.from({ length: 6 }, (_, i) => mk("assistant", "text", String(i)))];
+  const tail = [mk("user", "text", "continue"), mk("assistant", "text", "fresh")];
+  const entry = [...prefix, ...tail];
+  const opts = { renderTailStart: prefix.length };
+  assert.equal(judgeInboundOutbound(entry, entry, opts).ok, true);
+  const extra = mk("user", "text", "spurious");
+  assert.equal(judgeInboundOutbound(entry, [...prefix, tail[0], extra, tail[1]], opts).ok, false);
+  assert.equal(judgeInboundOutbound(entry, [...prefix, extra, tail[1]], opts).ok, false);
+  assert.equal(judgeInboundOutbound(entry, [...prefix, tail[0], extra], opts).ok, false);
+});
+
 test("render: repeated tool inputs identify the current pair even when an earlier call has the same bytes", () => {
   const pair = (toolCallId: string, text: string) => [
     mk("assistant", "tool-call", '{"cmd":"same"}', { toolName: "exec", toolCallId }),

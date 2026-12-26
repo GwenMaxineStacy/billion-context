@@ -326,6 +326,12 @@ test("#8167: shared-topology close() is a hard exit — the WAL survives a local
     assert.equal(row.n, 4, "WAL tail replayed on the next open");
     raw.close();
     store2.close();
+    // A shutdown flush does not revoke SQLite write access. Maintenance
+    // must see this process until its shared connection actually goes away.
+    assert.equal(store.ingestSession(planIngest(seed8167("late-save")), undefined, { completeLog: true }), true);
+    assert.equal(liveWriterPid(dbPath), process.pid);
+    assert.throws(() => migrateV1ToV2({ legacyIndexPath: dbPath, targetDir: sharedDir }), /active v1 writer/);
+    assert.ok(!existsSync(path.join(sharedDir, "bili.db")));
 });
 
 test("#8167: a directory junction to the shared store preserves its WAL", (t) => {

@@ -32,17 +32,14 @@ export const NOTICES: readonly NoticeEntry[] = [
         keys: { on: "pckoff.on", desc: "pckoff.desc", hint: "pckoff.hint", dismiss: "pckoff.dismiss_btn" },
         active: () => pckNoticeActive(effectivePromptCacheRouting(loadConfigFile().promptCache)),
     },
-    // #5403: watermark fastpath GA intro (default ON since the owner ruling
-    // 2026-11-22) — visible to every install until closed or an explicit
-    // rollout override exists (users who wrote their own percent/enabled made
-    // the call themselves).
+    // Keep the old dismissal key. Only users with a legacy setting need this note.
     {
         id: WM_FASTPATH_INTRO_ID,
         tone: "ok",
         keys: { on: "wmfast.on", desc: "wmfast.desc", hint: "wmfast.hint", dismiss: "wmfast.dismiss_btn" },
         active: () =>
             !dismissedUpgradeNotices(process.env).has(WM_FASTPATH_INTRO_ID) &&
-            featureOverrideAbsent("pluginFullResendWatermark", loadConfigFile().rollout),
+            !featureOverrideAbsent("pluginFullResendWatermark", loadConfigFile().rollout),
     },
     // Owner report 2026-11-09: dsh's iot-thinking plugin rewrites/hides the
     // thinking channel through a SECOND, self-issued model call after every

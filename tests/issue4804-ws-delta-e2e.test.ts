@@ -15,13 +15,13 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import { defaultConfig, DEFAULT_ABSORB_CONFIG } from "acp-kernel";
-import { _setInvariantJudgeForTest, _setInvariantJudgeFaultForTest, type JudgeVerdict } from "../src/invariant-judge.ts";
+import { _setInvariantJudgeForTest, _setInvariantJudgeFaultForTest, judgeInboundOutbound, type JudgeVerdict } from "../src/invariant-judge.ts";
 import type { ResponseInputItem } from "acp-kernel/wire";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { peekSession } from "../src/session.ts";
-import { responsesToCoreWithToolImages } from "../src/responses-tool-output.ts";
+import { patchResponsesInputWithToolImages, responsesToCoreWithToolImages } from "../src/responses-tool-output.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { validateCodexResponsesWsCreate } from "./wire-contract-fakes.ts";
 
@@ -41,7 +41,7 @@ process.env.BILI_ROLLOUT_WS_DELTA_CONTINUATION = "1";
 
 const user = (text: string): Item => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
 
-async function fixture(repeatTool = false, media = false) {
+async function fixture(repeatTool = false, media = false, onRequest?: (sid: string) => void) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-4804-delta-"));
     _setStoreForTest(new SessionStore({ enabled: true, debounceMs: 0 }));
     setRegistryForTest({});
@@ -51,6 +51,7 @@ async function fixture(repeatTool = false, media = false) {
     const wss = new WebSocketServer({ server: upstream });
     wss.on("connection", (peer, req) => { peer.on("error", e => console.error("[FAKE-UPSTREAM-PEER-ERR]", e.message)); peer.on("message", raw => {
         const request = JSON.parse(raw.toString()) as Item;
+        onRequest?.(sid);
         const violations = validateCodexResponsesWsCreate(request);
         if (violations.length) { peer.send(JSON.stringify({ type: "error", status: 400, error: { code: "invalid_request", message: violations.join("; ") } })); return; }
         rows.push({ request, headers: req.headers });
@@ -178,6 +179,108 @@ test("#4804: a small previous_response_id continuation keeps the full conversati
         const session = peekSession(f.sid);
         assert.ok(session);
         assert.equal(session.stats.requests, 2);
+    } finally { await f.close(); }
+});
+
+test("#4804: a delta after resident media spill preserves the exact SQLite image and tail", { timeout: 30000 }, async t => {
+    const env = process.env;
+    process.env = { ...env, BILI_STORAGE_JSON_WRITER: "off", BILI_ROLLOUT_EGRESS_PLANE: "0" };
+    t.after(() => { process.env = env; });
+    // Simulate a second active reader so idle folding cannot erase the
+    // distinction between a stripped raw tail and a folded snapshot.
+    let held: ReturnType<typeof peekSession>;
+    const f = await fixture(false, false, sid => {
+        const s = peekSession(sid);
+        if (s?.lastMessagesMediaSpilled && !held) {
+            s.inFlight++;
+            held = s;
+        }
+    });
+    const data = Buffer.alloc(12000, 73).toString("base64");
+    const image = { type: "message", role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64," + data }] };
+    try {
+        await f.probe();
+        let response = completed(await f.turn([image, user("anchor")]));
+        const session = peekSession(f.sid)!;
+        assert.equal(session.lastMessagesMediaSpilled, true);
+        const rows = () => getStore().unifiedTailViewRows(f.sid)!;
+        const before = rows();
+        assert.ok(before.some(r => r.content.includes(data)), "image must hydrate from SQLite");
+        for (let n = 1; n <= 2; n++) {
+            response = completed(await f.continueTurn(String(response.id), [user("append-" + n)]));
+            assert.equal(session.metadata.wsDeltaTurns, n);
+            const after = rows();
+            assert.equal(after.length, before.length + n * 2);
+            assert.ok(after.some(r => r.content.includes(data)), "delta must retain the stored media bytes");
+            assert.deepEqual(after.slice(0, before.length).map(r => r.content), before.map(r => r.content));
+        }
+    } finally {
+        if (held) held.inFlight--;
+        await f.close();
+    }
+});
+
+function sameCallResults(image: string, type = "function_call_output"): ResponseInputItem {
+    return { type, call_id: "reused", output: [
+        { type: "input_text", text: "ok" },
+        { type: "input_image", image_url: "data:image/png;base64," + image },
+    ] } as ResponseInputItem;
+}
+
+test("#4804: projected tool images are owned by the result occurrence, including an unbound prefix", () => {
+    for (const type of ["function_call_output", "custom_tool_call_output"]) {
+        const a = sameCallResults("YQ==", type);
+        const b = sameCallResults("Yg==", type);
+        const plain = { type, call_id: "reused", output: "ok" } as ResponseInputItem;
+        const prefix = responsesToCoreWithToolImages({ input: [a, plain, b] });
+        const tail = responsesToCoreWithToolImages({ input: [sameCallResults("Yw==", type)] });
+        const msgs = [...prefix.msgs, ...tail.msgs];
+        assert.deepEqual(patchResponsesInputWithToolImages(tail, msgs), [a, plain, b, sameCallResults("Yw==", type)]);
+        const tagged = msgs.map((m, i) => i === 0 ? { ...m, text: "tagged" } : m);
+        const changed = sameCallResults("YQ==", type);
+        (changed.output as Array<{ text: string }>)[0]!.text = "tagged";
+        assert.deepEqual(patchResponsesInputWithToolImages(tail, tagged), [changed, plain, b, sameCallResults("Yw==", type)]);
+    }
+});
+
+test("judge distinguishes equal text with swapped tool images", () => {
+    const convert = (s: string) => responsesToCoreWithToolImages({ input: [sameCallResults(s)] }).msgs;
+    const opt = { renderTailStart: 0 };
+    const before = convert("YQ==");
+    const after = convert("Yg==");
+    assert.equal(judgeInboundOutbound(before, convert("YQ=="), opt).matched, 1);
+    assert.equal(judgeInboundOutbound(before, after, opt).matched, 0);
+});
+
+test("a partial archive never excuses replacement of the surviving tool image", () => {
+    const a = { type: "input_image", image_url: "data:image/png;base64,YQ==" };
+    const b = { type: "input_image", image_url: "data:image/png;base64,Yg==" };
+    const note = { type: "input_text", text: "[bili][archived-image] 历史图片已归档/archived (png 1KB)." };
+    const result = (...parts: Array<typeof a | typeof note>) => responsesToCoreWithToolImages({
+        input: [{ type: "custom_tool_call_output", call_id: "out", output: [{ type: "input_text", text: "caption" }, ...parts] }],
+    }).msgs;
+    const matches = (...parts: Array<typeof a | typeof note>) =>
+        judgeInboundOutbound(result(a, b), result(...parts), { renderTailStart: 0 }).matched;
+    assert.equal(matches(note, b), 1);
+    assert.equal(matches(note, a), 0);
+    assert.equal(matches(b, a), 0);
+    assert.equal(matches(b), 0);
+    assert.equal(matches(a, b, a), 0);
+});
+
+test("#4804: late output after an intervening assistant turn keeps the full replay id", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    try {
+        await f.probe();
+        const initial = [user("begin"), { type: "function_call", call_id: "late", name: "read", arguments: "{}" }];
+        const first = completed(await f.turn(initial));
+        const output = { type: "function_call_output", call_id: "late", output: "ok" };
+        completed(await f.continueTurn(String(first.id), [output]));
+        const full = [...initial, ...first.output as Item[], output] as ResponseInputItem[];
+        const expected = responsesToCoreWithToolImages({ input: full }).msgs;
+        assert.equal(expected.at(-1)?.toolName, "read");
+        assert.deepEqual(getStore().unifiedMessageIdRows(f.sid)?.map(r => r.msgId), expected.map(m => m.id));
+        assert.equal(peekSession(f.sid)!.metadata.wsDeltaTurns, 1);
     } finally { await f.close(); }
 });
 

@@ -14,6 +14,7 @@ import { assignRefs } from "../src/refs.js";
 import { defaultConfig } from "../src/config.js";
 import { lastUserAnchor } from "../src/protected.js";
 import { computeProtectedRefs } from "../src/recommend.js";
+import { responsesToCore } from "../src/wire/responses.js";
 import type { CoreMessage } from "../src/types.js";
 
 function msg(
@@ -38,6 +39,25 @@ function setup(messages: CoreMessage[]): {
 // packages/context/time-context renderText; classified by the host as
 // injected/time-context).
 const CLOCK = "Time sampled while preparing turn 3, step 2: 2026-10-29T12:00:00.000Z\nElapsed since the preceding turn: 45s";
+
+for (const mode of ["retrieved", "combined", "separate"] as const) {
+  test(`Rule 3 selects the live ask in a ${mode} turn`, () => {
+    const images = Array.from({ length: 50 }, (_, i) => ({ type: "input_image", file_id: "file_" + i }));
+    const { msgs } = responsesToCore({ input: [
+      { type: "message", role: "user", content: [
+        { type: "input_text", text: "请核查本轮".repeat(60_000) },
+        ...(mode === "combined" ? images : []),
+      ] },
+      ...(mode === "separate" ? [{ type: "message", role: "user", content: images }] : []),
+    ] });
+    const { state } = setup(msgs);
+    const config = defaultConfig(300_000, { preserveRecentMessages: 1, preserveRecentTokens: 0 });
+    const messages = mode === "retrieved" ? [...msgs, msg("acp_retrieved_range_4", "historical data")] : msgs;
+    const anchor = mode === "separate" ? msgs.at(-1)! : msgs[0]!;
+    assert.equal(lastUserAnchor(messages, new Set(), config)?.id, anchor.id);
+    assert.ok(computeProtectedRefs(messages, state, config).has(state.messageRefs.byRaw[anchor.id]!));
+  });
+}
 
 test("lastUserAnchor skips host-declared injections, covered ids, and summary carriers", () => {
   const covered = new Set(["p3"]);

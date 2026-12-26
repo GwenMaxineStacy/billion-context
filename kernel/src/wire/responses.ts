@@ -357,7 +357,10 @@ function reasoningText(item: ResponseInputItem): string {
 
 export function responsesToCore(
   body: ResponsesRequestBody,
-  options?: { prefixIds?: Iterable<string> },
+  options?: {
+    prefixIds?: Iterable<string>;
+    prefixToolNames?: ReadonlyMap<string, string>;
+  },
 ): ResponsesProjection {
   const msgs: BiliMessage[] = [];
   const systemParts: string[] = [];
@@ -366,9 +369,9 @@ export function responsesToCore(
   const layout: ResponseLayoutSlot[] = [];
   let droppedReasoning = 0;
   const clusters = new ClusterCounter(options?.prefixIds);
-  // Backfill toolName onto call outputs from their paired calls — kernel
-  // guards are name-based. Not part of the identity seed (id stability).
-  const toolNames = new Map<string, string>();
+  // The name participates in both protection and the canonical result id.
+  // A continuation can finish a call from before the last assistant turn.
+  const toolNames = new Map(options?.prefixToolNames);
   let idx = 0;
   if (typeof body.instructions === "string" && body.instructions.trim())
     systemParts.push(body.instructions);
@@ -911,6 +914,7 @@ function pushAll<T>(target: T[], items: readonly T[]): void {
 export function patchResponsesInput(
   projection: ResponsesProjection,
   messages: CoreMessage[],
+  renderToolResult?: (message: CoreMessage) => ResponseInputItem | undefined,
 ): string | ResponseInputItem[] {
   if (projection.stringInput) {
     const original = projection.msgs.find(
@@ -930,7 +934,7 @@ export function patchResponsesInput(
         ? projection.stringInput.original
         : (next.text ?? "");
     }
-    return coreToResponses(messages, projection.customToolCallIds);
+    return coreToResponses(messages, projection.customToolCallIds, renderToolResult);
   }
   const sourceById = new Map(
     projection.msgs.map((message) => [message.id, message]),
@@ -954,7 +958,7 @@ export function patchResponsesInput(
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]!;
     if (sourceById.has(message.id)) continue;
-    const generated = coreToResponses([message], projection.customToolCallIds);
+    const generated = coreToResponses([message], projection.customToolCallIds, renderToolResult);
     if (generated.length === 0) continue;
     const target = nextSlotTarget[index]!;
     let bucket = insertions.get(target);
@@ -1023,8 +1027,10 @@ export function patchResponsesInput(
     }
     const source = sourceById.get(slot.coreId);
     const next = nextById.get(slot.coreId);
-    if (source && next)
-      out.push(patchOriginalItem(slot.original, source, next));
+    if (source && next) {
+      const override = next.contentType === "tool-result" ? renderToolResult?.(next) : undefined;
+      out.push(override ?? patchOriginalItem(slot.original, source, next));
+    }
   });
   const atEnd = insertions.get(projection.layout.length);
   if (atEnd) pushAll(out, atEnd);
@@ -1034,6 +1040,7 @@ export function patchResponsesInput(
 export function coreToResponses(
   messages: CoreMessage[],
   customToolCallIds: Set<string> = new Set(),
+  renderToolResult?: (message: CoreMessage) => ResponseInputItem | undefined,
 ): ResponseInputItem[] {
   const out: ResponseInputItem[] = [];
   // #3642: canonical granularity splits one user item into one core per
@@ -1353,6 +1360,13 @@ export function coreToResponses(
         }
       }
     } else if (message.role === "tool") {
+      // Render at this exact occurrence, before a copy severs raw object
+      // identity. A call_id can be absent or re-used elsewhere in the log.
+      const override = renderToolResult?.(message);
+      if (override) {
+        out.push(override);
+        continue;
+      }
       if (raw?.type === "computer_call_output") {
         out.push(raw);
         continue;

@@ -127,6 +127,23 @@ test("#4612: full gc refuses while an open-time foreign holder is live; incremen
     }
 });
 
+test("full vacuum excludes only its own open, including two handles in the same process", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-vacuum-opens-"));
+    const dbPath = path.join(dir, "index.db");
+    const a = UnifiedStore.open(dbPath);
+    const b = UnifiedStore.open(dbPath);
+    try {
+        assert.throws(() => a.vacuum("full"), /full VACUUM refused/);
+        assert.throws(() => b.vacuum("full"), /full VACUUM refused/);
+        a.close();
+        b.vacuum("full");
+    } finally {
+        a.close();
+        b.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("#4612: detects a writer that started AFTER us via the lockfile fresh-read path", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-4612-guard-late-"));
     const dbPath = path.join(dir, "index.db");

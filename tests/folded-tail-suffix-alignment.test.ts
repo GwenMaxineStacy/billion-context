@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { CompressionBlock, CoreMessage } from "acp-kernel";
+import { createInitialState, prune, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import type { LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
@@ -185,3 +185,60 @@ test("content divergence inside the overlap still reports drift", (t) => {
     assert.equal(stats.stats.verifyDrift, 1, "a real content change inside the envelope window must still be caught");
     assert.equal(stats.driftedSessions.size, 1);
 });
+
+for (const variant of ["reasoning", "pending-tool", "retired", "mutated", "missing", "swapped", "extra", "reopened", "carrier-edit", "duplicate-carrier", "inside", "missing-carrier", "moved-carrier"] as const) {
+    test(`preserved raw tail verifies exactly what pruning kept (${variant})`, async t => {
+        const dir = fs.mkdtempSync(path.join(root, "pruned-"));
+        const store = UnifiedStore.open(path.join(dir, "index.db"));
+        const shadow = Reflect.construct(UnifiedShadow, ["shadow", store, (v: unknown) => v, undefined]) as UnifiedShadow;
+        t.after(async () => {
+            await shadow.closeAsync();
+            fs.rmSync(dir, { recursive: true, force: true });
+        });
+        const raw = Array.from({ length: 40 }, (_, i): CoreMessage => ({ ...message(i), role: i < 8 ? "user" : "assistant" }));
+        const state = createInitialState();
+        const inside = ["inside", "missing-carrier", "moved-carrier"].includes(variant);
+        // A whole assistant run stays together. Split it before the fold
+        // so the real anchor is inside the eight retained slots.
+        if (inside) raw[34] = message(34);
+        const id = variant === "retired" || inside ? "raw-35" : "raw-4";
+        state.blocks.push({
+            blockId: "b1", runId: "r1", tier: 1, active: true, retired: variant === "retired",
+            summary: "earlier history", directMessageIds: [id], effectiveMessageIds: [id], directBlockIds: [],
+            compressedTokens: 20, createdAt: 1, survivedCount: 1, generation: "young",
+        });
+        if (variant === "pending-tool") {
+            raw[39] = { ...raw[39]!, contentType: "tool-call", toolCallId: "unanswered", toolName: "read" };
+        } else if (variant !== "retired") {
+            raw[39] = { ...raw[39]!, contentType: "reasoning" };
+        }
+        const record = { ...view({ tail: raw }), state };
+        assert.ok(shadow.record(record, { lastMessages: raw }));
+        const kept = prune(raw, state).slice(-8);
+        assert.equal(kept.length, 8);
+        assert.equal(kept.at(-1)?.id, variant === "retired" ? "raw-39" : "raw-38");
+        if (inside) {
+            const slot = kept.findIndex(m => m.id === "acp_summary_b1");
+            assert.ok(slot > 0 && slot < kept.length - 1);
+            if (variant === "missing-carrier") kept.splice(slot, 1);
+            if (variant === "moved-carrier") kept.push(kept.splice(slot, 1)[0]!);
+        }
+        if (variant === "mutated") kept[2] = { ...kept[2]!, text: "unexpected edit" };
+        if (variant === "missing") kept.splice(2, 1);
+        if (variant === "swapped") [kept[2], kept[3]] = [kept[3]!, kept[2]!];
+        if (variant === "extra") kept.push(raw[39]!);
+        if (variant === "reopened" || variant === "carrier-edit" || variant === "duplicate-carrier") {
+            // The original anchor is outside this already-bounded view.
+            kept.splice(0, kept.length, ...prune(kept, state));
+            const summary = kept.at(-1)!;
+            assert.equal(summary.id, "acp_summary_b1");
+            if (variant === "carrier-edit") summary.text += " changed";
+            if (variant === "duplicate-carrier") kept.push({ ...summary });
+        }
+        const folded = { ...record, lastMessages: kept, lastMessagesFolded: true };
+        for (let i = 0; i < 20; i++) shadow.record(folded, undefined, undefined, { preserveStoredRawTail: true });
+        assert.equal(shadow.stats.verifySamples, 2);
+        assert.equal(shadow.stats.verifyDrift, ["reasoning", "pending-tool", "retired", "reopened", "inside"].includes(variant) ? 0 : 1);
+        assert.equal(JSON.parse(store.getSessionRow(record.id)!.tailJson).tailSeqs.length, 40, "raw rows survive");
+    });
+}

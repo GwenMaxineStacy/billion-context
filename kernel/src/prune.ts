@@ -4,6 +4,17 @@ import type { CompressionState, CoreMessage } from "./types.js";
 
 export const SUMMARY_HEADER = "[Compressed conversation section]";
 
+/** Like summaries, retrieved messages are generated history, even when
+ *  carried on the user channel. Older persisted copies have system role. */
+export const RETRIEVED_ID_PREFIX = "acp_retrieved_";
+export function isRetrievedMessage(message: CoreMessage): boolean {
+  return (
+    typeof message.id === "string" && message.id.startsWith(RETRIEVED_ID_PREFIX) &&
+    (message.role === "user" || message.role === "system") &&
+    message.contentType === "text"
+  );
+}
+
 // Reserved prefix for rendered-summary ids. Hosts own their message ids and
 // must never assign one with this prefix; kernel-generated ids are mNNNNN
 // refs and bN block ids.
@@ -164,7 +175,7 @@ export function prune(
   // reassessed). No user message at all: keep the legacy tail.
   let lastUserIndex = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]!.role === "user") {
+    if (messages[i]!.role === "user" && !isRetrievedMessage(messages[i]!)) {
       lastUserIndex = i;
       break;
     }

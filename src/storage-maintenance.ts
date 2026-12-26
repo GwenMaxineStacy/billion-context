@@ -228,7 +228,9 @@ async function runGc(store: SessionStore, days: number | undefined, vacuum: "ful
         if (writer !== null) {
             data.refused = true;
             data.writerPid = writer;
-            const reason = `refused: another process (pid ${writer}) is actively writing index.db — 'storage gc --vacuum full' rewrites the whole database under an exclusive write lock (minutes on large dbs, no intermediate progress) and would starve the other instance's writes until its storage layer degrades. Stop the other process (or wait for it to exit) and retry, or use --vacuum incremental for an online-safe shrink.`;
+            const reason = writer === process.pid
+                ? `refused: another open writer in this process (pid ${writer}) can still use index.db. Close the other handle or use --vacuum incremental.`
+                : `refused: another process (pid ${writer}) is actively writing index.db — 'storage gc --vacuum full' rewrites the whole database under an exclusive write lock (minutes on large dbs, no intermediate progress) and would starve the other instance's writes until its storage layer degrades. Stop the other process (or wait for it to exit) and retry, or use --vacuum incremental for an online-safe shrink.`;
             if (json) return { code: 1, text: `${JSON.stringify(data, null, 2)}\n` };
             return fail(`${text}\n${reason}`, json, data);
         }

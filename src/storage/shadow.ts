@@ -46,7 +46,7 @@ export { sqliteOpenFailureHint };
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
-import { isRenderedSummaryMessage, type CoreMessage, type MessageContentStore } from "acp-kernel";
+import { createInitialState, isRenderedSummaryMessage, prune, type CoreMessage, type MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -2218,9 +2218,9 @@ export class BatchedViewVerification {
     private compareMessages(key: "lastMessages" | "pluginSnapshot", seqs: number[] | null): void {
         // The two legs intentionally hold different SLICES of the same log. The rows are
         // the raw tail interned at save time (`tailSeqs`, oldest-first, the whole resident
-        // window); the envelope carries only `boundedFoldedSnapshot`, which prunes from the
-        // FRONT and keeps the NEWEST messages under `persist.tailTokens` (#2960 (5), caveat
-        // 2a). Measured on live sessions the envelope is an exact SUFFIX of the row tail —
+        // window); the envelope carries only `boundedFoldedSnapshot`, which keeps the
+        // newest messages AFTER kernel pruning (#2960 (5), caveat 2a). With no
+        // coverage the envelope is a suffix of the row tail, e.g.
         // tail=1095/envelope=10 and tail=752/envelope=22, element-wise aligned at the end,
         // zero id and zero content mismatches inside the overlap.
         //
@@ -2237,18 +2237,51 @@ export class BatchedViewVerification {
         // from `[]` (`withoutBulk`), so it must not be re-litigated here. Row PRESENCE is
         // still checked (tailGaps, #4390) for every seq.
         let expected = this.legacy[key];
-        if (key === "lastMessages" && this.preserveRawTail && expected !== undefined && this.legacy.lastMessagesFolded === true && this.tail.tailFolded !== true) {
-            // The envelope carries a folded snapshot (rendered summary carrier plus the
-            // newest raw suffix) while the unified rows hold the unfolded raw tail. Align
-            // on the raw suffix that follows the last rendered summary carrier.
-            let start = 0;
-            for (let i = expected.length - 1; i >= 0; i--) {
-                if (isRenderedSummaryMessage(expected[i]!)) {
-                    start = i + 1;
-                    break;
+        if (key === "lastMessages" && this.preserveRawTail && expected !== undefined && this.legacy.lastMessagesFolded === true &&
+            this.tail.tailFolded !== true && seqs && this.legacy.state.blocks.length > 0 &&
+            seqs.every(seq => this.messages.has(seq))) {
+            // boundedFoldedSnapshot prunes BEFORE cutting the newest window.
+            // Pruning can remove dangling calls/reasoning or a retired range
+            // without emitting a carrier. Reproduce that projection from the
+            // actual stored rows. Never search for a matching id or skip an
+            // arbitrary mismatch. Missing pointers stay on the gap path below.
+            const original = seqs;
+            const raw = original.map(seq => this.messages.get(seq)!.raw as CoreMessage);
+            const positions = new Map(raw.map((m, i) => [m, original[i]!]));
+            const state = { ...createInitialState(), ...this.legacy.state };
+            const projected = prune(raw, state);
+            const envelope = expected;
+            // A retained carrier has an exact slot and digest. Removing carriers
+            // before alignment loses evidence of both omission and movement.
+            const matches = (view: CoreMessage[]) => {
+                const offset = view.length - envelope.length;
+                return offset >= 0 && envelope.every((m, i) => {
+                    const item = view[offset + i]!;
+                    const seq = positions.get(item);
+                    return seq === undefined
+                        ? messageSignature(m).digest === messageSignature(item).digest
+                        : verifiedSpillSignature(m).digest === this.messages.get(seq)!.sig.digest;
+                });
+            };
+            if (matches(projected)) return;
+            // A bounded view can itself be reopened. Only regenerate carriers
+            // from the actual retained suffix, never from an untrusted copy.
+            // A summary still inside the suffix keeps its original position.
+            if (envelope.some(isRenderedSummaryMessage)) {
+                let remaining = envelope.filter(m => !isRenderedSummaryMessage(m)).length;
+                let start = projected.length;
+                while (start > 0 && remaining > 0) {
+                    if (positions.has(projected[--start]!)) remaining--;
                 }
+                if (remaining === 0 && start > 0 && matches(prune(projected.slice(start), state))) return;
             }
-            if (start > 0) expected = expected.slice(start);
+            this.changed(key);
+            // Keep raw sequence numbers for the first divergent slot diagnostic.
+            seqs = projected.flatMap(m => {
+                const seq = positions.get(m);
+                return seq === undefined ? [] : [seq];
+            });
+            expected = envelope.filter(m => !isRenderedSummaryMessage(m));
         }
         const tailLen = seqs?.length ?? 0;
         const offset = expected === undefined ? 0 : Math.max(0, tailLen - expected.length);

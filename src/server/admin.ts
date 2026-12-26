@@ -624,7 +624,9 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 const writer = store.unifiedActiveWriter();
                 if (writer !== null) {
                     res.writeHead(409, { "content-type": "application/json" });
-                    res.end(JSON.stringify({ ok: false, error: `another process (pid ${writer}) is actively writing index.db — full VACUUM holds the exclusive write lock across the whole rewrite; stop the other process first or use ?vacuum=incremental`, writerPid: writer }));
+                    res.end(JSON.stringify({ ok: false, error: writer === process.pid
+                        ? `another open writer in this process (pid ${writer}) can still use index.db. Close the other handle or use ?vacuum=incremental`
+                        : `another process (pid ${writer}) is actively writing index.db — full VACUUM holds the exclusive write lock across the whole rewrite; stop the other process first or use ?vacuum=incremental`, writerPid: writer }));
                     return;
                 }
             }

@@ -80,9 +80,18 @@ entries:
     default_zh: "100(开,已 GA)"
     env: BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL
     group: behavior
-    desc_en: "Incremental msgid pin channel (#7064 §8, owner rulings 2026-11-18/19): steady plugin-lane turns declare their message ids in TAIL FORM — the bounded `x-bili-pf-tail-ids` header (anchor + new ids, ≤ 2048 ids, `?` placeholder slots) or a short body id array — instead of the FULL list; the server re-stamps the prefix ids from its own ledger live rows (ingest is INSERT OR IGNORE on (session_id,seq) — a position's msg_id is written once, never overwritten). Acceptance (2026-11-19 form): the declared tail [T-L, T-1] must match the ledger overlap segment row-by-row (any drift degrades to `full`, never 400); ultra-long sessions (> 2048 ids) pin a truncated tail the same way — the longer overlap proves MORE. Only snapshot rounds (empty ledger / post-fold re-anchor) send the full form; full form always wins when both arrive. The response carries `x-bili-msgid-mode: incremental|full` (cleared on any 4xx; one learning point next to x-bili-pf-seq). Any mismatch self-heals within one round. Default 100%; set 0 to roll back to full-list pinning (byte-identical to pre-feature). Requires pluginLaneServerHistory. See docs/session-identity-resolution.md."
-    desc_zh: "增量 msgid pin 通道(#7064 §8,owner 裁定 2026-11-18/19):稳态插件轮用**尾形态**申报消息 id——有界的 `x-bili-pf-tail-ids` 头(锚点+新增,≤ 2048 个,`?` 占位槽)或短 body id 数组——替代全量清单;服务端从自己账本的 live 行重盖前缀 id(ingest 是 INSERT OR IGNORE on (session_id,seq)——位置上的 msg_id 只写一次,永不改写)。接受规则(2026-11-19 定型):声明的尾段 [T-L, T-1] 与账本重叠段逐行相等(任一行漂移⇒降级 full,永不 400);超长会话(>2048)截断的尾清单同样可 pin——重叠段更长、证明更强。只有快照轮(账本空/折叠后重锚)发全量形态;全量优先于尾形态同时到达。响应携带 `x-bili-msgid-mode: incremental|full`(4xx 即清,与 x-bili-pf-seq 同一学习点)。任何失配一轮内自愈。默认 100%;设 0 回滚到全量清单 pin(与特性前字节一致)。需先开 pluginLaneServerHistory。见 session-identity-resolution.zh-CN.md。"
-    desc_ja: "増分 msgid pin チャネル(#7064 §8、オーナー裁定 2026-11-18/19)：定常プラグインターンはメッセージ ID を**テール形態**で申告する — 有界な `x-bili-pf-tail-ids` ヘッダー（アンカー+新規 ID、≤ 2048 個、`?` プレースホルダ）または短い body ID 配列 — 全リストを置き換える。サーバーは自前の台帳 live 行からプレフィックス ID を再スタンプする（ingest は INSERT OR IGNORE on (session_id,seq) — 位置の msg_id は一度だけ書き込まれ、決して上書きされない）。受理規則（2026-11-19 定石）：申告されたテール [T-L, T-1] と台帳の重複区間が逐行一致すること（1行でもずれれば `full` にデグレード、400 はしない）；超長セッション（> 2048）も切り詰められたテールで同じく pin できる — 重複区間が長いほど証拠は強い。スナップショットラウンド（台帳空/折り畳み後の再アンカー）のみ全形態を送る；両方到着時は全形態が優先。レスポンスは `x-bili-msgid-mode: incremental|full` を載せる（4xx でクリア、x-bili-pf-seq と同じ学習ポイント）。不一致は 1 ラウンドで自己修復。デフォルト 100%；0 で全リスト pin にロールバック（機能前とバイト一致）。pluginLaneServerHistory が必要。session-identity-resolution.md 参照。"
+    desc_en: "With incremental mode acknowledged by x-bili-msgid-mode, the client can send a short list of IDs with a full body. The server validates overlap against live rows. It also accepts the older x-bili-pf-tail-ids hint but no longer issues x-bili-pf-seq."
+    desc_zh: "收到 x-bili-msgid-mode 的增量确认后，客户端可以在完整请求体上附带短 ID 列表。服务端会核验它与存活行的重叠部分。仍兼容旧的 x-bili-pf-tail-ids 提示，已不再签发 x-bili-pf-seq。"
+    desc_ja: "x-bili-msgid-mode で増分モードを確認すると、クライアントは本文全体と短い ID リストを送れます。サーバーは有効行との重複部分を検証します。旧 x-bili-pf-tail-ids は受け付けますが、x-bili-pf-seq は発行しません。"
+  - key: rollout.features.pluginEnvelope
+    type: "boolean | number"
+    default: "0 (off)"
+    default_zh: "0（关）"
+    env: BILI_ROLLOUT_PLUGIN_ENVELOPE
+    group: behavior
+    desc_en: "Requires egressPlane. The client sends create, then append after acknowledgment. After an HTTP 400 the next envelope turn uses create."
+    desc_zh: "依赖 egressPlane。客户端先发 create，确认后可用 append。收到 HTTP 400 后，下一轮信封重新使用 create。"
+    desc_ja: "egressPlane が必要です。最初は create で送り、確認後に append が使えます。HTTP 400 の後は次回 create で送信します。"
   - key: rollout.features.egressPlane
     type: "boolean | number"
     default: "0 (off)"

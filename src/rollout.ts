@@ -111,9 +111,8 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // Plugin envelope (discussions/7978): the single id protocol — the
     // client sends its canonical branch (core entries + stable ids) in the
     // body; the server aligns against the egress ledger and acks the tail.
-    // Gated under the egress plane (envelopeGateOn): plane off, the field is
-    // stripped and the legacy path runs. Default 0 — the e2e/gate tests
-    // force it per install.
+    // Requires the egress plane. Default 0. An envelope sent with either
+    // gate off receives a 400 so the client can diagnose version skew.
     pluginEnvelope: { percent: 0 },
     // Registry compatibility only. The current server strips x-bili-pf-delta
     // at egress and has no PF body decoder. See docs/architecture/fastpaths.md.
@@ -217,10 +216,7 @@ function overrideFor(feature: string, file: RolloutFileConfig | undefined): Roll
     return o && typeof o === "object" && !Array.isArray(o) ? o : {};
 }
 
-/** #5403 watermark intro notice: true when the user's file carries NO
- *  explicit override for the feature (neither shorthand nor object field —
- *  a salt/base-only entry still counts as having touched the knob), so a
- *  user who already made the call is never nagged. */
+/** An explicit legacy setting can be a shorthand or an object, including salt/base only. */
 export function featureOverrideAbsent(feature: string, file: RolloutFileConfig | undefined): boolean {
     return Object.keys(overrideFor(feature, file)).length === 0;
 }

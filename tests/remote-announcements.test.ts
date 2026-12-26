@@ -194,6 +194,8 @@ test("oversized feed is bounded while STREAMING, not after full buffering", asyn
 
 test("merging: local shadows remote on equal id; both shadow builtins; priority orders", () => {
     _resetRemoteNoticesForTest();
+    fs.writeFileSync(path.join(root, "cfg.json"), JSON.stringify({ rollout: { features: { pluginFullResendWatermark: true } } }));
+    assert.ok(mergedNotices(process.env).some(n => n.id === "wm-fastpath-intro" && n.source === "builtin"));
     fs.rmSync(snapshotFile, { force: true });
     const fed = [REC({ id: "wm-fastpath-intro" }), REC({ id: "urgent-thing", kind: "incident" }), REC({ id: "quiet-thing", kind: "other" })];
     return (async () => {

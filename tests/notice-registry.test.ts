@@ -50,7 +50,14 @@ test("registry: unique ids, valid tones, every key resolves in both locales", ()
     }
 });
 
-test("visibleNotices: fresh install sees the default flip + pck + wm intro, registry order (iot absent ⇒ hidden)", () => {
+test("visibleNotices: fresh installs have no promotion for the retired watermark", () => {
+    const v = visibleNotices();
+    assert.deepEqual(v.map((n) => n.id), [PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID]);
+    assert.deepEqual(v.map((n) => n.tone), ["warn", "warn"]);
+});
+
+test("an existing watermark override gets a compatibility note in registry order", () => {
+    fs.writeFileSync(cfgPath, JSON.stringify({ rollout: { features: { pluginFullResendWatermark: true } } }));
     const v = visibleNotices();
     assert.deepEqual(v.map((n) => n.id), [PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID, SQLITE_DEFAULT_NOTICE_ID]);
     assert.deepEqual(v.map((n) => n.tone), ["warn", "ok", "warn"]);

@@ -51,8 +51,8 @@
 // input; the runtime wrapper records events only and never blocks traffic.
 
 import { parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
-import { openaiToCore, anthropicToCore, googleToCore } from "acp-kernel/wire";
-import { responsesToCoreWithToolImages as responsesToCore } from "./responses-tool-output.js";
+import { openaiToCore, anthropicToCore, googleToCore, type BiliMessage } from "acp-kernel/wire";
+import { responsesToCoreWithToolImages as responsesToCore, responsesToolImageParts } from "./responses-tool-output.js";
 import { log as loggerLog } from "./logger.js";
 import { parseJsonBodySafe } from "./large-json.js";
 import { invariantJudgeEnabled } from "./knobs.js";
@@ -462,14 +462,59 @@ function isArchivedImageTwin(a: CoreMessage, b: CoreMessage): boolean {
   return strippedA === strippedB;
 }
 
+const RESIZED_IMAGE = /^\[bili\]\[resized\] 本图已降采样\/downsampled: now \d+×\d+ \(\d+(?:\.\d+)?KB\), original \d+×\d+ \(\d+(?:\.\d+)?KB\)/;
+const ARCHIVED_IMAGE = /^\[bili\]\[archived-image\] 历史图片已归档\/archived \([^\r\n)]+KB\)/;
+
+// Split image cores all say "[image]" and image-bearing tool results project
+// only their captions. Compare the sidecars too, in occurrence order, without
+// serializing giant data URLs. A transformation accounts for its own slot only.
+function sameResponsesMedia(a: BiliMessage, b: BiliMessage, next?: CoreMessage): boolean {
+  const before = a.rawResponseImagePart;
+  const after = b.rawResponseImagePart;
+  if (before || after) {
+    if (!before || !after) return !!before && ARCHIVED_IMAGE.test(rawNormText(b));
+    if (before.file_id !== after.file_id || before.detail !== after.detail) return false;
+    return before.image_url === after.image_url ||
+      (!!before.image_url?.startsWith("data:") && !!after.image_url?.startsWith("data:") &&
+        !!next && next.role === b.role && RESIZED_IMAGE.test(rawNormText(next)));
+  }
+  if (a.contentType !== "tool-result") return true;
+  const left = responsesToolImageParts(a.rawResponsesItem);
+  const right = responsesToolImageParts(b.rawResponsesItem);
+  if (!left && !right) return true;
+  if (!left) return false;
+  const images = left.filter(p => p.type === "input_image");
+  const priorNotes = (a.text ?? "").split(/\r?\n/).filter(line => ARCHIVED_IMAGE.test(line));
+  let index = 0;
+  let old = 0;
+  // When all media were archived the producer collapses the part array.
+  const parts = right ?? (b.text ?? "").split(/\r?\n/).map(text => ({ type: "input_text" as const, text }));
+  for (const [i, part] of parts.entries()) {
+    if (part.type === "input_text" && typeof part.text === "string" && ARCHIVED_IMAGE.test(part.text)) {
+      if (priorNotes[old] === part.text) old++;
+      else index++;
+    } else if (part.type === "input_image") {
+      const src = images[index++];
+      if (!src || src.detail !== part.detail || src.file_id !== part.file_id) return false;
+      if (src.image_url === part.image_url) continue;
+      const note = parts[i + 1];
+      if (typeof src.image_url !== "string" || !src.image_url.startsWith("data:") ||
+          typeof part.image_url !== "string" || !part.image_url.startsWith("data:") ||
+          note?.type !== "input_text" || typeof note.text !== "string" || !RESIZED_IMAGE.test(note.text)) return false;
+    }
+  }
+  return index === images.length && old === priorNotes.length;
+}
+
 // Identity is content-primary: tool-call ids are re-minted on re-projection
 // (#2821) while bytes stay identical, so a differing toolCallId never vetoes a
 // content-equal pair (order-centric, KDD#11). toolName stays a hard gate.
-function stableEqual(a: CoreMessage, b: CoreMessage): boolean {
+function stableEqual(a: CoreMessage, b: CoreMessage, next?: CoreMessage): boolean {
   if (a.role !== b.role || a.contentType !== b.contentType) return false;
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
   if (a.contentType === "tool-result" && isCcrStoredResult(b)) return true; // #4186 G2
   if (isTruncatedTwin(a, b)) return true; // #4186 G3
+  if (!sameResponsesMedia(a, b, next)) return false;
   if (isArchivedImageTwin(a, b)) return true; // rolling old-image dehydration
   if (a.contentType === "tool-call" && isCompressToolName(a.toolName) && isCompressToolName(b.toolName)) {
     if (isSanctionedCompressTwin(a, b)) return true; // #4401/#5866 array form
@@ -601,7 +646,7 @@ export function judgeInboundOutbound(
     for (let k = from; k < end; k++) {
       const x = exit[k]!;
       if (isReasoning(x) || (!eCarrier && isCarrier(x))) continue;
-      return stableEqual(e, x) ? k : -1;
+      return stableEqual(e, x, exit[k + 1]) ? k : -1;
     }
     return -1;
   };
@@ -632,6 +677,18 @@ export function judgeInboundOutbound(
 
   let j = 0;
   if (renderLane) {
+    // Locate a repeated first tail item (e.g. "continue") at the start
+    // of the intact suffix when possible. Leave the normal gap/insertion
+    // scan armed if the tail has been changed, shortened or interleaved.
+    let needed = 0;
+    for (let i = rts!; i < entry.length; i++) {
+      if (!isReasoning(entry[i]) && !isCarrier(entry[i]) && !entryOwnedSep?.has(i)) needed++;
+    }
+    let suffix = exit.length;
+    while (needed > 0 && suffix > 0) {
+      const x = exit[--suffix]!;
+      if (!isReasoning(x) && !isCarrier(x) && !ownedSep?.has(suffix)) needed--;
+    }
     let located = false; // have we matched at least one tail message yet?
     for (let i = rts!; i < entry.length; i++) {
       const e = entry[i];
@@ -657,6 +714,9 @@ export function judgeInboundOutbound(
       if (!located && e.toolCallId && (e.contentType === "tool-call" || e.contentType === "tool-result")) {
         const anchor = exit.findIndex((x, k) => k >= j && x.contentType === e.contentType && x.toolCallId === e.toolCallId);
         if (anchor >= 0) j = anchor;
+      } else if (!located && !eCarrier && suffix > j && suffix < exit.length &&
+                 stableEqual(e, exit[suffix]!, exit[suffix + 1])) {
+        j = suffix;
       }
       for (let k = j; k < exit.length; k++) {
         const x = exit[k];
@@ -669,7 +729,7 @@ export function judgeInboundOutbound(
         // opaque rewrite that lost producer proof must not hide an UNCHANGED
         // client lookalike and report it as dropped/rewritten. Only an element
         // that fails equality may be treated as unattributable.
-        if (stableEqual(e, x)) { found = k; break; }
+        if (stableEqual(e, x, exit[k + 1])) { found = k; break; }
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > cap) break;
@@ -724,7 +784,7 @@ export function judgeInboundOutbound(
         // unchanged client element is fidelity evidence even when producer
         // ownership of this send is unknown, so it may never be skipped into a
         // false drop/rewrite finding. Ownership is never inferred from text.
-        if (stableEqual(e, x)) { found = k; break; }
+        if (stableEqual(e, x, exit[k + 1])) { found = k; break; }
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > maxGap) break;

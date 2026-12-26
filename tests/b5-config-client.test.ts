@@ -230,12 +230,13 @@ test("custom watermark survives pinning and unpinning, booleans retain default b
         section("const WM_VALUES =", 'const nudge = document.createElement("input")'),
         section("const wf = draft.rollout", "nudge.value = String("),
         "const selected = wmSel.value, note = wmNote.textContent; wmSel.value = pin; wmSel.change();",
-        "({ selected, note, value: draft.rollout?.features?.pluginFullResendWatermark })",
+        "({ selected, note, hidden: ww.style.display === 'none' && wmNote.hidden, value: draft.rollout?.features?.pluginFullResendWatermark })",
     ].join("\n"), { value, pin, t: String, document: { createElement: () => ({
         style: {}, options: [], appendChild() {}, addEventListener(name: string, fn: () => void) { Object.assign(this, { [name]: fn }); },
     }) } });
     for (const value of [20, { enabled: true, percent: 20, salt: "a", base: "b" }]) {
         const r = run(value, "off");
+        assert.equal(r.hidden, false);
         assert.notEqual(r.selected, "default");
         assert.equal(r.note, "cfg.q_wm_custom");
         assert.equal(r.value.enabled, false);
@@ -249,6 +250,7 @@ test("custom watermark survives pinning and unpinning, booleans retain default b
         }
     }
     assert.equal(run(false, "on").value, true);
+    assert.equal(run(undefined, "default").hidden, true, "no legacy toggle on fresh installs");
     assert.equal(run(undefined, "off").value, false);
     assert.equal(run(true, "default").value, undefined);
 });

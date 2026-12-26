@@ -5,12 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RolloutFileConfig } from "../src/config.js";
 
-// #5403 watermark fastpath experimental-grey release surface (owner ruling
-// 2026-11-02): default ~5% cohort + one-time intro notice visible to EVERY
-// install until closed or an explicit rollout override exists. Pins the two
-// new pieces: featureOverrideAbsent (nag only users who never chose) and the
-// generalized per-instance notice store (wm-fastpath-intro id, same
-// dismissal contract as #5079's pck-default-off).
+// #5403 keeps the legacy override detector and per-instance dismissal ID.
 
 const dir = mkdtempSync(path.join(tmpdir(), "bili-wmnotice-"));
 process.env.XDG_STATE_HOME = dir;
@@ -30,14 +25,13 @@ test("wm fastpath: baked plan defaults OFF after the #7960 rollback (owner rulin
     assert.equal(plan.percent, 0);
 });
 
-test("#5403 unit: featureOverrideAbsent — nags only users who never chose", () => {
-    // untouched config shapes → absent (intro notice shows)
+test("#5403: featureOverrideAbsent distinguishes untouched installs from compatibility settings", () => {
     const absent: Array<RolloutFileConfig | undefined> = [undefined, {}, { features: {} }, { features: { pluginIncrementalTurns: true } }, { installId: "pinned" }];
     for (const file of absent) {
         assert.equal(featureOverrideAbsent("pluginFullResendWatermark", file), true, JSON.stringify(file));
     }
     const touched: Array<number | boolean | Record<string, unknown>> = [true, false, 42, 0, 100, { enabled: true }, { percent: 10 }, { salt: "a", base: "b" }];
-    // any explicit entry for the feature counts as "touched" → no nag
+    // Any explicit entry counts, even false or zero.
     for (const o of touched) {
         assert.equal(
             featureOverrideAbsent("pluginFullResendWatermark", { features: { pluginFullResendWatermark: o } }),

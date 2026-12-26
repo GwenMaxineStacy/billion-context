@@ -45,7 +45,7 @@ function peer(dbPath: string, role: Role | null, ignore?: string, skipPid?: numb
     return null;
 }
 
-export function liveWriterPid(dbPath: string, skipPid?: number): number | null {
+export function liveWriterPid(dbPath: string, skipPid?: number, ownClaim?: string): number | null {
     const lock = dbPath + ".lock";
     if (existsSync(lock)) {
         try {
@@ -53,10 +53,10 @@ export function liveWriterPid(dbPath: string, skipPid?: number): number | null {
             if (pid !== skipPid && alive(pid)) return pid;
         } catch { /* legacy malformed or concurrently removed lock */ }
     }
-    return peer(dbPath, "writer", undefined, skipPid);
+    return peer(dbPath, "writer", ownClaim, ownClaim === undefined ? skipPid : undefined);
 }
 
-export function claimV1(dbPath: string, role: Role): () => void {
+export function claimV1(dbPath: string, role: Role): (() => void) & { otherWriter: () => number | null } {
     const dir = dbPath + ".opens";
     mkdirSync(dir, { recursive: true });
     const name = `${role}-${process.pid}-${randomUUID()}`;
@@ -70,7 +70,8 @@ export function claimV1(dbPath: string, role: Role): () => void {
         if (pid !== null) {
             throw new Error(`[storage] refused: active v1 writer or maintenance (pid ${pid}) for ${dbPath}`);
         }
-        return release;
+        // A PID can own several handles. Only this claim is ours to ignore.
+        return Object.assign(release, { otherWriter: () => liveWriterPid(dbPath, process.pid, name) });
     } catch (err) {
         release();
         throw err;

@@ -369,8 +369,18 @@ export async function prepareResponses(
         const cachedAnchored = wsAnchored ? getCachedAnchoredTurn(req) : undefined;
         const prefix = wsAnchored && !cachedAnchored ? buildAnchoredView(session, [], wsAnchored.tailSig) : undefined;
         if (prefix && !prefix.ok) throw new SnapshotAnchorFallbackError(prefix.reason);
-        const prefixIds = cachedAnchored?.prefixIds ?? prefix?.prefixIds;
-        const projection = responsesToCore(parsed, prefixIds ? { prefixIds } : undefined);
+        const anchoredBase = cachedAnchored ?? prefix;
+        const prefixIds = anchoredBase?.prefixIds;
+        const prefixToolNames = new Map<string, string>();
+        if (anchoredBase) {
+            // Re-prepare caches the tail too. Only earlier calls can supply a
+            // delayed result's name. Calls in the delta win in wire order.
+            for (let i = 0; i < anchoredBase.tailStart; i++) {
+                const m = anchoredBase.view[i]!;
+                if (m.contentType === "tool-call" && m.toolCallId && m.toolName) prefixToolNames.set(m.toolCallId, m.toolName);
+            }
+        }
+        const projection = responsesToCore(parsed, prefixIds ? { prefixIds, prefixToolNames } : undefined);
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
             const covered = coveredRealHistoryIds(session.state.blocks);
             const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
@@ -660,10 +670,17 @@ export async function prepareResponses(
             if (wsAnchored) {
                 if (!cachedAnchored) {
                     const prevRaw = session.lastMessages;
+                    // Even an exact last-row match cannot certify an earlier
+                    // image. A spilled prefix has deliberately shed its media.
+                    // Only reuse a complete raw snapshot in transcript order.
+                    const storedIds = prefixIds!.values();
                     const prevTailMatches =
                         Array.isArray(prevRaw) &&
                         prevRaw.length > 0 &&
                         session.lastMessagesFolded !== true &&
+                        session.lastMessagesMediaSpilled !== true &&
+                        prevRaw.length === prefixIds!.size &&
+                        prevRaw.every(m => storedIds.next().value === m.id) &&
                         wsTailSignature(prevRaw[prevRaw.length - 1] as BiliMessage) === wsAnchored.tailSig;
                     if (prevTailMatches) {
                         snapshotMessages(session, [...prevRaw, ...deltaMsgs]);
@@ -683,6 +700,7 @@ export async function prepareResponses(
                         // and trigger block-unanchored fallbacks on the next turn.
                         session.lastMessages = undefined;
                         session.lastMessagesFolded = undefined;
+                        session.lastMessagesMediaSpilled = undefined;
                         anchoredDeltaLanded = true;
                         snapFlush = { ok: true, epoch: session.revisionEpoch };
                     }

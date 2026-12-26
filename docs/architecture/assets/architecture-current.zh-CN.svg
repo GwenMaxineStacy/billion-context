@@ -19,13 +19,13 @@
 <rect x="32" y="219" width="1136" height="80" rx="10" fill="#ffffff" stroke="#d6dfe8"/>
 <rect x="32" y="219" width="204" height="80" rx="10" fill="#37457f"/>
 <text x="134" y="266" text-anchor="middle" fill="white" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="700" font-size="20">续接</text>
-<text x="355" y="266" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">完整输入</text>
+<text x="355" y="266" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">识别协议</text>
 <path d="M455 259h30m-8 -7l8 7 -8 7" fill="none" stroke="#37457f" stroke-width="2"/>
-<text x="585" y="266" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">WS 或插件</text>
+<text x="585" y="266" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">核验依据</text>
 <path d="M685 259h30m-8 -7l8 7 -8 7" fill="none" stroke="#37457f" stroke-width="2"/>
-<text x="815" y="266" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">核验锚点</text>
+<text x="815" y="266" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">恢复前缀</text>
 <path d="M915 259h30m-8 -7l8 7 -8 7" fill="none" stroke="#37457f" stroke-width="2"/>
-<text x="1045" y="266" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">重建视图</text>
+<text x="1045" y="266" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">追加增量</text>
 </g>
 <g>
 <rect x="32" y="318" width="1136" height="80" rx="10" fill="#ffffff" stroke="#d6dfe8"/>

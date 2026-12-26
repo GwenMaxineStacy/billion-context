@@ -4748,6 +4748,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             }
             wmSel.value = wmv;
             updateWmNote();
+            ww.style.display = wf === undefined ? "none" : "flex";
+            wmNote.hidden = wf === undefined;
             nudge.value = String(cp && typeof cp.nudgeGrowthTokens === "number" ? cp.nudgeGrowthTokens : NUDGE_DEFAULT);
             updateNudgeNote();
             refreshTierInputs();
@@ -5390,9 +5392,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (PCK_VALUES.includes(pckSel.value)) pc.routing = pckSel.value; else delete pc.routing;
             if (Object.keys(pc).length === 0) delete d.promptCache; else d.promptCache = pc;
         }));
-        // #5403: watermark fastpath grey-rollout switch — maps 1:1 onto
-        // rollout.features.pluginFullResendWatermark (default follows the
-        // baked percent; on/off pin it per install). salt/base untouched.
+        // Preserve existing overrides for older installations. This server
+        // has no watermark decoder, so never offer the key on a fresh draft.
         const WM_VALUES = ["default", "on", "off"];
         const wmSel = document.createElement("select");
         wmSel.className = "field-input mono";

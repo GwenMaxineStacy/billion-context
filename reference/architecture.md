@@ -34,7 +34,7 @@ billion-context/
 │   │   ├── prepare-google.ts     #   Gemini request preparation incl. :countTokens twin (#1440)
 │   │   ├── prepare-helpers.ts    #   Shared per-wire prepare/compress/policy helpers extracted from server.ts
 │   │   ├── prepare-openai.ts     #   OpenAI chat request preparation (#1440)
-│   │   ├── prepare-responses.ts  #   Responses request preparation + codex compact/prompt-cache helpers (#1440)
+│   │   ├── prepare-responses.ts  #   Responses preparation, verified WS appends, Codex compaction and prompt caching
 │   │   ├── relay.ts             #   Upstream relay zone: forward() + fake-completion recovery (#1440 P2 cut 4)
 │   │   ├── rejection-diagnostics.ts #   Bounded terminal-cause diagnostic for a relayed upstream rejection: one nested attempts[].details.error.message, scrubbed + bounded, appended to the relay log line (#4452)
 │   │   ├── request-cost.ts       #   Per-request local-cost line (outbound measured at the real wire body) + #5408 heartbeat + wall-clock slow-session advisory, facts only (#903/#4528/#5744)
@@ -200,12 +200,12 @@ billion-context/
 │   │   ├── schema.ts             #   Unified storage schema DDL + migrations (v12)
 │   │   ├── schema-v2.ts          #   Pure-SQLite v2 12-table STRICT schema DDL + 7 FK child indexes + optimal PRAGMAs
 │   │   ├── session-repository.ts #   Deep Session persistence repository over SQLite v2 (auto v1->v2 migration, native AES-256-GCM, single-query LEFT JOIN hydration, per-row affinity)
-│   │   ├── shadow.ts             #   Unified-storage sidecar: shadow double-write / full read flip
+│   │   ├── shadow.ts             #   Unified writes, read projection, folded-tail and media verification
 │   │   ├── slim.ts               #   Slim CCR envelope (envelope-only column, CAS-served originals) + row-backed kstate split (#6785 steps 6/8)
 │   │   ├── snap.ts               #   Snapshot-plane storage primitives: l1_world stage-0 ledger, fold_journal rows, egress_snapshot cache (#5874 v2)
 │   │   ├── sqlite-errors.ts      #   Corruption-shaped SQLite error classification + win32 open hints (#5108)
 │   │   ├── store.ts              #   UnifiedStore: index.db (WAL) + content blobs, one txn per mutation
-│   │   └── writer-presence.ts    #   Per-open v1 writer claims and exclusive maintenance for repair and migration
+│   │   └── writer-presence.ts    #   Shared and private v1 handle lifetime, peer checks and offline claims
 │   ├── transport/                # Decoupled streaming transport primitives (zero compression imports)
 │   │   ├── response-sink.ts      #   Unified ResponseSink composing Watchdog -> Keepalive -> V1Framer -> HTTP (zero res.write monkey-patches)
 │   │   └── stream-passthrough.ts #   Pure zero-compression streaming pump (pipeReadableToResponse)

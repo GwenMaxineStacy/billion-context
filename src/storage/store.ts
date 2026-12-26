@@ -663,7 +663,7 @@ export class UnifiedStore {
     private pendingWalTickIngest = 0;
     private lastWalCheckpointAt = 0;
     private closed = false;
-    private releaseWriter?: () => void;
+    private releaseWriter?: ReturnType<typeof claimV1>;
     /** #5744: last periodic checkpoint result (plus its wall time) for the
      * slow-ingest warn line — lets an operator attribute a stall spike to a
      * checkpoint burst instead of guessing. Null until the first tick. */
@@ -1242,7 +1242,10 @@ export class UnifiedStore {
                 /* best-effort: a missing or unreadable lock needs no cleanup; a stale one is taken over at next open */
             }
         }
-        this.releaseWriter?.();
+        // #8167 retains a writable shared handle until process exit. Its
+        // per-open claim must live just as long, even after the compatibility
+        // lock is removed. The next opener reaps claims of dead processes.
+        if (!this.sharedTopology) this.releaseWriter?.();
     }
 
     /** #4175: the live foreign pid seen holding <db>.lock at open, or null. */
@@ -1255,6 +1258,7 @@ export class UnifiedStore {
         if (this.foreignLockHolder !== null && processAlive(this.foreignLockHolder.pid)) {
             return this.foreignLockHolder.pid;
         }
+        if (this.releaseWriter) return this.releaseWriter.otherWriter();
         return liveWriterPid(this.dbPath, process.pid);
     }
 
@@ -4404,7 +4408,11 @@ export class UnifiedStore {
 
     private assertFullVacuumAllowed(): void {
         const writer = this.activeForeignWriter();
+        if (writer === process.pid) {
+            throw new Error('[#4612] full VACUUM refused: this process has another writer open. Close the other handle or use vacuum:"incremental".');
+        }
         if (writer !== null) {
+            if (writer === process.pid) throw new Error(`[#4612] full VACUUM refused: another open writer in this process (pid ${writer}). Close the other handle or use vacuum:"incremental".`);
             throw new Error(`[#4612] full VACUUM refused: another process (pid ${writer}) is actively writing this database. Stop the other process and retry, or use vacuum:"incremental".`);
         }
     }

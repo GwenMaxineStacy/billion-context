@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { responsesToCoreWithToolImages, coreToResponsesWithToolImages } from "../src/responses-tool-output.js";
+import { judgeInboundOutbound } from "../src/invariant-judge.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -235,6 +236,23 @@ test("items walker (responses steady path): shrinks + inserts input_text note af
     assert.equal(out[0].content.length, 3);
     assert.equal(out[0].content[2].type, "input_text");
     assert.match(String(out[0].content[2].text), /^\[bili\]\[resized\] 本图已降采样\/downsampled:/);
+});
+
+test("judge compares live image slots even when a sibling was legitimately resized", async () => {
+    for (const tool of [true, false]) {
+        const parts = [responseImage(BIG.b64), responseImage(SMALL.b64)];
+        const input = tool ? [{ type: "function_call_output", call_id: "out", output: parts }]
+            : [{ type: "message", role: "user", content: parts }];
+        const after = await applyImageRescaleItems(input, ctxFor("judge-" + tool).ctx) as typeof input;
+        const entry = responsesToCoreWithToolImages({ input }).msgs;
+        const verdict = () => judgeInboundOutbound(entry, responsesToCoreWithToolImages({ input: after }).msgs, { renderTailStart: 0 });
+        assert.ok(verdict().ok, JSON.stringify(verdict().violations));
+        const item = after[0]!;
+        const visible = "output" in item ? item.output : item.content;
+        assert.equal(visible.length, 3);
+        visible[2] = responseImage("Yg==");
+        assert.equal(verdict().ok, false);
+    }
 });
 
 test("items walker exemption: output answering acp_read_original_image passes verbatim", async () => {

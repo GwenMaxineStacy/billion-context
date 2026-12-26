@@ -1,4 +1,6 @@
 import { ToolExchanges } from "./tool-pairs.js";
+import { RETRIEVED_ID_PREFIX, isRetrievedMessage } from "./prune.js";
+export { RETRIEVED_ID_PREFIX, isRetrievedMessage };
 import { hasGoogleSignature } from "./wire/bili-message.js";
 import type {
   CcrConfig,
@@ -71,10 +73,6 @@ export function resolveCcrConfig(config: Config): CcrConfig {
  *  (ID-reference wins over distill); recognition is via the STRICT parser
  *  below, never a substring scan (billion-context#1456). */
 export const STORED_PLACEHOLDER_MARKER = "[acp-stored";
-
-/** Reserved id prefix for ephemeral retrieval injections (mirrors
- *  acp_summary_): no ref is ever assigned, fold-space collection skips them. */
-export const RETRIEVED_ID_PREFIX = "acp_retrieved_";
 
 const KIND_LABELS: Record<string, string> = {
   bash: "shell output",
@@ -268,16 +266,6 @@ export function isStoredPlaceholderText(text: string): boolean {
 
 export function retrievedMessageId(ref: string): string {
   return RETRIEVED_ID_PREFIX + ref;
-}
-
-export function isRetrievedMessage(message: CoreMessage): boolean {
-  // "system" is still accepted: injections persisted before they moved to
-  // the user role may round-trip.
-  return (
-    message.id.startsWith(RETRIEVED_ID_PREFIX) &&
-    (message.role === "user" || message.role === "system") &&
-    message.contentType === "text"
-  );
 }
 
 const RETRIEVED_DATA_NOTICE =
