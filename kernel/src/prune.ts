@@ -192,6 +192,7 @@ export function prune(
   const anchors = inject
     ? collectSummaryAnchors(
         state,
+        messages,
         baseIndexById,
         summaryIndexById,
         options.headSummaryAnchors
@@ -251,6 +252,7 @@ interface SummaryAnchor {
 
 function collectSummaryAnchors(
   state: CompressionState,
+  messages: CoreMessage[],
   baseIndexById: Map<string, number>,
   summaryIndexById: Map<string, number>,
   fallbackIndex: number,
@@ -306,6 +308,19 @@ function collectSummaryAnchors(
       const index = baseIndexById.get(baseIdOf(id));
       if (index !== undefined && (earliest === null || index < earliest)) {
         earliest = index;
+      }
+    }
+    // Positional fallback (#4316): when id churn leaves no raw anchor id in
+    // `baseIndexById` yet the block carries a `startSeq`, anchor at the first
+    // message whose `ledgerSeq >= block.startSeq` so chronological order and
+    // prefix cache stay pinned instead of jumping to `lastUserIndex`.
+    if (earliest === null && typeof block.startSeq === "number") {
+      for (let i = 0; i < messages.length; i++) {
+        const seq = messages[i]?.ledgerSeq;
+        if (typeof seq === "number" && seq >= block.startSeq) {
+          earliest = i;
+          break;
+        }
       }
     }
     anchors.push({

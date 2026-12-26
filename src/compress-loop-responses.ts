@@ -243,7 +243,7 @@ export async function compressLoopResponsesJson(
                 const msgs = responsesToCore(calibrationBody as unknown as ResponsesRequestBody).msgs;
                 noteCalibrationPair(ctx.session, {
                     estimate: estimateCoreMessages(msgs) + estimateWireOverhead("responses", roundBody),
-                    imageTokens: imageTokensInParsedBody("responses", calibrationBody),
+                    imageTokens: imageTokensInParsedBody("responses", calibrationBody, "pixels"),
                     origin: ctx.upstreamOrigin,
                     model: typeof calibrationBody.model === "string" && calibrationBody.model !== "" ? calibrationBody.model : undefined,
                 });

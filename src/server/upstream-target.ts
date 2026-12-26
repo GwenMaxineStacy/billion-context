@@ -37,7 +37,7 @@ import { isLoopbackAddress, type WireProtocol } from "../util.js";
 import { estimateWireOverhead } from "./budget.js";
 import { BILI_HOP_HEADER } from "./context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./headers.js";
-import { imageReserveFor, inboundResignCredential, type Prepared } from "./prepare-helpers.js";
+import { imagePriorTokensFor, imageReserveFor, inboundResignCredential, type Prepared } from "./prepare-helpers.js";
 
 export const DOOMED_PROBE_BYTES_PER_TOKEN = 7.5;
 export const DOOMED_PROBE_ABSOLUTE_BYTES = 2_000_000;
@@ -240,6 +240,9 @@ interface OutboundContextEstimates {
     upperBound: number;
     textOverhead: number;
     imageTokens: number;
+    /** Stable non-EMA image prior (used by adjacent-turn delta calibration so
+     *  consecutive identical-image turns match even while learnedImageCosts updates). */
+    imagePriorTokens: number;
 }
 
 export function outboundContextEstimates(
@@ -263,17 +266,23 @@ export function outboundContextEstimates(
         try { project(JSON.parse(wireBody)); } catch { /* preserve prepared projection */ }
         raw = wireBody;
     } else if (parsed !== null) {
-        try { project(parsed); } catch { /* preserve prepared projection */ }
+        // Avoid redundant full wire→core re-projection when `parsed` is the exact
+        // object prepare already built into `prepared.processedMessages`.
+        if (parsed !== prepared.parsedBody || prepared.processedMessages.length === 0) {
+            try { project(parsed); } catch { /* preserve prepared projection */ }
+        }
         raw = parsed;
     } else {
         raw = "";
     }
     const overhead = estimateWireOverhead(prepared.protocol, raw);
     const imageTokens = imageReserveFor(prepared.session, prepared.protocol, raw, opts, upstream);
+    const imagePriorTokens = imagePriorTokensFor(prepared.protocol, raw, opts, upstream);
     return {
         upperBound: estimateCoreMessagesUpper(msgs) + overhead + imageTokens,
         textOverhead: estimateCoreMessages(msgs) + overhead,
         imageTokens,
+        imagePriorTokens,
     };
 }
 

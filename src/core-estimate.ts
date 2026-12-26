@@ -135,7 +135,14 @@ export function estimateRawBodyBreakdown(parsed: unknown): RawBodyBreakdown {
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
             if (isNonModelTopLevelKey(k)) continue;
-            const bucket = k === "messages" ? 0 : k === "tools" ? 1 : k === "system" ? 2 : 3;
+            const bucket =
+                k === "messages" || k === "input" || k === "contents"
+                    ? 0
+                    : k === "tools"
+                      ? 1
+                      : k === "system" || k === "instructions" || k === "systemInstruction"
+                        ? 2
+                        : 3;
             pending.push([v, k, bucket]);
         }
     } else {

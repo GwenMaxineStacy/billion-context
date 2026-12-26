@@ -37,24 +37,38 @@ export function _resetSlowSessionWarnedForTest(): void {
     SLOW_SESSION_WARNED.clear();
 }
 
-export function logRequestCost(log: (level: string, msg: string) => void, sessionId: string, msgs: number | null, inboundBytes: number, t0: number, outbound?: string | Buffer): void {
+export function logRequestCost(
+    log: (level: string, msg: string) => void,
+    sessionId: string,
+    msgs: number | null,
+    inboundBytes: number,
+    t0: number,
+    outbound?: string | Buffer,
+    details?: { estTokens?: number; preflightMs?: number },
+): void {
     const ms = Math.max(0, Math.round(performance.now() - t0));
+    const preflightMs = details?.preflightMs !== undefined && details.preflightMs > 0 ? Math.round(details.preflightMs) : 0;
+    const cpuMs = Math.max(0, ms - preflightMs);
     const outboundField = outbound !== undefined ? `, outbound=${formatBytes(Buffer.byteLength(outbound))}` : "";
+    const preflightField = preflightMs > 0 ? `, preflight=${preflightMs}ms, cpu=${cpuMs}ms` : "";
     const view = currentFetchTransport() ? ", view=ws-expanded" : "";
-    log("info", `[${sessionId}] request: ${msgs ?? "?"} msgs, inbound=${formatBytes(inboundBytes)}${outboundField}, local=${ms}ms${view}`);
+    log("info", `[${sessionId}] request: ${msgs ?? "?"} msgs, inbound=${formatBytes(inboundBytes)}${outboundField}, local=${ms}ms${preflightField}${view}`);
     // #5408: this line is THE observation point — a hot-at-attach session that
     // never produces one is silent compression loss (the incident signature).
     noteRequest(sessionId);
-    if (ms > SLOW_SESSION_MS_WARN && !SLOW_SESSION_WARNED.has(sessionId)) {
-        SLOW_SESSION_WARNED.set(sessionId, ms);
+    if (cpuMs > SLOW_SESSION_MS_WARN && !SLOW_SESSION_WARNED.has(sessionId)) {
+        SLOW_SESSION_WARNED.set(sessionId, cpuMs);
         while (SLOW_SESSION_WARNED.size > MAX_SLOW_SESSION_WARNED) {
             const oldest = SLOW_SESSION_WARNED.keys().next().value;
             if (oldest === undefined) break;
             SLOW_SESSION_WARNED.delete(oldest);
         }
-        // bytes/4 is the repo-wide optimistic token floor (same caliber as the
-        // oversize gates) — labeled est because JSON overhead skews it high.
-        const estTok = Math.round(inboundBytes / 4);
-        log("warn", `[${sessionId}] slow-session: ${msgs ?? "?"} msgs / inbound=${formatBytes(inboundBytes)} (~${estTok} est tok) took local=${ms}ms — past the ${SLOW_SESSION_MS_WARN}ms wall-clock budget (#5744); measured facts only, cause not attributed — not evidence of event-loop starvation (#4528); the session has grown large — consider \`bili sessions rm ${sessionId}\` (#5907)`);
+        // Prefer media-aware prompt token estimate when already computed; fall
+        // back to bytes/4 only for unparsed passthrough bodies so inline base64
+        // images are never reported as tens of millions of text tokens.
+        const estTok = details?.estTokens !== undefined && Number.isFinite(details.estTokens) && details.estTokens > 0
+            ? Math.round(details.estTokens)
+            : Math.round(inboundBytes / 4);
+        log("warn", `[${sessionId}] slow-session: ${msgs ?? "?"} msgs / inbound=${formatBytes(inboundBytes)} (~${estTok} est tok) took local=${cpuMs}ms${preflightField} — past the ${SLOW_SESSION_MS_WARN}ms wall-clock budget (#5744); measured facts only, cause not attributed — not evidence of event-loop starvation (#4528); the session has grown large — consider \`bili sessions rm ${sessionId}\` (#5907)`);
     }
 }

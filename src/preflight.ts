@@ -333,6 +333,15 @@ export interface PreflightDeps {
      *  state mutations (`processTurn`, `applyRanges`, tier-distill commit),
      *  keeping the session lock released across slow remote summarization HTTP I/O. */
     withStateLock?: <T>(fn: () => T | Promise<T>) => Promise<T>;
+    /** Already-folded entry text+overhead estimate from `prepared.processedMessages`
+     *  so entry overshoot and coverage gates judge the live folded view rather
+     *  than raw unfolded `originalMessages`. */
+    entryTextEstimate?: number;
+    /** True when the caller is in `#1800` image-arbitration mode (text fits the
+     *  window, no upstream overflow evidence, only the estimated image reserve
+     *  crosses the window). In this mode `#1841` futility compares foldable text
+     *  against a text-channel goal rather than the unfoldable image deficit. */
+    imageArbitration?: boolean;
     /** Pre-resolved message-timestamp flag for `applyRanges` receipts. */
     messageTimestamps?: boolean;
 }
@@ -415,6 +424,10 @@ export interface PreflightResult {
     /** 循环因窗口仍溢出或客户端取消而停止的原因。
      *  即使压缩后的内容已能放入窗口，也必须保留取消状态。 */
     failure?: PreflightFailure;
+    /** Final view-vs-wire correction applied during this pass (`#5974`), so
+     *  the caller compares post-fold reconstructions against the same corrected
+     *  scale without double-counting Pass 1's own correction as new divergence. */
+    finalViewDeltaCorrection?: number;
     /** #2662: external-chain dispatch telemetry, present only when a chain
      *  ran; calls > 0 && attempts === 0 = pool dropped every batch before
      *  dispatch (congestion, not provider failure). */
@@ -1362,13 +1375,30 @@ function filterUnseenTrailingMediaRanges<T extends { startRef: string; endRef: s
         }
     }
     if (firstUnseenMediaIdx < 0) return [...ranges];
-    const { refToIdx } = refMaps(messages as CoreMessage[], state);
-    return ranges.filter((r) => {
+    const { refToIdx, idxToRef } = refMaps(messages as CoreMessage[], state);
+    const out: T[] = [];
+    for (const r of ranges) {
         const si = refToIdx.get(r.startRef);
         const ei = refToIdx.get(r.endRef);
-        if (si === undefined || ei === undefined || si > ei) return true;
-        return ei < firstUnseenMediaIdx;
-    });
+        if (si === undefined || ei === undefined || si > ei) {
+            out.push(r);
+            continue;
+        }
+        if (ei < firstUnseenMediaIdx) {
+            out.push(r);
+            continue;
+        }
+        // Range overlaps unseen trailing media: clamp endRef strictly before
+        // firstUnseenMediaIdx instead of dropping the whole historical span.
+        if (si >= firstUnseenMediaIdx) continue;
+        let clampedEndIdx = firstUnseenMediaIdx - 1;
+        while (clampedEndIdx >= si && !idxToRef.has(clampedEndIdx)) clampedEndIdx -= 1;
+        if (clampedEndIdx < si) continue;
+        const clampedEndRef = idxToRef.get(clampedEndIdx);
+        if (!clampedEndRef) continue;
+        out.push({ ...r, endRef: clampedEndRef });
+    }
+    return out;
 }
 
 function relaxedConfig(config: Config): Config {
@@ -1728,11 +1758,15 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     const freshHalvedSpans = new Map<string, Array<{ startRef: string; endRef: string }>>();
     let rangesRemaining = 0;
     // #1933 F3: scale the depth budgets with the entry overshoot (coverage-bound
-    // note atop the file). A raised budget is only a ceiling — well-behaved
-    // payloads exit early exactly as before; only genuinely huge payloads burn
-    // toward it before the fail-fast reports how far it ran out.
-    const entryLocal = (baselineKnown ? estimateCoreMessages(messages) : estimateCoreMessagesUpper(messages)) + imageReserve + wireOverhead;
-    const entryTokens = Math.max(baselineKnown ? deps.session.stats.lastInputTokens : 0, entryLocal);
+    // note atop the file). When the caller supplies `entryTextEstimate` (measured
+    // on the already-folded `prepared.processedMessages`), use it instead of raw
+    // unfolded `originalMessages` so established folded sessions never misread
+    // already-folded history as a multi-fold overshoot or trip 19.2x exhaustion.
+    const entryLocalRaw = deps.entryTextEstimate !== undefined
+        ? (baselineKnown ? calibrateFoldMass(deps.entryTextEstimate) : estimateCoreMessagesUpper(messages) + wireOverhead) + imageReserve
+        : (baselineKnown ? calibrateFoldMass(estimateCoreMessages(messages) + wireOverhead) : estimateCoreMessagesUpper(messages) + wireOverhead) + imageReserve;
+    const entryLocal = Math.round(entryLocalRaw);
+    const entryTokens = Math.round(Math.max(baselineKnown ? deps.session.stats.lastInputTokens : 0, entryLocal));
     const overshootRatio = limit > 0 && entryTokens > 0 ? entryTokens / limit : 1;
     const summaryBudget = Math.min(MAX_SUMMARY_CALLS_PER_PREFLIGHT * 2, Math.max(MAX_SUMMARY_CALLS_PER_PREFLIGHT, Math.ceil(MAX_SUMMARY_CALLS_PER_PREFLIGHT * overshootRatio)));
     const roundBudget = Math.min(MAX_PREFLIGHT_ROUNDS * 2, Math.max(MAX_PREFLIGHT_ROUNDS, Math.ceil(MAX_PREFLIGHT_ROUNDS * overshootRatio)));
@@ -1754,25 +1788,31 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     const emergencyOvershoot = entryOvershoot > EMERGENCY_FOLD_COVERAGE;
     const emergencyFold = emergencyOvershoot && preflightEmergencyDigestEnabled();
     const effectiveRoundCap = emergencyFold ? EMERGENCY_ROUND_CAP : roundBudget;
-    // Fresh-session parallel fold gate (owner decision 2026-11-22): a session
-    // that has NEVER been forwarded (no usage sample ever landed —
-    // lastInputTokens <= 0; stats.requests is already 1 here because the
-    // prepare lanes count this request before preflight runs) AND has never
-    // landed a fold (zero blocks) resends raw history verbatim, so no
-    // compression blocks can be "lost" and folding is pure gain. Existing
-    // sessions keep the serial walk byte-identically: a large payload there
-    // may indicate LOST folds, and the owner's rule for that case is to
-    // diagnose (warn), not to spend tokens folding. The blocks clause is what
-    // actually enforces that: the two look-alikes of "fresh" both carry
-    // active blocks — long-folded sessions whose settle resets lastInputTokens
-    // to 0 (cache-ledger credit floor) and adopted anonymous forks that
-    // inherit blocks but intentionally not stats (fork-adoption).
-    const freshParallelFold = !baselineKnown && !emergencyFold
+    // Fresh-session parallel fold gate (owner decision 2026-11-22) + large-window
+    // overshoot parallelization:
+    //  1. Unknown-baseline fresh sessions (no usage sample, 0 blocks) keep the
+    //     original concurrent K=2 char-regime fold from round 1.
+    //  2. Identified large-window sessions (limit >= 100K, entry >= 250K,
+    //     overshoot >= 1.5x, no external summary chain) parallelize K=2..3
+    //     disjoint spans starting on round 2 (after round 1 runs the sequential
+    //     probe so #663 model capabilities, #726 empty-summary, #2309, and #5974
+    //     invariants settle cleanly).
+    const parallelFoldsCap = limit >= 100_000 ? 3 : FRESH_PARALLEL_FOLDS;
+    const isFreshUnknownBaseline = !baselineKnown && !emergencyFold
         && deps.session.stats.lastInputTokens <= 0
         && deps.session.state.blocks.length === 0
         && entryLocal <= FRESH_PARALLEL_FOLD_MAX_CHARS;
-    if (freshParallelFold) {
+    const largeWindowParallelEligible = baselineKnown && !emergencyFold
+        && !deps.externalSummary
+        && limit >= 100_000
+        && entryLocal >= 250_000
+        && overshootRatio >= 1.5
+        && entryLocal <= FRESH_PARALLEL_FOLD_MAX_CHARS;
+    const freshParallelFold = isFreshUnknownBaseline || largeWindowParallelEligible;
+    if (isFreshUnknownBaseline) {
         deps.log("info", `[preflight] fresh-session parallel fold armed: ~${entryLocal} chars of verbatim history (≤ ${FRESH_PARALLEL_FOLD_MAX_CHARS} bound), ${FRESH_PARALLEL_FOLDS} concurrent in-model summarization call(s) per round instead of one serial fold`);
+    } else if (largeWindowParallelEligible) {
+        deps.log("info", `[preflight] large-window parallel fold armed (overshoot ~${overshootRatio.toFixed(1)}x): ~${entryLocal} tok, up to ${parallelFoldsCap} concurrent in-model summarization call(s) per round after round 1`);
     }
     // #2383 default-off consequence: beyond the coverage bound with the
     // digest regime DISABLED, the LLM path cannot converge here — and it
@@ -2244,8 +2284,13 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             }, 0);
             let potential = resolvableMass(ranges);
             // #5974: corrected scale — the blind view understates the outbound body by viewDeltaCorrection.
-            const deficit = result.payloadEstimate + viewDeltaCorrection - limit;
-            if (potential > 0 && deficit > 0 && imageSavingBound(ranges, turn.messages) === 0 && calibrateFoldMass(potential) * FUTILITY_SLACK < deficit) {
+            // #1800 image arbitration: when text already fits the window and only
+            // an unverified image reserve crosses the limit, do NOT compare foldable
+            // text against the unfoldable image deficit (that caused 0 folds).
+            const deficit = deps.imageArbitration
+                ? Math.max(0, Math.round(roundText + viewDeltaCorrection - Math.floor(limit * 0.5)))
+                : Math.round(result.payloadEstimate + viewDeltaCorrection - limit);
+            if (potential > 0 && deficit > 0 && !deps.imageArbitration && imageSavingBound(ranges, turn.messages) === 0 && calibrateFoldMass(potential) * FUTILITY_SLACK < deficit) {
                 if (!relaxed) {
                     // The soft-protected recent zone is not in `ranges` yet; #330
                     // makes it foldable on relax. Probe the relaxed view (CPU-only,
@@ -2370,8 +2415,17 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         const coalesced = !emergencyFold && !deps.externalSummary
             ? coalescePreflightRanges(ranges, messages, deps.session.state, {
                 zoneBoundaryRefNum: zoneBoundary,
-                maxBatchTokens: Math.min(48_000, Math.max(8_000, Math.floor(limit * 0.35))),
-                maxBatchChars: Math.min(180_000, Math.max(32_000, Math.floor(limit * 1.4))),
+                ...(limit >= 100_000
+                    ? {
+                        minRangesToCoalesce: 4,
+                        smallRangeMaxTokens: 16_000,
+                        maxBatchTokens: Math.min(96_000, Math.floor(limit * 0.45)),
+                        maxBatchChars: Math.min(384_000, Math.floor(limit * 1.8)),
+                    }
+                    : {
+                        maxBatchTokens: Math.min(48_000, Math.max(8_000, Math.floor(limit * 0.35))),
+                        maxBatchChars: Math.min(180_000, Math.max(32_000, Math.floor(limit * 1.4))),
+                    }),
             })
             : { ranges, mergedCount: 0 };
         if (coalesced.mergedCount > 0) {
@@ -2655,7 +2709,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // configured; this is the in-model path for FRESH sessions, where
             // the serial walk below would pay N sequential 15-40s ladder
             // rounds to fold a megabytes-of-raw-history first resend:
-            if (!batchPlan && freshParallelFold && !(probeGated && probeDead)) {
+            if (!batchPlan && (isFreshUnknownBaseline || (largeWindowParallelEligible && round > 0)) && !(probeGated && probeDead)) {
                     type FreshNomination = {
                         skipKey: string;
                         startRef: string;
@@ -2677,7 +2731,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     };
                     const freshNoms: FreshNomination[] = [];
                     let freshReservedCalls = 0;
-                    for (let oi = 0; oi < ordered.length && freshNoms.length < FRESH_PARALLEL_FOLDS; oi++) {
+                    for (let oi = 0; oi < ordered.length && freshNoms.length < parallelFoldsCap; oi++) {
                         const range = ordered[oi];
                         const skipKey = `${range.startRef}:${range.endRef}`;
                         if (skipSet.has(skipKey)) continue;
@@ -2734,6 +2788,10 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         if (bStart === undefined || bEnd === undefined || !startRef || !endRef) {
                             deps.log("warn", `[preflight] dropping span ${span[0]}..${span[1]} of range ${skipKey}: no message carries a usable ref (protected or unreferenced)`);
                             noteSkip(`${skipKey}: span ${span[0]}..${span[1]} has no usable ref boundary`);
+                            continue;
+                        }
+                        // Ensure concurrent nominations cover strictly disjoint message index intervals.
+                        if (freshNoms.some((prev) => !(bEnd < prev.spanIdx[0] || bStart > prev.spanIdx[1]))) {
                             continue;
                         }
                         // #1001: refs are not monotonic with position after a
@@ -2810,10 +2868,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                             continue;
                         }
                         const chunks = splitSummaryContent(content, budget, countText);
-                        // Char regime only here (freshParallelFold ⇒ !baselineKnown):
-                        // the net-shrink bound's units are the folded span's raw
-                        // char mass, matching the post-fold accounting in commitFold.
-                        const spanUnits = coveredMessageChars(messages, planned.effectiveMessageIds);
+                        // Units match the post-fold accounting of the active regime
+                        // (token regime when baselineKnown, raw chars otherwise).
+                        const spanUnits = baselineKnown
+                            ? planned.compressedTokens
+                            : coveredMessageChars(messages, planned.effectiveMessageIds);
                         // Reserve the calls before dispatching (same discipline as
                         // the external batch lane above):
                         if (summaryCalls + freshReservedCalls + chunks.length > summaryBudget) break;
@@ -3042,9 +3101,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     if (si !== undefined && ei !== undefined && si <= ei) remaining += rj.tokens;
                 }
                 // #5974: corrected scale — keep parity with the pre-walk gate above (the blind view understates the outbound body by viewDeltaCorrection).
-                const deficit = result.payloadEstimate + viewDeltaCorrection - limit;
+                const deficit = Math.round(result.payloadEstimate + viewDeltaCorrection - limit);
                 const remainingRanges = ordered.slice(oi).filter(r => !skipSet.has(`${r.startRef}:${r.endRef}`));
-                if (remaining > 0 && deficit > 0 && imageSavingBound(remainingRanges, turn.messages) === 0 && calibrateFoldMass(remaining) * FUTILITY_SLACK < deficit) {
+                if (remaining > 0 && deficit > 0 && !deps.imageArbitration && imageSavingBound(remainingRanges, turn.messages) === 0 && calibrateFoldMass(remaining) * FUTILITY_SLACK < deficit) {
                     futileBail = true;
                     bailRemaining = calibrateFoldMass(remaining);
                     bailDeficit = deficit;
@@ -3508,6 +3567,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // #3146: both regimes judge fit on the calibrated CJK-aware estimate — the
     // char-count upper bound was the trigger arm, never the reject-forward gate.
     // #5974: corrected scale — fitsWindow must reflect the predicted OUTBOUND size, not just the blind view.
+    result.finalViewDeltaCorrection = Math.round(viewDeltaCorrection);
     result.fitsWindow = result.payloadEstimate + viewDeltaCorrection < limit;
     if (deps.externalSummary !== undefined) {
         result.externalDispatch = { calls: deps.externalSummary.stats.calls, attempts: deps.externalSummary.stats.attempts };

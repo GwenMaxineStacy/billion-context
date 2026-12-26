@@ -45,9 +45,10 @@ function longInput() {
         // #3298: repeat(235) kept ~700 est-tokens of margin under the 10k window
         // after the preflight fold — repeat(250) was knife-edge against the
         // injected system-prompt size and flipped the #330 soft-zone relaxation.
-        // The when-not-to-compress gate section (~+450 est-tokens on every
-        // prompt) ate most of that margin, so repeat(215) re-establishes it.
-        input.push({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(215) });
+        // The when-not-to-compress gate section (~+450 est-tokens) and subsequent
+        // Responses tool schema additions pushed repeat(215) 14 tokens over 10k
+        // after 2 folds (10014 vs 10000); repeat(200) re-establishes the margin.
+        input.push({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(200) });
     }
     return input;
 }

@@ -37,8 +37,8 @@ import {
 import { recordConflict } from "../conflict-watch.js";
 import { estimateCoreMessagesUpper } from "../core-estimate.js";
 import {
-    countImagesInParsedBody,
-    countImagesInRawBody,
+    countVisualImagesInParsedBody,
+    countVisualImagesInRawBody,
     imageTokensInParsedBody,
     imageTokensInRawBody,
     resolveImageBilling,
@@ -165,8 +165,7 @@ export function inboundResignCredential(
     return decodeApigCredential(encoded);
 }
 
-export function imageReserveFor(
-    session: Session,
+export function imagePriorTokensFor(
     protocol: "anthropic" | "openai" | "responses" | "google",
     body: unknown,
     opts: ProxyOptions,
@@ -175,13 +174,41 @@ export function imageReserveFor(
     const billing = imageBillingFor(opts, upstreamUrl);
     const cap = imageTokenCapFor(opts, upstreamUrl);
     const raw = typeof body === "string" || Buffer.isBuffer(body);
+    return raw
+        ? imageTokensInRawBody(protocol, body as string | Buffer, billing, cap)
+        : imageTokensInParsedBody(protocol, body, billing, cap);
+}
+
+export function imageReserveFor(
+    session: Session,
+    protocol: "anthropic" | "openai" | "responses" | "google",
+    body: unknown,
+    opts: ProxyOptions,
+    upstreamUrl: string | undefined,
+    model?: string,
+): number {
+    const billing = imageBillingFor(opts, upstreamUrl);
+    const cap = imageTokenCapFor(opts, upstreamUrl);
+    const raw = typeof body === "string" || Buffer.isBuffer(body);
     const prior = raw
         ? imageTokensInRawBody(protocol, body as string | Buffer, billing, cap)
         : imageTokensInParsedBody(protocol, body, billing, cap);
     if (prior <= 0) return prior;
-    const nImages = raw ? countImagesInRawBody(protocol, body as string | Buffer) : countImagesInParsedBody(protocol, body);
+    // Align consume side with training (`countVisualImagesIn*Body`): opaque
+    // non-image parts (redacted_thinking, files, custom JSON) must never be
+    // multiplied by the visual per-image EMA.
+    const nImages = raw
+        ? countVisualImagesInRawBody(protocol, body as string | Buffer)
+        : countVisualImagesInParsedBody(protocol, body);
     if (nImages <= 0) return prior;
-    return learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap, prior) ?? prior;
+    const bodyModel = !raw && body && typeof body === "object" && typeof (body as { model?: unknown }).model === "string"
+        ? (body as { model: string }).model
+        : undefined;
+    const effectiveModel =
+        (typeof model === "string" && model.length > 0 ? model : undefined)
+        ?? (bodyModel && bodyModel.length > 0 ? bodyModel : undefined)
+        ?? (typeof session.metadata?.lastModel === "string" && session.metadata.lastModel.length > 0 ? session.metadata.lastModel : undefined);
+    return learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap, prior, effectiveModel) ?? prior;
 }
 
 class BoundedWarnSet extends Set<string> {

@@ -177,7 +177,7 @@ export async function compressLoopAnthropicJson(
                 const msgs = anthropicToCore(calibrationBody as unknown as AnthropicRequestBody).msgs;
                 noteCalibrationPair(session, {
                     estimate: estimateCoreMessages(msgs) + estimateWireOverhead("anthropic", roundBody),
-                    imageTokens: imageTokensInParsedBody("anthropic", calibrationBody),
+                    imageTokens: imageTokensInParsedBody("anthropic", calibrationBody, "pixels"),
                     origin: options.upstreamOrigin,
                     model: typeof calibrationBody.model === "string" && calibrationBody.model !== "" ? calibrationBody.model : undefined,
                 });

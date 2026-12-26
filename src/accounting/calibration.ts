@@ -21,7 +21,7 @@ export const CALIBRATION_SAMPLE_WINDOW = 3;
 const CALIBRATION_CONSISTENCY_RATIO = 2;
 
 export interface LearnedImageCostEntry {
-    /** EMA of observed billed tokens per image for this host. */
+    /** EMA of observed billed tokens per image for this host (and model). */
     cost: number;
     /** Samples absorbed into the EMA. */
     seen: number;
@@ -29,6 +29,10 @@ export interface LearnedImageCostEntry {
     ts: number;
     /** `${billing}:${cap}` fingerprint captured with the sample. */
     fp: string;
+    /** Model active when this EMA was learned (prevents cross-model poisoning
+     *  behind shared relay gateways while keeping `learnedImageCosts[host]`
+     *  backward-compatible). */
+    model?: string;
 }
 
 export interface ForwardedImageFacts {
@@ -38,6 +42,12 @@ export interface ForwardedImageFacts {
     textSide: number;
     host: string;
     fp: string;
+    /** Optional model identifier so models behind a shared relay host never cross-poison each other. */
+    model?: string;
+}
+
+function imageCostKey(host: string, model?: string): string {
+    return typeof model === "string" && model.length > 0 ? `${host}::${model}` : host;
 }
 
 export interface CalibrationPair {
@@ -226,23 +236,69 @@ export function settleImageLearningFromFacts(
     upstreamOrigin?: string,
 ): void {
     if (!facts || facts.nImages <= 0 || billedTotal <= 0) return;
-    const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
+    const effectiveModel =
+        typeof facts.model === "string" && facts.model.length > 0
+            ? facts.model
+            : typeof session.metadata?.lastModel === "string" && session.metadata.lastModel.length > 0
+              ? session.metadata.lastModel
+              : undefined;
+    const kFactor = currentCalibrationFactor(session.stats, effectiveModel);
     const calibratedTextSide = applyEstimateCalibration(
         facts.textSide,
         kFactor,
         session.stats.calibratedEstimateOrigin,
         normalizeUpstreamOrigin(upstreamOrigin),
     );
+    const modelKey = imageCostKey(facts.host, effectiveModel);
+    const store = (session.metadata.learnedImageCosts ?? {}) as Record<string, LearnedImageCostEntry>;
+    const byModel = (session.metadata.learnedImageCostsByModel ?? {}) as Record<string, LearnedImageCostEntry>;
+    const prevHost = store[facts.host];
+    const prev = (effectiveModel ? byModel[modelKey] : undefined)
+        ?? (prevHost && (!effectiveModel || !prevHost.model || prevHost.model === effectiveModel) ? prevHost : undefined);
     const observed = billedTotal - calibratedTextSide;
-    if (observed <= 0) return;
+    if (observed <= 0) {
+        // Never latch an over-inflated EMA one-way for 24h when billed total is
+        // already at or below calibrated textSide: decay the stale entry down.
+        if (prev && typeof prev.cost === "number" && prev.fp === facts.fp) {
+            const decayed = prev.cost * (1 - LEARNED_IMAGE_COST_ALPHA);
+            if (decayed < 1) {
+                if (effectiveModel) delete byModel[modelKey];
+                if (!effectiveModel || !prevHost?.model || prevHost.model === effectiveModel) delete store[facts.host];
+            } else {
+                const updated: LearnedImageCostEntry = { ...prev, cost: decayed, ts: Date.now(), ...(effectiveModel ? { model: effectiveModel } : {}) };
+                if (effectiveModel) byModel[modelKey] = updated;
+                store[facts.host] = updated;
+            }
+            session.metadata.learnedImageCosts = store;
+            if (effectiveModel) session.metadata.learnedImageCostsByModel = byModel;
+            markDirty(session);
+        }
+        return;
+    }
     const per = observed / facts.nImages;
     if (!(per >= 1 && per <= LEARNED_PER_IMAGE_MAX)) return;
-    const store = (session.metadata.learnedImageCosts ?? {}) as Record<string, LearnedImageCostEntry>;
-    const prev = store[facts.host];
+    // Guard against uncalibrated large-text residual poisoning a pixel-billed
+    // model on a few-image turn: when textSide is large (>= 8K) and k̂ is not
+    // yet calibrated, dividing text underestimation by a few images fabricates
+    // 10k-50k tok/image. Skip admitting noisy high spikes until k̂ converges.
+    if (kFactor === undefined && facts.textSide >= 8_000 && facts.fp.startsWith("pixels:") && per > 4_000) {
+        return;
+    }
     const fresh = !prev || typeof prev.cost !== "number" || prev.fp !== facts.fp;
     const cost = fresh ? per : prev.cost * (1 - LEARNED_IMAGE_COST_ALPHA) + per * LEARNED_IMAGE_COST_ALPHA;
-    store[facts.host] = { cost, seen: fresh ? 1 : (prev.seen ?? 0) + 1, ts: Date.now(), fp: facts.fp };
+    const nextEntry: LearnedImageCostEntry = {
+        cost,
+        seen: fresh ? 1 : (prev.seen ?? 0) + 1,
+        ts: Date.now(),
+        fp: facts.fp,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+    };
+    store[facts.host] = nextEntry;
     session.metadata.learnedImageCosts = store;
+    if (effectiveModel) {
+        byModel[modelKey] = nextEntry;
+        session.metadata.learnedImageCostsByModel = byModel;
+    }
     markDirty(session);
 }
 
@@ -255,9 +311,18 @@ export function learnedImageReserve(
     fp: string,
     cap: number,
     prior?: number,
+    model?: string,
 ): number | undefined {
     if (nImages <= 0) return undefined;
-    const entry = (session.metadata.learnedImageCosts as Record<string, LearnedImageCostEntry> | undefined)?.[host];
+    const effectiveModel = typeof model === "string" && model.length > 0 ? model : undefined;
+    const byModel = session.metadata.learnedImageCostsByModel as Record<string, LearnedImageCostEntry> | undefined;
+    const hostStore = session.metadata.learnedImageCosts as Record<string, LearnedImageCostEntry> | undefined;
+    const hostEntry = hostStore?.[host];
+    // Prefer exact (host, model) entry; fall back to legacy host-only entry ONLY
+    // when it carries no conflicting model tag (preserves unit tests and single-
+    // model legacy sessions while blocking cross-model poisoning behind shared relays).
+    const entry = (effectiveModel ? byModel?.[imageCostKey(host, effectiveModel)] : undefined)
+        ?? (hostEntry && (!effectiveModel || !hostEntry.model || hostEntry.model === effectiveModel) ? hostEntry : undefined);
     if (!entry || typeof entry.cost !== "number" || entry.seen < 1) return undefined;
     if (Date.now() - entry.ts > LEARNED_IMAGE_COST_TTL_MS) return undefined;
     if (entry.fp !== fp) return undefined;
@@ -267,5 +332,5 @@ export function learnedImageReserve(
     } else {
         per = Math.min(per, LEARNED_PER_IMAGE_MAX);
     }
-    return per * nImages;
+    return Math.round(per * nImages);
 }

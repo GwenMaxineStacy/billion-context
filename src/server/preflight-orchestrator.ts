@@ -132,13 +132,28 @@ function responsesPreflightMeter(prepared: Prepared, limit: number) {
         parsedOutbound !== null && typeof parsedOutbound === "object" && !Array.isArray(parsedOutbound)
             ? (parsedOutbound as Record<string, unknown>)
             : {};
+    // `projection` predates `injectResponsesDeveloperMessage`, so raw
+    // `patchResponsesInput(projection, view)` omits the constant injected
+    // developer message (systemParts + forgedSummaries + standing prompt).
+    // Capture that exact constant delta once on the entry view so per-round
+    // `measure(view)` shares one measurement basis with `measuredOutbound(probe)`.
+    const entryView = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+    const baseEntryTokens = estimateRawBodyTokens({
+        ...body,
+        input: patchResponsesInput(projection, entryView),
+    });
+    const rawDelta = Math.max(0, measured.tokens - baseEntryTokens);
+    // Only fold genuinely large (>= 10K tok) constant developer-message mass
+    // (e.g. forged summaries) into per-round wire metering so normal ~1-2K
+    // standing prompts don't erode small-window #330 recent-zone margins.
+    const constantDeveloperDelta = rawDelta >= 10_000 ? rawDelta : 0;
     return {
         tokens: measured.tokens,
         fuseWindow,
         measure: (view: CoreMessage[]): number => estimateRawBodyTokens({
             ...body,
             input: patchResponsesInput(projection, view),
-        }),
+        }) + constantDeveloperDelta,
     };
 }
 
@@ -721,7 +736,7 @@ export async function preflightCompressIfNeeded(
     // provider-billed baseline and the (calibrated) local estimate — so a
     // false trigger is diagnosable from the log alone instead of requiring a
     // cross-reference between gate and nudge lines.
-    log("warn", `[${session.id}] context ${tokenCount} tokens reached preflight target ${compressionTarget}${growthArmed ? " (auto-fold growth floor)" : ""}${completionReserve > 0 ? ` (window ${config.modelContextLimit} minus proven completion reservation ${completionReserve})` : ""} (model window ${limit}, model=${model}; usage-baseline=${baselineFloor > 0 ? baselineFloor : "none"} local-est=${Math.round(calibratedText)}${kFactor !== undefined ? ` raw=${Math.round(textEstimate + overheadEstimate)} k̂=${kFactor.toFixed(2)}` : ""}); preflight compressing before forward`);
+    log("warn", `[${session.id}] context ${Math.round(tokenCount)} tokens reached preflight target ${compressionTarget}${growthArmed ? " (auto-fold growth floor)" : ""}${completionReserve > 0 ? ` (window ${config.modelContextLimit} minus proven completion reservation ${completionReserve})` : ""} (model window ${limit}, model=${model}; usage-baseline=${baselineFloor > 0 ? baselineFloor : "none"} local-est=${Math.round(calibratedText)}${kFactor !== undefined ? ` raw=${Math.round(textEstimate + overheadEstimate)} k̂=${kFactor.toFixed(2)}` : ""}); preflight compressing before forward`);
     // #300: stamp the chain marker so a downstream bili skips these
     // summarization calls too (preflight always processes).
     const { upstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
@@ -788,6 +803,8 @@ export async function preflightCompressIfNeeded(
                 ? (view) => imageReserveFor(session, "responses", { input: patchResponsesInput(responsesProjection, view) }, opts, route?.rewrittenUrl ?? upstreamUrl)
                 : undefined,
             wireOverhead: overheadEstimate,
+            entryTextEstimate: textEstimate + overheadEstimate,
+            imageArbitration,
             measureWireTokens: wireMeter?.measure,
             unknownBaseline,
             upstreamOrigin: currentOrigin,
@@ -807,18 +824,22 @@ export async function preflightCompressIfNeeded(
             pendingRebuild = probe;
             const probeMsgs = probe.processedMessages.length > 0 ? probe.processedMessages : probe.originalMessages;
             const probeTextSize = estimateCoreMessages(probeMsgs) + overheadEstimate;
+            const probeImageTokens = imageReserveFor(session, probe.protocol, probe.parsedBody ?? probe.body, opts, route?.rewrittenUrl ?? upstreamUrl);
             await runWithStateLock(() => { recordEstimateMeter(session, probeTextSize); });
             const correctiveMeter = wireMeter ? responsesPreflightMeter(probe, limit) : undefined;
             const probeCalibrated = Math.max(
-                applyEstimateCalibration(probeTextSize, kFactor, kOrigin, currentOrigin) + imageTokens,
+                applyEstimateCalibration(probeTextSize, kFactor, kOrigin, currentOrigin) + probeImageTokens,
                 correctiveMeter?.tokens ?? 0,
             );
-            const divergence = Math.round(probeCalibrated - result.payloadEstimate);
+            const pass1Predicted = result.payloadEstimate + (result.finalViewDeltaCorrection ?? 0);
+            const divergence = Math.round(probeCalibrated - pass1Predicted);
             if (probeCalibrated >= limit && divergence >= Math.max(10_000, Math.round(limit * 0.02))) {
-                log("warn", `[${session.id}] preflight view fits (~${Math.round(result.payloadEstimate)} tok) but the rebuilt body measures ~${Math.round(probeCalibrated)} tok (Δ~${divergence} tok) — running one corrective second pass with the measured divergence as its exit bar (#5974)`);
+                log("warn", `[${session.id}] preflight view fits (~${Math.round(pass1Predicted)} tok) but the rebuilt body measures ~${Math.round(probeCalibrated)} tok (Δ~${divergence} tok) — running one corrective second pass with the measured divergence as its exit bar (#5974)`);
                 const corrective = await preflightCompress({
                     ...preflightDeps,
-                    viewDeltaCorrection: divergence,
+                    imageReserve: probeImageTokens,
+                    entryTextEstimate: probeTextSize,
+                    viewDeltaCorrection: (result.finalViewDeltaCorrection ?? 0) + divergence,
                     measureWireTokens: correctiveMeter?.measure,
                 }, prepared.originalMessages);
                 // Phase 1 exited early-fit (failure undefined), so phase 2's verdicts are strictly newer.
@@ -916,7 +937,7 @@ export async function preflightCompressIfNeeded(
         foldedCalibratedSize = rebuiltCalibrated;
         clearPreflightAbortGuard(session, codexProactiveEligible);
         preflightGateBlockedLogged.delete(session.id);
-        log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s), ~${result.savedTokens} tokens saved (${tokenCount} → ${foldedCalibratedSize}) in ${Date.now() - started}ms`);
+        log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s), ~${Math.round(result.savedTokens)} tokens saved (${Math.round(tokenCount)} → ${Math.round(foldedCalibratedSize)}) in ${Date.now() - started}ms`);
         fits = unknownBaseline ? result.fitsWindow : rebuiltCalibrated < limit;
         // #1820: anchor the meter to the rebuilt payload's measured size — the
         // rebuild request's own usage report (the only sample that can supersede
@@ -1109,8 +1130,9 @@ export async function preflightCompressIfNeeded(
         // empty ⇒ kernel transform failure ⇒ the raw body rides.
         const outMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
         const outText = estimateCoreMessages(outMsgs);
+        const outCalibratedText = applyEstimateCalibration(outText + overheadEstimate, kFactor, kOrigin, currentOrigin);
         const remainingImages = imageReserveFor(session, outbound.protocol, outbound.body, opts, route?.rewrittenUrl ?? upstreamUrl);
-        if (outText + overheadEstimate < limit && outText + overheadEstimate + remainingImages >= limit) {
+        if (outCalibratedText < limit && outCalibratedText + remainingImages >= limit) {
             log("info", `[${session.id}] preflight folded ${result.compressedRanges} range(s); remaining images (~${remainingImages} estimated tokens) still exceed window ${limit}; forwarding the reduced wire for upstream billing arbitration (#496/#1800)`);
             return outbound;
         }

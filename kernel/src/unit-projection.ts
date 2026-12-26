@@ -671,7 +671,9 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
             const isContentFreeBlocked5919 = (id: string): boolean => {
               const ref = refOf5919(id);
               if (ref !== "BLOCKED") return false;
-              if (input.protectedMessageIds?.has(ref)) return false;
+              if (input.protectedMessageIds?.has(id) || input.protectedMessageIds?.has(ref)) return false;
+              const msg = msgById(id);
+              if (msg === undefined) return false;
               if (
                 filterProtectedToolMessages(
                   [id],
@@ -681,9 +683,11 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
                 ).length === 0
               )
                 return false;
-              const msg = msgById(id);
-              if (msg !== undefined && hasUnrecoverableMediaPayload(msg))
-                return false;
+              // Check ALL messages sharing `id` (#3945 duplicate-id siblings)
+              // so unrecoverable media on an earlier sibling can never be folded.
+              for (const m of input.messages) {
+                if (m.id === id && hasUnrecoverableMediaPayload(m)) return false;
+              }
               return true;
             };
             const visibleStranded = [...current].filter(

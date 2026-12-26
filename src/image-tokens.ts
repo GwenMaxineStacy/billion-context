@@ -338,7 +338,7 @@ export function countImagesInParsedBody(protocol: "anthropic" | "openai" | "resp
             for (const part of parts) {
                 if (!isObj(part)) continue;
                 if (part.type === "input_image") {
-                    if (urlOf(part.image_url)) n += 1;
+                    if (urlOf(part.image_url) || (typeof part.file_id === "string" && part.file_id.length > 0)) n += 1;
                     continue;
                 }
                 // #3398 lockstep: custom parts on USER items only (codec drops them elsewhere).

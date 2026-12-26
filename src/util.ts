@@ -126,7 +126,7 @@ export function applyEstimateCalibration(raw: number, k: number | undefined, kOr
     const a = normalizeUpstreamOrigin(origin);
     const b = normalizeUpstreamOrigin(kOrigin);
     if (a === undefined || b === undefined || a !== b) return raw;
-    return raw * k;
+    return Math.round(raw * k);
 }
 
 /** #5952: the provenance stamp a published k̂ carries when every sample in
