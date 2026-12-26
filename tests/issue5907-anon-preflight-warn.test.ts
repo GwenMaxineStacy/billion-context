@@ -110,7 +110,6 @@ type Fixture = ReturnType<typeof fixture>;
 function rebuild(f: Fixture): Prepared {
     const turn = f.core.processTurn({ messages: f.messages, state: f.session.state, config: f.config,
         tokenCount: f.session.stats.lastInputTokens, renderTags: "text-only" });
-    f.session.stats.requests++;
     return { ...f.prepared, processedMessages: turn.messages,
         body: JSON.stringify({ model: "test-model", stream: true, input: turn.messages.map(m => ({ role: m.role, content: m.text })) }),
     };

@@ -45,7 +45,7 @@ const NS = "notices";
 const DISMISS_FILE = "upgrade-notices.json";
 
 let cache: Map<string, number> | null = null;
-let hydrating = false;
+let hydration: "cold" | "reading" | "ready" = "cold";
 let warned = false;
 
 function warnOnce(tag: string, err: unknown): void {
@@ -68,14 +68,14 @@ export function unifiedReceiptsActive(): boolean {
     return unifiedKvActive();
 }
 
-function stateDirFor(env: NodeJS.ProcessEnv): string {
+export function stateDirFor(env: NodeJS.ProcessEnv): string {
     const v = env.XDG_STATE_HOME;
     return v && v.length > 0 ? path.join(path.resolve(v), "billion-context") : stateDir();
 }
 
-function fileKeysOf(env: NodeJS.ProcessEnv): Set<string> {
+export function noticeFileKeys(env: NodeJS.ProcessEnv, name = DISMISS_FILE): Set<string> {
     try {
-        const raw = fs.readFileSync(path.join(stateDirFor(env), DISMISS_FILE), "utf8");
+        const raw = fs.readFileSync(path.join(stateDirFor(env), name), "utf8");
         const doc: unknown = JSON.parse(raw);
         const arr = doc && typeof doc === "object" && Array.isArray((doc as { dismissed?: unknown })["dismissed"])
             ? ((doc as { dismissed: unknown[] })["dismissed"])
@@ -96,38 +96,42 @@ export function dismissedCache(): ReadonlySet<string> | null {
  *  file one time. Legacy-only instances keep the pure-file path forever
  *  (cache intentionally left null). Never throws. */
 export async function hydrateNoticeReceipts(): Promise<void> {
-    if (cache !== null || hydrating || !unifiedReceiptsActive()) return;
-    hydrating = true;
+    if (hydration !== "cold" || !unifiedReceiptsActive()) return;
+    hydration = "reading";
     const merged = new Map<string, number>();
     const now = Date.now();
     let importedFromFile = 0;
     try {
         const dbRows = await getStore().listKvAsync(NS);
         for (const r of dbRows) merged.set(r.key, r.updatedAt);
-        for (const k of fileKeysOf(process.env)) {
+        const imports: string[] = [];
+        for (const k of noticeFileKeys(process.env)) {
             if (!merged.has(k)) {
                 merged.set(k, now);
-                importedFromFile += 1;
+                imports.push(k);
+            }
+        }
+        for (const k of imports) {
+            try {
+                await getStore().setKvAsync(NS, k, { at: now });
+                importedFromFile++;
+            } catch (err) {
+                warnOnce("migrate", err);
+                break;
             }
         }
         if (importedFromFile > 0) {
-            for (const [k] of merged) {
-                if (![...dbRows].some((r) => r.key === k)) {
-                    try {
-                        await getStore().setKvAsync(NS, k, { at: now });
-                    } catch (err) {
-                        warnOnce("migrate", err);
-                        break;
-                    }
-                }
-            }
             loggerLog("info", `[notices] imported ${importedFromFile} receipt(s) from the legacy JSON file into unified storage (kv_store namespace "notices")`);
         }
     } catch (err) {
         warnOnce("hydrate", err);
     }
+    // A synchronous dismissal may precede startup or arrive at either await.
+    // Publish once, preserving those newer receipts and the same eviction cap.
+    for (const [key, at] of cache ?? []) merged.set(key, at);
     cache = merged;
-    hydrating = false;
+    trimReceipts(merged);
+    hydration = "ready";
 }
 
 /** Synchronous add (callers observe it immediately). Eviction keeps the map
@@ -137,16 +141,20 @@ export function addDismissedKeyInMemory(key: string): void {
     if (cache === null) {
         // First write before hydration finished: adopt the file view so this
         // process's receipts do not regress what earlier processes recorded.
-        cache = new Map<string, number>([...fileKeysOf(process.env)].map((k) => [k, Date.now()]));
+        cache = new Map<string, number>([...noticeFileKeys(process.env)].map((k) => [k, Date.now()]));
     }
     cache.set(key, Date.now());
-    while (cache.size > MAX_DISMISSED_KEYS) {
+    trimReceipts(cache);
+}
+
+function trimReceipts(receipts: Map<string, number>): void {
+    while (receipts.size > MAX_DISMISSED_KEYS) {
         let victim = "";
-        for (const k of cache.keys()) {
+        for (const k of receipts.keys()) {
             if (!isBuiltinNoticeId(k)) { victim = k; break; }
         }
         if (victim === "") break;
-        cache.delete(victim);
+        receipts.delete(victim);
         try {
             void getStore().deleteKvAsync(NS, victim).catch(() => undefined);
         } catch {
@@ -170,6 +178,6 @@ export function persistDismissedKey(key: string): void {
 /** Test seam: drop caches so the next hydrate re-reads the volume. */
 export function _resetNoticeReceiptsForTest(): void {
     cache = null;
-    hydrating = false;
+    hydration = "cold";
     warned = false;
 }

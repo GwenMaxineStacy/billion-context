@@ -448,11 +448,7 @@ export async function preflightCompressIfNeeded(
             emergencyDehydrateSessionImages(session, prepared.originalMessages, emergencyKeep, log),
         );
         if (dehydrated.advanced) {
-            const rebuilt = await runWithStateLock(async () => {
-                const p = await runPrepare();
-                session.stats.requests -= 1;
-                return p;
-            });
+            const rebuilt = await runWithStateLock(runPrepare);
             prepared = rebuilt;
             if (rebuilt.codexForge !== undefined) {
                 log("info", `[${session.id}] emergency old-image dehydration archived ${dehydrated.archivedCount} image(s) and forged local Codex compaction reply`);
@@ -864,11 +860,7 @@ export async function preflightCompressIfNeeded(
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
         if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
-            const probe = await runWithStateLock(async () => {
-                const p = await runPrepare();
-                session.stats.requests -= 1;
-                return p;
-            });
+            const probe = await runWithStateLock(runPrepare);
             pendingRebuild = probe;
             const probeMsgs = probe.processedMessages.length > 0 ? probe.processedMessages : probe.originalMessages;
             const probeTextSize = estimateCoreMessages(probeMsgs) + overheadEstimate;
@@ -936,13 +928,7 @@ export async function preflightCompressIfNeeded(
     if (result.compressedRanges > 0) {
         // #5974: the corrective probe above may already hold the final rebuild —
         // reuse it (a prepare pass over a multi-MB CJK body is not free).
-        const rebuilt = pendingRebuild ?? await runWithStateLock(async () => {
-            const p = await runPrepare();
-            // runPrepare re-incremented stats.requests; the rebuild is internal
-            // to this single client request.
-            session.stats.requests -= 1;
-            return p;
-        });
+        const rebuilt = pendingRebuild ?? await runWithStateLock(runPrepare);
         pendingRebuild = undefined;
         outbound = rebuilt;
         // Local Codex compaction forge sends 0 bytes upstream — return
@@ -1015,11 +1001,7 @@ export async function preflightCompressIfNeeded(
             session.state.blocks.some((b) => b.active) &&
             calibratedPayload < limit * CODEX_COMPACT_HEALTH_RATIO
         ) {
-            const rebuilt = await runWithStateLock(async () => {
-                const p = await runPrepare();
-                session.stats.requests -= 1;
-                return p;
-            });
+            const rebuilt = await runWithStateLock(runPrepare);
             if (rebuilt.codexForge !== undefined) {
                 log("info", `[${session.id}] codex takeover verified history already caught up (~${Math.round(calibratedPayload)}/${limit}); forged local Codex compaction reply in ${Date.now() - started}ms`);
                 return rebuilt;

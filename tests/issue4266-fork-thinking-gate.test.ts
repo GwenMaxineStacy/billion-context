@@ -265,6 +265,13 @@ test("a rotated redacted_thinking payload under an unchanged id reads as hash-dr
         const verdict = publicForkInputCheck(childSession, "anthropic", rotated);
         assert.equal(verdict.ok, false, JSON.stringify(verdict));
         if (!verdict.ok) assert.match(verdict.reason, /hash-drift-under-same-id/, verdict.reason);
+        // Same ids and labels in a re-sent parent prefix, new opaque bytes.
+        await h.sendModel("parent-reddrift", redactedHistory("cmVkYWN0ZWQtcGF5bG9hZC00MjY2LXYy"));
+        const fresh = await h.request("/__bili/plugin/snapshot?conversationId=parent-reddrift");
+        assert.equal(fresh.status, 200);
+        const fork2 = await h.request("/__bili/plugin/fork", forkRequest(fresh.body, "parent-reddrift", "child-reddrift2"));
+        assert.equal(fork2.status, 201, JSON.stringify(fork2.body));
+        assert.deepEqual(publicForkInputCheck(resolveConversation("child-reddrift2").session!, "anthropic", rotated), { ok: true });
     } finally { await h.close(); }
 });
 

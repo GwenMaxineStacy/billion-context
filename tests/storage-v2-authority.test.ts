@@ -168,6 +168,42 @@ test("migration keeps counters and sentinel/standalone tombstone semantics", (t)
     } finally { repo.close(); }
 });
 
+test("a narrow v2 read observes one snapshot even when a writer publishes after the block query", (t) => {
+    const { dir } = fixture(t);
+    const reader = SessionRepository.open(dir);
+    const writer = SessionRepository.open(dir);
+    try {
+        const next = writer.loadSession(sid)!;
+        const later = { one: { text: "later", count: 1 }, full: { text: "later", count: 1 } };
+        next.blockContents.set("b14", later);
+        next.blockContents.set("b13", later);
+        next.metadata.revision = "later";
+        const query = reader.engine.getSessionBlocks.bind(reader.engine);
+        let published = false;
+        reader.engine.getSessionBlocks = id => {
+            const blocks = query(id);
+            if (!published) {
+                published = true;
+                writer.saveSession(next);
+            }
+            return blocks;
+        };
+        const all = { metadata: true, blockContents: true };
+        const before = reader.readResidentFields(sid, all)!;
+        assert.ok(published);
+        assert.equal(before.metadata?.revision, undefined);
+        assert.deepEqual(before.blockContents?.b14, view);
+        assert.deepEqual(before.blockContents?.b13, view);
+        const after = reader.readResidentFields(sid, all)!;
+        assert.equal(after.metadata?.revision, "later");
+        assert.deepEqual(after.blockContents?.b14, later);
+        assert.deepEqual(after.blockContents?.b13, later);
+    } finally {
+        reader.close();
+        writer.close();
+    }
+});
+
 test("v1 views survive migration and save with exact media, block, CCR and tail order", (t) => {
     const { dir, session } = fixture(t);
     for (let i = 0; i < 2; i++) {

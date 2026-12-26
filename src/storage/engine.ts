@@ -654,52 +654,7 @@ export class StorageEngine {
                 };
             });
 
-            const blkRows = this.db
-                .prepare(`
-                    SELECT k.block_id, k.run_id, k.tier, k.status, k.start_seq, k.end_seq,
-                           k.summary_hash, k.detail_hash, k.compressed_tokens, k.survived_count, k.created_at,
-                           bs.storage_kind AS sum_kind, bs.inline_data AS sum_inline, bs.file_relpath AS sum_path,
-                           bd.storage_kind AS det_kind, bd.inline_data AS det_inline, bd.file_relpath AS det_path
-                    FROM session_blocks k
-                    LEFT JOIN blobs bs ON bs.hash = k.summary_hash
-                    LEFT JOIN blobs bd ON bd.hash = k.detail_hash
-                    WHERE k.session_id = ?
-                    ORDER BY k.created_at ASC, k.block_id ASC
-                `)
-                .all(sessionId) as Array<Record<string, unknown>>;
-            const blocks: V2BlockRecord[] = blkRows.map((r) => {
-                const summaryHash = Buffer.from(r.summary_hash as Uint8Array);
-                const detailHash = r.detail_hash ? Buffer.from(r.detail_hash as Uint8Array) : null;
-                return {
-                    blockId: String(r.block_id),
-                    runId: String(r.run_id),
-                    tier: Number(r.tier),
-                    status: r.status as BlockStatus,
-                    startSeq: r.start_seq === null ? null : Number(r.start_seq),
-                    endSeq: r.end_seq === null ? null : Number(r.end_seq),
-                    summaryHash,
-                    summary: this.blobs
-                        .decodeJoinedRow(
-                            r.sum_kind as string | null,
-                            r.sum_inline as Uint8Array | Buffer | null,
-                            r.sum_path as string | null,
-                        )
-                        .toString("utf8"),
-                    detailHash,
-                    detail: detailHash
-                        ? this.blobs
-                              .decodeJoinedRow(
-                                  r.det_kind as string | null,
-                                  r.det_inline as Uint8Array | Buffer | null,
-                                  r.det_path as string | null,
-                              )
-                              .toString("utf8")
-                        : null,
-                    compressedTokens: Number(r.compressed_tokens),
-                    survivedCount: Number(r.survived_count),
-                    createdAt: Number(r.created_at),
-                };
-            });
+            const blocks = this.getSessionBlocks(sessionId);
 
             const ccr = this.getSessionCcr(sessionId);
 

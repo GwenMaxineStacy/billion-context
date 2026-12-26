@@ -17,8 +17,9 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { stateDir } from "./paths.js";
 import {
+    noticeFileKeys,
+    stateDirFor,
     addDismissedKeyInMemory,
     dismissedCache,
     isBuiltinNoticeId,
@@ -33,32 +34,12 @@ export { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FAS
 
 const DISMISS_FILE = "upgrade-notices.json";
 
-function stateDirFor(env: NodeJS.ProcessEnv): string {
-    const v = env.XDG_STATE_HOME;
-    return v && v.length > 0 ? path.join(path.resolve(v), "billion-context") : stateDir();
-}
-
-/** Legacy-file read: the pre-hydration fallback AND the carrier for
- *  legacy-only instances. */
-function fileDismissedKeys(env: NodeJS.ProcessEnv): ReadonlySet<string> {
-    try {
-        const raw = fs.readFileSync(path.join(stateDirFor(env), DISMISS_FILE), "utf8");
-        const doc: unknown = JSON.parse(raw);
-        const arr = doc && typeof doc === "object" && Array.isArray((doc as { dismissed?: unknown })["dismissed"])
-            ? ((doc as { dismissed: unknown[] })["dismissed"])
-            : [];
-        return new Set(arr.filter((x): x is string => typeof x === "string"));
-    } catch {
-        return new Set();
-    }
-}
-
 export function dismissedUpgradeNotices(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
     if (unifiedReceiptsActive()) {
         const view = dismissedCache();
         if (view !== null) return view;
     }
-    return fileDismissedKeys(env);
+    return noticeFileKeys(env);
 }
 
 /** Idempotent. Returns false only for unknown notice ids. */

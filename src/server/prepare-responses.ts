@@ -83,6 +83,7 @@ export async function prepareResponses(
     decide?: DecideConfig,
     codexTakeoverArmed = false,
     codexTakeoverCatchupDone = false,
+    firstPrepare = true,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const wsAnchored = wsAnchoredPayload(req);
@@ -98,7 +99,7 @@ export async function prepareResponses(
     // protocols ride the single id protocol). Entries are RESPONSES wire
     // items (message items + function_call/function_call_output typed items).
     const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
-    ++session.stats.requests;
+    if (firstPrepare) ++session.stats.requests;
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
     let reasoningPlan = new Set<string>();
@@ -1299,8 +1300,9 @@ export function prepareResponsesCompact(
     log: (level: string, msg: string) => void,
     codexTakeoverArmed = false,
     codexTakeoverCatchupDone = false,
+    firstPrepare = true,
 ): Prepared {
-    ++session.stats.requests;
+    if (firstPrepare) ++session.stats.requests;
     // #6539 KDD #17: the msgid carriers ride the body on the PLUGIN-lane
     // chained rounds that take THIS verbatim path (the main /responses
     // pipeline strips them in prepareResponses; this function bypasses it,

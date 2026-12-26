@@ -8,6 +8,7 @@ import path from "node:path";
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import { vertexEnabled } from "./vertex.js";
 import { nonNegativeTomlInteger } from "./toml-integer.js";
+import { headerParts as kimiHeader, keyValue as kimiEntry } from "./kimi/toml-edit.js";
 
 export interface ClaudeSettings {
     anthropicBaseUrl?: string;
@@ -1046,23 +1047,6 @@ export const MCODE_DEFAULT_MODEL_HOSTS = [
     "api.minimaxi.com",
 ];
 
-/** Split a TOML table header into path parts, honoring quoted segments
- *  (`[providers."managed:kimi-code"]` → ["providers", "managed:kimi-code"]). */
-function tomlPathParts(header: string): string[] {
-    const parts: string[] = [];
-    let cur = "";
-    let dq = false;
-    let sq = false;
-    for (const ch of header) {
-        if (ch === '"' && !sq) dq = !dq;
-        else if (ch === "'" && !dq) sq = !sq;
-        else if (ch === "." && !dq && !sq) { parts.push(cur); cur = ""; }
-        else cur += ch;
-    }
-    parts.push(cur);
-    return parts.map((p) => p.trim());
-}
-
 interface KimiModelState {
     modelId?: string;
     window?: number;
@@ -1075,19 +1059,14 @@ export function parseKimiToml(text: string): KimiConfig {
     const modelState = new Map<string, KimiModelState>();
     let parts: string[] = [];
     for (const rawLine of text.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith("#")) continue;
-        const tableMatch = /^\[\[?(.+?)\]\]?$/.exec(line);
-        if (tableMatch) {
-            parts = tomlPathParts(tableMatch[1]);
+        const header = kimiHeader(rawLine);
+        if (header) {
+            parts = header;
             continue;
         }
-        const strMatch = /^([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(line);
-        const numMatch = /^([A-Za-z0-9_.-]+)\s*=\s*([^\s#]+)\s*(?:#.*)?$/.exec(line);
-        if (!strMatch && !numMatch) continue;
-        const key = (strMatch ?? numMatch)![1];
-        const strVal = strMatch ? (strMatch[2] !== undefined ? strMatch[2] : strMatch[3]) : undefined;
-        const numVal = numMatch ? nonNegativeTomlInteger(numMatch[2]) : undefined;
+        const entry = kimiEntry(rawLine);
+        if (!entry || (entry.strVal === undefined && entry.numVal === undefined)) continue;
+        const { key, strVal, numVal } = entry;
         if (parts.length === 0) {
             if (key === "default_model" && strVal !== undefined) result.defaultModel = strVal;
         } else if (parts[0] === "providers") {

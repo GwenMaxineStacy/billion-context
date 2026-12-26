@@ -25,7 +25,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { dshProfileDirs, parseDshPatchEntries } from "./dsh-channel.js";
-import { stateDir } from "./paths.js";
+import { noticeFileKeys, stateDirFor } from "./notice-store.js";
 import { log as loggerLog } from "./logger.js";
 import { kvStore } from "./persist.js";
 
@@ -167,23 +167,8 @@ function dismissWarnOnce(tag: string, err: unknown): void {
     loggerLog("warn", `[host-plugin] ${tag} failed — dismissals stay in-memory for this process: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-function stateDirFor(env: NodeJS.ProcessEnv): string {
-    const v = env.XDG_STATE_HOME;
-    return v && v.length > 0 ? path.join(path.resolve(v), "billion-context") : stateDir();
-}
-
-/** Legacy-file view (also the pre-hydration fallback; best-effort read). */
 function fileDismissed(env: NodeJS.ProcessEnv): Set<string> {
-    try {
-        const raw = fs.readFileSync(path.join(stateDirFor(env), DISMISS_FILE), "utf8");
-        const doc: unknown = JSON.parse(raw);
-        const arr = doc && typeof doc === "object" && Array.isArray((doc as { dismissed?: unknown })["dismissed"])
-            ? ((doc as { dismissed: unknown[] })["dismissed"])
-            : [];
-        return new Set(arr.filter((x): x is string => typeof x === "string"));
-    } catch {
-        return new Set();
-    }
+    return noticeFileKeys(env, DISMISS_FILE);
 }
 
 export function dismissedHostPlugins(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {

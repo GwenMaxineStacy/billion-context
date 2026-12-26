@@ -2,6 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseCodexToml, parseKimiToml } from "../src/client-config.ts";
 
+test("Kimi table comments cannot move the next provider or model into the previous table", () => {
+    const config = parseKimiToml([
+        '[providers.first]', 'base_url = "https://first.example"',
+        '[providers."other.name"] # two', 'base_url = "https://second.example"',
+        '[models.base]', 'model = "first"', 'max_context_size = 8_192',
+        '[models."next.model"] # keep alias', 'model = "next"', 'max_context_size = 16_384',
+        '[models."next.model".overrides] # final', 'max_context_size = 32_768',
+    ].join("\n"));
+    assert.equal(config.providers.first.baseUrl, "https://first.example");
+    assert.equal(config.providers["other.name"].baseUrl, "https://second.example");
+    assert.deepEqual(config.models, [{ id: "first", contextWindow: 8192 }, { id: "next", contextWindow: 32768 }]);
+});
+
 const valid: ReadonlyArray<readonly [string, number]> = [
     ["128_000", 128000],
     ["+262_144", 262144],

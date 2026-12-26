@@ -3393,6 +3393,8 @@ async function handleRequest(
                     (!Array.isArray(chain.input) || chain.input.length === 0);
                 const runPrepareInner = async (): Promise<Prepared> => {
                     const isFirstPrepare = prepareCallCount++ === 0;
+                    // The wire preparers count only the original request, after
+                    // their admission checks. Rebuilding it is not a new turn.
                     // #1820: consume one unit of post-rebuild anchor validity
                     // once per HTTP request (re-prepares during preflight or
                     // #1195 overflow refold must not double-tick).
@@ -3502,7 +3504,7 @@ async function handleRequest(
                         // v1internal dialect the model rides in the envelope meta
                         // instead of the path — fall back to it so Prepared carries
                         // a real model (the loop's synthetic frames read it back).
-                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide);
+                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, isFirstPrepare);
                     }
                     // #6181 B3: a PLUGIN-lane chained round whose input
                     // carries no ARRAY content (absent or empty — a
@@ -3577,17 +3579,17 @@ async function handleRequest(
                         }
                     }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isFirstPrepare)
                         : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide)
+                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, isFirstPrepare)
                           : pureChainContinuation
-                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed, codexTakeoverCatchupDone)
+                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed, codexTakeoverCatchupDone, isFirstPrepare)
                             : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
-                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed, codexTakeoverCatchupDone)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, codexTakeoverArmed, codexTakeoverCatchupDone);
+                            ? prepareResponsesCompact(ensureBodyBuffer(), work as ResponsesRequestBody, session, req, core, reqConfig, log, codexTakeoverArmed, codexTakeoverCatchupDone, isFirstPrepare)
+                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, codexTakeoverArmed, codexTakeoverCatchupDone, isFirstPrepare);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
@@ -3929,8 +3931,12 @@ async function handleRequest(
                                     }));
                                 }
                             }
-                            const rawEstTok = typeof session.metadata.rawInputTokens === "number" ? session.metadata.rawInputTokens : undefined;
-                            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, { estTokens: rawEstTok, preflightMs: preflightElapsedMs });
+                            // A failed refold hands control back to the original relay,
+                            // whose completion already records the request.
+                            if (respondFailFast) {
+                                const rawEstTok = typeof session.metadata.rawInputTokens === "number" ? session.metadata.rawInputTokens : undefined;
+                                logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, { estTokens: rawEstTok, preflightMs: preflightElapsedMs });
+                            }
                             return null;
                         }
                     } else {

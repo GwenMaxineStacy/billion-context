@@ -1442,10 +1442,14 @@ function forkToolIsError(message: CoreMessage): boolean {
 // projected text is a constant label carrying no bytes, so without this slot
 // a rotated payload under an unchanged id would pass the gate and inherit
 // stale bytes silently — the raw block's data digests into the tuple instead.
-function redactedPayloadDigest(message: CoreMessage): string | null {
+function redactedPayload(message: CoreMessage): string | null {
     const block = (message as CoreMessage & { rawAnthropicBlock?: { type?: unknown; data?: unknown } }).rawAnthropicBlock;
-    if (!block || block.type !== "redacted_thinking" || typeof block.data !== "string") return null;
-    return createHash("sha256").update(block.data, "utf8").digest("hex").slice(0, 16);
+    return block?.type === "redacted_thinking" && typeof block.data === "string" ? block.data : null;
+}
+
+function redactedPayloadDigest(message: CoreMessage): string | null {
+    const data = redactedPayload(message);
+    return data === null ? null : createHash("sha256").update(data, "utf8").digest("hex").slice(0, 16);
 }
 
 export function forkMessageIdentityHash(message: CoreMessage): string {
@@ -1475,7 +1479,8 @@ function sameSnapshotView(a: CoreMessage, b: CoreMessage): boolean {
         && am.thinkingSignature === bm.thinkingSignature && am.googleThoughtSignature === bm.googleThoughtSignature
         && (typeof a.thinkingTokens === "number") === (typeof b.thinkingTokens === "number")
         && a.summaryOfBlockId === b.summaryOfBlockId
-        && forkToolIsError(a) === forkToolIsError(b);
+        && forkToolIsError(a) === forkToolIsError(b)
+        && redactedPayload(a) === redactedPayload(b);
 }
 
 /** #3741: classified verdict of the first-request inherited-prefix gate.

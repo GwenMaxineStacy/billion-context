@@ -88,6 +88,7 @@ export async function prepareOpenai(
     visibilityMarkers: boolean,
     billingUpstream?: string,
     decide?: DecideConfig,
+    firstPrepare = true,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -137,7 +138,7 @@ export async function prepareOpenai(
         : typeof rawTailIdsHeader === "string" ? parseTailIdsForPin(rawTailIdsHeader)
         : null;
     let inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
-    ++session.stats.requests;
+    if (firstPrepare) ++session.stats.requests;
     let openaiRebased = reconcilePreTurnCompaction(session, "openai", log);
     let openaiSystemText = "";
     let sysNotes: string[] = [];

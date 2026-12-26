@@ -192,6 +192,7 @@ test("e2e #1195 A: stated-window overflow is rescued within the SAME request —
 
     const s = listSessions().find((x) => x.id === "refold-a");
     assert.ok(s, "session exists");
+    assert.equal(s.stats.requests, 1, "a refold rebuilds the same request");
     assert.equal(s!.metadata.confirmedContextLimits, undefined, "#987: nothing learned — the declared window keeps governing");
     assert.equal(s!.stats.lastInputTokensSource, "usage");
 });

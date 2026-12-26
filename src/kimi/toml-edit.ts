@@ -45,13 +45,13 @@ function tomlPathParts(header: string): string[] {
     return parts.map((p) => p.trim());
 }
 
-function headerParts(line: string): string[] | undefined {
+export function headerParts(line: string): string[] | undefined {
     const m = /^\[\[?(.+?)\]\]?\s*(?:#.*)?$/.exec(line.trim());
     if (!m) return undefined;
     return tomlPathParts(m[1]);
 }
 
-function keyValue(line: string): { key: string; strVal?: string; numVal?: number } | undefined {
+export function keyValue(line: string): { key: string; strVal?: string; numVal?: number } | undefined {
     const l = line.trim();
     if (!l || l.startsWith("#") || l.startsWith("[")) return undefined;
     const strMatch = /^([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(l);

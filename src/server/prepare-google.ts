@@ -97,9 +97,10 @@ export async function prepareGoogle(
     upstreamOrigin: string,
     req: http.IncomingMessage,
     decide?: DecideConfig,
+    firstPrepare = true,
 ): Promise<Prepared> {
     const sessionId = session.id;
-    ++session.stats.requests;
+    if (firstPrepare) ++session.stats.requests;
     let googleRebased = reconcilePreTurnCompaction(session, "google", log);
     // #6525: the client may stamp the envelope (`biliMsgIds`) on plugin-wire
     // full-resend turns. Read + strip it before anything can reach the real

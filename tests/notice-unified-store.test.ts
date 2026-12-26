@@ -61,6 +61,29 @@ test("dismissal persists across a simulated process restart (cache drop + re-hyd
     assert.ok(dismissedUpgradeNotices().has(PCK_NOTICE_ID), "receipt survived the restart via kv");
 });
 
+test("a dismissal received while the initial database read is outstanding stays visible", async t => {
+    getStore();
+    _resetNoticeReceiptsForTest();
+    const store = getStore();
+    const read = store.listKvAsync.bind(store);
+    const previous = "prior@0123456789abcdef";
+    const current = "current@0123456789abcdef";
+    await store.setKvAsync("notices", previous, {});
+    const rows = await read("notices");
+    assert.ok(rows.some(r => r.key === previous));
+    let release!: () => void;
+    const ready = new Promise<void>(r => { release = r; });
+    t.mock.method(store, "listKvAsync", async () => { await ready; return rows; });
+    const pending = hydrateNoticeReceipts();
+    try {
+        assert.ok(dismissUpgradeNotice(current));
+        assert.ok(dismissedUpgradeNotices().has(current));
+    } finally { release(); await pending; }
+    assert.ok(dismissedUpgradeNotices().has(previous));
+    assert.ok(dismissedUpgradeNotices().has(current));
+    assert.ok((await read("notices")).some(r => r.key === current), "concurrent receipt reached KV");
+});
+
 test("unknown ids stay rejected on every carrier", async () => {
     assert.equal(dismissUpgradeNotice("foreign-id"), false);
     assert.equal(dismissUpgradeNotice("FOREIGN@0123456789abcdef"), false, "hash shape is case-locked");

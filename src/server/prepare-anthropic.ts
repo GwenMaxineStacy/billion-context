@@ -81,6 +81,7 @@ export async function prepareAnthropic(
      *  `model`, so the diag line below would otherwise print `undefined`. */
     resolvedModel?: string,
     decide?: DecideConfig,
+    firstPrepare = true,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -100,7 +101,7 @@ export async function prepareAnthropic(
     // guard is gone (2026-12-04 owner ruling: all four protocols ride the
     // single id protocol).
     const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
-    ++session.stats.requests;
+    if (firstPrepare) ++session.stats.requests;
     let anthropicRebased = reconcilePreTurnCompaction(session, "anthropic", log);
     // zed cloud wire: the response is NDJSON byte-passthrough, so an in-stream
     // acp loop is structurally unreachable (same reasoning as DSH #3177) — the

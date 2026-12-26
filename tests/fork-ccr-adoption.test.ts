@@ -335,6 +335,7 @@ test("child persists its own companion and survives a proxy restart (#1341)", as
     } finally {
         if (previousWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
         else process.env.BILI_STORAGE_JSON_WRITER = previousWriter;
+        getStore().closeQuietly();
         _setStoreForTest(new SessionStore({ enabled: false }));
         rmrf(dir);
     }

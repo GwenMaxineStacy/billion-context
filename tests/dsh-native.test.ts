@@ -12,6 +12,7 @@ import { __resetIncrementalClientForTests } from "../src/agent/incremental-clien
 import { isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
+import { _resetStoreForTest, _setStoreForTest, SessionStore } from "../src/persist.ts";
 import { defaultConfig } from "acp-kernel";
 
 // #3370: the incremental-turn conversion must stamp the marker header on the
@@ -2707,6 +2708,9 @@ test("#3578 transition contract: disposed-scope refusal lands on the REAL /__bil
             XDG_STATE_HOME: stateHome,
             BILI_PERSIST_ZSTD: "0",
         }, async () => {
+            // Shared WAL handles live until process exit (#8167). Give this
+            // disposable server its own private store so teardown can close it.
+            _setStoreForTest(new SessionStore({ dir: path.join(base, "private") }));
             srv = await startServer({
                 port: 0,
                 host: "127.0.0.1",
@@ -2774,6 +2778,7 @@ test("#3578 transition contract: disposed-scope refusal lands on the REAL /__bil
         const server = srv;
         if (server) await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
         await new Promise<void>((resolve, reject) => upstream.close((e) => (e ? reject(e) : resolve())));
+        _resetStoreForTest();
         rmrf(base);
         rmrf(stateHome);
         rmrf(home);
