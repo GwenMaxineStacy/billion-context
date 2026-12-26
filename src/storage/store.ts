@@ -3555,11 +3555,6 @@ export class UnifiedStore {
      * told apart from the log alone. Returns null when there is nothing to
      * report (no WAL file). Never throws into the caller. */
     walDiagnosticsSuffix(): string | null {
-        if (this.walCheckpointScheduled !== null) {
-            clearImmediate(this.walCheckpointScheduled);
-            this.walCheckpointScheduled = null;
-            this.runPassiveWalCheckpoint(this.pendingWalTickIngest);
-        }
         let walBytes: number;
         try {
             walBytes = statSync(`${this.dbPath}-wal`).size;

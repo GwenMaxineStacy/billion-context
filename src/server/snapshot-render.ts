@@ -793,7 +793,7 @@ function noteShadow(session: Session, deps: SnapshotRenderDeps, result: ViewResu
     }
     const activeBlocksSig = session.state.blocks
         .filter((b) => b.active)
-        .map((b) => `${b.blockId}:${b.retired ? "r" : "a"}:${b.effectiveMessageIds.length}:${b.summary.length}`)
+        .map((b) => `${b.blockId}:${b.retired ? "r" : "a"}:${b.effectiveMessageIds?.length ?? 0}:${b.summary?.length ?? 0}`)
         .join("|");
     const blocksDigest = createHash("sha256").update(activeBlocksSig).digest("hex").slice(0, 16);
     const c = classifyShadowForTest({
@@ -842,6 +842,7 @@ interface SnapshotShadowWire {
 /** Aggregate across the live session pool for /__bili/status + the banner. */
 export function snapshotShadowStatusWire(): SnapshotShadowWire {
     const enabled = shadowLaneEnabled();
+    if (!enabled) return { enabled: false, watching: 0, errors: 0 };
     let watching = 0;
     let errors = 0;
     let worst: { sessionId: string; label?: string; lastErrors: string[]; n: number } | undefined;
@@ -854,8 +855,6 @@ export function snapshotShadowStatusWire(): SnapshotShadowWire {
             worst = { sessionId: s.id, label: s.meta.label !== s.id ? s.meta.label : undefined, lastErrors: blob.lastErrors ?? [], n: blob.errors ?? 0 };
         }
     }
-    return enabled
-        ? { enabled, watching, errors, ...(worst ? { worst: { sessionId: worst.sessionId, label: worst.label, lastErrors: worst.lastErrors } } : {}) }
-        : { enabled, watching, errors };
+    return { enabled, watching, errors, ...(worst ? { worst: { sessionId: worst.sessionId, label: worst.label, lastErrors: worst.lastErrors } } : {}) };
 }
 

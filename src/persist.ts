@@ -4161,7 +4161,15 @@ export class SessionStore {
         // Shared release-chokepoint gate: an egress-frozen session keeps its
         // full resident projection until the plane rolls back; thinning it
         // would self-invalidate the frozen authority on the next metadata read.
-        if (this.egressProjectionFrozen(session)) return;
+        // We CAN still strip duplicated multi-MB raw base64 wire sidecars from
+        // `session.lastMessages` so image-heavy egress sessions don't pin 200+ MiB.
+        if (this.egressProjectionFrozen(session)) {
+            if (session.lastMessages && session.lastMessages.length > 0) {
+                session.lastMessages = stripResidentMediaSidecars(session.lastMessages);
+                invalidateSessionWeight(session);
+            }
+            return;
+        }
         // Disk-proof gate: durableRevision EQUAL to the live epoch means every
         // markDirty since the last disk proof has itself landed, so all four
         // fields are reconstructable from disk via their narrow-read loaders;
@@ -4343,7 +4351,8 @@ export class SessionStore {
         if (this.egressProjectionFrozen(session)) return;
         const raw = session.lastMessages;
         if (!raw || raw.length === 0) return;
-        session.lastMessages = boundedFoldedSnapshot(session);
+        const folded = boundedFoldedSnapshot(session);
+        session.lastMessages = folded ? stripResidentMediaSidecars(folded) : folded;
         session.lastMessagesFolded = true;
     }
 
@@ -5349,6 +5358,35 @@ function boundedFoldedSnapshot(session: Session): CoreMessage[] | undefined {
         if (start > 0) view = view.slice(start);
     }
     return view;
+}
+
+function stripResidentMediaSidecars(messages: CoreMessage[]): CoreMessage[] {
+    let changed = false;
+    const out = messages.map((m) => {
+        const rec = m as unknown as Record<string, unknown>;
+        if (
+            rec.rawResponsesItem === undefined &&
+            rec.rawResponseImagePart === undefined &&
+            rec.rawAnthropicBlock === undefined &&
+            rec.rawOpenaiContentParts === undefined &&
+            rec.rawOpenaiContent === undefined &&
+            rec.rawGoogleParts === undefined &&
+            !(typeof rec.imageBase64 === "string" && rec.imageBase64.length > 4096)
+        ) {
+            return m;
+        }
+        changed = true;
+        const copy = { ...rec };
+        delete copy.rawResponsesItem;
+        delete copy.rawResponseImagePart;
+        delete copy.rawAnthropicBlock;
+        delete copy.rawOpenaiContentParts;
+        delete copy.rawOpenaiContent;
+        delete copy.rawGoogleParts;
+        if (typeof copy.imageBase64 === "string" && copy.imageBase64.length > 4096) delete copy.imageBase64;
+        return copy as unknown as CoreMessage;
+    });
+    return changed ? out : messages;
 }
 
 function epermAlertThreshold(): number {

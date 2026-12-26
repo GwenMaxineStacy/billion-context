@@ -651,18 +651,48 @@ function messageMediaBytes(m: CoreMessage): number {
     }
     if (bm.rawResponsesItem !== undefined) {
         const item = bm.rawResponsesItem as Record<string, unknown>;
-        if (Array.isArray(item?.content)) {
-            for (const c of item.content) {
-                if (c && typeof c === "object" && typeof (c as Record<string, unknown>).image_url === "string") {
-                    total += ((c as Record<string, unknown>).image_url as string).length;
+        const scanParts = (parts: unknown): void => {
+            if (!Array.isArray(parts)) return;
+            for (const c of parts) {
+                if (!c || typeof c !== "object") continue;
+                const rec = c as Record<string, unknown>;
+                if (typeof rec.image_url === "string") total += rec.image_url.length;
+                else if (rec.image_url && typeof rec.image_url === "object" && typeof (rec.image_url as Record<string, unknown>).url === "string") {
+                    total += ((rec.image_url as Record<string, unknown>).url as string).length;
                 }
+                if (typeof rec.file_data === "string") total += rec.file_data.length;
             }
-        }
+        };
+        scanParts(item?.content);
+        scanParts(item?.output);
     }
     if (bm.rawAnthropicBlock !== undefined) {
         const ab = bm.rawAnthropicBlock as Record<string, unknown>;
         const src = ab?.source as Record<string, unknown> | undefined;
         if (typeof src?.data === "string") total += src.data.length;
+    }
+    if (Array.isArray(bm.rawOpenaiContentParts)) {
+        for (const p of bm.rawOpenaiContentParts) {
+            if (!p || typeof p !== "object") continue;
+            const rec = p as Record<string, unknown>;
+            if (typeof rec.image_url === "string") total += rec.image_url.length;
+            else if (rec.image_url && typeof rec.image_url === "object" && typeof (rec.image_url as Record<string, unknown>).url === "string") {
+                total += ((rec.image_url as Record<string, unknown>).url as string).length;
+            }
+            if (rec.file && typeof rec.file === "object" && typeof (rec.file as Record<string, unknown>).file_data === "string") {
+                total += ((rec.file as Record<string, unknown>).file_data as string).length;
+            }
+        }
+    }
+    if (typeof bm.rawOpenaiContent === "string" && bm.rawOpenaiContent.length > 4096) {
+        total += bm.rawOpenaiContent.length;
+    }
+    if (Array.isArray(bm.rawGoogleParts)) {
+        for (const p of bm.rawGoogleParts) {
+            if (!p || typeof p !== "object") continue;
+            const inline = (p as Record<string, unknown>).inlineData as Record<string, unknown> | undefined;
+            if (typeof inline?.data === "string") total += inline.data.length;
+        }
     }
     return total;
 }
@@ -687,6 +717,7 @@ function stripOversizeWireMedia(messages: CoreMessage[], capBytes = PLUGIN_MESSA
         delete copy.rawResponseImagePart;
         delete copy.rawAnthropicBlock;
         delete copy.rawOpenaiContentParts;
+        delete copy.rawOpenaiContent;
         delete copy.rawGoogleParts;
         if (typeof copy.imageBase64 === "string") delete copy.imageBase64;
         return copy as unknown as CoreMessage;

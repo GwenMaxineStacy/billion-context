@@ -1169,9 +1169,8 @@ export function jsonWriterOffRequested(env: NodeJS.ProcessEnv = process.env, fil
  *  render engine healthy BEFORE the rollout flip — the same dry-run-then-flip
  *  discipline storage used (#2815 shadow → #3818 full default).
  *  Env BILI_SNAPSHOT_SHADOW (0/false/off = off; 1/true/on = on) wins over the
- *  config-file `snapshot.shadow` boolean; absent everywhere = ON (the render
- *  lane itself stays rollout-gated at 0%, so the shadow lane is pure
- *  observation). Garbage spellings fall through to the file/default tier.
+ *  config-file `snapshot.shadow` boolean; absent everywhere = OFF. Garbage
+ *  spellings fall through to the file/default tier.
  *  Pure: env + file value in, decision out (never throws). */
 export function resolveSnapshotShadow(env: NodeJS.ProcessEnv = process.env, fileShadow?: boolean): boolean {
     const raw = env.BILI_SNAPSHOT_SHADOW?.trim().toLowerCase();

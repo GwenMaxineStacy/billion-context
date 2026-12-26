@@ -159,7 +159,7 @@ export function storagePragmas(walJournalSizeLimitBytes: number): string[] {
         "PRAGMA busy_timeout = 5000",
         "PRAGMA foreign_keys = ON",
         "PRAGMA cache_size = -65536",
-        "PRAGMA mmap_size = 268435456",
+        "PRAGMA mmap_size = 67108864",
         "PRAGMA temp_store = MEMORY",
     ];
     if (walJournalSizeLimitBytes > 0) {

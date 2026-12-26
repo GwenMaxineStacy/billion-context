@@ -558,17 +558,38 @@ const MINTED_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
  *  path: messages without any generated field stringify byte-identically to
  *  before this exclusion existed, so every unaffected session keeps its
  *  legacy fingerprints. */
+const ORIGIN_MEDIA_SIDECAR_KEYS = new Set([
+    "imageBase64",
+    "rawResponsesItem",
+    "rawResponseImagePart",
+    "rawAnthropicBlock",
+    "rawOpenaiContentParts",
+    "rawGoogleParts",
+]);
+
+function summarizeLargeBase64ForEvidence(_key: string, value: unknown): unknown {
+    if (typeof value === "string" && value.length > 16_384 && (value.startsWith("data:image/") || /^[A-Za-z0-9+/=\r\n]{16384,}$/.test(value.slice(0, 256)))) {
+        return `<b64:${value.length}:${value.slice(0, 64)}..${value.slice(-64)}>`;
+    }
+    return value;
+}
+
 function originEvidenceJson(m: CoreMessage): string {
     const r = m as unknown as Record<string, unknown>;
     const idMinted = typeof r.id === "string" && MINTED_ID_RE.test(r.id);
-    if (!idMinted && !GENERATED_METERING_FIELDS.some((k) => k in r)) return JSON.stringify(m);
+    const hasMediaSidecar = ORIGIN_MEDIA_SIDECAR_KEYS.size > 0 && Object.keys(r).some((k) => ORIGIN_MEDIA_SIDECAR_KEYS.has(k));
+    if (!idMinted && !hasMediaSidecar && !GENERATED_METERING_FIELDS.some((k) => k in r)) return JSON.stringify(m);
     const stripped: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(r)) {
         if (k === "id" && idMinted) continue;
         if (GENERATED_METERING_FIELDS.includes(k)) continue;
+        if (k === "imageBase64" && typeof v === "string" && v.length > 16_384) {
+            stripped[k] = `<b64:${v.length}:${v.slice(0, 64)}..${v.slice(-64)}>`;
+            continue;
+        }
         stripped[k] = v;
     }
-    return JSON.stringify(stripped);
+    return hasMediaSidecar ? JSON.stringify(stripped, summarizeLargeBase64ForEvidence) : JSON.stringify(stripped);
 }
 
 // #4430: per-request pending-evidence isolation. Overlapping forwards on one

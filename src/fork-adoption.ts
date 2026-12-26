@@ -108,9 +108,25 @@ interface ForkAdoptionPlan {
  *  in-place marking (prepareResponses's `__bili_inplace_sysdev`) is
  *  deliberately NOT replicated: marked or hoisted, those items contribute
  *  no core message either way, so the id set is identical. */
+/** Structural object/array clone that preserves immutable JS string references
+ *  without duplicating multi-hundred-MiB inline base64 image strings in V8 heap
+ *  (unlike `structuredClone`, which serializes and copies every string byte). */
+function cloneWithoutStringCopy(value: unknown): unknown {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) {
+        const out = new Array(value.length);
+        for (let i = 0; i < value.length; i++) out[i] = cloneWithoutStringCopy(value[i]);
+        return out;
+    }
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(src)) out[k] = cloneWithoutStringCopy(src[k]);
+    return out;
+}
+
 export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): CoreMessage[] | null {
     if (!SUPPORTED.has(protocol)) return null;
-    const clone = structuredClone(parsed) as Record<string, unknown>;
+    const clone = cloneWithoutStringCopy(parsed) as Record<string, unknown>;
     if (protocol === "responses") {
         if (Array.isArray(clone.input)) {
             const { items, replaced, dropped } = replaceBiliCompactionItems(clone.input);

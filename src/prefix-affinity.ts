@@ -1026,9 +1026,18 @@ export class PrefixAffinityResolver {
         if (!hasUserMessage(msgs)) return null;
         // #2791: candidates are judged in the hash domain they were noted
         //  in (neutral for hv2 entries, raw-wire for pre-upgrade ones).
+        //  Skip legacy v1 chainHashes(msgs) (~185 MiB stringify+SHA-256) unless
+        //  at least one tracked chain actually carries hv !== 2.
+        let hasLegacyV1 = false;
+        for (const [id, entry] of this.trackedChains) {
+            if (id !== selfSessionId && entry.depth >= MIN_RESUME_PREFIX && entry.hv !== 2) {
+                hasLegacyV1 = true;
+                break;
+            }
+        }
         const turns = neutralTurns(messages);
         const hashesV2 = neutralFingerprints(turns, 0).hashes; // #2824: hashes-only — no adoption rung here
-        const hashesV1 = chainHashes(msgs);
+        const hashesV1 = hasLegacyV1 ? chainHashes(msgs) : [];
         if (hashesV2.length < MIN_RESUME_PREFIX && hashesV1.length < MIN_RESUME_PREFIX) return null;
         let best: { sessionId: string; sharedDepth: number; lastSeen: number } | null = null;
         for (const [id, entry] of this.trackedChains) {
@@ -1086,13 +1095,24 @@ export class PrefixAffinityResolver {
         const msgs = normalizeAffinityMessages(messages);
         if (!hasUserMessage(msgs)) return { eligible: 0 };
         // #2791: judge each candidate in the hash domain it was noted in —
-        // same dual-domain discipline as findResumeParent. #2824: hashes-only
-        // consumers pay nothing for sketches; itemHashes come from the same
-        // fused pass at no extra cost.
+        // same dual-domain discipline as findResumeParent. Skip legacy v1
+        // chainHashes(msgs) unless a legacy hv !== 2 chain exists to check.
+        let hasLegacyV1 = false;
+        if (declaredParent !== undefined && declaredParent !== selfSessionId) {
+            const e = this.trackedChains.get(declaredParent);
+            hasLegacyV1 = e !== undefined && e.depth >= MIN_RESUME_PREFIX && e.hv !== 2;
+        } else if (declaredParent === undefined) {
+            for (const [id, entry] of this.trackedChains) {
+                if (id !== selfSessionId && entry.depth >= MIN_RESUME_PREFIX && entry.hv !== 2) {
+                    hasLegacyV1 = true;
+                    break;
+                }
+            }
+        }
         const turns = neutralTurns(messages);
         const fp2 = neutralFingerprints(turns, 0);
         const hashesV2 = fp2.hashes;
-        const hashesV1 = chainHashes(msgs);
+        const hashesV1 = hasLegacyV1 ? chainHashes(msgs) : [];
         if (hashesV2.length === 0 && hashesV1.length === 0) return { eligible: 0 };
         type Candidate = { id: string; entry: ChainEntry; kind: ResumeMissCandidate["kind"]; rank: number };
         const cands: Candidate[] = [];

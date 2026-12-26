@@ -181,7 +181,7 @@ function jsonEscapedStringBytes(s: string): number {
 /** Bounded zero-allocation UTF-8 JSON byte estimator. Walks the JS object graph
  *  without materializing a monolithic JSON string and short-circuits as soon as
  *  `total > limit` so recursive container serialization stays strictly O(N). */
-function estimateJsonBytesBounded(value: unknown, limit: number): number {
+export function estimateJsonBytesBounded(value: unknown, limit: number): number {
     let total = 0;
     const stack: unknown[] = [value];
     while (stack.length > 0) {
