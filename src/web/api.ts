@@ -312,6 +312,12 @@ export async function handleConfigPut(
         } catch (error) {
             return sendError(res, 400, `file is not valid JSON: ${String(error)}`);
         }
+        if (next.port !== undefined) {
+            const p = next.port;
+            if (typeof p !== "number" || !Number.isInteger(p) || p < 1 || p > 65535) {
+                return sendError(res, 400, "port must be an integer between 1 and 65535");
+            }
+        }
         if (next.providers !== undefined) {
             if (typeof next.providers !== "object" || Array.isArray(next.providers)) return sendError(res, 400, "providers must be an object");
             for (const [url, value] of Object.entries(next.providers as Record<string, unknown>)) {

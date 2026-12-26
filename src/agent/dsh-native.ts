@@ -2101,18 +2101,6 @@ export async function apply(ctx: PluginContext): Promise<void> {
     regAdoptLogged = false;
     activeCtx = ctx;
 
-    // #3394: release the live-state slot when THIS activation's context is torn
-    // down — generation- AND ownership-guarded so neither an older instance's
-    // late teardown nor an older activation of the same instance
-    // (deactivate/reactivate re-applies the module-level state, #2082/#2101)
-    // can clear a slot a newer apply() already rebound. While the slot is empty
-    // the shared fetch chain passes through direct (clean "not active") rather
-    // than hitting a disposed context. Guarded: node:test mock ctx has no
-    // effect hook, and hosts without one skip it.
-    if (typeof ctx.effect === "function") {
-        ctx.effect(liveStateSlotEffect(state), "bili: native-intercept live-state slot");
-    }
-
     // #1590: the dsh web-profile settings panel shows a "bili设置" entry
     // (dsh-native-client.js) that opens this proxy's Web UI. The origin is
     // only published while known — attach mode binds register.base
@@ -3238,6 +3226,14 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // node:test drives apply() directly with a mock ctx — never patch
     // globalThis.fetch/WebSocket from inside a test run.
     if (process.env.NODE_TEST_CONTEXT === undefined) installDshIntercepts(state);
+
+    // #3394: register the live-state slot disposer AFTER installDshIntercepts
+    // so liveStateSlotEffect captures the final post-bind ACTIVE_STATE_SEQ
+    // rather than the pre-bind sequence (which caused deactivation to see a
+    // sequence mismatch and leak globalThis[ACTIVE_STATE]).
+    if (typeof ctx.effect === "function") {
+        ctx.effect(liveStateSlotEffect(state), "bili: native-intercept live-state slot");
+    }
 
     // #4134: hold activation until the ACP tool registration has landed (or
     // is provably not coming / 2s cap). The host composes each model round

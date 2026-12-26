@@ -1314,6 +1314,7 @@ let respawnCooldownOverrideMs: number | undefined;
  *  now three-state (#3654): TCP connect refused classifies dead in
  *  milliseconds instead of eating the whole budget. */
 async function probeOriginHealth(origin: string): Promise<LivenessVerdict> {
+    if (isInlineOriginUrl(origin)) return { state: "alive" };
     return probeLiveness(origin, HEALTH_TIMEOUT_MS);
 }
 

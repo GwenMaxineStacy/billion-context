@@ -335,7 +335,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // passed the loopback/trusted-origin/tunnel gates above, so nothing opens.
     if (req.method === "GET" && req.url !== undefined && (req.url === "/__bili/" || req.url.startsWith("/__bili/?"))) {
         const u = new URL(req.url, "http://localhost");
-        const origin = `http://${opts.host === "0.0.0.0" ? "localhost" : opts.host}:${opts.port}`;
+        const boundPort = req.socket?.localPort && req.socket.localPort > 0 ? req.socket.localPort : opts.port;
+        const origin = `http://${opts.host === "0.0.0.0" ? "localhost" : opts.host}:${boundPort}`;
         // #2559: embedding hosts pin the face's palette explicitly (?theme=
         // light|dark) because app-level host themes are invisible to the
         // framed document's prefers-color-scheme.
@@ -428,11 +429,15 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "POST" && req.url === "/__bili/update/pin") return handleUpdatePin(req, res, log);
     if (req.method === "POST" && req.url === "/__bili/update/pin/clear") return handleUpdatePinClear(res, log);
     if (req.method === "PUT" && req.url === "/__bili/config") {
+        const boundPort = req.socket?.localPort && req.socket.localPort > 0 ? req.socket.localPort : opts.port;
         return handleConfigPut(req, res, () => {
-            reloadRuntimeOptions(opts, log, "web config");
-        }, opts.port);
+            reloadRuntimeOptions(opts, log, "web config", boundPort);
+        }, boundPort);
     }
-    if (req.method === "POST" && req.url === "/__bili/config/reload") return handleConfigReload(opts, res, log);
+    if (req.method === "POST" && req.url === "/__bili/config/reload") {
+        const boundPort = req.socket?.localPort && req.socket.localPort > 0 ? req.socket.localPort : opts.port;
+        return handleConfigReload(opts, res, log, boundPort);
+    }
     // #2102: wipe the diagnostic conflict ledgers (global, or one session via
     // ?session=<id>). Loopback + trusted-origin gated like every /__bili/ path.
     if (req.method === "POST" && req.url?.startsWith("/__bili/conflicts/clear")) return handleConflictsClear(req.url, res, log);
@@ -1021,8 +1026,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     }
 }
 
-function reloadRuntimeOptions(opts: ProxyOptions, log: (level: string, msg: string) => void, source: string): string[] {
-    const fresh = loadOptions();
+function reloadRuntimeOptions(opts: ProxyOptions, log: (level: string, msg: string) => void, source: string, boundPort?: number): string[] {
+    const fresh = loadOptions(boundPort !== undefined && boundPort > 0 ? { ...process.env, ACP_PORT: String(boundPort) } : undefined);
     if (fresh.passthrough !== opts.passthrough) {
         log(
             fresh.passthrough ? "warn" : "info",
@@ -1056,8 +1061,8 @@ function reloadRuntimeOptions(opts: ProxyOptions, log: (level: string, msg: stri
     return Object.keys(freshRoutes);
 }
 
-function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (level: string, msg: string) => void): void {
-    const names = reloadRuntimeOptions(opts, log, "config reload");
+function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (level: string, msg: string) => void, boundPort?: number): void {
+    const names = reloadRuntimeOptions(opts, log, "config reload", boundPort);
     log("info", `[acp-web] routes hot-reloaded (${names.length} providers): ${names.join(", ") || "(none)"}`);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, count: names.length, routes: names }));

@@ -2177,6 +2177,7 @@ export async function installViaTarball(
                 await rename(pnpmOldLink, installDir);
             } else {
                 await cp(backupDir, installDir, { recursive: true, force: true });
+                await rm(backupDir, { recursive: true, force: true }).catch(() => {});
             }
             return null;
         } catch (e) {
@@ -2186,25 +2187,40 @@ export async function installViaTarball(
     };
 
     // #6309: prefer an atomic directory swap. Copy staging next to the
-    // install dir on the same volume, then rename the current install aside
-    // and rename the prepared copy into place. The old copy is the rollback
-    // source and is only removed after verification. If rename is not
-    // possible (common on Windows while the running install holds handles),
-    // fall back to the previous merge-copy path.
+    // install dir on the same volume, carry over existing node_modules (runtime
+    // deps like zod and jimp that are never inside the npm tarball), then rename
+    // the current install aside and rename the prepared copy into place. The old
+    // copy is the rollback source and is only removed after verification. If
+    // rename is not possible (common on Windows while the running install holds
+    // handles), fall back to the previous merge-copy path.
     const swapCandidate = `${installDir}.update-new-${Date.now()}`;
     let copiedForSwap = false;
     let renamedBackup = false;
     try {
         await cp(stagingDir, swapCandidate, { recursive: true, force: true });
         copiedForSwap = true;
-        await rename(installDir, backupDir);
-        renamedBackup = true;
+        if (!pnpmOldLink) {
+            const existingNodeModules = path.join(installDir, "node_modules");
+            const swapNodeModules = path.join(swapCandidate, "node_modules");
+            let hasNodeModules = false;
+            try {
+                await access(existingNodeModules, constants.F_OK);
+                hasNodeModules = true;
+            } catch {}
+            if (hasNodeModules) {
+                await cp(existingNodeModules, swapNodeModules, { recursive: true, force: true });
+            }
+            await rename(installDir, backupDir);
+            renamedBackup = true;
+        }
         try {
             await rename(swapCandidate, installDir);
         } catch (e) {
             const swapError = String(e);
-            await rename(backupDir, installDir);
-            renamedBackup = false;
+            if (renamedBackup) {
+                await rename(backupDir, installDir);
+                renamedBackup = false;
+            }
             throw new Error(swapError);
         }
         await rm(stagingDir, { recursive: true, force: true });

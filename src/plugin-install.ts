@@ -1162,7 +1162,7 @@ function malformedCodexArgs(block: string): boolean {
 function codexInstall(): string {
     const file = codexToml();
     const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-    const existing = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
+    const existing = /^[ \t]*\[mcp_servers\.bili\][ \t]*\r?$/m.exec(text);
     if (existing !== null) {
         // End the block at the next TABLE header line (optional indent + `[`),
         // matching codexRemove. A plain indexOf("\n[") misses an indented next
@@ -1193,7 +1193,7 @@ function codexRemove(): string {
     if (!fs.existsSync(file)) return `codex: not installed (${file})`;
     const text = fs.readFileSync(file, "utf8");
     const start = (() => {
-        const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
+        const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*\r?$/m.exec(text);
         return m === null ? -1 : m.index;
     })();
     if (start < 0) return `codex: not installed (${file})`;
@@ -1209,7 +1209,7 @@ function codexRemove(): string {
 
 function codexStatus(): string {
     const text = fs.existsSync(codexToml()) ? fs.readFileSync(codexToml(), "utf8") : "";
-    return /^\[mcp_servers\.bili\]\s*$/m.test(text) ? "installed" : "not installed";
+    return /^[ \t]*\[mcp_servers\.bili\]\s*$/m.test(text) ? "installed" : "not installed";
 }
 
 // — opencode ————————————————————————————————————————————————————————————
@@ -1231,14 +1231,15 @@ const ocMajorCache = new Map<string, number>();
 /** Host major version via `<command> --version` (probe failure → 1). Same
  *  contract as the launcher's probe; honors the BILI_CLIENT_BIN override. */
 export function detectOpencodeMajor(): number {
-    const command = process.env.BILI_CLIENT_BIN?.trim() || "opencode";
-    const hit = ocMajorCache.get(command);
+    const rawCommand = process.env.BILI_CLIENT_BIN?.trim() || "opencode";
+    const hit = ocMajorCache.get(rawCommand);
     if (hit !== undefined) return hit;
     let major = 1;
     try {
-        // Windows: npm global shims are .cmd/.bat — execFileSync cannot spawn
-        // those directly (EINVAL), so route through the shell with explicit
-        // quoting. Plain exes and POSIX shebang scripts go straight through.
+        // On Windows, resolve bare names like `opencode` via PATH+PATHEXT so
+        // npm-installed `opencode.cmd` shims are detected and routed through the
+        // shell instead of failing CreateProcessW with ENOENT.
+        const command = process.platform === "win32" ? resolveClaudeCli(rawCommand) : rawCommand;
         const viaShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
         const out = viaShell
             ? execFileSync(`"${command}" --version`, { shell: true, timeout: 5000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true })
@@ -1246,7 +1247,7 @@ export function detectOpencodeMajor(): number {
         const m = /(\d+)\s*\./.exec(out);
         if (m) major = parseInt(m[1], 10);
     } catch {}
-    ocMajorCache.set(command, major);
+    ocMajorCache.set(rawCommand, major);
     return major;
 }
 

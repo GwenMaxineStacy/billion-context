@@ -5939,14 +5939,6 @@ export async function ensureProxyRunning(
     if (!script) throw new Error("bili: cannot resolve launcher script path");
     const logPath = path.join(os.tmpdir(), `bili-proxy-${port}.log`);
     rotatePortLogIfNeeded(logPath);
-    const logFd = fs.openSync(logPath, "a");
-    // #4811: where THIS spawn's output begins. The port log is append-only and
-    // rotates only at PORT_LOG_MAX_BYTES, so byte 0 may hold another (much
-    // older) spawn's bytes — sampling from here keeps failure reports about
-    // this child. If the file shrank between open and stat (rotation under us)
-    // every byte present is ours and the whole file is sampled.
-    let spawnLogOffset = 0;
-    try { spawnLogOffset = fs.fstatSync(logFd).size; } catch { /* keep 0 */ }
     // #707: publish the starting marker BEFORE spawning so concurrent launches
     // wait for this bring-up instead of double-spawning. The O_EXCL claim is
     // the cross-process arbiter: the read above is only a fast path, so a
@@ -5978,13 +5970,42 @@ export async function ensureProxyRunning(
         // Still unclaimed (unwritable state dir, or lost the retry race):
         // degrade to pre-#707 behavior — spawn without coordinating.
     }
-    const spawnLease = deps.spawnImpl === undefined ? acquireSpawnLease(stateDir(), opts.lane ?? "default") : null;
+    const tryAcquireLease = (): ReturnType<typeof acquireSpawnLease> => {
+        if (deps.spawnImpl !== undefined) return null;
+        try {
+            return acquireSpawnLease(stateDir(), opts.lane ?? "default");
+        } catch {
+            // #707: degrade cleanly when stateDir() is unwritable or hits transient EBUSY/EPERM.
+            return null;
+        }
+    };
+    let spawnLease = tryAcquireLease();
+    if (deps.spawnImpl === undefined && spawnLease === null) {
+        // Another live same-lane claimant holds the spawn lease; wait briefly
+        // for it to finish bringing up the proxy before falling through.
+        const attached = await waitForOtherStarter();
+        if (attached) {
+            if (claimed) clearStartingMarker(launchToken);
+            return attached;
+        }
+        spawnLease = tryAcquireLease();
+    }
+    let spawnLogOffset = 0;
     try {
         let child: SpawnChild;
         // #3383: resolve once per attempt and name it in every failure below —
         // "child exited (code 0)" without the runtime path forced users to
         // guess WHICH program was actually spawned.
         const runtime = deps.nodeRuntime ?? resolveNodeRuntime();
+        // Open logFd inside try (after waitForOtherStarter / lease acquisition)
+        // so early returns or lease failures never leak an OS file descriptor.
+        const logFd = fs.openSync(logPath, "a");
+        // #4811: where THIS spawn's output begins. The port log is append-only and
+        // rotates only at PORT_LOG_MAX_BYTES, so byte 0 may hold another (much
+        // older) spawn's bytes — sampling from here keeps failure reports about
+        // this child. If the file shrank between open and stat (rotation under us)
+        // every byte present is ours and the whole file is sampled.
+        try { spawnLogOffset = fs.fstatSync(logFd).size; } catch { /* keep 0 */ }
         try {
             child = spawnImpl(
                 runtime,

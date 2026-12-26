@@ -90,6 +90,7 @@ import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { loadConfigFile } from "../config.js";
 import { getInlineEngine } from "./inline-engine-ref.js";
 import { INLINE_ORIGIN } from "./inline-origin.js";
+import { planNativeHostPosture } from "./runtime.js";
 // installInlineTransport is defined in pi-inline.ts but host-agnostic: any
 // request whose origin is INLINE_ORIGIN dispatches to the in-process engine.
 import { installInlineTransport } from "./pi-inline.js";
@@ -117,15 +118,18 @@ export function shouldBootstrapNativeOpencode(env: NodeJS.ProcessEnv): boolean {
  *  with 0/false/no/off. An announced attach target beats an absent inline
  *  choice; explicit inline beats attach. */
 export function planNativeOpencode(env: NodeJS.ProcessEnv, fileInline: boolean | undefined = undefined): { mode: "off" | "inline" | "attach" | "spawn"; attachOrigin?: string } {
-    if (env.BILLION_CONTEXT_PLUGIN === "0" || env.BILI_NATIVE_OPENCODE === "0") return { mode: "off" };
-    if (env.BILI_PROVIDER_REWRITES !== undefined) return { mode: "off" };
-    const inlineEnv = env.BILI_OPENCODE_INLINE;
-    const inlineEnvOff = inlineEnv !== undefined && ["", "0", "false", "no", "off"].includes(inlineEnv);
-    const inlineEnvOn = inlineEnv !== undefined && !inlineEnvOff;
-    if (!inlineEnvOff && (inlineEnvOn || fileInline === true)) return { mode: "inline" };
-    const attachOrigin = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
-    if (attachOrigin !== undefined) return { mode: "attach", attachOrigin };
-    return { mode: "spawn" };
+    // OpenCode treats an explicit empty BILI_OPENCODE_INLINE="" as opt-out
+    // (disabling fileInline: true), while still normalizing whitespace and case
+    // for "0"/"false"/"no"/"off" via planNativeHostPosture.
+    const rawInline = env.BILI_OPENCODE_INLINE;
+    const effectiveEnv = rawInline !== undefined && rawInline.trim() === ""
+        ? { ...env, BILI_OPENCODE_INLINE: "0" }
+        : env;
+    return planNativeHostPosture(
+        { disableEnvVar: "BILI_NATIVE_OPENCODE", inlineEnvVar: "BILI_OPENCODE_INLINE", defaultInline: false },
+        effectiveEnv,
+        fileInline,
+    );
 }
 
 export type OpencodeNativeRouteDeps = LiveOriginResolverDeps;

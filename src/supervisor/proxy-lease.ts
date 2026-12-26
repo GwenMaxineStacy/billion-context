@@ -31,15 +31,9 @@ export interface WedgedLedgerEntry {
     observations: number;
 }
 
-interface BirthStampCacheEntry {
-    stamp: string | undefined;
-    cachedAt: number;
-}
-
-const BIRTH_STAMP_CACHE_TTL_MS = 60_000;
-const BIRTH_STAMP_CACHE_MAX = 128;
-const WIN32_BIRTH_STAMP_TIMEOUT_MS = 3_000;
-const birthStampCache = new Map<number, BirthStampCacheEntry>();
+const WIN32_BIRTH_STAMP_TIMEOUT_MS = 30_000;
+const SPAWN_LEASE_DEFAULT_STALE_MS = 90_000;
+const SPAWN_LEASE_CREATE_GRACE_MS = 2_000;
 
 function runCommandCapture(command: string, args: readonly string[], timeoutMs: number): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -50,39 +44,23 @@ function runCommandCapture(command: string, args: readonly string[], timeoutMs: 
     });
 }
 
-function cacheBirthStamp(pid: number, stamp: string | undefined, now: number): string | undefined {
-    if (birthStampCache.size >= BIRTH_STAMP_CACHE_MAX) {
-        const oldestKey = birthStampCache.keys().next().value;
-        if (oldestKey !== undefined) birthStampCache.delete(oldestKey);
-    }
-    birthStampCache.set(pid, { stamp, cachedAt: now });
-    return stamp;
-}
-
-/** PID-reuse birth stamp probe. Fast path:
+/** PID-reuse birth stamp probe.
  *  1. Reject non-positive / dead PIDs synchronously in 0ms (`isPidAlive`).
- *  2. Serve cached live stamps within 60s in 0ms.
- *  3. Linux reads `/proc/<pid>/stat` synchronously; Windows runs bounded 3s
- *     PowerShell fallback; other POSIX runs bounded 2s `ps`. */
+ *  2. Always query OS start time directly (never cache live PID stamps across
+ *     calls so a recycled PID cannot inherit a killed predecessor's stamp #5955).
+ *  3. Linux reads `/proc/<pid>/stat` synchronously; Windows uses full 30s
+ *     PowerShell cold-start budget (#6785); other POSIX runs bounded `ps`. */
 export async function processBirthStamp(pid: number): Promise<string | undefined> {
     if (!Number.isInteger(pid) || pid <= 0) return undefined;
-    if (!isPidAlive(pid)) {
-        birthStampCache.delete(pid);
-        return undefined;
-    }
-    const now = Date.now();
-    const cached = birthStampCache.get(pid);
-    if (cached && now - cached.cachedAt < BIRTH_STAMP_CACHE_TTL_MS) {
-        return cached.stamp;
-    }
+    if (!isPidAlive(pid)) return undefined;
     try {
         if (process.platform === "linux") {
             const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
             const closeParen = raw.lastIndexOf(")");
-            if (closeParen < 0) return cacheBirthStamp(pid, undefined, now);
+            if (closeParen < 0) return undefined;
             const fields = raw.slice(closeParen + 1).trim().split(/\s+/);
             const starttime = fields[19];
-            return cacheBirthStamp(pid, starttime !== undefined && /^\d+$/.test(starttime) ? `boot-${starttime}` : undefined, now);
+            return starttime !== undefined && /^\d+$/.test(starttime) ? `boot-${starttime}` : undefined;
         }
         if (process.platform === "win32") {
             const out = await runCommandCapture(
@@ -91,11 +69,11 @@ export async function processBirthStamp(pid: number): Promise<string | undefined
                 WIN32_BIRTH_STAMP_TIMEOUT_MS,
             );
             const trimmed = out.trim();
-            return cacheBirthStamp(pid, trimmed === "" ? undefined : `ps-${trimmed}`, now);
+            return trimmed === "" ? undefined : `ps-${trimmed}`;
         }
         const out = await runCommandCapture("ps", ["-o", "lstart=", "-p", String(pid)], 2_000);
         const trimmed = out.trim();
-        return cacheBirthStamp(pid, trimmed === "" ? undefined : `ps-${trimmed}`, now);
+        return trimmed === "" ? undefined : `ps-${trimmed}`;
     } catch {
         return undefined;
     }
@@ -134,7 +112,7 @@ export function acquireSpawnLease(
     const safeLane = lane.replace(/[^a-zA-Z0-9._-]/g, "_") || "default";
     const lockPath = path.join(lockDir, `spawn-lease-${safeLane}.lock`);
     const ownerPid = opts?.pid ?? process.pid;
-    const staleMs = opts?.staleMs ?? 30_000;
+    const staleMs = opts?.staleMs ?? SPAWN_LEASE_DEFAULT_STALE_MS;
     const now = opts?.now ?? Date.now();
     fs.mkdirSync(lockDir, { recursive: true });
 
@@ -154,17 +132,30 @@ export function acquireSpawnLease(
     };
 
     if (!tryCreate()) {
-        // Check whether existing holder is stale (dead PID or expired TTL)
+        // Check whether existing holder is stale (dead PID or expired TTL).
+        // Treat freshly created empty/partial lockfiles within the creation
+        // grace window as busy rather than stale to prevent TOCTOU lock theft.
         let stale = false;
         try {
-            const raw = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number; acquiredAt?: number };
-            const holderPid = typeof raw.pid === "number" ? raw.pid : 0;
-            const acquiredAt = typeof raw.acquiredAt === "number" ? raw.acquiredAt : 0;
-            if ((holderPid > 0 && !isPidAlive(holderPid)) || now - acquiredAt >= staleMs) {
-                stale = true;
+            const text = fs.readFileSync(lockPath, "utf8").trim();
+            if (text.length === 0) {
+                const ageMs = now - fs.statSync(lockPath).mtimeMs;
+                stale = ageMs >= SPAWN_LEASE_CREATE_GRACE_MS;
+            } else {
+                const raw = JSON.parse(text) as { pid?: number; acquiredAt?: number };
+                const holderPid = typeof raw.pid === "number" ? raw.pid : 0;
+                const acquiredAt = typeof raw.acquiredAt === "number" ? raw.acquiredAt : 0;
+                if ((holderPid > 0 && !isPidAlive(holderPid)) || now - acquiredAt >= staleMs) {
+                    stale = true;
+                }
             }
         } catch {
-            stale = true;
+            try {
+                const ageMs = now - fs.statSync(lockPath).mtimeMs;
+                stale = ageMs >= SPAWN_LEASE_CREATE_GRACE_MS;
+            } catch {
+                stale = true;
+            }
         }
         if (!stale) return null;
         try {

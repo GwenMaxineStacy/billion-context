@@ -559,7 +559,8 @@ test("B2-13: pure-SQLite ingestRowsNow strips large resident media sidecars from
             ];
             s.lastMessagesFolded = false;
             store.ingestRowsNow(s);
-            assert.equal(s.lastMessagesFolded, true, "pure-SQLite ingestRowsNow must immediately fold & strip heavy media tail");
+            assert.equal(s.lastMessagesMediaSpilled, true, "pure-SQLite ingestRowsNow must mark lastMessagesMediaSpilled");
+            assert.equal(s.lastMessagesFolded, false, "pure-SQLite ingestRowsNow must keep lastMessagesFolded=false mid-turn for #6947/#6780");
             const firstResident = s.lastMessages?.[0] as unknown as Record<string, unknown> | undefined;
             assert.equal(firstResident?.imageBase64, undefined, "resident lastMessages must not retain large base64 payloads mid-turn");
 

@@ -485,6 +485,7 @@ export function claimStartingMarker(marker: ProxyStartingMarker, file?: string):
         descriptor = fs.openSync(filePath, "wx", 0o644);
         fs.writeSync(descriptor, JSON.stringify(marker) + "\n", null, "utf8");
         fs.fsyncSync(descriptor);
+        fs.closeSync(descriptor);
         descriptor = undefined;
         return true;
     } catch {

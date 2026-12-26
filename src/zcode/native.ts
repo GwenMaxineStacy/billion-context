@@ -77,27 +77,36 @@ export async function waitForProxyHealthy(origin: string, deadlineMs = 15000, in
 const CONFIG_LOCK_DIR = ".bili-config.lock";
 const CONFIG_LOCK_TIMEOUT_MS = 5000;
 const CONFIG_LOCK_STALE_MS = 30000;
+const CONFIG_LOCK_CREATE_GRACE_MS = 2000;
 
 function lockStale(lockDir: string): boolean {
+    let ageMs: number;
     try {
-        const pidRaw = fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim();
-        const age = Date.now() - fs.statSync(lockDir).mtimeMs;
-        if (age > CONFIG_LOCK_STALE_MS) return true;
-        const pid = Number.parseInt(pidRaw, 10);
-        return Number.isInteger(pid) && pid > 0 && !isPidAlive(pid);
+        ageMs = Date.now() - fs.statSync(lockDir).mtimeMs;
     } catch {
         return true;
+    }
+    if (ageMs > CONFIG_LOCK_STALE_MS) return true;
+    try {
+        const pidRaw = fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim();
+        if (!pidRaw) return ageMs >= CONFIG_LOCK_CREATE_GRACE_MS;
+        const pid = Number.parseInt(pidRaw.split(":")[0] ?? "", 10);
+        return Number.isInteger(pid) && pid > 0 && !isPidAlive(pid);
+    } catch {
+        // Missing pid file right after mkdirSync: treat as busy during grace window.
+        return ageMs >= CONFIG_LOCK_CREATE_GRACE_MS;
     }
 }
 
 async function withConfigLock<T>(dataDir: string, fn: () => T): Promise<T> {
     const lockDir = path.join(dataDir, "v2", CONFIG_LOCK_DIR);
     fs.mkdirSync(path.join(dataDir, "v2"), { recursive: true });
+    const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
     const deadline = Date.now() + CONFIG_LOCK_TIMEOUT_MS;
     for (;;) {
         try {
             fs.mkdirSync(lockDir);
-            fs.writeFileSync(path.join(lockDir, "pid"), String(process.pid));
+            fs.writeFileSync(path.join(lockDir, "pid"), token);
             break;
         } catch (err) {
             if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
@@ -112,7 +121,12 @@ async function withConfigLock<T>(dataDir: string, fn: () => T): Promise<T> {
     try {
         return fn();
     } finally {
-        fs.rmSync(lockDir, { recursive: true, force: true });
+        try {
+            const current = fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim();
+            if (current === token) fs.rmSync(lockDir, { recursive: true, force: true });
+        } catch {
+            /* already removed */
+        }
     }
 }
 

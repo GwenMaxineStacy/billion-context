@@ -630,8 +630,9 @@ export function readAntigravityEnvConfig(env: NodeJS.ProcessEnv): AntigravityCon
 }
 
 export function readClaudeSettings(homeDir: string, cwd: string, env: NodeJS.ProcessEnv = process.env): ClaudeSettings {
+    const claudeConfigDir = nonEmpty(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR.trim() : path.join(homeDir, ".claude");
     const files = [
-        path.join(homeDir, ".claude", "settings.json"),
+        path.join(claudeConfigDir, "settings.json"),
         path.join(cwd, ".claude", "settings.json"),
     ];
     let anthropicBaseUrl: string | undefined;
@@ -1528,10 +1529,11 @@ export function parseOmpYaml(text: string): OmpConfig {
                 currentProvider = null;
             }
         } else if (indent > providerIndent && currentProvider) {
-            const idMatch = /^-\s+id:\s*(\S+)/.exec(trimmed);
+            const idMatch = /^-\s+id:\s*(.+)$/.exec(trimmed);
             if (modelsIndent >= 0 && indent > modelsIndent && idMatch) {
                 flushPending();
-                pending = { id: idMatch[1] };
+                const cleanId = unquoteYaml(idMatch[1]!.replace(/\s+#.*$/, "").trim());
+                if (cleanId) pending = { id: cleanId };
                 dashIndent = indent;
             } else if (modelsIndent >= 0 && dashIndent >= 0 && indent > dashIndent) {
                 const cw = /^contextWindow:\s*([0-9]+)/.exec(trimmed);
@@ -1543,8 +1545,11 @@ export function parseOmpYaml(text: string): OmpConfig {
                 dashIndent = -1;
                 flushPending();
             } else if (modelsIndent < 0 || indent <= modelsIndent) {
-                const m = /^baseUrl:\s*(\S+)/.exec(trimmed);
-                if (m) providers[currentProvider]!.baseUrl = m[1];
+                const m = /^baseUrl:\s*(.+)$/.exec(trimmed);
+                if (m) {
+                    const cleanUrl = unquoteYaml(m[1]!.replace(/\s+#.*$/, "").trim());
+                    if (cleanUrl) providers[currentProvider]!.baseUrl = cleanUrl;
+                }
             }
         }
     }
