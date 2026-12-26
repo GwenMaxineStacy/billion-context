@@ -597,7 +597,9 @@ export function hasUnrecoverableMediaPayload(msg: CoreMessage): boolean {
     return !isPlainTextMidHistorySystemItem(m.rawResponsesItem, "responses");
 
   const items = extractImageMedia(msg);
-  if (items.length === 0) return false;
+  if (items.length === 0) {
+    return (msg as CoreMessage & { strippedUnrecoverableMedia?: boolean }).strippedUnrecoverableMedia === true;
+  }
   for (const item of items) {
     if (item.kind === "inline") continue;
     if (item.kind === "ref") {

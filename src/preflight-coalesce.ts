@@ -1,4 +1,11 @@
-import type { CompressibleRange, CompressionState, CoreMessage } from "acp-kernel";
+import {
+    effectiveMessageChars,
+    effectiveMessageTokens,
+    hasUnrecoverableMediaPayload,
+    type CompressibleRange,
+    type CompressionState,
+    type CoreMessage,
+} from "acp-kernel";
 
 /**
  * Pure Preflight Range Coalescer (`src/preflight-coalesce.ts`).
@@ -52,12 +59,16 @@ function isSafeGapMessage(
     m: CoreMessage,
     state: CompressionState,
     coveredIds: ReadonlySet<string>,
+    deadRefs: ReadonlySet<string>,
 ): boolean {
     if (m.role === "system") return false;
-    if (typeof m.id === "string" && m.id.startsWith("acp_summary_")) return false;
-    if (state.messageRefs.byRaw[m.id] === "BLOCKED") return false;
+    if (typeof m.id === "string" && (m.id.startsWith("acp_summary_") || m.id.startsWith("acp_chain_checkpoint_"))) return false;
+    const ref = state.messageRefs.byRaw[m.id];
+    if (ref === "BLOCKED") return false;
+    if (ref !== undefined && deadRefs.has(ref)) return false;
     if (coveredIds.has(m.id)) return false;
     if (m.contentType === "tool-call" || m.contentType === "tool-result") return false;
+    if (hasUnrecoverableMediaPayload(m)) return false;
     return true;
 }
 
@@ -91,6 +102,7 @@ export function coalescePreflightRanges(
         if (!block.active) continue;
         for (const id of block.effectiveMessageIds) coveredIds.add(id);
     }
+    const deadRefs = new Set<string>(state.deadRefs ?? []);
 
     type IndexedRange = {
         startRef: string;
@@ -164,23 +176,29 @@ export function coalescePreflightRanges(
 
         let gapSafe = true;
         let gapChars = 0;
+        let gapTokens = 0;
         for (let k = cur.ei + 1; k < next.si; k++) {
             const m = messages[k]!;
-            if (!isSafeGapMessage(m, state, coveredIds)) {
+            if (!isSafeGapMessage(m, state, coveredIds, deadRefs)) {
                 gapSafe = false;
                 break;
             }
-            gapChars += m.text?.length ?? 0;
+            gapChars += effectiveMessageChars(m);
+            gapTokens += effectiveMessageTokens(m);
         }
 
-        if (!gapSafe || cur.chars + next.chars + gapChars > maxBatchChars) {
+        if (
+            !gapSafe ||
+            cur.chars + next.chars + gapChars > maxBatchChars ||
+            cur.tokens + next.tokens + gapTokens > maxBatchTokens
+        ) {
             out.push({ ...next });
             continue;
         }
 
         cur.endRef = next.endRef;
         cur.ei = next.ei;
-        cur.tokens += next.tokens + Math.ceil(gapChars / 4);
+        cur.tokens += next.tokens + gapTokens;
         cur.chars += next.chars + gapChars;
         cur.count = cur.ei - cur.si + 1;
         cur.range = {

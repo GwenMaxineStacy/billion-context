@@ -68,13 +68,13 @@ export class DecodedRequestAdmission {
         this.admitted = true;
     }
     tryObserve(bytes: number): boolean {
-        if (!this.exceedsBand(bytes) || this.admitted) return true;
-        if (largeDecodedRequests >= MAX_LARGE_DECODED_REQUESTS || largeDecodeWaiters.length > 0) {
-            return false;
+        try {
+            this.observe(bytes);
+            return true;
+        } catch (err) {
+            if (err instanceof DecodedRequestBusyError) return false;
+            throw err;
         }
-        largeDecodedRequests++;
-        this.admitted = true;
-        return true;
     }
     async waitAndObserve(bytes: number, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<void> {
         if (!this.exceedsBand(bytes) || this.admitted) return;

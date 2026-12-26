@@ -131,7 +131,8 @@
 //   "warn"   — compute + log only, no rewrite.
 //   "repair" — rewrite block ids (default).
 import { createHash } from "node:crypto";
-import { defaultCountTokens, type CoreMessage } from "acp-kernel";
+import { defaultCountTokens, extractImageMedia, type CoreMessage } from "acp-kernel";
+import { imageMediaFingerprint } from "acp-kernel/wire";
 // Deep kernel import (same convention as src/storage/ingest.ts): the thinking
 // forms live in ONE place — kernel/src/wire/demoted-thinking.ts FORMS.
 import { FORMS as THINKING_MERGE_FORMS } from "../kernel/src/wire/demoted-thinking.js";
@@ -514,10 +515,34 @@ export function normalizedIdentityWorkCount(): number {
     return normalizedIdentityWork;
 }
 
+/** Compact media content digest for image-bearing cores so distinct `[image]`
+ *  messages never collide on positionalFingerprint or normalizedIdentity. */
+function mediaDigestOf(message: CoreMessage): string {
+    const items = extractImageMedia(message);
+    if (items.length === 0) return "";
+    const parts: string[] = [];
+    for (const item of items) {
+        if (item.kind === "inline" && item.base64) {
+            parts.push(`i:${imageMediaFingerprint(item.base64)}`);
+        } else if (item.kind === "ref" && item.ref) {
+            parts.push(`r:${imageMediaFingerprint(item.ref)}`);
+        } else {
+            parts.push(`o:${item.opaqueLabel ?? item.mediaType ?? "opaque"}`);
+        }
+    }
+    return `\u0000media:${parts.join(",")}`;
+}
+
+function isBareImageWrapperText(text: string | undefined): boolean {
+    if (text === undefined) return false;
+    const t = text.trim();
+    return t === "[image]" || t === "<image>" || t === "</image>";
+}
+
 export function normalizedIdentity(message: CoreMessage): string {
     normalizedIdentityWork++;
     const h = createHash("sha256");
-    h.update(`${message.role}\u0000${message.contentType}\u0000${message.toolName ?? ""}\u0000${message.toolCallId ?? ""}\u0000${normalizeMessageText(message.text)}`);
+    h.update(`${message.role}\u0000${message.contentType}\u0000${message.toolName ?? ""}\u0000${message.toolCallId ?? ""}\u0000${normalizeMessageText(message.text)}${mediaDigestOf(message)}`);
     return h.digest("hex").slice(0, 16);
 }
 
@@ -527,7 +552,7 @@ export function normalizedIdentity(message: CoreMessage): string {
 export function normalizedIdentityNoToolCallId(message: CoreMessage): string {
     normalizedIdentityWork++;
     const h = createHash("sha256");
-    h.update(`${message.role}\u0000${message.contentType}\u0000${message.toolName ?? ""}\u0000${normalizeMessageText(message.text)}`);
+    h.update(`${message.role}\u0000${message.contentType}\u0000${message.toolName ?? ""}\u0000${normalizeMessageText(message.text)}${mediaDigestOf(message)}`);
     return h.digest("hex").slice(0, 16);
 }
 
@@ -821,7 +846,7 @@ export function positionalFingerprint(message: CoreMessage): string {
         h.update(`${message.role}\u0000reasoning-id-carrier\u0000`);
         return h.digest("hex").slice(0, 16);
     }
-    h.update(`${message.role}\u0000${message.toolName ?? ""}\u0000${canonicalTextOf(message.text ?? "")}`);
+    h.update(`${message.role}\u0000${message.toolName ?? ""}\u0000${canonicalTextOf(message.text ?? "")}${mediaDigestOf(message)}`);
     return h.digest("hex").slice(0, 16);
 }
 
@@ -1210,6 +1235,12 @@ export function planReconciliation(
     const normGroups = new Map<string, { ids: string[]; anchors: FoldAnchor[] }>();
     for (const cand of candidates) {
         if (claimedCandidates.has(cand.id)) continue;
+        // Never let missing old bare `[image]` / `<image>` / `</image>`
+        // wrappers without verified media bytes swallow newly appended live
+        // tail images/wrappers beyond oldOrder's aligned range.
+        if (cand.pos >= oldOrder.length && isBareImageWrapperText(cand.message.text) && extractImageMedia(cand.message).length === 0) {
+            continue;
+        }
         const norm = cand.norm ?? (cand.norm = normalizedIdentity(cand.message));
         const g = normGroups.get(norm);
         if (g === undefined) normGroups.set(norm, { ids: [cand.id], anchors: [] });
@@ -1937,8 +1968,8 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             if (session.metadata[METADATA_CLEAN_PASS] !== true) clean = false;
         }
         if (clean) {
-            let nextIds = oldOrder.slice();
-            let nextCanon = positions.canon.slice();
+            let nextIds = oldOrder.slice(appended);
+            let nextCanon = positions.canon.slice(appended);
             for (let i = wireIds.length - appended; i < wireIds.length; i++) {
                 const m = wireById.get(wireIds[i]);
                 if (m === undefined) { clean = false; break; }
@@ -1957,12 +1988,19 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                 // after consecutive clean-resend fast-path turns.
                 let anchorCount = Object.keys(anchors).length;
                 let anchorsDirty = false;
+                const msgIdxById = new Map<string, number>();
+                for (let i = 0; i < msgs.length; i++) {
+                    const id = msgs[i]!.id;
+                    if (!msgIdxById.has(id)) msgIdxById.set(id, i);
+                }
                 for (const id of covered) {
                     if (anchors[id] !== undefined) continue;
-                    const m = wireById.get(id);
+                    const idx = msgIdxById.get(id);
+                    const m = idx !== undefined ? msgs[idx] : wireById.get(id);
                     if (m === undefined) continue;
                     if (anchorCount < MAX_ANCHORS) {
-                        anchors[id] = anchorFrom(m);
+                        const ctx = idx !== undefined ? turnContextAt(msgs, idx) : undefined;
+                        anchors[id] = anchorFrom(m, ctx);
                         anchorCount++;
                         anchorsDirty = true;
                     } else if (m.toolCallId !== undefined && m.toolCallId !== "") {
@@ -1970,12 +2008,26 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                         anchorsDirty = true;
                     }
                 }
-                if (Object.keys(anchors).length > MAX_ORDER) {
+                if (Object.keys(anchors).length > MAX_ANCHORS) {
+                    // Evict uncovered stale anchors first so head-block anchors
+                    // survive long 30+ wave sessions past MAX_ORDER messages.
                     const keep = new Set(nextIds);
                     for (const id of Object.keys(anchors)) {
-                        if (!keep.has(id)) delete anchors[id];
+                        if (Object.keys(anchors).length <= MAX_ANCHORS) break;
+                        if (!covered.has(id) && !keep.has(id)) {
+                            delete anchors[id];
+                            anchorsDirty = true;
+                        }
                     }
-                    anchorsDirty = true;
+                    if (Object.keys(anchors).length > MAX_ANCHORS) {
+                        for (const id of Object.keys(anchors)) {
+                            if (Object.keys(anchors).length <= MAX_ANCHORS) break;
+                            if (!covered.has(id)) {
+                                delete anchors[id];
+                                anchorsDirty = true;
+                            }
+                        }
+                    }
                 }
                 if (anchorsDirty) session.metadata[METADATA_ANCHORS] = anchors;
                 if (((session.metadata[METADATA_DRIFT_STREAK] as number | undefined) ?? 0) !== 0) resetFoldDriftState(session);

@@ -311,10 +311,17 @@ function collectSummaryAnchors(
       }
     }
     // Positional fallback (#4316): when id churn leaves no raw anchor id in
-    // `baseIndexById` yet the block carries a `startSeq`, anchor at the first
-    // message whose `ledgerSeq >= block.startSeq` so chronological order and
-    // prefix cache stay pinned instead of jumping to `lastUserIndex`.
-    if (earliest === null && typeof block.startSeq === "number") {
+    // `baseIndexById` yet the block carries a valid 1-based `startSeq..endSeq`
+    // span (excluding -1/-1 no-claim and 0/0 unknown-bounds sentinels), anchor
+    // at the first message whose `ledgerSeq >= block.startSeq` so chronological
+    // order and prefix cache stay pinned instead of jumping to `lastUserIndex`.
+    if (
+      earliest === null &&
+      typeof block.startSeq === "number" &&
+      block.startSeq >= 1 &&
+      typeof block.endSeq === "number" &&
+      block.endSeq >= block.startSeq
+    ) {
       for (let i = 0; i < messages.length; i++) {
         const seq = messages[i]?.ledgerSeq;
         if (typeof seq === "number" && seq >= block.startSeq) {

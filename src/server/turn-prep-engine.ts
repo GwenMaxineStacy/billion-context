@@ -21,7 +21,7 @@ import { emitNudgeInjected, type nudgeDebugMeta } from "../nudge-debug.js";
 type NudgeDebugMeta = ReturnType<typeof nudgeDebugMeta>;
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 import type { Session } from "../session.js";
-import { countSystemAndToolsTokens } from "./budget.js";
+import { countSystemAndToolsTokens, stampEmergencyNudgeGate } from "./budget.js";
 import { runNudgeDecision } from "./upstream-target.js";
 
 interface StandingPromptOptions {
@@ -93,6 +93,14 @@ interface ResolveTurnNudgeOptions {
     /** Pre-evaluated tier-1 decide arm from `evaluateNudgePolicy` (already gates
      *  out `tokenCriticalOverride` AND `mediaCriticalOverride`). */
     decideTier1Arm?: boolean;
+    /** Commit `session.metadata.emergencyNudgeGate` strictly when this turn
+     *  actually delivers `"injected"` (never on vetoed/skipped rounds). */
+    stampEmergencyGate?: boolean;
+    /** Token count backing `stampEmergencyGate`. */
+    tokenCount?: number;
+    /** True when >= 64 MiB compressible inline media forced P1 urgency even
+     *  though token-only usage stayed below the token emergency bar. */
+    mediaCriticalOverride?: boolean;
     decide?: DecideConfig;
     /** Optional pre-nudge metadata for `emitNudgeInjected` debug telemetry. */
     nudgeMeta?: NudgeDebugMeta;
@@ -137,6 +145,9 @@ export async function resolveTurnNudge(params: ResolveTurnNudgeOptions): Promise
         willInjectNudge,
         emergencyPressureHeld,
         decideTier1Arm,
+        stampEmergencyGate,
+        tokenCount,
+        mediaCriticalOverride,
         decide,
         nudgeMeta,
         includeSummaryBudgetNote = true,
@@ -157,22 +168,42 @@ export async function resolveTurnNudge(params: ResolveTurnNudgeOptions): Promise
             : (nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1)
     );
 
+    // When >= 64 MiB compressible inline media triggered P1 critical override
+    // while token-only usage was still below the token emergency bar, escalate
+    // the rendered nudge decision so the model receives urgent language instead
+    // of an optional efficiency hint.
+    const effectiveNudge: NudgeDecision =
+        mediaCriticalOverride && nudge.breakdown.emergencyOverride !== 1
+            ? {
+                  ...nudge,
+                  shouldInject: true,
+                  tier: nudge.tier ?? 1,
+                  breakdown: { ...nudge.breakdown, emergencyOverride: 1 },
+              }
+            : nudge;
+    const commitDelivered = (): "injected" => {
+        if (stampEmergencyGate && typeof tokenCount === "number") {
+            stampEmergencyNudgeGate(session, tokenCount);
+        }
+        return "injected";
+    };
+
     if (useDecide && ladderMode(session.metadata) === "fallback") {
         consumeFallback(session.metadata);
         try {
-            const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, protocol);
+            const rendered = renderNudgeText(effectiveNudge, prompts, surface?.nudgeSections, protocol);
             if (!rendered.text) return "skipped";
-            const wireText = decorateNudgeText(rendered.text, session, nudge.reason, externalOn, visibilityMarkers, includeSummaryBudgetNote);
+            const wireText = decorateNudgeText(rendered.text, session, effectiveNudge.reason, externalOn, visibilityMarkers, includeSummaryBudgetNote);
             appendNudge(wireText, "fallback", rendered.text.length);
             if (nudgeMeta) emitNudgeInjected({ sessionId, protocol, kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
-            return "injected";
+            return commitDelivered();
         } catch {
             return "skipped";
         }
     }
 
     if (useDecide) {
-        const ranges = nudge.compressibleRanges ?? [];
+        const ranges = effectiveNudge.compressibleRanges ?? [];
         const sideBody = buildSideBody(ranges);
         const outcome = await runNudgeDecision({ req, opts, protocol, sideBody, session, log });
         if (outcome.kind === "yes") {
@@ -182,22 +213,22 @@ export async function resolveTurnNudge(params: ResolveTurnNudgeOptions): Promise
                 return "skipped";
             }
             const directive = buildDirectiveText(span.startRef, span.endRef, outcome.topic);
-            const wireText = decorateNudgeText(directive, session, nudge.reason, externalOn, visibilityMarkers, includeSummaryBudgetNote);
+            const wireText = decorateNudgeText(directive, session, effectiveNudge.reason, externalOn, visibilityMarkers, includeSummaryBudgetNote);
             appendNudge(wireText, "directive", directive.length);
             if (nudgeMeta) emitNudgeInjected({ sessionId, protocol, kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
-            return "injected";
+            return commitDelivered();
         }
         log("info", `[${sessionId}] [acp-decide] tier-1 nudge arm not injected (${outcome.kind === "failed" ? `decision failed: ${outcome.detail}` : "model declined"}) — nothing sent this round`);
         return "vetoed";
     }
 
     try {
-        const rendered = renderNudgeText(nudge, prompts, surface?.nudgeSections, protocol);
+        const rendered = renderNudgeText(effectiveNudge, prompts, surface?.nudgeSections, protocol);
         if (!rendered.text) return "skipped";
-        const wireText = decorateNudgeText(rendered.text, session, nudge.reason, externalOn, visibilityMarkers, includeSummaryBudgetNote);
+        const wireText = decorateNudgeText(rendered.text, session, effectiveNudge.reason, externalOn, visibilityMarkers, includeSummaryBudgetNote);
         appendNudge(wireText, "advisory", rendered.text.length);
         if (nudgeMeta) emitNudgeInjected({ sessionId, protocol, kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
-        return "injected";
+        return commitDelivered();
     } catch {
         return "skipped";
     }

@@ -590,7 +590,10 @@ const ZERO_MEDIA_MASS: MessageMediaMass = {
  *  plain-text messages. */
 export function estimateMessageMediaMass(msg: CoreMessage): MessageMediaMass {
   const items = extractImageMedia(msg);
-  if (items.length === 0) return ZERO_MEDIA_MASS;
+  if (items.length === 0) {
+    const stripped = (msg as CoreMessage & { strippedMediaMass?: MessageMediaMass }).strippedMediaMass;
+    return stripped && stripped.count > 0 ? stripped : ZERO_MEDIA_MASS;
+  }
   let tokens = 0;
   let inlineBytes = 0;
   for (const item of items) {

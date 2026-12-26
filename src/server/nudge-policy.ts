@@ -25,7 +25,7 @@ import { ladderMode, type DecideConfig } from "../nudge-decide.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed } from "../stream.js";
 import { autoFoldEngaged, autoFoldFloor, growthFoldingArmed } from "../external-summary-surface.js";
-import { emergencyNudgeForConfig, isEmergencyNudgeEligible, stampEmergencyNudgeGate } from "./budget.js";
+import { emergencyNudgeForConfig, isEmergencyNudgeEligible } from "./budget.js";
 import {
     DEFAULT_TAKEOVER_POLICY,
     evaluateTakeoverGate,
@@ -60,33 +60,57 @@ export function resolveInitialTakeoverConfig(
 }
 
 /** Measure total decoded inline-media bytes carried by messages inside the
- *  advertised `compressibleRanges`. O(messages) single pass with O(1) bailout
- *  for plain-text messages. */
+ *  advertised `compressibleRanges`. Resolves `startRef`/`endRef` to actual
+ *  message array positions so non-monotonic refs after `#1001` history
+ *  rewrites never misclassify live recent-zone images as compressible. */
 function measureCompressibleInlineMediaBytes(
     messages: readonly CoreMessage[],
     ranges: readonly CompressibleRange[] | undefined,
     byRaw: Readonly<Record<string, string>> | undefined,
 ): number {
     if (!ranges || ranges.length === 0 || !byRaw || messages.length === 0) return 0;
-    const spans: Array<{ lo: number; hi: number }> = [];
-    for (const r of ranges) {
-        const s = refToIndex(r.startRef);
-        const e = refToIndex(r.endRef);
-        if (s === null || e === null) continue;
-        spans.push({ lo: Math.min(s, e), hi: Math.max(s, e) });
+    const refToPos = new Map<string, number>();
+    for (let i = 0; i < messages.length; i++) {
+        const ref = byRaw[messages[i]!.id];
+        if (ref && ref !== "BLOCKED" && !refToPos.has(ref)) refToPos.set(ref, i);
     }
-    if (spans.length === 0) return 0;
+    const posSpans: Array<{ lo: number; hi: number }> = [];
+    const refSpans: Array<{ lo: number; hi: number }> = [];
+    for (const r of ranges) {
+        const s = refToPos.get(r.startRef);
+        const e = refToPos.get(r.endRef);
+        if (s !== undefined && e !== undefined) {
+            posSpans.push({ lo: Math.min(s, e), hi: Math.max(s, e) });
+        } else {
+            const rs = refToIndex(r.startRef);
+            const re = refToIndex(r.endRef);
+            if (rs !== null && re !== null) {
+                refSpans.push({ lo: Math.min(rs, re), hi: Math.max(rs, re) });
+            }
+        }
+    }
+    if (posSpans.length === 0 && refSpans.length === 0) return 0;
     let totalBytes = 0;
-    for (const msg of messages) {
+    for (let i = 0; i < messages.length; i++) {
+        const msg = messages[i]!;
         const ref = byRaw[msg.id];
         if (!ref || ref === "BLOCKED") continue;
-        const idx = refToIndex(ref);
-        if (idx === null) continue;
         let inside = false;
-        for (const sp of spans) {
-            if (idx >= sp.lo && idx <= sp.hi) {
+        for (const sp of posSpans) {
+            if (i >= sp.lo && i <= sp.hi) {
                 inside = true;
                 break;
+            }
+        }
+        if (!inside && refSpans.length > 0) {
+            const idx = refToIndex(ref);
+            if (idx !== null) {
+                for (const sp of refSpans) {
+                    if (idx >= sp.lo && idx <= sp.hi) {
+                        inside = true;
+                        break;
+                    }
+                }
             }
         }
         if (!inside) continue;
@@ -116,12 +140,17 @@ interface NudgePolicyDecision {
     readonly decideTier1Arm: boolean;
     readonly decideFallbackOverride: boolean;
     readonly emergencyOverrideActive: boolean;
+    readonly mediaCriticalOverride: boolean;
     readonly mediaBytePressureActive: boolean;
     readonly compressibleInlineMediaBytes: number;
     readonly nudgeEligible: boolean;
     readonly emergencyPressureHeld: boolean;
     readonly modelWantsIt: boolean;
     readonly willInjectNudge: boolean;
+    /** True when the emergency backoff gate should be stamped ONCE delivery is
+     *  actually confirmed (`resolveTurnNudge === "injected"`), preventing vetoed
+     *  or skipped turns from burning the 10-minute / 50K-token backoff window. */
+    readonly stampEmergencyGate: boolean;
 }
 
 /** Single unified nudge-policy evaluation for all four protocol prepare lanes. */
@@ -212,10 +241,7 @@ export function evaluateNudgePolicy(input: EvaluateNudgePolicyInput): NudgePolic
     });
 
     const willInjectNudge = gate.willInjectNudge;
-
-    if (willInjectNudge && nudgeEmergency) {
-        stampEmergencyNudgeGate(session, tokenCount);
-    }
+    const stampEmergencyGate = willInjectNudge && nudgeEmergency;
 
     const nudgeEligible = gate.standingEligible;
     const emergencyPressureHeld =
@@ -229,11 +255,13 @@ export function evaluateNudgePolicy(input: EvaluateNudgePolicyInput): NudgePolic
         decideTier1Arm,
         decideFallbackOverride,
         emergencyOverrideActive,
+        mediaCriticalOverride,
         mediaBytePressureActive,
         compressibleInlineMediaBytes,
         nudgeEligible,
         emergencyPressureHeld,
         modelWantsIt,
         willInjectNudge,
+        stampEmergencyGate,
     };
 }

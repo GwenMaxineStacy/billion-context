@@ -6,6 +6,7 @@ import {
 } from "./state.js";
 import {
   buildIndexByMessageId,
+  parseBoundary,
   resolveBoundaries,
   blockVisibleInRange,
 } from "./boundaries.js";
@@ -240,11 +241,27 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   }
 
   const isBlockBoundary = resolved.boundaryKind === "block";
-  const targetTier = resolveTargetTier(
-    input.state,
-    resolved.nestedBlockIds,
-    isBlockBoundary,
-  );
+  const startBoundary = parseBoundary(input.startRef);
+  const endBoundary = parseBoundary(input.endRef);
+  const startBlock = startBoundary?.kind === "block" ? blockById(input.state, startBoundary.raw) : undefined;
+  const endBlock = endBoundary?.kind === "block" ? blockById(input.state, endBoundary.raw) : undefined;
+  // When both explicit endpoints are active blocks of the SAME tier T (e.g.
+  // b_t2a..b_t2b), anchor targetTier = T so an intervening lower-tier T1 block
+  // sitting chronologically inside the span cannot hijack T2->T3 distillation
+  // downward and get overwritten with a T3 summary. Keep `resolved.nestedBlockIds`
+  // (NOT filtered by `excludeNestedBlockIds`) for `resolveTargetTier` so #5919
+  // recovery-ladder exclusions never silently shift targetTier upward onto an
+  // unrelated higher-tier sibling.
+  const sameTierEndpointTier: CompressionTier | undefined =
+    isBlockBoundary &&
+    startBlock?.active &&
+    endBlock?.active &&
+    startBlock.tier === endBlock.tier
+      ? startBlock.tier
+      : undefined;
+  const targetTier =
+    sameTierEndpointTier ??
+    resolveTargetTier(input.state, resolved.nestedBlockIds, isBlockBoundary);
   const outputTier = isBlockBoundary
     ? (Math.min(3, targetTier + 1) as CompressionTier)
     : 1;
@@ -275,22 +292,14 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   }
 
   // #7770: mixed-tier ranges auto-split at tier boundaries. Nested blocks
-  // HIGHER than targetTier are not consumed (distillation needs same-tier
-  // siblings) and must not be RE-COVERED either: their raw span is still in
-  // the host's message array (full-log hosts re-send it), so the raw range
-  // union above re-registered every one of their ids into the new block.
-  // Result on master: two active blocks owning the same ids, two adjacent
-  // summaries for one stretch of history, the no-overlapping-active-siblings
-  // invariant broken with no self-heal. Strip their coverage instead — the
-  // kept block stays active and its summary stays resident (its ids are in
-  // preExistingCoverage, so nothing is lost), and the new block covers only
-  // the target-tier portion of the range. The soft-withdrawal style (warn,
-  // never error) matches the integrity gate's "Withdrew ..." receipts; hard
-  // refusals stay reserved for protected-zone splits.
+  // whose tier differs from targetTier (both higher-tier blocks on mixed
+  // spans and intervening lower-tier T1 blocks inside an explicit T2..T2
+  // distillation span) are not consumed and must not be RE-COVERED either:
+  // strip their coverage so they stay active and intact with zero overlap.
   const boundaryKeptBlockIds = resolved.nestedBlockIds.filter((id) => {
     if (input.excludeNestedBlockIds?.has(id)) return false;
     const block = blockById(input.state, id);
-    return block?.active === true && block.tier > targetTier;
+    return block?.active === true && block.tier !== targetTier;
   });
   if (boundaryKeptBlockIds.length > 0) {
     for (const keptId of boundaryKeptBlockIds) {
@@ -306,7 +315,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       .join(", ");
     const singular = boundaryKeptBlockIds.length === 1;
     warnings.push(
-      `Auto-split at tier boundary: ${keptDesc} ${singular ? "sits" : "sit"} inside ${input.startRef}..${input.endRef} at a higher tier than the fold target (tier ${targetTier}) — ${singular ? "it stays" : "they stay"} active and ${singular ? "is" : "are"} NOT re-covered; the new block covers only the range's tier-${targetTier} content. To distill ${singular ? "it" : "them"} further, merge ${singular ? "it" : "each"} with same-tier block(s).`,
+      `Auto-split at tier boundary: ${keptDesc} ${singular ? "sits" : "sit"} inside ${input.startRef}..${input.endRef} at a different tier than the fold target (tier ${targetTier}) — ${singular ? "it stays" : "they stay"} active and ${singular ? "is" : "are"} NOT re-covered; the new block covers only the range's tier-${targetTier} content. To distill ${singular ? "it" : "them"} further, merge ${singular ? "it" : "each"} with same-tier block(s).`,
     );
   }
 

@@ -877,7 +877,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // instead of rescanning all messages O(N×R) inside each range (#5337).
     const messageById = new Map<string, CoreMessage>();
     for (const m of input.messages) messageById.set(m.id, m);
-    const sharedProjection = buildProjectionShared(
+    let sharedProjection = buildProjectionShared(
       input.messages,
       state,
       input.config,
@@ -953,6 +953,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
             }
           : spec;
       try {
+        const prevBlocksCreated = blocksCreated;
         const outcome = applySingleRange({
           spec: effectiveSpec,
           messages: input.messages,
@@ -973,6 +974,13 @@ export function createCore(ports: Ports = {}): CompressionCore {
             : 1;
         tokensCompressed += outcome.tokens;
         warnings.push(...outcome.warnings);
+        if (blocksCreated > prevBlocksCreated) {
+          sharedProjection = buildProjectionShared(
+            input.messages,
+            state,
+            input.config,
+          );
+        }
       } catch (error) {
         applyErrors.push(
           rangeError(

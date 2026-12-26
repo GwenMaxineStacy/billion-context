@@ -200,11 +200,13 @@ function clearSelfHeal(session: Session): void {
 }
 
 /** Fingerprint of "a reduction landed": a committed fold advances
- * nextBlockId (or the plugin-lane compress tool stamps lastCompress). Exported
- * so other nudge machinery (#3461 emergency backoff) watches the SAME evidence
- * instead of inventing a parallel signal. */
+ *  `nextBlockId` and `state.stats.compressionCount` (both persisted across
+ *  restarts — never key on volatile in-memory `lastCompress.at`, which resets
+ *  to 0 on restart and fabricates a phantom reduction). Exported so other
+ *  nudge machinery (#3461 emergency backoff) watches the SAME durable evidence
+ *  instead of inventing a parallel signal. */
 export function reductionKeyOf(session: Session): string {
-    return `${session.state.nextBlockId}:${session.lastCompress?.at ?? 0}`;
+    return `${session.state.nextBlockId}:${session.state.stats?.compressionCount ?? 0}`;
 }
 
 /** A bili-owned tool name as it can appear on the wire: the proxy-injected

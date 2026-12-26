@@ -1354,10 +1354,11 @@ function readDeterministicProbeState(metadata: Record<string, unknown>): Determi
  *  so blind-folding brand-new screenshots before the model has ever seen them
  *  destroys the user's current visual input instead of folding historical
  *  screenshots (whose assistant observations already live in history). */
-function filterUnseenTrailingMediaRanges<T extends { startRef: string; endRef: string }>(
+function filterUnseenTrailingMediaRanges<T extends { startRef: string; endRef: string; chars?: number; tokens?: number }>(
     ranges: readonly T[],
     messages: readonly CoreMessage[],
     state: Session["state"],
+    minChars = 0,
 ): T[] {
     if (ranges.length === 0 || messages.length === 0) return [...ranges];
     let lastAssistantIdx = -1;
@@ -1389,14 +1390,28 @@ function filterUnseenTrailingMediaRanges<T extends { startRef: string; endRef: s
             continue;
         }
         // Range overlaps unseen trailing media: clamp endRef strictly before
-        // firstUnseenMediaIdx instead of dropping the whole historical span.
+        // firstUnseenMediaIdx instead of dropping the whole historical span,
+        // and re-verify the clamped span still meets `minChars`.
         if (si >= firstUnseenMediaIdx) continue;
         let clampedEndIdx = firstUnseenMediaIdx - 1;
         while (clampedEndIdx >= si && !idxToRef.has(clampedEndIdx)) clampedEndIdx -= 1;
         if (clampedEndIdx < si) continue;
         const clampedEndRef = idxToRef.get(clampedEndIdx);
         if (!clampedEndRef) continue;
-        out.push({ ...r, endRef: clampedEndRef });
+        let clampedChars = 0;
+        let clampedTokens = 0;
+        for (let k = si; k <= clampedEndIdx; k++) {
+            const m = messages[k]!;
+            clampedChars += effectiveMessageChars(m);
+            clampedTokens += effectiveMessageTokens(m);
+        }
+        if (minChars > 0 && clampedChars < minChars) continue;
+        out.push({
+            ...r,
+            endRef: clampedEndRef,
+            ...(r.chars !== undefined ? { chars: clampedChars } : {}),
+            ...(r.tokens !== undefined ? { tokens: clampedTokens } : {}),
+        });
     }
     return out;
 }
@@ -1859,7 +1874,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     const eligibleForTierRecovery = (): boolean => {
         if (!tiersEnabled || tierRecoveryAttempted || deps.signal?.aborted || emergencyFold) return false;
         if (summaryCalls >= summaryBudget) return false;
-        const active = deps.session.state.blocks.filter((b) => b.active);
+        const active = deps.session.state.blocks.filter((b) => b.active && !b.retired);
         return active.filter((b) => b.tier === 1).length >= 2 || active.filter((b) => b.tier === 2).length >= 2;
     };
     type TierRecoveryResult = { recovered: boolean; callsUsed: number; netSaved: number; honestDetail: string };
@@ -1935,7 +1950,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         let est = measureEst();
         // #5974: judge recovery on the corrected scale too — a blind-view est under the window can still leave the true body over.
         while (callsUsed < MAX_TIER_DISTILL_CALLS && summaryCalls < summaryBudget && est + viewDeltaCorrection >= limit && !deps.signal?.aborted) {
-            const active = deps.session.state.blocks.filter((b) => b.active);
+            const active = deps.session.state.blocks.filter((b) => b.active && !b.retired);
             const t1 = active.filter((b) => b.tier === 1);
             const t2 = active.filter((b) => b.tier === 2);
             // Tier preference keeps the finer T1->T2 merge first — but a BLOCKED
@@ -2226,7 +2241,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // advertising them, so without this filter every round re-walks and
         // re-previews them. Exact key match only: a wider range that merely
         // contains a dead chunk keeps its live members.
-        let ranges = filterUnseenTrailingMediaRanges(filterDeadRanges(deps.session, aboveMin), messages, deps.session.state);
+        let ranges = filterUnseenTrailingMediaRanges(filterDeadRanges(deps.session, aboveMin), messages, deps.session.state, minChars);
         const deadDropped = aboveMin.length - ranges.length;
         if (deadDropped > 0) {
             deadDroppedTotal += deadDropped;
@@ -2310,6 +2325,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars)),
                         messages,
                         deps.session.state,
+                        minChars,
                     );
                     const relaxedPotential = resolvableMass(relaxedRanges);
                     if (imageSavingBound(relaxedRanges, probe.messages) > 0 || calibrateFoldMass(relaxedPotential) * FUTILITY_SLACK >= deficit) {
@@ -2412,7 +2428,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // serial preflight lane so preflight compresses them in 1-2 calls instead
         // of 19+ sequential calls and avoids creating dozens of tiny fragmented
         // blocks. External-summary lanes already dispatch batches concurrently.
-        const coalesced = !emergencyFold && !deps.externalSummary
+        const coalesced = !emergencyFold && !deps.externalSummary && skipSet.size === 0
             ? coalescePreflightRanges(ranges, messages, deps.session.state, {
                 zoneBoundaryRefNum: zoneBoundary,
                 ...(limit >= 100_000
@@ -2442,6 +2458,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             deps.log("info", `[preflight] fold order (largest first outside the recent zone, #2682): ${shown}${ordered.length > 8 ? `, ... (+${ordered.length - 8} more)` : ""}`);
         }
         let appliedThisRound = 0;
+        let coalescedRetryUncoalesced = false;
         // #1841: set when the mid-walk futility check stops the walk before
         // every range was tried; the round-end site turns it into a failure
         // unless the #330 relax path is still available.
@@ -3459,15 +3476,20 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     deps.log("warn", `[preflight] range ${skipKey} produced no usable summary even at minimum size (${unusableDetail}); skipping it`);
                     noteSkip(`${skipKey}: no usable summary even at minimum size (${unusableDetail})`);
                     skipSet.add(skipKey);
+                    if (coalesced.mergedCount > 0) coalescedRetryUncoalesced = true;
                     break;
                 }
                 await commitFold(skipKey, startRef, endRef, summary, planned.effectiveMessageIds, outcome?.external || externalFold, targetKey);
                 break;
             }
             if (appliedThisRound >= maxFoldsPerRound) break;
-            if (failure || budgetHit) break;
+            if (failure || budgetHit || coalescedRetryUncoalesced) break;
         }
         if (appliedThisRound === 0) {
+            if (summaryCalls >= summaryBudget) budgetHit = true;
+            if (coalescedRetryUncoalesced && !failure && !budgetHit) {
+                continue;
+            }
             // #1841: the mid-walk futility bail becomes a failure here unless the
             // #330 relax path below is still available (!relaxed AND the payload
             // overflows the window) — in that case fall through to it; the next
