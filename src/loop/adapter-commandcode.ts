@@ -28,12 +28,19 @@ async function* iterJsonlLines(stream: ReadableStream<Uint8Array>): AsyncGenerat
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    let pendingCr = false;
+    let eof = false;
     try {
         while (true) {
             const { done, value } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            buf = buf.replace(/\r\n|\r/g, "\n");
+            if (done) {
+                eof = true;
+                break;
+            }
+            let text: string = (pendingCr ? "\r" : "") + decoder.decode(value, { stream: true });
+            pendingCr = text.endsWith("\r");
+            if (pendingCr) text = text.slice(0, -1);
+            buf += text.replace(/\r\n|\r/g, "\n");
             let idx: number;
             while ((idx = buf.indexOf("\n")) >= 0) {
                 const line = buf.slice(0, idx);
@@ -41,8 +48,13 @@ async function* iterJsonlLines(stream: ReadableStream<Uint8Array>): AsyncGenerat
                 if (line.trim().length > 0) yield line;
             }
         }
-        if (buf.trim().length > 0) yield buf;
+        const tail = (pendingCr ? "\r" : "") + decoder.decode();
+        if (tail.length > 0) buf += tail.replace(/\r\n|\r/g, "\n");
+        for (const line of buf.split("\n")) {
+            if (line.trim().length > 0) yield line;
+        }
     } finally {
+        if (!eof) void reader.cancel().catch(() => {});
         try {
             reader.releaseLock();
         } catch { /* already released */ }

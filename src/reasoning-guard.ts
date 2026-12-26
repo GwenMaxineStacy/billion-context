@@ -1,8 +1,8 @@
 import { fetchWithTimeout } from "./fetch-util.js";
 import { scrubLoneSurrogatesOnWire } from "./text-safe.js";
-import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
+import { createSseFramer } from "./sse-util.js";
 import { awaitDrain } from "./server/stream-io.js";
-import { parseJsonBodySafe } from "./large-json.js";
+import { parseJsonBodySafe, serializeBodySafe } from "./large-json.js";
 
 /** Minimal server-response surface the guard writes SSE frames to. Kept apart
  *  from node:http so the live fold can be unit-tested against a recording sink. */
@@ -269,8 +269,14 @@ function parseFrame(frame: string): Record<string, unknown> | typeof DONE_SENTIN
     }
 }
 
-function writeEvent(res: SseSink, ev: Record<string, unknown>): void {
-    res.write(`data: ${JSON.stringify(ev)}\n\n`);
+function writeEvent(res: SseSink, ev: Record<string, unknown>): boolean {
+    return res.write(`data: ${JSON.stringify(ev)}\n\n`) !== false;
+}
+
+async function writeEventWithBackpressure(res: SseSink, ev: Record<string, unknown>): Promise<void> {
+    if (!writeEvent(res, ev) && !res.destroyed && !res.writableEnded) {
+        await awaitDrain(res);
+    }
 }
 
 function stamp(st: FoldState, ev: Record<string, unknown>): void {
@@ -346,32 +352,37 @@ async function consumeRound(
 ): Promise<{ terminal: Record<string, unknown> } | { error: string }> {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
-    let buf = "";
+    const framer = createSseFramer();
     let completed = false;
-    const drainOnce = (): { terminal: Record<string, unknown> } | null => {
-        let idx: number;
-        while ((idx = buf.indexOf("\n\n")) !== -1) {
-            const frame = buf.slice(0, idx);
-            buf = buf.slice(idx + 2);
-            const ev = parseFrame(frame);
-            if (ev === null || ev === DONE_SENTINEL) continue;
-            const term = processEvent(ev, st, res);
-            if (term) return { terminal: term };
+    const drainFrame = async (frame: string): Promise<{ terminal: Record<string, unknown> } | null> => {
+        const ev = parseFrame(frame);
+        if (ev === null || ev === DONE_SENTINEL) return null;
+        const term = processEvent(ev, st, res);
+        if (res.writableNeedDrain && !res.destroyed && !res.writableEnded) {
+            await awaitDrain(res);
         }
-        return null;
+        return term ? { terminal: term } : null;
     };
     try {
         for (;;) {
             const { done, value } = await reader.read();
             if (done) { completed = true; break; }
-            buf += decoder.decode(value, { stream: true });
-            buf = normalizeSseLineEndings(buf);
-            const term = drainOnce();
+            for (const frame of framer.push(decoder.decode(value, { stream: true }))) {
+                const term = await drainFrame(frame);
+                if (term) return term;
+            }
+        }
+        const tailDecoded = decoder.decode();
+        if (tailDecoded.length > 0) {
+            for (const frame of framer.push(tailDecoded)) {
+                const term = await drainFrame(frame);
+                if (term) return term;
+            }
+        }
+        for (const frame of framer.finish()) {
+            const term = await drainFrame(frame);
             if (term) return term;
         }
-        buf = finalizeSseLineEndings(buf);
-        const finalTerm = drainOnce();
-        if (finalTerm) return finalTerm;
         return { error: "upstream_eof" };
     } catch (e) {
         return { error: e instanceof Error ? e.message : String(e) };
@@ -414,12 +425,12 @@ function prepareNextRound(st: FoldState): void {
     st.usage = null;
 }
 
-function flushCleanStop(st: FoldState, res: SseSink): void {
+async function flushCleanStop(st: FoldState, res: SseSink): Promise<void> {
     for (const entry of st.buffered) {
         for (const ev of entry.events) {
             if ("output_index" in ev) ev.output_index = st.dsOI;
             stamp(st, ev);
-            writeEvent(res, ev);
+            await writeEventWithBackpressure(res, ev);
         }
         st.dsOI++;
         st.finalOutput.push(entry.item);
@@ -484,7 +495,7 @@ export async function pipeThroughRaw(stream: ReadableStream<Uint8Array>, res: Ss
     }
 }
 
-export async function runReasoningGuard(p: GuardParams): Promise<void> {
+export async function runReasoningGuard(p: GuardParams): Promise<Usage | null> {
     const cfg = resolveGuardConfig(p.config);
     let baseBody: Record<string, unknown>;
     try {
@@ -496,11 +507,11 @@ export async function runReasoningGuard(p: GuardParams): Promise<void> {
             if (!p.res.headersSent) p.res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
             if (!p.res.writableEnded) p.res.end();
             p.clearFirstTimer();
-            return;
+            return null;
         }
         await pipeThroughRaw(rawBody, p.res);
         p.clearFirstTimer();
-        return;
+        return null;
     }
     const origInput = Array.isArray(baseBody.input) ? (baseBody.input as unknown[]) : [];
     const st: FoldState = {
@@ -536,15 +547,16 @@ export async function runReasoningGuard(p: GuardParams): Promise<void> {
     if (!firstBody) {
         finish(buildIncomplete(st, "no_body"));
         p.clearFirstTimer();
-        return;
+        return null;
     }
     let result = await consumeRound(firstBody, st, p.res);
     p.clearFirstTimer();
 
     for (;;) {
         if ("error" in result) {
+            const incUsage = agentUsage(st.firstUsage, st.summedUsage, st.usage, false);
             finish(buildIncomplete(st, result.error));
-            return;
+            return incUsage;
         }
         endRound(st);
         const cont = shouldContinue(st);
@@ -553,22 +565,31 @@ export async function runReasoningGuard(p: GuardParams): Promise<void> {
             prepareNextRound(st);
             st.roundNo++;
             const nextBody = nextRoundBody(st.baseBody, [...st.origInput, ...st.replayTail]);
-            // #816 family: the replayed tail can carry lone surrogate halves —
-            // scrub the wire body (and what resign signs) or strict upstreams
-            // reject the whole round.
-            const roundBodyStr = scrubLoneSurrogatesOnWire(JSON.stringify(nextBody));
+            const serialized = serializeBodySafe(nextBody);
+            const roundBody: string | Buffer = typeof serialized === "string"
+                ? scrubLoneSurrogatesOnWire(serialized)
+                : serialized;
+            const roundHeaders = { ...p.reqHeaders };
             let roundRes: Awaited<ReturnType<typeof fetchWithTimeout>>;
-            p.resign?.(p.reqHeaders, roundBodyStr);
+            p.resign?.(roundHeaders, roundBody);
             try {
                 roundRes = await fetchWithTimeout(p.upstreamUrl, {
                     method: "POST",
-                    headers: p.reqHeaders,
-                    body: roundBodyStr,
+                    headers: roundHeaders,
+                    body: roundBody,
                     dispatcher: p.dispatcher,
                 }, undefined, p.signal);
             } catch {
+                const incUsage = agentUsage(st.firstUsage, st.summedUsage, st.usage, false);
                 finish(buildIncomplete(st, "upstream_error"));
-                return;
+                return incUsage;
+            }
+            if (!roundRes.response.ok) {
+                void roundRes.response.body?.cancel().catch(() => {});
+                roundRes.clearTimer();
+                const incUsage = agentUsage(st.firstUsage, st.summedUsage, st.usage, false);
+                finish(buildIncomplete(st, `upstream_http_${roundRes.response.status}`));
+                return incUsage;
             }
             const contBody = roundRes.response.body;
             try {
@@ -578,7 +599,7 @@ export async function runReasoningGuard(p: GuardParams): Promise<void> {
             }
             continue;
         }
-        flushCleanStop(st, p.res);
+        await flushCleanStop(st, p.res);
         const usage = agentUsage(st.firstUsage, st.summedUsage, st.usage, true);
         finish(buildTerminalEvent({
             upstreamTerminal: st.terminal,
@@ -590,6 +611,6 @@ export async function runReasoningGuard(p: GuardParams): Promise<void> {
             stoppedReason: stoppedReason(st),
             incompleteReason: "",
         }));
-        return;
+        return usage;
     }
 }

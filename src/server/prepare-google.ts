@@ -165,6 +165,7 @@ export async function prepareGoogle(
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     let emptyTurnPreserved = false;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let egressTurnRecorded = true;
     try {
         // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY: an
         // envelope session's body carries ONLY x_bili_env + model + scalars
@@ -362,6 +363,8 @@ export async function prepareGoogle(
         let willInjectNudge = false;
         let emergencyPressureHeld = false;
         let decideTier1Arm = false;
+        let stampEmergencyGate = false;
+        let mediaCriticalOverride = false;
         emptyTurnPreserved = shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, googleRebased || dshRebased);
         if (emptyTurnPreserved) {
             log("info", `[${sessionId}] zero-message google request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
@@ -414,6 +417,8 @@ export async function prepareGoogle(
         });
         const { decideFallbackOverride } = nudgePolicy;
         decideTier1Arm = nudgePolicy.decideTier1Arm;
+        stampEmergencyGate = nudgePolicy.stampEmergencyGate;
+        mediaCriticalOverride = nudgePolicy.mediaCriticalOverride;
         emergencyPressureHeld = nudgePolicy.emergencyPressureHeld;
         willInjectNudge = nudgePolicy.willInjectNudge;
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
@@ -512,7 +517,9 @@ export async function prepareGoogle(
                 // in-memory kernel state — nothing is recorded and the retry
                 // self-heals (single-txn, idempotent).
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, googleOutboundSystem ?? googleClientSystem, log, egressBlockLedgerFor(session), armed, envDebug?.cmd === "create");
+                const recState = { ok: false };
+                const served = recordAuthorityTurn(st, sessionId, auth, googleOutboundSystem ?? googleClientSystem, log, egressBlockLedgerFor(session), armed, envDebug?.cmd === "create", recState);
+                egressTurnRecorded = recState.ok;
                 if (served !== null) {
                     rebuiltContents = coreToGoogle(served, { model });
                 }
@@ -537,6 +544,9 @@ export async function prepareGoogle(
             willInjectNudge,
             emergencyPressureHeld,
             decideTier1Arm,
+            stampEmergencyGate,
+            tokenCount,
+            mediaCriticalOverride,
             decide,
             includeSummaryBudgetNote: false,
             log,
@@ -568,6 +578,7 @@ export async function prepareGoogle(
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
         if (err instanceof EgressInvariantFaultError) throw err;
+        egressTurnRecorded = false;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
@@ -610,7 +621,7 @@ export async function prepareGoogle(
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
     // ack (op_seq + element count) — unparseable/absent → it re-creates.
     let googleResponseHeaders: Record<string, string> | undefined;
-    if (envRaw !== undefined) {
+    if (envRaw !== undefined && egressTurnRecorded) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }

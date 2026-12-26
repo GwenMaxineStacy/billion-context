@@ -65,10 +65,11 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, invalidateEgressViewCache, type EgressViewRow } from "./egress-state.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
 import type { CompressionState } from "acp-kernel";
+import type { BlockView } from "../session.js";
 
 /**
  * The bounded kstate residual (D4): the CompressionState fields that are NOT
@@ -82,8 +83,9 @@ import type { CompressionState } from "acp-kernel";
  */
 export const KSTATE_RESIDUAL_FIELDS = [
     "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "nudge",
-    "stats", "terminalStreak", "nextRuleId", "deadRefs", "sweptOrphanCallIds",
-    "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq",
+    "stats", "terminalStreak", "nextRuleId", "nextBlockId", "nextRunId",
+    "deadRefs", "sweptOrphanCallIds", "renderDeferredRefs", "refLedgerAligned",
+    "timestampsHighWaterRefSeq",
 ] as const;
 
 export function serializeKstateResidual(state: CompressionState): string {
@@ -279,9 +281,45 @@ export function buildEgressBlockSnapshots(
  *  lastPassIds is deliberately NOT rebuilt — it is a self-heal field
  *  (excluded from the sidecar by design; one 0.95-semantics pass on restart
  *  rewrites it). */
+function numericSuffix(id: string | null | undefined, prefix: string): number {
+    if (typeof id !== "string" || !id.startsWith(prefix)) return 0;
+    const n = Number.parseInt(id.slice(prefix.length), 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function parseBlockView(raw: string | null | undefined, fallbackText = ""): BlockView {
+    if (typeof raw === "string" && raw.length > 0) {
+        try {
+            const parsed = JSON.parse(raw) as { text?: unknown; count?: unknown };
+            if (parsed && typeof parsed === "object" && typeof parsed.text === "string") {
+                return { text: parsed.text, count: typeof parsed.count === "number" ? parsed.count : 1 };
+            }
+        } catch {
+            return { text: raw, count: 1 };
+        }
+    }
+    return { text: fallbackText, count: 1 };
+}
+
+/** Hydrate `Session.blockContents` directly from an egress block replay map so
+ *  cold-loaded or idle-spilled egress-authority sessions keep decompressable
+ *  block originals/views without needing legacy `blocks` rows. */
+export function egressBlockContentsFromReplay(
+    blocks: ReadonlyMap<string, EgressBlockSnapshot>,
+): Map<string, { one: BlockView | null; full: BlockView }> {
+    const out = new Map<string, { one: BlockView | null; full: BlockView }>();
+    for (const [blockId, snap] of blocks) {
+        const one = snap.one !== null ? parseBlockView(snap.one) : null;
+        const full = parseBlockView(snap.full, snap.summaryText ?? "");
+        out.set(blockId, { one, full });
+    }
+    return out;
+}
+
 export function rebuildEgressKstateOverlay(
     blockReplay: { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null },
     view: readonly EgressViewRow[],
+    idFloor?: { maxBlockNum?: number; maxRunNum?: number },
 ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     if (blockReplay.kstate !== null) {
@@ -294,23 +332,37 @@ export function rebuildEgressKstateOverlay(
             // corrupt sidecar: keep the stored fields for this turn.
         }
     }
+    let maxBlockNum = idFloor?.maxBlockNum ?? 0;
+    let maxRunNum = idFloor?.maxRunNum ?? 0;
     if (blockReplay.blocks.size > 0) {
-        out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => ({
-            blockId,
-            runId: s.runId ?? "",
-            tier: s.tier,
-            topic: undefined,
-            summary: s.summaryText ?? "",
-            directMessageIds: s.directMessageIds ?? [],
-            effectiveMessageIds: s.effectiveMessageIds ?? [],
-            directBlockIds: s.directBlockIds ?? [],
-            compressedTokens: s.compressedTokens ?? 0,
-            createdAt: s.createdAt ?? 0,
-            survivedCount: s.survivedCount ?? 0,
-            generation: (s.generation ?? 1) as 1,
-            active: s.active,
-            ...(s.expanded === true ? { expanded: true } : {}),
-        }));
+        out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => {
+            maxBlockNum = Math.max(maxBlockNum, numericSuffix(blockId, "b"));
+            maxRunNum = Math.max(maxRunNum, numericSuffix(s.runId, "r"));
+            return {
+                blockId,
+                runId: s.runId ?? "",
+                tier: s.tier,
+                topic: undefined,
+                summary: s.summaryText ?? "",
+                directMessageIds: s.directMessageIds ?? [],
+                effectiveMessageIds: s.effectiveMessageIds ?? [],
+                directBlockIds: s.directBlockIds ?? [],
+                compressedTokens: s.compressedTokens ?? 0,
+                createdAt: s.createdAt ?? 0,
+                survivedCount: s.survivedCount ?? 0,
+                generation: (s.generation ?? 1) as 1,
+                active: s.active,
+                ...(s.expanded === true ? { expanded: true } : {}),
+            };
+        });
+    }
+    if (maxBlockNum > 0) {
+        const prevNext = typeof out["nextBlockId"] === "number" ? (out["nextBlockId"] as number) : 0;
+        out["nextBlockId"] = Math.max(prevNext, maxBlockNum + 1);
+    }
+    if (maxRunNum > 0) {
+        const prevRun = typeof out["nextRunId"] === "number" ? (out["nextRunId"] as number) : 0;
+        out["nextRunId"] = Math.max(prevRun, maxRunNum + 1);
     }
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
@@ -634,6 +686,7 @@ export function egressBlockAppend(
 interface BlockViewCacheEntry {
     count: number;
     opSeq: number;
+    dataVersion: number;
     bytes: number;
     view: Map<string, EgressBlockSnapshot>;
 }
@@ -676,11 +729,13 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
     const stamp = db
         .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(op_seq), -1) AS m FROM egress_block_state WHERE session_id = ?")
         .get(sessionId) as { c: number; m: number };
+    const dvRow = db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
+    const dataVersion = Number(dvRow?.data_version ?? 0);
     const stampCount = Number(stamp.c);
     const stampOpSeq = Number(stamp.m);
     const cache = dbBlockCacheFor(db);
     const hit = cache.entries.get(sessionId);
-    if (hit !== undefined && hit.count === stampCount && hit.opSeq === stampOpSeq) {
+    if (hit !== undefined && hit.count === stampCount && hit.opSeq === stampOpSeq && hit.dataVersion === dataVersion) {
         // LRU refresh
         cache.entries.delete(sessionId);
         cache.entries.set(sessionId, hit);
@@ -723,7 +778,7 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
             cache.bytes = Math.max(0, cache.bytes - oldest.value[1].bytes);
             cache.entries.delete(oldest.value[0]);
         }
-        cache.entries.set(sessionId, { count: stampCount, opSeq: stampOpSeq, bytes: totalBytes, view: blocks });
+        cache.entries.set(sessionId, { count: stampCount, opSeq: stampOpSeq, dataVersion, bytes: totalBytes, view: blocks });
         cache.bytes += totalBytes;
     }
     return blocks;
@@ -817,6 +872,7 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_flow WHERE session_id = ?").run(toSessionId);
+        invalidateEgressViewCache(db, toSessionId);
         invalidateBlockViewCache(db, toSessionId);
         // Usage stream (8th egress table): the child inherits the parent's
         // analytics prefix — fork-to-now copies the WHOLE stream (owner

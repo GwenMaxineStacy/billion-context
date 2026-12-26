@@ -609,7 +609,9 @@ export function egressMaterializeState(db: SqliteDatabase, sessionId: string, vi
         .prepare("SELECT rid FROM egress_flow WHERE session_id = ? AND row_type = 'I' ORDER BY op_seq ASC")
         .all(sessionId) as { rid: number | null }[]) {
         if (typeof r.rid !== "number") throw new EgressStateCorruptError(sessionId, `I row has no rid`);
-        if (iRids.has(r.rid)) throw new EgressStateCorruptError(sessionId, `duplicate I row for rid ${r.rid}`);
+        // rid === 0 (EGRESS_SYSTEM_MSGID) can legally be re-inserted after a
+        // system-less turn deletes it; only positive message rids are one-shot.
+        if (r.rid !== 0 && iRids.has(r.rid)) throw new EgressStateCorruptError(sessionId, `duplicate I row for rid ${r.rid}`);
         iRids.add(r.rid);
     }
     const removed = db
@@ -788,8 +790,9 @@ function cacheEgressView(db: SqliteDatabase, sessionId: string, stamp: string, v
     map.set(sessionId, { stamp, view, pinIds: null, bytes });
 }
 
-function invalidateEgressViewCache(db: SqliteDatabase, sessionId: string): void {
+export function invalidateEgressViewCache(db: SqliteDatabase, sessionId: string): void {
     egressViewCache.get(db)?.delete(sessionId);
+    twinVerifiedStamps.get(db)?.delete(sessionId);
 }
 
 /** Stamp of `(egress_state, egress_flow)` state for this session plus
@@ -1166,6 +1169,7 @@ export function egressFork(db: SqliteDatabase, fromSessionId: string, toSessionI
         if (Number(n.c) === 0) return 0; // no egress rows — nothing to copy
         db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
+        invalidateEgressViewCache(db, toSessionId);
         db.prepare(
             `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at)
              SELECT ?, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,

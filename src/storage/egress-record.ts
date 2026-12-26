@@ -133,14 +133,24 @@ export class EgressInvariantFaultError extends Error {
  * (assertEgressOpsInvariants) check the ones that enter as I. */
 function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: EgressViewRow[]): void {
     if (prev.length === 0) return;
-    const ledgerById = new Map<string, EgressViewRow>();
-    for (const r of prev) ledgerById.set(`${r.msgid}\u0000${r.partNum ?? 0}`, r);
+    const ledgerById = new Map<string, EgressViewRow[]>();
+    for (const r of prev) {
+        const key = `${r.msgid}\u0000${r.partNum ?? 0}`;
+        const list = ledgerById.get(key);
+        if (list) list.push(r);
+        else ledgerById.set(key, [r]);
+    }
+    const ledgerCursor = new Map<string, number>();
     for (const row of next) {
         // The system row is the ONE designed exception: its byte change is
         // the cache-anchor refresh (a +U carrying the new system text —
         // owner-confirmed 2026-12-02). Freeze only client-message rows.
         if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
-        const led = ledgerById.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
+        const key = `${row.msgid}\u0000${row.partNum ?? 0}`;
+        const list = ledgerById.get(key);
+        const idx = ledgerCursor.get(key) ?? 0;
+        const led = list !== undefined && idx < list.length ? list[idx] : undefined;
+        if (led !== undefined) ledgerCursor.set(key, idx + 1);
         if (led === undefined || led.bytes === row.bytes) continue;
         if (led.role !== row.role || led.type !== row.type) {
             throw new EgressIdentityFaultError(
@@ -443,7 +453,7 @@ function assertEgressOpsInvariants(
         if (op.end === lastPrevRid) continue; // (a) suffix run: fork/branch/truncate
         const iStart = prev.findIndex((r) => r.rid === op.start);
         if (iStart >= 0) {
-            const anchorRid = iStart > 0 ? (prev[iStart - 1]!.rid ?? 0) : 0;
+            const anchorRid = iStart > 0 ? (prev[iStart - 1]!.rid ?? -1) : -1;
             if (insertAfter.has(anchorRid)) continue; // (b) flanked by the fold carrier
         }
         // The run is a contiguous slice of the prev view in VIEW order —

@@ -241,11 +241,15 @@ export function checkAppendReplay(env: Envelope, sessionId: string): void {
 export function buildAck(sessionId: string): string | undefined {
     const st = getStore()?.egressOpLogStore();
     if (!st) return undefined;
-    const seq = st.egressStateMaxSeq(sessionId);
-    if (seq <= 0) return undefined;
-    const view = st.egressStateView(sessionId);
-    const rows = view.filter((r) => r.msgid !== "egress-system");
-    return `${seq},${wireElementIds(rows.map((r) => r.msgid)).length}`;
+    try {
+        const seq = st.egressStateMaxSeq(sessionId);
+        if (seq <= 0) return undefined;
+        const view = st.egressStateView(sessionId);
+        const rows = view.filter((r) => r.msgid !== "egress-system");
+        return `${seq},${wireElementIds(rows.map((r) => r.msgid)).length}`;
+    } catch {
+        return undefined;
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -299,7 +303,7 @@ function assertLaneWireEntry(m: Record<string, unknown>, lane: EnvelopeLane, i: 
             reject(sessionId, "envelope_malformed", `entry ${i}.msg.role is not an Anthropic wire role (user/assistant)`);
         }
         const c = m.content;
-        if (!(typeof c === "string" || typeof c === "object" || isBlockArray(c))) {
+        if (!(typeof c === "string" || isBlockArray(c))) {
             reject(sessionId, "envelope_malformed", `entry ${i}: msg.content must be a string or a content-block array (Anthropic wire)`);
         }
         return;

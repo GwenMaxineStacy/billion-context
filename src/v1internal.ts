@@ -16,7 +16,7 @@
 // int64 of the FNV-1a empty-string hash, "-3750763034362895579") — it must NOT
 // be used as conversation identity; extractConversationId does that instead.
 
-import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
+import { createSseFramer } from "./sse-util.js";
 
 const V1_MODEL_ENDPOINTS = ["streamGenerateContent", "generateContent", "countTokens"] as const;
 
@@ -176,31 +176,48 @@ export function wrapV1SseFrame(frame: string): string {
 export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
+    const framer = createSseFramer();
     let buf = "";
     let mode: "unknown" | "sse" | "json" = "unknown";
-    const flushSse = (controller: TransformStreamDefaultController<Uint8Array>) => {
-        let idx: number;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-            const frame = buf.slice(0, idx);
-            buf = buf.slice(idx + 2);
-            controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
+    const pushSse = (text: string, controller: TransformStreamDefaultController<Uint8Array>) => {
+        for (const frame of framer.push(text)) {
+            if (frame.trim().length > 0) {
+                controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
+            }
         }
     };
     return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
-            buf += decoder.decode(chunk, { stream: true });
-            // #3331: CRLF-emitting upstreams would otherwise never produce a
-            // `\n\n` boundary and every frame would hang in the buffer.
-            buf = normalizeSseLineEndings(buf);
+            const decoded = decoder.decode(chunk, { stream: true });
+            if (mode === "sse") {
+                pushSse(decoded, controller);
+                return;
+            }
+            buf += decoded;
             if (mode === "unknown") {
                 const lead = buf.replace(/^[\uFEFF\s]+/, "");
-                if (lead.length > 0) mode = lead.startsWith("{") ? "json" : "sse";
+                if (lead.length > 0) {
+                    mode = lead.startsWith("{") ? "json" : "sse";
+                    if (mode === "sse") {
+                        const pending = buf;
+                        buf = "";
+                        pushSse(pending, controller);
+                    }
+                }
             }
-            if (mode === "sse") flushSse(controller);
         },
         flush(controller) {
-            buf += decoder.decode();
-            buf = finalizeSseLineEndings(buf);
+            const tail = decoder.decode();
+            if (mode === "sse") {
+                if (tail.length > 0) pushSse(tail, controller);
+                for (const frame of framer.finish()) {
+                    if (frame.trim().length > 0) {
+                        controller.enqueue(encoder.encode(unwrapV1SseFrame(frame)));
+                    }
+                }
+                return;
+            }
+            buf += tail;
             if (buf.trim().length === 0) return;
             if (mode === "json") controller.enqueue(encoder.encode(unwrapV1ResponseJson(buf.trim())));
             else controller.enqueue(encoder.encode(unwrapV1SseFrame(buf)));

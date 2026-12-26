@@ -583,6 +583,8 @@ export async function prepareOpenai(
         let willInjectNudge = false;
         let emergencyPressureHeld = false;
         let decideTier1Arm = false;
+        let stampEmergencyGate = false;
+        let mediaCriticalOverride = false;
         emptyTurnPreserved = shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, openaiRebased || dshRebased || codexRebased);
         if (emptyTurnPreserved) {
             log("info", `[${sessionId}] zero-message openai request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
@@ -663,6 +665,8 @@ export async function prepareOpenai(
         });
         const { decideFallbackOverride } = nudgePolicy;
         decideTier1Arm = nudgePolicy.decideTier1Arm;
+        stampEmergencyGate = nudgePolicy.stampEmergencyGate;
+        mediaCriticalOverride = nudgePolicy.mediaCriticalOverride;
         emergencyPressureHeld = nudgePolicy.emergencyPressureHeld;
         willInjectNudge = nudgePolicy.willInjectNudge;
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
@@ -812,6 +816,9 @@ export async function prepareOpenai(
             willInjectNudge,
             emergencyPressureHeld,
             decideTier1Arm,
+            stampEmergencyGate,
+            tokenCount,
+            mediaCriticalOverride,
             decide,
             nudgeMeta: willInjectNudge && nudge ? nudgeDebugMeta(nudge, rebuiltMessages) : undefined,
             log,
@@ -950,11 +957,13 @@ export async function prepareOpenai(
     // empty flow records the client view ONCE — that is the cold start, not
     // "untrusted bytes advancing the flow" (there is no flow to advance
     // against; from turn 2 the armed gate is fully enforced again).
+    let egressTurnRecorded = true;
+    let recordedEgressView: import("../storage/egress-state.js").EgressViewRow[] | undefined;
     if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog && !(egressArmed && !egressSwapApplied && !egressBootstrap)) {
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
-                recordEgressTurn({
+                const rec = recordEgressTurn({
                     store: st,
                     sessionId,
                     prev: egressBaseRows ?? undefined,
@@ -966,8 +975,10 @@ export async function prepareOpenai(
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
                 });
+                recordedEgressView = rec;
             }
         } catch (err) {
+            egressTurnRecorded = false;
             // #8098: hard-assertion faults propagate (400 → reanchor; 500 =
             // server-side record regression — never the warn-and-keep going).
             if (err instanceof EgressIdentityFaultError) {
@@ -997,13 +1008,18 @@ export async function prepareOpenai(
     if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog) {
         try {
             const st = getStore().egressOpLogStore();
-            const view = egressBaseRows ?? (st ? st.egressStateView(sessionId) : undefined);
-            if (st && view && legacyCoreElements !== undefined) {
+            const view = recordedEgressView ?? (st ? st.egressStateView(sessionId) : egressBaseRows);
+            if (st && view && Array.isArray(legacyCoreElements)) {
                 const reb = rebuildOutboundFromLog(view);
                 if (reb === null) {
                     log("info", `[${sessionId}] egress-serve shadow: unrebuildable (log gap or out-of-scope row) — legacy kept`);
                 } else {
-                    const same = JSON.stringify(reb.elements) === JSON.stringify(legacyCoreElements);
+                    // Element-wise comparison avoids monolithic JSON.stringify on
+                    // multi-hundred-MiB image histories (>512 MiB V8 string cap).
+                    let same = reb.elements.length === legacyCoreElements.length;
+                    for (let idx = 0; same && idx < reb.elements.length; idx++) {
+                        same = JSON.stringify(reb.elements[idx]) === JSON.stringify(legacyCoreElements[idx]);
+                    }
                     log("info", `[${sessionId}] egress-serve shadow: ${same ? "IDENTICAL" : "DIVERGENT"} (${view.length} rows)`);
                 }
             }
@@ -1013,9 +1029,9 @@ export async function prepareOpenai(
     }
     // Envelope ack (discussions/7978): `<op_seq>,<branch count>` — the
     // fence + slice offset for the client's next append. Stamped only when
-    // the gate acted on the field; the watermark headers (if any) ride
-    // alongside.
-    if (envRaw !== undefined) {
+    // the gate acted on the field and recording succeeded; the watermark headers
+    // (if any) ride alongside.
+    if (envRaw !== undefined && egressTurnRecorded) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }

@@ -7,6 +7,7 @@ import {
     streamKeepAliveMs as knobStreamKeepAliveMs,
 } from "../knobs.js";
 import { wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
+import { createSseFramer } from "../sse-util.js";
 
 /** Symbol allowing non-SSE synthetic responses (e.g. `ResponsesWsResponse`)
  *  to opt out of `: bili-keepalive\n\n` SSE comment injection. */
@@ -71,7 +72,21 @@ class ResponseSink {
     private watchdogRearm: (() => void) | undefined;
     private keepaliveStop: (() => void) | undefined;
     private v1FramingEnabled = false;
-    private v1Buf = "";
+    private v1Decoder: InstanceType<typeof TextDecoder> | undefined;
+    private v1Framer: ReturnType<typeof createSseFramer> | undefined;
+    private v1EmittedSse = false;
+
+    private decodeV1Chunk(chunk: unknown, final = false): string {
+        if (!this.v1Decoder) this.v1Decoder = new TextDecoder("utf-8");
+        if (typeof chunk === "string") {
+            return final ? chunk + this.v1Decoder.decode() : chunk;
+        }
+        if (chunk == null) {
+            return final ? this.v1Decoder.decode() : "";
+        }
+        const bytes = Buffer.isBuffer(chunk) ? chunk : (chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), "utf8"));
+        return this.v1Decoder.decode(bytes, { stream: !final });
+    }
 
     private constructor(private readonly res: http.ServerResponse) {
         this.rawWrite = typeof res.write === "function"
@@ -92,11 +107,18 @@ class ResponseSink {
                     if (cb) setImmediate(cb);
                     return true;
                 }
-                this.v1Buf += toUtf8String(chunk);
-                const framed = this.flushV1Frames();
-                if (framed.length > 0) {
-                    this.observeBoundary(framed);
-                    return this.rawWrite(framed, cb);
+                if (!this.v1Framer) this.v1Framer = createSseFramer();
+                const text = this.decodeV1Chunk(chunk, false);
+                let out = "";
+                for (const frame of this.v1Framer.push(text)) {
+                    if (frame.trim().length > 0) {
+                        this.v1EmittedSse = true;
+                        out += wrapV1SseFrame(frame) + "\n\n";
+                    }
+                }
+                if (out.length > 0) {
+                    this.observeBoundary(out);
+                    return this.rawWrite(out, cb);
                 }
                 if (cb) setImmediate(cb);
                 return true;
@@ -108,20 +130,29 @@ class ResponseSink {
         res.end = ((chunk?: unknown, a?: unknown, b?: unknown): http.ServerResponse => {
             if (this.v1FramingEnabled) {
                 const cb = pickWriteCallback(a, b);
-                if (chunk != null) {
-                    this.v1Buf += toUtf8String(chunk);
-                    const framed = this.flushV1Frames();
-                    if (framed.length > 0) {
-                        this.observeBoundary(framed);
-                        this.rawWrite(framed);
+                if (!this.v1Framer) this.v1Framer = createSseFramer();
+                const text = this.decodeV1Chunk(chunk, true);
+                let out = "";
+                if (text.length > 0) {
+                    for (const frame of this.v1Framer.push(text)) {
+                        if (frame.trim().length > 0) {
+                            this.v1EmittedSse = true;
+                            out += wrapV1SseFrame(frame) + "\n\n";
+                        }
                     }
                 }
-                const tail = this.v1Buf;
-                this.v1Buf = "";
-                if (tail.trim().length > 0) {
-                    const wrapped = /(^|\n)\s*data:/.test(tail) ? wrapV1SseFrame(tail) : wrapV1ResponseJson(tail);
-                    this.observeBoundary(wrapped);
-                    this.rawWrite(wrapped);
+                for (const tail of this.v1Framer.finish()) {
+                    if (tail.trim().length === 0) continue;
+                    const wrapped = this.v1EmittedSse || /(^|\n)\s*data:/.test(tail)
+                        ? wrapV1SseFrame(tail)
+                        : wrapV1ResponseJson(tail);
+                    out += wrapped;
+                }
+                this.v1Framer = undefined;
+                this.v1Decoder = undefined;
+                if (out.length > 0) {
+                    this.observeBoundary(out);
+                    this.rawWrite(out);
                 }
                 return cb ? this.rawEnd(cb) : this.rawEnd();
             }
@@ -147,16 +178,6 @@ class ResponseSink {
         } catch {
             /* observation must never break writes */
         }
-    }
-
-    private flushV1Frames(): string {
-        let out = "";
-        let idx: number;
-        while ((idx = this.v1Buf.indexOf("\n\n")) >= 0) {
-            out += wrapV1SseFrame(this.v1Buf.slice(0, idx)) + "\n\n";
-            this.v1Buf = this.v1Buf.slice(idx + 2);
-        }
-        return out;
     }
 
     /** Write synthetic keepalive bytes directly to the socket without re-arming

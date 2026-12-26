@@ -566,7 +566,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                                 // #1455/round-2 duplicate-thinking trap).
                                 yield {
                                     kind: "meta",
-                                    chunk: Buffer.concat(held.map((h) => Buffer.concat([remapIndexInEvent(h, ci), Buffer.from("\n\n", "utf8")]))),
+                                    chunk: Buffer.concat(held.map((h) => remapIndexInEvent(h, ci))),
                                     firstRoundOnly: false,
                                 } as ParsedStreamEvent;
                             }

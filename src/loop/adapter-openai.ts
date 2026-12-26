@@ -304,6 +304,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                 if (rt.length > 0) yield { kind: "reasoning", delta: rt, raw: buildReasoning(rt) } as ParsedStreamEvent;
             };
             let sawReasoning = false;
+            let emittedDone = false;
             let toolCallsEmitted = 0;
             let degenerateWarned = false;
             const maybeWarnDegenerate = (reason: string | undefined) => {
@@ -466,12 +467,14 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                         yield { kind: "meta", chunk: Buffer.from(eventStr + "\n\n", "utf8") } as ParsedStreamEvent;
                         continue;
                     }
+                    if (emittedDone) continue;
                     yield* settleToolCalls();
                     if (sawRealToolCall) {
                         yield { kind: "meta", chunk: Buffer.from(eventStr + "\n\n", "utf8") } as ParsedStreamEvent;
                     }
                     maybeWarnDegenerate("stop");
                     maybeSummarizeStrips();
+                    emittedDone = true;
                     yield { kind: "done", finishReason: "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                     continue;
                 }
@@ -563,6 +566,97 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                     } as ParsedStreamEvent;
                 }
 
+                // Process delta text/reasoning/tool-call chunks BEFORE
+                // `if (finishReason)` so coalesced final chunks carrying both
+                // trailing delta content and finish_reason deliver their
+                // filtered content before flushFilter() and `done`.
+                let emittedDeltaOnThisChunk = false;
+                if (delta) {
+                    const rcDelta = reasoningDeltaIn(delta);
+                    const rcIn = rcDelta !== null ? rcDelta.value : null;
+                    // #7432: an alias field (`reasoning`, `reasoning_text`) must ride
+                    // out as reasoning_content — mark the frame changed so every raw
+                    // path below rewrites it instead of forwarding the alias name.
+                    const rcAliased = rcDelta !== null && rcDelta.field !== "reasoning_content";
+                    const rcField = rcDelta !== null ? rcDelta.field : "reasoning_content";
+                    const ctIn = typeof delta.content === "string" && delta.content.length > 0 ? delta.content : null;
+                    let rcOut = rcIn;
+                    let ctOut = ctIn;
+                    if (rcIn !== null) {
+                        sawReasoning = true;
+                        rcOut = reasoningFilter.push(rcIn);
+                    }
+                    if (ctIn !== null) {
+                        ctOut = contentFilter.push(ctIn);
+                    }
+                    const rcChanged = rcIn !== null && rcOut !== rcIn;
+                    const ctChanged = ctIn !== null && ctOut !== ctIn;
+
+                    if (frameToolCalls) {
+                        // The settle-time raw replay is this frame's client-visible
+                        // bytes: when a filtered field diverged, buffer a rebuilt
+                        // copy carrying the cleaned values instead of the original
+                        // echo (#1881). Structured events stay internal here.
+                        let json = jsonStr;
+                        let obj = parsed;
+                        if (rcChanged || ctChanged || rcAliased) {
+                            const fields: Record<string, string> = {};
+                            if (ctIn !== null) fields["content"] = ctOut ?? "";
+                            if (rcIn !== null) Object.assign(fields, reasoningFrameFields(rcField, rcOut ?? ""));
+                            obj = applyDeltaFields(parsed, fields);
+                            json = JSON.stringify(obj);
+                        }
+                        if (finishReason && Array.isArray(obj.choices)) {
+                            obj = {
+                                ...obj,
+                                choices: (obj.choices as Array<Record<string, unknown>>).map((c) => ({ ...c, finish_reason: null })),
+                            };
+                            json = JSON.stringify(obj);
+                        }
+                        rawToolChunks.push({ json, parsed: obj });
+                        emittedDeltaOnThisChunk = true;
+                        if (rcOut !== null && rcOut.length > 0) {
+                            yield { kind: "reasoning", delta: rcOut } as ParsedStreamEvent;
+                        }
+                        if (ctOut !== null && ctOut.length > 0) {
+                            yield { kind: "text", delta: ctOut } as ParsedStreamEvent;
+                        }
+                        if (!finishReason) continue;
+                    } else {
+                        const fin = (b: Buffer): Buffer => (finishReason ? stripFinishReasonChunk(b) : b);
+                        if (rcIn !== null && ctIn !== null) {
+                            const raw = rcChanged || ctChanged || rcAliased
+                                ? rewriteDeltaFields(parsed, { content: ctOut ?? "", ...reasoningFrameFields(rcField, rcOut ?? "") })
+                                : rawBuf;
+                            const fwd = fin(raw);
+                            const hasText = ctOut !== null && ctOut.length > 0;
+                            const hasReason = rcOut !== null && rcOut.length > 0;
+                            if (hasReason && hasText) {
+                                yield { kind: "reasoning", delta: rcOut!, raw: fwd } as ParsedStreamEvent;
+                                yield { kind: "text", delta: ctOut! } as ParsedStreamEvent;
+                                emittedDeltaOnThisChunk = true;
+                            } else if (hasReason) {
+                                yield { kind: "reasoning", delta: rcOut!, raw: fwd } as ParsedStreamEvent;
+                                emittedDeltaOnThisChunk = true;
+                            } else if (hasText) {
+                                yield { kind: "text", delta: ctOut!, raw: fwd } as ParsedStreamEvent;
+                                emittedDeltaOnThisChunk = true;
+                            }
+                        } else if (rcIn !== null) {
+                            const raw = rcChanged || rcAliased ? rewriteDeltaFields(parsed, reasoningFrameFields(rcField, rcOut ?? "")) : rawBuf;
+                            yield { kind: "reasoning", delta: rcOut ?? "", raw: fin(raw) } as ParsedStreamEvent;
+                            emittedDeltaOnThisChunk = true;
+                        } else if (ctIn !== null) {
+                            const raw = ctChanged ? rewriteDeltaFields(parsed, { content: ctOut ?? "" }) : rawBuf;
+                            yield { kind: "text", delta: ctOut ?? "", raw: fin(raw) } as ParsedStreamEvent;
+                            emittedDeltaOnThisChunk = true;
+                        } else if (delta.role || (Object.keys(delta).length === 0 && !finishReason)) {
+                            yield { kind: "meta", chunk: fin(rawBuf), firstRoundOnly: true } as ParsedStreamEvent;
+                            if (delta.role) emittedDeltaOnThisChunk = true;
+                        }
+                    }
+                }
+
                 if (finishReason) {
                     yield* flushFilter();
                     const hadToolCalls = [...pending.values()].some((tc) => tc.name.length > 0 || tc.id.length > 0);
@@ -577,109 +671,39 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                     } as ParsedStreamEvent;
                     if (sawRealToolCall) {
                         // The raw finish chunk (provider-measured usage) reaches
-                        // the host verbatim — no rewriting.
-                        const chunk = rawBuf;
-                        // This verbatim chunk IS the round's authoritative completion
-                        // (suppressCompletion); write it once and never fall through
-                        // to the text/reasoning branches (which would re-emit the same
-                        // bytes after the finish reason).
+                        // the host verbatim unless delta content/tool_calls on
+                        // this same coalesced frame were already emitted above.
+                        const chunk = emittedDeltaOnThisChunk && Array.isArray(parsed.choices)
+                            ? Buffer.from(
+                                replaceSseEventData(
+                                    eventStr + "\n\n",
+                                    JSON.stringify({
+                                        ...parsed,
+                                        choices: (parsed.choices as Array<Record<string, unknown>>).map((c, idx) =>
+                                            idx === 0 ? { ...c, delta: {} } : c,
+                                        ),
+                                    }),
+                                ),
+                                "utf8",
+                            )
+                            : rawBuf;
                         yield { kind: "meta", chunk } as ParsedStreamEvent;
                         maybeWarnDegenerate(finishReason);
                         maybeSummarizeStrips();
+                        emittedDone = true;
                         yield { kind: "done", finishReason, suppressCompletion: true, thinking: sawReasoning } as ParsedStreamEvent;
                         continue;
                     } else {
                         maybeWarnDegenerate(finishReason);
                         maybeSummarizeStrips();
+                        emittedDone = true;
                         yield {
                             kind: "done",
                             finishReason: hadToolCalls && finishReason === "stop" ? "tool_calls" : finishReason,
                             thinking: sawReasoning,
                         } as ParsedStreamEvent;
+                        continue;
                     }
-                }
-
-                if (!delta) continue;
-
-                // #1881: filter BOTH prose fields up front so one frame is
-                // forwarded exactly once with its cleaned bytes. The old order
-                // forwarded the raw frame on the reasoning event before content
-                // was filtered — a dual-field frame leaked unfiltered content
-                // to the client while the filtered text event suppressed its
-                // raw to avoid double-sending.
-                const rcDelta = reasoningDeltaIn(delta);
-                const rcIn = rcDelta !== null ? rcDelta.value : null;
-                // #7432: an alias field (`reasoning`, `reasoning_text`) must ride
-                // out as reasoning_content — mark the frame changed so every raw
-                // path below rewrites it instead of forwarding the alias name.
-                const rcAliased = rcDelta !== null && rcDelta.field !== "reasoning_content";
-                const rcField = rcDelta !== null ? rcDelta.field : "reasoning_content";
-                const ctIn = typeof delta.content === "string" && delta.content.length > 0 ? delta.content : null;
-                let rcOut = rcIn;
-                let ctOut = ctIn;
-                if (rcIn !== null) {
-                    sawReasoning = true;
-                    rcOut = reasoningFilter.push(rcIn);
-                }
-                if (ctIn !== null) {
-                    ctOut = contentFilter.push(ctIn);
-                }
-                const rcChanged = rcIn !== null && rcOut !== rcIn;
-                const ctChanged = ctIn !== null && ctOut !== ctIn;
-
-                if (frameToolCalls) {
-                    // The settle-time raw replay is this frame's client-visible
-                    // bytes: when a filtered field diverged, buffer a rebuilt
-                    // copy carrying the cleaned values instead of the original
-                    // echo (#1881). Structured events stay internal here.
-                    let json = jsonStr;
-                    let obj = parsed;
-                    if (rcChanged || ctChanged || rcAliased) {
-                        const fields: Record<string, string> = {};
-                        if (ctIn !== null) fields["content"] = ctOut ?? "";
-                        if (rcIn !== null) Object.assign(fields, reasoningFrameFields(rcField, rcOut ?? ""));
-                        obj = applyDeltaFields(parsed, fields);
-                        json = JSON.stringify(obj);
-                    }
-                    rawToolChunks.push({ json, parsed: obj });
-                    if (rcOut !== null && rcOut.length > 0) {
-                        yield { kind: "reasoning", delta: rcOut } as ParsedStreamEvent;
-                    }
-                    if (ctOut !== null && ctOut.length > 0) {
-                        yield { kind: "text", delta: ctOut } as ParsedStreamEvent;
-                    }
-                    continue;
-                }
-
-                const fin = (b: Buffer): Buffer => (finishReason ? stripFinishReasonChunk(b) : b);
-                if (rcIn !== null && ctIn !== null) {
-                    const raw = rcChanged || ctChanged || rcAliased
-                        ? rewriteDeltaFields(parsed, { content: ctOut ?? "", ...reasoningFrameFields(rcField, rcOut ?? "") })
-                        : rawBuf;
-                    const fwd = fin(raw);
-                    const hasText = ctOut !== null && ctOut.length > 0;
-                    const hasReason = rcOut !== null && rcOut.length > 0;
-                    // Both structured events feed the loop's internal state;
-                    // the client-visible frame rides on exactly ONE of them —
-                    // the reasoning event when present (pinned allocation,
-                    // tests/openai-reasoning-content.test.ts #8), else the text
-                    // event. Never both (no double-forwarding).
-                    if (hasReason && hasText) {
-                        yield { kind: "reasoning", delta: rcOut!, raw: fwd } as ParsedStreamEvent;
-                        yield { kind: "text", delta: ctOut! } as ParsedStreamEvent;
-                    } else if (hasReason) {
-                        yield { kind: "reasoning", delta: rcOut!, raw: fwd } as ParsedStreamEvent;
-                    } else if (hasText) {
-                        yield { kind: "text", delta: ctOut!, raw: fwd } as ParsedStreamEvent;
-                    }
-                } else if (rcIn !== null) {
-                    const raw = rcChanged || rcAliased ? rewriteDeltaFields(parsed, reasoningFrameFields(rcField, rcOut ?? "")) : rawBuf;
-                    yield { kind: "reasoning", delta: rcOut ?? "", raw: fin(raw) } as ParsedStreamEvent;
-                } else if (ctIn !== null) {
-                    const raw = ctChanged ? rewriteDeltaFields(parsed, { content: ctOut ?? "" }) : rawBuf;
-                    yield { kind: "text", delta: ctOut ?? "", raw: fin(raw) } as ParsedStreamEvent;
-                } else if (delta.role || (Object.keys(delta).length === 0 && !finishReason)) {
-                    yield { kind: "meta", chunk: fin(rawBuf), firstRoundOnly: true } as ParsedStreamEvent;
                 }
             }
         },

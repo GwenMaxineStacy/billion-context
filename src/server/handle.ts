@@ -2323,7 +2323,7 @@ async function handleRequest(
             // stays scoped to it, and the derived-fork link below reports the miss.
             if (!resume && derivedParent === undefined && pluginAgent === "opencode" && isLoopbackAddress(req.socket.remoteAddress)) {
                 try {
-                    const parent = opencodeForkParent(sessionId);
+                    const parent = opencodeForkParent(sessionId, (id) => loadParent(id) !== undefined);
                     if (parent !== undefined) {
                         derivedParent = parent;
                         log("info", `[${sessionId}] [resume-inheritance] opencode fork lineage from session_v2.fork_session_id -> ${parent} (#7421)`);
@@ -2438,6 +2438,12 @@ async function handleRequest(
                             try {
                                 const bestParent = loadParent(best);
                                 if (bestParent && bestParent !== session) {
+                                    // Record the lineage link before weak adoption so the downstream
+                                    // derived-parent link block does not double-adopt into the same session.
+                                    session.metadata.derivedFrom = bestParent.id;
+                                    session.metadata.derivedFromSessionId = bestParent.id;
+                                    markDirty(session);
+                                    persistLineageLinkNow(session);
                                     maybeAdoptResume({
                                         session,
                                         parent: bestParent,

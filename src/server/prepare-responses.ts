@@ -49,9 +49,10 @@ import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
 import { reconcilePluginFoldCallIds } from "../plugin.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
-import { egressPlaneGateOn, imageRescaleMaxDim, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone } from "../knobs.js";
+import { egressPlaneGateOn, imageRescaleEnabled, imageRescaleMaxDim, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore, getStore } from "../persist.js";
 import { applyImageRescaleItems } from "../image-rescale.js";
+import { refreshIncomingImageIndexFromCores } from "../image-restore.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
@@ -280,6 +281,7 @@ export async function prepareResponses(
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     let attachedRetrievals: PendingRetrieval[] = [];
+    let egressTurnRecorded = true;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -620,6 +622,8 @@ export async function prepareResponses(
         let willInjectNudge = false;
         let emergencyPressureHeld = false;
         let decideTier1Arm = false;
+        let stampEmergencyGate = false;
+        let mediaCriticalOverride = false;
         emptyTurnPreserved = !wsAnchored && shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, responsesRebased);
         if (emptyTurnPreserved) {
             log("info", `[${sessionId}] zero-message responses request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
@@ -726,6 +730,8 @@ export async function prepareResponses(
         });
         const { decideFallbackOverride } = nudgePolicy;
         decideTier1Arm = nudgePolicy.decideTier1Arm;
+        stampEmergencyGate = nudgePolicy.stampEmergencyGate;
+        mediaCriticalOverride = nudgePolicy.mediaCriticalOverride;
         emergencyPressureHeld = nudgePolicy.emergencyPressureHeld;
         willInjectNudge = nudgePolicy.willInjectNudge;
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
@@ -874,24 +880,12 @@ export async function prepareResponses(
         if (!egressSide && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                // The single shared authority seam (egress-lane-io),
-                // POST-kernel: the swapped core becomes the outbound items
-                // and the recorded bytes. System text is the lane's stable
-                // parts (the developer block is injected below and rebuilt
-                // live every turn — recording it would churn the system
-                // row). Unreadable flow → hard fail.
-                // #8098: session-latch arming (KDD#25) — once latched, degraded
-                // turns stay gated (see the identical note in prepare-openai).
                 const armed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: egressSide })
                     || (pluginMode && session.metadata["egressAuthority"] === true);
-                // The reject check sits AFTER processTurn here (the openai
-                // lane has it pre-kernel, prepare-openai.ts:384): the decision
-                // does not depend on the turn content, but the record needs
-                // the transformed lane shape. A rejected turn leaves only
-                // in-memory kernel state — nothing is recorded and the retry
-                // self-heals (single-txn, idempotent).
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCore, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session), armed, envDebug?.cmd === "create");
+                const recState = { ok: false };
+                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session), armed, envDebug?.cmd === "create", recState);
+                egressTurnRecorded = recState.ok;
                 if (served !== null) laneCore = served;
             }
         }
@@ -900,7 +894,20 @@ export async function prepareResponses(
         // #3400: the Responses steady path rebuilds items from the RAW parsed
         // input (patchOriginalItem), so BiliMessage-level modifications never
         // reach it — rescale at item level instead. Outbound copies only.
-        if (Array.isArray(rebuiltInput)) rebuiltInput = (await applyImageRescaleItems(rebuiltInput as unknown[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) })) as ResponseInputItem[];
+        // Refresh the incoming-image index against the post-processTurn refs
+        // first so newly arriving Turn-T images already resolve their mNNNNN
+        // ref (preventing Turn T size-only -> Turn T+1 armed-ref cache flip).
+        if (!isCompactionTrigger && imageRescaleEnabled() && Array.isArray(rebuiltInput)) {
+            if (originalMessages.length > 0) {
+                session.incomingImageIndex = refreshIncomingImageIndexFromCores(
+                    originalMessages,
+                    session.state,
+                    sessionId,
+                    session.incomingImageIndex,
+                );
+            }
+            rebuiltInput = (await applyImageRescaleItems(rebuiltInput as unknown[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) })) as ResponseInputItem[];
+        }
         // Fallback path: when the echo did NOT come back this turn (client
         // dropped it / restarted), the history-borne handoff is absent and the
         // forge-time captured summaries are re-injected into the developer
@@ -1003,6 +1010,9 @@ export async function prepareResponses(
             willInjectNudge,
             emergencyPressureHeld,
             decideTier1Arm,
+            stampEmergencyGate,
+            tokenCount,
+            mediaCriticalOverride,
             decide,
             log,
             buildSideBody: (ranges) => {
@@ -1053,6 +1063,7 @@ export async function prepareResponses(
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
         if (err instanceof EgressInvariantFaultError) throw err;
+        egressTurnRecorded = false;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }
@@ -1191,7 +1202,7 @@ export async function prepareResponses(
         // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
         // this ack (op_seq + element count) — unparseable/absent → re-create.
         responseExtraHeaders: (() => {
-            const ack = envRaw !== undefined ? buildAck(sessionId) : undefined;
+            const ack = envRaw !== undefined && egressTurnRecorded ? buildAck(sessionId) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
         })(),
         envDebug,

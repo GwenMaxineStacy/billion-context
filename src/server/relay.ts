@@ -454,11 +454,21 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // egress transform, v1internal re-wrap (#3129), and final re-sign (#1884) live
     // here once — signing AFTER v1Wrap so the HMAC always covers the exact shipped
     // wire bytes.
-    const finalizeEgress = async (variant: string | Buffer): Promise<string | Buffer> => {
-        const transformed = await runEgress(variant, "retry", headers);
+    const finalizeEgressWithHeaders = async (
+        variant: string | Buffer,
+    ): Promise<{ body: string | Buffer; headers: Record<string, string> }> => {
+        // Clone headers so failed retry probes / resign mutations never corrupt
+        // the outer request's header bag.
+        const retryHeaders = { ...headers };
+        const transformed = await runEgress(variant, "retry", retryHeaders);
         const wrapped = v1Wrap(transformed);
-        applyResign(headers, wrapped);
-        return wrapped;
+        applyResign(retryHeaders, wrapped);
+        return { body: wrapped, headers: retryHeaders };
+    };
+    const finalizeEgress = async (variant: string | Buffer): Promise<string | Buffer> => {
+        const out = await finalizeEgressWithHeaders(variant);
+        Object.assign(headers, out.headers);
+        return out.body;
     };
     // #1093 output-side compression: resolve through the standard three-level
     // compress cascade (global → provider); default off = byte-for-byte passthrough.
@@ -1152,6 +1162,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     };
     res.on("close", onClientClose);
     let clearUpstreamTimer: (() => void) | undefined;
+    let releaseThrottleProbe: (() => void) | undefined;
     let dumpRaw: Promise<void> | undefined;
     let clearFakeRetryTimer: (() => void) | undefined;
     try {
@@ -1305,6 +1316,20 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // origin+credential+model hold so unrelated models remain eligible.
     const throttleModel = throttleModelHint ?? (typeof prepared?.model === "string" ? prepared.model : requestModelFromBody(wireBody, req));
     let throttleProbeToken: symbol | undefined;
+    let throttleProbeSettled = false;
+    const settleThrottle429 = (retryAfter: string | null, nowMs: number, modelScope?: string): void => {
+        throttleProbeSettled = true;
+        noteUpstreamThrottle429(upstreamUrl, headers, retryAfter, nowMs, modelScope, throttleProbeToken);
+    };
+    const settleThrottleResolved = (status: number, nowMs: number): void => {
+        throttleProbeSettled = true;
+        noteUpstreamThrottleResolved(upstreamUrl, headers, status, nowMs, throttleModel, throttleProbeToken);
+    };
+    releaseThrottleProbe = (): void => {
+        if (throttleProbeSettled || throttleProbeToken === undefined) return;
+        throttleProbeSettled = true;
+        releaseUpstreamThrottleProbe(throttleProbeToken);
+    };
     if (req.method !== "GET" && req.method !== "HEAD") {
         const throttleGate = upstreamThrottleGate(upstreamUrl, headers, Date.now(), throttleModel);
         throttleProbeToken = throttleGate.probeToken;
@@ -1328,6 +1353,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         }
         try {
             upstreamResult = await fetchPromise;
+            // Bind clearUpstreamTimer immediately upon fetch resolution so any
+            // subsequent early throw/return in the 4xx/5xx/overflow recovery
+            // blocks still clears the upstream timeout timer in outer finally.
+            clearUpstreamTimer = upstreamResult.clearTimer;
         } finally {
             clearTimeout(firstByteTimer);
         }
@@ -1340,7 +1369,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     } catch (error) {
         const oversize = extractWsOversizeError(error);
         if (oversize === undefined) {
-            releaseUpstreamThrottleProbe(throttleProbeToken);
+            releaseThrottleProbe();
             recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
             recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
             const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
@@ -1368,7 +1397,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream network failure");
         // #4601: a non-string (verbatim passthrough) body was reported as 0.0 MiB — measure it.
         const sentBytes = typeof wireBody === "string" ? Buffer.byteLength(wireBody) : wireBody.byteLength;
-        releaseUpstreamThrottleProbe(throttleProbeToken);
+        releaseThrottleProbe();
         throw new Error(wsOversizeDiagnosis(sentBytes, wireBody));
     }
     // Sync seam forensics, calibration pair, outbound estimates, and image
@@ -1508,7 +1537,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     if (fixed.rewritten === 0) return "other";
                     let r: Awaited<ReturnType<typeof fetchWithTimeout>>;
                     try {
-                        r = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(fixed.body) }, undefined, clientAbort.signal);
+                        const fin = await finalizeEgressWithHeaders(fixed.body);
+                        r = await fetchWithTimeout(upstreamUrl, { ...init, headers: fin.headers, body: fin.body }, undefined, clientAbort.signal);
                     } catch {
                         return "other"; // transport failure — keep the original 400
                     }
@@ -1607,7 +1637,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (strippedPckBody !== null && !contentWall) {
                 let retried: Awaited<ReturnType<typeof fetchWithTimeout>> | null = null;
                 try {
-                    retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(strippedPckBody) }, undefined, clientAbort.signal);
+                    const fin = await finalizeEgressWithHeaders(strippedPckBody);
+                    retried = await fetchWithTimeout(upstreamUrl, { ...init, headers: fin.headers, body: fin.body }, undefined, clientAbort.signal);
                 } catch {
                     retried = null; // transport failure — inconclusive, original 400 stands
                 }
@@ -1688,7 +1719,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         // like the other five recovery re-sends (was an inline
                         // applyResign+v1Wrap that bypassed both the Phase-1 chokepoint
                         // and the user transform pipeline). Unconfigured = byte-identical.
-                        retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(dropped.body) }, undefined, clientAbort.signal);
+                        const fin = await finalizeEgressWithHeaders(dropped.body);
+                        retried = await fetchWithTimeout(upstreamUrl, { ...init, headers: fin.headers, body: fin.body }, undefined, clientAbort.signal);
                     } catch {
                         retried = null; // transport failure — inconclusive, original 400 stands
                     }
@@ -1900,8 +1932,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 const armedWindow = overflowInfo.window ?? (s.stats.lastInputTokensSource === "overflow-arm" ? Math.floor(s.stats.lastInputTokens * 0.9) : undefined);
                 // Keep the latest complete upstream verdict if recovery cannot continue.
                 const resendOverflow = async (retryBody: string | Buffer): Promise<ContextOverflowInfo | null> => {
-                    const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(retryBody) }, undefined, clientAbort.signal);
+                    const fin = await finalizeEgressWithHeaders(retryBody);
+                    const retried = await fetchWithTimeout(upstreamUrl, { ...init, headers: fin.headers, body: fin.body }, undefined, clientAbort.signal);
                     upstreamResult.clearTimer();
+                    clearUpstreamTimer = retried.clearTimer;
                     if (retried.response.ok) {
                         wireBody = retryBody; // #1900: the accepted body is the next wire base
                         upstreamResult = retried;
@@ -2148,9 +2182,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (req.method !== "GET" && req.method !== "HEAD") {
             if (upstream.status === 429) {
                 const modelScope = throttle429ModelScope(upstream.status, throttleModel, errBody);
-                noteUpstreamThrottle429(upstreamUrl, headers, upstream.headers.get("retry-after"), Date.now(), modelScope, throttleProbeToken);
+                settleThrottle429(upstream.headers.get("retry-after"), Date.now(), modelScope);
             } else {
-                noteUpstreamThrottleResolved(upstreamUrl, headers, upstream.status, Date.now(), throttleModel, throttleProbeToken);
+                settleThrottleResolved(upstream.status, Date.now());
             }
         }
         // #762: persist the exact forwarded body on 4xx (env-gated: BILI_DUMP_4XX=1).
@@ -2198,7 +2232,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     }
     // #4204: a resolved response preserves the existing account-hold recovery
     // signal and clears only the matching model hold.
-    if (req.method !== "GET" && req.method !== "HEAD") noteUpstreamThrottleResolved(upstreamUrl, headers, upstream.status, Date.now(), throttleModel, throttleProbeToken);
+    if (req.method !== "GET" && req.method !== "HEAD") settleThrottleResolved(upstream.status, Date.now());
     // #3376: idle prompt-cache keepalive — snapshot the EXACT accepted bytes
     // and arm the TTL-refresh timer. Pipeline-prepared requests only
     // (passthrough stays out of scope); internally gated to anthropic-wire
@@ -2444,7 +2478,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const rg = resolveCompress(opts.routes, upstreamUrl, reqModel, opts.compress).reasoningGuard;
             if (rg && reasoningGuardEngages(rg)) {
                 log("info", `[reasoning-guard] engaged model=${reqModel ?? "?"} session=${prepared.session?.id ?? "-"}`);
-                await runReasoningGuard({
+                const rgUsage = await runReasoningGuard({
                     firstResponse: upstream,
                     clearFirstTimer: clearUpstreamTimer,
                     upstreamUrl,
@@ -2456,6 +2490,26 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     config: rg,
                     log: (msg) => log("info", msg),
                 });
+                if (prepared.session && rgUsage) {
+                    const inp = typeof rgUsage.input_tokens === "number" ? rgUsage.input_tokens : undefined;
+                    const outTok = typeof rgUsage.output_tokens === "number" ? rgUsage.output_tokens : undefined;
+                    const details = rgUsage.input_tokens_details as Record<string, unknown> | undefined;
+                    const cached = typeof details?.cached_tokens === "number" ? details.cached_tokens : undefined;
+                    if (inp !== undefined && inp > 0) {
+                        settleUsageReport(prepared.session, {
+                            total: inp,
+                            reportedCached: cached ?? null,
+                            ...(outTok !== undefined ? { output: outTok } : {}),
+                            ...(prepared.protocol ? { protocol: prepared.protocol } : {}),
+                            ...(targetOrigin ? { upstream: targetOrigin } : {}),
+                        });
+                    }
+                    if (outTok !== undefined && outTok > 0) {
+                        prepared.session.stats.outputTokens += outTok;
+                        billOutputUsage(prepared.session, outTok);
+                    }
+                    markDirty(prepared.session);
+                }
                 return;
             }
         }
@@ -3001,6 +3055,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // this one must sit at the very end so clearing never happens while a
         // live stream still needs the external-abort listener.
         clearUpstreamTimer?.();
+        releaseThrottleProbe?.();
         // #2347: finish the raw-SSE dump before the turn closes — its value is
         // the full upstream tail, which the client may have stopped reading
         // early. Idempotent where the rewriter lane already awaited it in its
@@ -3080,6 +3135,7 @@ async function resolveFakeCompletion(
             let handedOff = false;
             try {
                 if (!r.response.ok || !r.response.body) {
+                    void r.response.body?.cancel().catch(() => {});
                     opts.log("warn", `[${sid}] fake-completion retry rejected (HTTP ${r.response.status}); presenting original`);
                     break;
                 }

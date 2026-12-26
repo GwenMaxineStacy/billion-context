@@ -27,7 +27,8 @@ import { containsBiliInternalText, containsEchoResidue, containsMarkerLineText, 
 import { createCanonicalEchoFilter } from "./loop/echo-pipeline.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
-import { ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "./store.js";
+import { ccrEnabled, ccrLoopConfig, contentStoreOf, effectiveCcr, retrievalExportDir, retrieveToolName } from "./store.js";
+import { stripLargeMediaSidecars } from "./image-note.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
 import { emitStreamError, emitUpstreamTruncation } from "./stream-error.js";
 import type { TruncationDiag } from "./stream-error.js";
@@ -710,18 +711,7 @@ function stripOversizeWireMedia(messages: CoreMessage[], capBytes = PLUGIN_MESSA
         if (total > capBytes) break;
     }
     if (total <= capBytes) return messages;
-    return messages.map((m) => {
-        if (messageMediaBytes(m) <= 4096) return m;
-        const copy = { ...(m as unknown as Record<string, unknown>) };
-        delete copy.rawResponsesItem;
-        delete copy.rawResponseImagePart;
-        delete copy.rawAnthropicBlock;
-        delete copy.rawOpenaiContentParts;
-        delete copy.rawOpenaiContent;
-        delete copy.rawGoogleParts;
-        if (typeof copy.imageBase64 === "string") delete copy.imageBase64;
-        return copy as unknown as CoreMessage;
-    });
+    return stripLargeMediaSidecars(messages);
 }
 
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
@@ -2774,7 +2764,12 @@ export async function handlePluginTool(
             pendingBefore: Set<string>,
         ): ProxyToolResult => {
             if (nativeCaller && tool === retrieveToolName(session) && typeof args.ref === "string") {
-                const retrieved = applyRetrieve({ store: contentStoreOf(session), ref: args.ref, exportDir: path.join(stateDir(), "retrieve") });
+                const retrieved = applyRetrieve({
+                    store: contentStoreOf(session),
+                    ref: args.ref,
+                    exportDir: retrievalExportDir(session.id),
+                    inlineTokenLimit: effectiveCcr(session)?.retrieveInlineTokens,
+                });
                 if (retrieved.ok && retrieved.toolResultText === toolResult.text) retrievalExport = retrieved.export;
             }
             const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
@@ -4289,8 +4284,9 @@ export async function pipePluginChatWithStrip(
                 // #2323: a CRLF/lone-CR whose final byte arrived last is held back
                 // by the streaming normalizer; resolve it and re-drive the completed
                 // event through the same path below before deciding truncation.
-                const resolved = finalizeSseLineEndings(buf);
-                if (resolved === buf) break;
+                const decodedTail = decoder.decode();
+                const resolved = finalizeSseLineEndings(buf + decodedTail);
+                if (resolved === buf && decodedTail.length === 0) break;
                 buf = "";
                 pendingFinal = resolved;
             } else {
@@ -4771,6 +4767,15 @@ function googleFrameHasNonText(ev: Record<string, unknown>): boolean {
  *  body is re-issued ONCE with a continuation nudge instead of leaving the host
  *  with an empty completed turn. The retry is reframed onto the ids the client
  *  already holds, so the client still sees one turn. */
+const PROSE_TAIL_CAP = 16_384;
+function appendProseTail(acc: string, delta: string): string {
+    if (delta.length === 0) return acc;
+    const combined = acc + delta;
+    return combined.length > PROSE_TAIL_CAP ? combined.slice(-PROSE_TAIL_CAP) : combined;
+}
+
+const MAX_PLUGIN_JSON_BYTES = 128 * 1024 * 1024;
+
 export async function pipePluginResponsesWithStrip(
     stream: ReadableStream<Uint8Array>,
     res: ServerResponse,
@@ -4916,6 +4921,8 @@ export async function pipePluginResponsesWithStrip(
     let heldItemId: unknown;
     let heldOutputIndex: unknown;
     let heldResponseId: unknown;
+    let retryFirstItemId: unknown;
+    let retryAbsorbedFirstOpen = false;
     /** #2171 (responses twin of the chat pipe's helper): one-shot re-issue
      *  when the upstream stream dies having delivered NOTHING client-visible
      *  (only SSE keep-alive comments, which are protocol-invisible). The
@@ -4952,6 +4959,8 @@ export async function pipePluginResponsesWithStrip(
         heldItemId = undefined;
         heldOutputIndex = undefined;
         heldResponseId = undefined;
+        retryFirstItemId = undefined;
+        retryAbsorbedFirstOpen = false;
         tagFilter.flush();
         try {
             await reader.cancel();
@@ -5087,10 +5096,30 @@ export async function pipePluginResponsesWithStrip(
      *  surface is suppressed with them: its items were never announced (their
      *  added is dropped), so forwarding their part frames would leak ids the
      *  client cannot resolve (#1061). Returns true when the event was consumed. */
-    const retryFraming = (type: unknown): boolean => {
+    const retryFraming = (type: unknown, ev?: Record<string, unknown>): boolean => {
         if (!inRetry) return false;
         if (typeof type === "string" && type.startsWith("response.reasoning_summary_")) return true;
-        return type === "response.created" || type === "response.output_item.added" || type === "response.content_part.added";
+        if (type === "response.created") return true;
+        if (type === "response.output_item.added") {
+            const added = ev?.["item"] as Record<string, unknown> | undefined;
+            const addedType = added?.["type"];
+            // Absorb ONLY the retry's first opened message item (splicing into
+            // the client's already-open first message). Subsequent items and
+            // function_call items must retain their own framing and IDs.
+            if (!retryAbsorbedFirstOpen && heldItemId !== undefined && addedType === "message") {
+                retryAbsorbedFirstOpen = true;
+                if (added?.["id"] !== undefined) retryFirstItemId = added["id"];
+                return true;
+            }
+            return false;
+        }
+        if (type === "response.content_part.added") {
+            if (retryAbsorbedFirstOpen && (retryFirstItemId === undefined || ev?.["item_id"] === retryFirstItemId)) {
+                return true;
+            }
+            return false;
+        }
+        return false;
     };
     // #2328 Q2/Q4 — see the chat-pipe twin. Responses-specific extras: the
     // last completion-family status observed (a failed/incomplete status on a
@@ -5138,14 +5167,19 @@ export async function pipePluginResponsesWithStrip(
      *  client's assembled item stays the one it already holds. */
     const rewriteRetryIds = (ev: Record<string, unknown>): void => {
         if (!inRetry) return;
-        if (heldItemId !== undefined) ev["item_id"] = heldItemId;
-        if (heldOutputIndex !== undefined) ev["output_index"] = heldOutputIndex;
-        // `response.output_item.*` carries the item's identity nested as `item.id`
-        // rather than `item_id`. The done event is released to the client, so
-        // without this the client watches the item it holds be replaced.
+        const matchesFirstRetryItem = (id: unknown): boolean =>
+            heldItemId !== undefined && (retryFirstItemId === undefined || id === retryFirstItemId);
+        if (matchesFirstRetryItem(ev["item_id"])) {
+            ev["item_id"] = heldItemId;
+            if (heldOutputIndex !== undefined) ev["output_index"] = heldOutputIndex;
+        }
         const item = ev["item"];
-        if (heldItemId !== undefined && item && typeof item === "object") {
-            (item as Record<string, unknown>)["id"] = heldItemId;
+        if (item && typeof item === "object") {
+            const irec = item as Record<string, unknown>;
+            if (matchesFirstRetryItem(irec["id"])) {
+                irec["id"] = heldItemId;
+                if (heldOutputIndex !== undefined && ev["output_index"] !== undefined) ev["output_index"] = heldOutputIndex;
+            }
         }
         const resp = ev["response"];
         if (!resp || typeof resp !== "object") return;
@@ -5153,8 +5187,11 @@ export async function pipePluginResponsesWithStrip(
         if (heldResponseId !== undefined) r["id"] = heldResponseId;
         const output = r["output"];
         if (heldItemId !== undefined && Array.isArray(output)) {
-            for (const item of output) {
-                if (item && typeof item === "object") (item as Record<string, unknown>)["id"] = heldItemId;
+            for (const outItem of output) {
+                if (outItem && typeof outItem === "object") {
+                    const orec = outItem as Record<string, unknown>;
+                    if (matchesFirstRetryItem(orec["id"])) orec["id"] = heldItemId;
+                }
             }
         }
     };
@@ -5215,12 +5252,21 @@ export async function pipePluginResponsesWithStrip(
             return false;
         }
         if (!next) return false;
-        // The turn is NOT over: the retry carries its own terminal, and a cut in
-        // it must still raise the truncation signal (#721).
+        // Reset per-attempt accumulators so retry 2+ judges ONLY the new
+        // attempt's output instead of carrying stale stall flags/prose.
         sawTerminal = false;
         responseStatus = undefined;
         heldEvents = [];
         heldVisibleChars = 0;
+        proseAcc = "";
+        answerProse = "";
+        visibleTextChars = 0;
+        fastPathChars = 0;
+        sawReasoning = false;
+        sawStrippedEcho = false;
+        sawFunctionCall = false;
+        retryFirstItemId = undefined;
+        retryAbsorbedFirstOpen = false;
         inRetry = true;
         // The first attempt's held filter state belongs to text the client never
         // saw (an emptying tag echo): the retry's content is filtered from
@@ -5295,8 +5341,9 @@ export async function pipePluginResponsesWithStrip(
                 // #2323: a CRLF/lone-CR whose final byte arrived last is held back
                 // by the streaming normalizer; resolve it and re-drive the completed
                 // event through the same path below before deciding truncation.
-                const resolved = finalizeSseLineEndings(buf);
-                if (resolved === buf) break;
+                const decodedTail = decoder.decode();
+                const resolved = finalizeSseLineEndings(buf + decodedTail);
+                if (resolved === buf && decodedTail.length === 0) break;
                 buf = "";
                 pendingFinal = resolved;
             } else {
@@ -5360,15 +5407,19 @@ export async function pipePluginResponsesWithStrip(
                         if (!inRetry) {
                             // The ids the client holds are the first attempt's: the
                             // retry is reframed onto them (see rewriteRetryIds).
+                            // Capture only message items so a reasoning/tool item ID
+                            // never overwrites the open prose item's ID.
                             if (type === "response.created" && resp && resp["id"] !== undefined) heldResponseId = resp["id"];
                             if (type === "response.output_item.added") {
                                 const added = ev["item"] as Record<string, unknown> | undefined;
-                                if (added && added["id"] !== undefined) heldItemId = added["id"];
-                                if (ev["output_index"] !== undefined) heldOutputIndex = ev["output_index"];
+                                if (added && added["type"] === "message") {
+                                    if (added["id"] !== undefined) heldItemId = added["id"];
+                                    if (ev["output_index"] !== undefined) heldOutputIndex = ev["output_index"];
+                                }
                             }
                         }
                     }
-                    if (retryFraming(type)) continue;
+                    if (retryFraming(type, ev)) continue;
                     // function_call_arguments.done carries tool arguments, not
                     // visible text: forwarded verbatim (#1039).
                     if (type === "response.function_call_arguments.done") {
@@ -5387,7 +5438,7 @@ export async function pipePluginResponsesWithStrip(
                         // thinking channel — byte-verbatim, no strip pass. The
                         // text still feeds proseAcc so degenerate-turn
                         // accounting sees it.
-                        proseAcc += responsesEventText(ev);
+                        proseAcc = appendProseTail(proseAcc, responsesEventText(ev));
                         await write(flushArgTails() + flushTail(rawEvent + "\n\n"));
                         continue;
                     }
@@ -5409,8 +5460,8 @@ export async function pipePluginResponsesWithStrip(
                         if (reply && type === "response.output_item.done" && evOut["item"] && typeof evOut["item"] === "object") replyItems.set(Number(evOut["output_index"] ?? 0), evOut["item"] as Record<string, unknown>);
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
-                        answerProse += doneText;
-                        proseAcc += doneText;
+                        answerProse = appendProseTail(answerProse, doneText);
+                        proseAcc = appendProseTail(proseAcc, doneText);
                         heldEvents.push(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n");
                         continue;
                     }
@@ -5488,10 +5539,10 @@ export async function pipePluginResponsesWithStrip(
                         // field-start hold must see the first bytes. Degenerate
                         // close (#2190) rides the same routing.
                         if (!retryRewritePending() && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !tagFilter.pending()) {
-                            proseAcc += delta;
+                            proseAcc = appendProseTail(proseAcc, delta);
                             visibleTextChars += delta.length;
                             fastPathChars += delta.length;
-                            answerProse += delta;
+                            answerProse = appendProseTail(answerProse, delta);
                             appendReplyDelta(ev, delta);
                             // #2190: residue audit — see the twin above.
                             if (delta.length > 0 && containsEchoResidue(delta)) loggerLog("warn", `[tag-echo] fast path forwarded echo-residue-shaped bytes (#2190): ${delta.slice(0, 80).replace(/\n/g, " ")}`);
@@ -5684,11 +5735,22 @@ export async function pipePluginJson(
     // (#460 residual) — pass no session there so usage accounting stays off.
     const reader = stream.getReader();
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let eof = false;
     try {
         for (;;) {
             const { done, value } = await reader.read();
-            if (done) break;
-            if (value && value.length > 0) chunks.push(Buffer.from(value));
+            if (done) {
+                eof = true;
+                break;
+            }
+            if (value && value.length > 0) {
+                totalBytes += value.byteLength;
+                if (totalBytes > MAX_PLUGIN_JSON_BYTES) {
+                    throw new Error(`plugin-json body exceeded ${MAX_PLUGIN_JSON_BYTES} byte cap`);
+                }
+                chunks.push(Buffer.from(value));
+            }
         }
     } catch (e) {
         // #411: a client cancel mid-body has nothing parseable left and must
@@ -5700,6 +5762,7 @@ export async function pipePluginJson(
         }
         throw e;
     } finally {
+        if (!eof) void reader.cancel().catch(() => {});
         reader.releaseLock();
     }
     const text = Buffer.concat(chunks).toString("utf8");

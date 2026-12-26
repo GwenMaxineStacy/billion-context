@@ -90,11 +90,21 @@ export async function* readSseFrames(stream: ReadableStream<Uint8Array>): AsyncG
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     const framer = createSseFramer();
+    let eof = false;
     try {
         while (true) {
             const { done, value } = await reader.read();
-            if (done) break;
+            if (done) {
+                eof = true;
+                break;
+            }
             for (const raw of framer.push(decoder.decode(value, { stream: true }))) {
+                if (raw.trim().length > 0) yield raw;
+            }
+        }
+        const tailDecoded = decoder.decode();
+        if (tailDecoded.length > 0) {
+            for (const raw of framer.push(tailDecoded)) {
                 if (raw.trim().length > 0) yield raw;
             }
         }
@@ -102,7 +112,10 @@ export async function* readSseFrames(stream: ReadableStream<Uint8Array>): AsyncG
             if (raw.trim().length > 0) yield raw;
         }
     } finally {
-        reader.releaseLock();
+        if (!eof) void reader.cancel().catch(() => {});
+        try {
+            reader.releaseLock();
+        } catch { /* already released */ }
     }
 }
 

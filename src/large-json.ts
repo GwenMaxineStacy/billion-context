@@ -118,7 +118,16 @@ function parseValueAt(buf: Buffer, pos: number, end: number): { value: unknown; 
             cur = skipWs(buf, keyEnd, end);
             if (cur >= end || buf[cur] !== 0x3a) throw new SyntaxError(`Expected ':' after property name at byte ${cur}`);
             const parsed = parseValueAt(buf, cur + 1, end);
-            obj[key] = parsed.value;
+            if (key === "__proto__") {
+                Object.defineProperty(obj, key, {
+                    value: parsed.value,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                });
+            } else {
+                obj[key] = parsed.value;
+            }
             cur = skipWs(buf, parsed.next, end);
             if (cur < end && buf[cur] === 0x2c) {
                 cur = skipWs(buf, cur + 1, end);
@@ -201,6 +210,11 @@ export function estimateJsonBytesBounded(value: unknown, limit: number): number 
             if (total > limit) return limit + 1;
             for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
         } else if (typeof cur === "object") {
+            const maybeToJson = (cur as { toJSON?: unknown }).toJSON;
+            if (typeof maybeToJson === "function") {
+                stack.push(maybeToJson.call(cur));
+                continue;
+            }
             const entries = Object.entries(cur as Record<string, unknown>);
             total += 2;
             for (let i = entries.length - 1; i >= 0; i--) {
@@ -256,7 +270,13 @@ function emitJsonStringChunks(s: string, chunks: Buffer[]): void {
     chunks.push(QUOTE_BUF);
 }
 
-function emitJsonChunks(value: unknown, chunks: Buffer[]): void {
+function emitJsonChunks(value: unknown, chunks: Buffer[], key = ""): void {
+    if (value !== null && typeof value === "object") {
+        const maybeToJson = (value as { toJSON?: unknown }).toJSON;
+        if (typeof maybeToJson === "function") {
+            value = maybeToJson.call(value, key);
+        }
+    }
     if (typeof value === "string") {
         emitJsonStringChunks(value, chunks);
         return;
@@ -280,7 +300,7 @@ function emitJsonChunks(value: unknown, chunks: Buffer[]): void {
             if (item === undefined || typeof item === "function" || typeof item === "symbol") {
                 chunks.push(NULL_BUF);
             } else {
-                emitJsonChunks(item, chunks);
+                emitJsonChunks(item, chunks, String(i));
             }
         }
         chunks.push(RBRACKET_BUF);
@@ -294,7 +314,7 @@ function emitJsonChunks(value: unknown, chunks: Buffer[]): void {
         first = false;
         emitJsonStringChunks(k, chunks);
         chunks.push(COLON_BUF);
-        emitJsonChunks(v, chunks);
+        emitJsonChunks(v, chunks, k);
     }
     chunks.push(RBRACE_BUF);
 }

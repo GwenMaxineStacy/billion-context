@@ -74,23 +74,33 @@ export function egressAuthorityProbe(
     sessionId: string,
     log: (level: string, msg: string) => void,
 ): boolean {
-    const baseIndex = new Map<string, number>();
+    const baseOccs = new Map<string, number[]>();
     base.forEach((m, i) => {
-        if (!baseIndex.has(m.id)) baseIndex.set(m.id, i);
+        const list = baseOccs.get(m.id);
+        if (list) list.push(i);
+        else baseOccs.set(m.id, [i]);
     });
+    const nextOcc = new Map<string, number>();
+    const matchedBaseIdx: Array<number | undefined> = new Array(client.length);
     let cursor = -1;
-    for (const c of client) {
-        const i = baseIndex.get(c.id);
-        if (i === undefined) continue;
-        if (i <= cursor) return false;
-        cursor = i;
+    for (let ci = 0; ci < client.length; ci++) {
+        const c = client[ci];
+        const occs = baseOccs.get(c.id);
+        if (occs === undefined) continue;
+        let ptr = nextOcc.get(c.id) ?? 0;
+        while (ptr < occs.length && occs[ptr]! <= cursor) ptr++;
+        if (ptr >= occs.length) return false;
+        const bi = occs[ptr]!;
+        nextOcc.set(c.id, ptr + 1);
+        matchedBaseIdx[ci] = bi;
+        cursor = bi;
     }
     let diverged = 0;
     const step = Math.max(1, Math.floor(client.length / 8));
     for (let i = 0; i < client.length; i += step) {
-        const c = client[i];
-        const bi = baseIndex.get(c.id);
+        const bi = matchedBaseIdx[i];
         if (bi === undefined) continue;
+        const c = client[i];
         const b = base[bi];
         const ct = typeof c.text === "string" ? c.text : "";
         const bt = typeof b.text === "string" ? b.text : "";
@@ -308,8 +318,21 @@ export function resolveEgressAuthority(args: {
         }
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null };
     }
-    const baseById = new Map(base.map((m) => [m.id, m] as const));
-    const swapped = core.map((c) => baseById.get(c.id) ?? c);
+    const baseOccs = new Map<string, BiliMessage[]>();
+    for (const m of base) {
+        const list = baseOccs.get(m.id);
+        if (list) list.push(m);
+        else baseOccs.set(m.id, [m]);
+    }
+    const baseCursor = new Map<string, number>();
+    const swapped = core.map((c) => {
+        const list = baseOccs.get(c.id);
+        if (list === undefined) return c;
+        const idx = baseCursor.get(c.id) ?? 0;
+        if (idx >= list.length) return c;
+        baseCursor.set(c.id, idx + 1);
+        return list[idx]!;
+    });
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
 }
@@ -343,8 +366,12 @@ export function recordAuthorityTurn(
     // exists for. The identity-twin check still runs (it precedes the
     // reanchor return), so 400-class identity faults are unaffected.
     reanchor = false,
+    recordedOut?: { ok: boolean },
 ): BiliMessage[] | null {
-    if (outcome.recordCore === null) return null;
+    if (outcome.recordCore === null) {
+        if (recordedOut) recordedOut.ok = false;
+        return null;
+    }
     try {
         recordEgressTurn({
             store: st,
@@ -358,7 +385,9 @@ export function recordAuthorityTurn(
             armed,
             reanchor,
         });
+        if (recordedOut) recordedOut.ok = true;
     } catch (err) {
+        if (recordedOut) recordedOut.ok = false;
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
         // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault
         // so the envelope client forgets its ack and reanchors next turn. An
@@ -469,11 +498,21 @@ export function stampEgressRids(
     } catch {
         return msgs as BiliMessage[];
     }
-    if (view.length === 0 || msgs.length === 0) return msgs as BiliMessage[];
+    if (msgs.length === 0) return msgs as BiliMessage[];
+    let nextRid = 0;
+    try {
+        const frontier = (st as EgressOpLogStore & { egressStateMaxRid?: (sid: string) => number }).egressStateMaxRid?.(sessionId);
+        if (typeof frontier === "number" && frontier > 0) nextRid = frontier;
+    } catch {
+        /* fallback to view max below */
+    }
+    for (const r of view) {
+        if (typeof r.rid === "number" && r.rid > nextRid) nextRid = r.rid;
+    }
     // Fast occurrence-aware spine matching against `view` without serializing
-    // all N messages through `buildEgressViewRows`: `diffEgressView` only
-    // stamps `r.rid = prev[pi].rid` for matched spine rows, and only consults
-    // `bytes` when a `(msgid, partNum)` key has >1 occurrence in `view`.
+    // all N messages through `buildEgressViewRows`: `diffEgressView` stamps
+    // `r.rid = prev[pi].rid` for matched spine rows and `++nextRid` for each
+    // newly inserted row in order.
     const prevOcc = new Map<string, number[]>();
     let p = -1;
     let hasSysRow = false;
@@ -536,8 +575,19 @@ export function stampEgressRids(
                 out[i] = { ...m, ledgerSeq: n };
                 continue;
             }
+            out[i] = m;
+        } else {
+            // Unmatched new row: allocate the exact next rid `diffEgressView`
+            // will assign to its `I` op so Turn 1 and newly appended messages
+            // match the flow rid space from the very first render.
+            const assigned = ++nextRid;
+            if (m.ledgerSeq !== assigned) {
+                touched = true;
+                out[i] = { ...m, ledgerSeq: assigned };
+                continue;
+            }
+            out[i] = m;
         }
-        out[i] = m;
     }
     return touched ? out : (msgs as BiliMessage[]);
 }
