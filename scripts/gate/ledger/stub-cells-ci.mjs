@@ -17,6 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const CELLS = [
   "dsh-IC-IC-S0-CA",
@@ -59,8 +60,29 @@ if (!tarball) {
 if (!tarball || !fs.existsSync(tarball)) fail(`billion-context tarball not found (pass the path as argv[2])`);
 const tarballPath = path.resolve(process.cwd(), tarball);
 
-const runner = new URL("./cell-runner.mjs", import.meta.url).pathname;
+const runner = fileURLToPath(new URL("./cell-runner.mjs", import.meta.url));
 const scratchRoot = path.join(os.tmpdir(), `bili-stub-ci-${Date.now()}`);
+
+// A2/A3 are per-turn assertions. Totals alone can't distinguish a missing
+// read plan, a rejected compress call and two folds on the same turn.
+function reportCadence(scratch, cell) {
+  const load = (file) => fs.readFileSync(path.join(scratch, file), "utf8")
+    .split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+  const turns = [];
+  for (const row of load("run.jsonl")) {
+    if (row.kind === "turn-start") {
+      turns.push({ turn: row.turn, expectFold: !!row.expectFold, calls: 0, folds: 0 });
+    } else if (turns.length && (row.kind === "call" || row.kind === "fold")) {
+      turns.at(-1)[row.kind + "s"]++;
+    }
+  }
+  // Only counters and plan positions. Never dump raw requests or headers.
+  const steps = load("stub-trace.jsonl").filter(r =>
+    r.mode !== "read" || r.turnReads === 1 || r.turnReads === r.foldEvery
+  ).map(r => [r.seq, r.mode, r.turnReads, r.readIndex, r.planSize, r.range, r.msgs, r.pendingMatch, r.nudge]);
+  console.log(`${cell} turns=${JSON.stringify(turns)}`);
+  console.log(`${cell} [seq,mode,reads,index,plan,range,messages,pendingMatch,nudge]=${JSON.stringify(steps)}`);
+}
 
 let unexpected = 0;
 for (const cell of CELLS) {
@@ -86,6 +108,7 @@ for (const cell of CELLS) {
   const unexplained = reds.filter((b) => !allowed.includes(b));
   const summary = reds.length ? reds.join(",") : "no reds";
   console.log(`${cell}: overall=${v.overall} reds=[${summary}]`);
+  reportCadence(scratch, cell);
   if (unexplained.length) {
     unexpected += unexplained.length;
     for (const b of unexplained) {

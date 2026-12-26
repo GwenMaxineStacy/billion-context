@@ -796,6 +796,8 @@ export function createStubServer(opts = {}) {
             nudge: raw.includes(NUDGE_EMERGENCY) ? "emergency" : raw.includes("efficiency nudge") ? "gentle" : null,
             fp: shortFingerprint(prompt)?.slice(0, 16) ?? null,
             turnReads: state.turnReads, foldEvery: opts.foldEvery ?? 24,
+            readIndex: readIdx, planSize: readPlan(prompt ?? "", lane).length,
+            pendingMatch: lane === "ir" && !!pendingIr && prompt === pendingIr.prompt,
             compressInHistory: hasCompressInHistory(lane, body),
             msgs: laneMsgsAll.length,
             range: range ? `${range.min}..${range.max}` : undefined,

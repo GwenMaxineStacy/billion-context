@@ -11,6 +11,9 @@ export const LIVE_FILES = [
     "tests/codex-plugin-version-sync.test.ts",
     "tests/session-transient-memory.test.ts",
     "tests/auto-restart.test.ts",
+    // A ChildProcess fixture exercises handoff. Spawn, listen, PID and
+    // health probes are mocked. No shared socket or live child is created.
+    "tests/b5-lifecycle-restart.test.ts",
     "tests/bounded-storage-scale.test.ts",
     "tests/build-info.test.ts",
     "tests/cache-theorem.test.ts",
