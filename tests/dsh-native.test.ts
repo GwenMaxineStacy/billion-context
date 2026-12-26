@@ -2996,9 +2996,7 @@ test("#1365 apply() attach mode: routed evidence pins the channel — a transien
             const up = new Promise<void>((resolve) => {
                 upTimer = setTimeout(() => server.listen(port, "127.0.0.1", () => resolve()), 120);
             });
-            await waitFor(() => ctx.registeredTools.length === 1, "attach-after-recovery tool registration");
-            clearTimeout(upTimer);
-            await up;
+            await Promise.all([up, waitFor(() => ctx.registeredTools.length === 1, "attach-after-recovery tool registration")]);
             assert.equal(spawnCalls, 0, "no second instance may be spawned over a pinned channel");
             assert.equal(process.env.BILLION_CONTEXT_PROXY, origin, "the user's target stays frozen");
             const out = await ctx.registeredTools[0].execute({ summary: "s" }, { agent: { session: { id: "s1365a" } } });
@@ -3448,7 +3446,10 @@ test("#1365 apply() attach mode: runtime death with routed evidence — waits th
         await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: origin }, async () => {
             _resetRegisterForTest(origin);
             const ctx = mockCtx();
-            apply(ctx);
+            await apply(ctx);
+            // Eager registration may win the race with the initial single-flight
+            // version probe. Simulate runtime death only after that probe settles.
+            await _stateToolsReadyForTest();
             await waitFor(() => ctx.registeredTools.length === 1, "attach tool registration");
             const respawn = _stateRespawnForTest();
             assert.ok(respawn !== undefined, "attach mode armed state.respawn");
@@ -3456,13 +3457,14 @@ test("#1365 apply() attach mode: runtime death with routed evidence — waits th
             server.closeAllConnections();
             await new Promise<void>((resolve) => server.close(() => resolve()));
             _noteRoutedForTest(`${origin}/bili/${R1365_UPSTREAM}`);
-            const recoveredPromise = respawn();
+            const recoveredPromise = respawn().then((result) => {
+                assert.ok(server.listening, "must not reuse a probe from before the outage");
+                return result;
+            });
             const up = new Promise<void>((resolve) => {
                 upTimer = setTimeout(() => server.listen(port, "127.0.0.1", () => resolve()), 100);
             });
-            const recovered = await recoveredPromise;
-            clearTimeout(upTimer);
-            await up;
+            const [recovered] = await Promise.all([recoveredPromise, up]);
             assert.equal(recovered, origin, "recovery lands back on the pinned origin");
             assert.equal(spawnCalls, 0);
             assert.equal(process.env.BILLION_CONTEXT_PROXY, origin);

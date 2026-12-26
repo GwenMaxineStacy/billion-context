@@ -142,9 +142,9 @@ export class BodyTooLargeError extends Error {
 export function readBody(req: http.IncomingMessage): Promise<Buffer> {
     return new Promise((resolve, reject) => {
         const chunks: Buffer[] = [];
-        // Start small. For a large wire body reserve address space once, then
-        // commit only the bytes actually received. Content-Length is neither
-        // an allocation instruction nor evidence of a complete request.
+        // Reserve address space once for large bodies. Grow from bytes actually
+        // received, never the advertised length. Batching avoids remapping the
+        // backing store for every socket chunk on Windows.
         let backing: ArrayBuffer | undefined;
         let useChunks = typeof ArrayBuffer.prototype.resize !== "function";
         let size = 0;
@@ -181,8 +181,9 @@ export function readBody(req: http.IncomingMessage): Promise<Buffer> {
                         for (const chunk of chunks) { dest.set(chunk, offset); offset += chunk.length; }
                         backing = next;
                         chunks.length = 0;
-                    } else {
-                        backing.resize(size);
+                    } else if (size > backing.byteLength) {
+                        const step = Math.min(backing.byteLength, 8 * 1024 * 1024);
+                        backing.resize(Math.min(limit, Math.max(size, backing.byteLength + step)));
                     }
                     new Uint8Array(backing, size - c.length, c.length).set(c);
                     return;
@@ -199,6 +200,7 @@ export function readBody(req: http.IncomingMessage): Promise<Buffer> {
         const onEnd = () => {
             if (settled) return;
             try {
+                if (backing && backing.byteLength !== size) backing.resize(size);
                 const body = backing ? Buffer.from(backing) : Buffer.concat(chunks, size);
                 cleanup();
                 resolve(body);

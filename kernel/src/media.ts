@@ -71,21 +71,30 @@ function asObj(v: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-/** Inline data-URL matcher (supports optional extra parameters and multiline
- *  base64 payloads). */
-export function isInlineDataUrl(u: unknown): boolean {
-  return typeof u === "string" && /^data:[^;,]+(?:;[^;,]*)*(?:;base64)?,[\s\S]+$/i.test(u);
+// Everything after the first comma is opaque (including newlines and
+// additional commas). Inspect the header once, regardless of image size.
+function dataUrlComma(url: string): number {
+  if (!/^data:[^;,]/i.test(url)) return -1;
+  const comma = url.indexOf(",", 6);
+  return comma < url.length - 1 ? comma : -1;
 }
 
-/** Parse a `data:` URL into `{ mediaType, base64 }`. Tolerates extra RFC 2397
- *  parameters (e.g. `;charset=...`) and embedded newlines in base64 data. */
+export function isInlineDataUrl(u: unknown): boolean {
+  return typeof u === "string" && dataUrlComma(u) >= 0;
+}
+
+/** Extra parameters such as charset and the optional base64 marker
+ *  are outside the media type. Preserve the payload verbatim. */
 export function parseInlineDataUrl(
   url: unknown,
 ): { mediaType: string; base64: string } | undefined {
   if (typeof url !== "string") return undefined;
-  const m = /^data:([^;,]+)(?:;[^;,]*)*?(?:;base64)?,([\s\S]+)$/i.exec(url);
-  if (!m) return undefined;
-  return { mediaType: m[1]!.trim(), base64: m[2]! };
+  const comma = dataUrlComma(url);
+  if (comma < 0) return undefined;
+  const header = url.slice(5, comma);
+  const param = header.indexOf(";");
+  const mediaType = (param < 0 ? header : header.slice(0, param)).trim();
+  return { mediaType, base64: url.slice(comma + 1) };
 }
 
 /** Exact decoded byte count of a base64 string without allocating a Buffer. */

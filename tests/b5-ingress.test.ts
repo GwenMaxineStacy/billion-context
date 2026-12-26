@@ -41,6 +41,32 @@ for (const length of [undefined, String(3 * MiB), String(2 * MiB), "999999999999
     });
 }
 
+test("small network chunks grow receive capacity in batches and publish only the bytes read", async () => {
+    const req = incoming("700000000");
+    const done = readBody(req as never);
+    const resize = ArrayBuffer.prototype.resize;
+    const sizes: number[] = [];
+    try {
+        ArrayBuffer.prototype.resize = function (size) {
+            assert.ok(size !== undefined);
+            sizes.push(size);
+            return resize.call(this, size);
+        };
+        const part = Buffer.alloc(16 * 1024, 11);
+        for (let i = 0; i < 256; i++) req.emit("data", part);
+        req.emit("data", Buffer.from([1, 2, 3]));
+        req.emit("end");
+    } finally {
+        ArrayBuffer.prototype.resize = resize;
+    }
+    const body = await done;
+    assert.equal(body.length, 4 * MiB + 3);
+    assert.equal(body.buffer.byteLength, body.length);
+    assert.deepEqual([...body.subarray(-4)], [11, 1, 2, 3]);
+    assert.ok(sizes.length <= 6, `unexpected resize count ${sizes.length}`);
+    assert.ok(sizes.every(n => n <= 8 * MiB));
+});
+
 test("direct fetch accepts a growable receive buffer without sending unused bytes or detaching the retry source", async t => {
     const source = new ArrayBuffer(11, { maxByteLength: 64 });
     const body = Buffer.from(source, 2, 6);

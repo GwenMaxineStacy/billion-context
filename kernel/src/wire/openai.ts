@@ -8,8 +8,8 @@ import {
 } from "./identity.js";
 import { hashId } from "./util.js";
 import { ClusterCounter } from "./message-id.js";
-import { parseDataUrl, type BiliMessage } from "./bili-message.js";
-import { firstInlineImage } from "../media.js";
+import type { BiliMessage } from "./bili-message.js";
+import { firstInlineImage, parseInlineDataUrl } from "../media.js";
 
 /** #3751: ordered image fingerprints for a legacy plural-sidecar part list —
  *  data-URL images hash their base64 payload, URL images hash the URL,
@@ -23,7 +23,7 @@ function imageFingerprintsOfParts(parts: unknown[]): string[] {
     if (p.type !== "image_url") continue;
     const url = typeof p.image_url?.url === "string" ? p.image_url.url : undefined;
     if (!url) continue;
-    const parsed = parseDataUrl(url);
+    const parsed = parseInlineDataUrl(url);
     out.push(imageMediaFingerprint(parsed ? parsed.base64 : url));
   }
   return out;
@@ -172,7 +172,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
             const url =
               (part as { image_url?: { url?: unknown } }).image_url?.url;
             const parsed =
-              typeof url === "string" ? parseDataUrl(url) : undefined;
+              typeof url === "string" ? parseInlineDataUrl(url) : undefined;
             const base = deriveCanonicalMessageId("user", "text", CANONICAL_IMAGE_TEXT, {
               // #3751: payload-addressed ids — data images hash their bytes,
               // URL images degrade to the URL string.

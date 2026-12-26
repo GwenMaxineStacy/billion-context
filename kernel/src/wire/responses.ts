@@ -10,8 +10,8 @@ import {
 } from "./identity.js";
 import type { ConversationIdentity } from "./util.js";
 import { hashId } from "./util.js";
-import { parseDataUrl, type BiliMessage } from "./bili-message.js";
-import { firstInlineImage } from "../media.js";
+import type { BiliMessage } from "./bili-message.js";
+import { firstInlineImage, parseInlineDataUrl } from "../media.js";
 
 function extractResponsesEnvelope(
   item: ResponseInputMessage,
@@ -522,7 +522,7 @@ export function responsesToCore(
               ) {
                 const rawUrl = typeof part.image_url === "string" ? part.image_url : undefined;
                 const rawFileId = typeof part.file_id === "string" ? part.file_id : undefined;
-                const image = rawUrl ? parseDataUrl(rawUrl) : null;
+                const image = rawUrl ? parseInlineDataUrl(rawUrl) : null;
                 const base = deriveCanonicalMessageId(
                   "user",
                   "text",
@@ -610,7 +610,7 @@ export function responsesToCore(
                       typeof part.image_url === "string"
                     ) {
                       const raw = part.image_url;
-                      const decoded = parseDataUrl(raw);
+                      const decoded = parseInlineDataUrl(raw);
                       return [imageMediaFingerprint(decoded ? decoded.base64 : raw)];
                     }
                     return [];

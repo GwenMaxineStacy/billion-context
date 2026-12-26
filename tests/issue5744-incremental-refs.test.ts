@@ -75,7 +75,7 @@ function mkLegacy(id: string, count: number, dropPrefix = 0): LegacySessionLike 
         metadata: {},
         state: {
             blocks: [],
-            messageRefs: { byRaw, byRef: {} },
+            messageRefs: { byRaw, byRef: Object.fromEntries(Object.entries(byRaw).map(([raw, ref]) => [ref, raw])) },
             nextBlockId: 1,
             nextRunId: 1,
         },
@@ -148,7 +148,8 @@ test("#5744: steady-state saves touch O(new) refs rows, never the full history",
             const n0 = 100;
             let legacy = mkLegacy("steady", n0);
             meter.reset();
-            shadow.record(legacy);
+            assert.equal(shadow.record(legacy), true, "a valid bidirectional ledger must pass initial read-back");
+            assert.equal(shadow.stats.verifyOk, 1);
             assert.equal(store.getRefs("steady").length, n0, "first save materializes the full ledger once");
 
             // Steady state: +2 messages, everything else unchanged. The old
@@ -159,7 +160,9 @@ test("#5744: steady-state saves touch O(new) refs rows, never the full history",
             for (let turn = 1; turn <= 5; turn++) {
                 legacy = mkLegacy("steady", n0 + turn * 2);
                 meter.reset();
-                shadow.record(legacy);
+                assert.equal(shadow.record(legacy), true);
+                assert.equal(shadow.stats.deltaIngests, turn, "every measured save must take the delta path");
+                assert.equal(shadow.stats.verifyDrift, 0);
                 assert.equal(
                     store.getRefs("steady").length,
                     n0 + turn * 2,
@@ -202,11 +205,11 @@ test("#5744: compaction-shaped renumber reconciles in bounded statements without
         try {
             const n = 120;
             const pruned = 20; // first 20 ids are "reaped": survivors shift down
-            shadow.record(mkLegacy("renumber", n));
+            assert.equal(shadow.record(mkLegacy("renumber", n)), true);
             assert.equal(store.getRefs("renumber").length, n);
 
             meter.reset();
-            shadow.record(mkLegacy("renumber", n, pruned));
+            assert.equal(shadow.record(mkLegacy("renumber", n, pruned)), true);
             const rows = store.getRefs("renumber");
             assert.equal(rows.length, n - pruned, "pruned ids must leave the table — no ghosts");
             // Survivors renumbered to lower ords in map order.

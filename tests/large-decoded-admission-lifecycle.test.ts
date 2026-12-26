@@ -132,8 +132,11 @@ test("e2e >32MiB multi-agent concurrency: upstream SSE streaming does not hold d
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
 
-    // Upstream holds each SSE response open for 700ms after receiving the request body,
-    // simulating model reasoning / streaming latency (`stream silent 15000ms`).
+    // Hold the first responses until a third body has reached the upstream.
+    // A two-slot decoder held across SSE cannot pass this barrier. CPU speed
+    // and the time spent parsing the third request do not affect the result.
+    let release!: () => void;
+    const overlap = new Promise<void>((resolve) => { release = resolve; });
     let activeStreams = 0;
     let peakConcurrentStreams = 0;
     const upstream = http.createServer((req, res) => {
@@ -143,7 +146,8 @@ test("e2e >32MiB multi-agent concurrency: upstream SSE streaming does not hold d
             if (activeStreams > peakConcurrentStreams) peakConcurrentStreams = activeStreams;
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
             res.write(": keep-alive\n\n");
-            setTimeout(() => {
+            if (activeStreams >= 3) release();
+            void overlap.then(() => {
                 activeStreams--;
                 res.end(
                     `event: response.completed\ndata: ${JSON.stringify({
@@ -162,7 +166,7 @@ test("e2e >32MiB multi-agent concurrency: upstream SSE streaming does not hold d
                         },
                     })}\n\n`,
                 );
-            }, 700);
+            });
         });
     });
     upstream.listen(0, "127.0.0.1");
@@ -268,6 +272,7 @@ test("e2e >32MiB multi-agent concurrency: upstream SSE streaming does not hold d
         assert.equal(resWs.ok, true, `ws turn must NOT receive 503 error frame: ${resWs.frames.join(" | ").slice(0, 300)}`);
         assert.ok(peakConcurrentStreams >= 3, `upstream should serve >=3 concurrent streams simultaneously after local prepare releases slots (peak=${peakConcurrentStreams})`);
     } finally {
+        release();
         proxy.close();
         proxy.closeAllConnections?.();
         upstream.close();

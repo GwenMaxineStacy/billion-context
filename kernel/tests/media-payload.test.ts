@@ -1,9 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openaiToCore, coreToOpenai } from "../src/wire/openai.js";
+import { parseDataUrl } from "../src/wire/index.js";
 import type { OpenAIRequestBody } from "../src/wire/openai.js";
 import {
   extractImageMedia,
+  isInlineDataUrl,
+  parseInlineDataUrl,
 } from "../src/media.js";
 import {
   hasMediaPayload,
@@ -19,6 +22,21 @@ import type { Config, CoreMessage } from "../src/types.js";
 const IMG_DATA =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 const DATA_URL = `data:image/png;base64,${IMG_DATA}`;
+
+test("inline data splits at the first comma and preserves every payload character", () => {
+  assert.equal(parseDataUrl, parseInlineDataUrl);
+  for (const value of ["data:image/png;base64,", "data:,x", "data:;base64,x", "data:image/png", "https://host/p.png", 42, null]) {
+    assert.equal(isInlineDataUrl(value), false);
+    assert.equal(parseInlineDataUrl(value), undefined);
+  }
+  for (const payload of ["x", "a,b,c", "\n", "b\r\na", IMG_DATA.repeat(4096)]) {
+    for (const parameters of ["", ";", ";base64", ";charset=utf-8;xyz=42;base64"]) {
+      const url = `DaTa: image/png ${parameters},${payload}`;
+      assert.equal(isInlineDataUrl(url), true);
+      assert.deepEqual(parseInlineDataUrl(url), { mediaType: "image/png", base64: payload });
+    }
+  }
+});
 // DeepSeek Files API attachment ref — an unknown part type on the OpenAI chat wire.
 const FILE_PART = { type: "file", file_id: "file-api-abc123" };
 

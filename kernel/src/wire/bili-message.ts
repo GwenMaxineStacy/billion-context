@@ -130,16 +130,8 @@ export function toCoreMessages(msgs: BiliMessage[]): CoreMessage[] {
   return msgs as CoreMessage[];
 }
 
-/** Re-decode a base64 data URL into media type + data. Returns undefined if
- *  the input is not a recognized data URL. Used by openaiToCore/responsesToCore
- *  to split image_url/input_image into the sidecar fields. */
-export function parseDataUrl(
-  url: string,
-): { mediaType: string; base64: string } | undefined {
-  const m = /^data:([^;,]+)(?:;[^;,]*)*?(?:;base64)?,([\s\S]+)$/i.exec(url);
-  if (!m) return undefined;
-  return { mediaType: m[1]!.trim(), base64: m[2]! };
-}
+// Keep the public wire spelling backed by the shared media parser.
+export { parseInlineDataUrl as parseDataUrl } from "../media.js";
 
 /** KDD #10. A signed part must retain its original payload. */
 export function hasGoogleSignature(message: BiliMessage): boolean {
