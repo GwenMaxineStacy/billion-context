@@ -6,7 +6,7 @@
  * checkpoint sends small input tails instead of full-history replays. bili
  * augments the tail with the server-committed previous output, renders the
  * outbound prefix from the unified transcript (anchored mode of the #3756
- * engine), and verifies the seam against an identitySig recorded at commit
+ * engine), and verifies the seam against an wsTailSignature recorded at commit
  * time. Every miss degrades to the legacy full-reconstruction path or the
  * 400 the client answers with a full replay — never a guessed view.
  *
@@ -30,7 +30,7 @@ import test from "node:test";
 process.env.BILI_CONFIG_FILE = path.join(mkdtempSync(path.join(tmpdir(), "bili-ws-delta-anchor-")), "no-config.json");
 
 import type { BiliMessage } from "acp-kernel/wire";
-import { buildAnchoredView, identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "../src/server/snapshot-render.ts";
+import { buildAnchoredView, wsTailSignature, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "../src/server/snapshot-render.ts";
 import { responsesToCoreWithToolImages } from "../src/responses-tool-output.ts";
 import { _setStoreForTest, type SessionStore } from "../src/persist.ts";
 import { ResponsesWsHistory, ResponsesWsSession, WS_PRE_PARSED_BODY_PROP } from "../src/responses-ws.ts";
@@ -77,10 +77,17 @@ function anchorRender(blocks: { blockId: string; active: boolean; effectiveMessa
 
 const rowsOf = (msgs: BiliMessage[]): RawRow[] => msgs.map((m, i) => ({ seq: i + 1, msgId: m.id, content: JSON.stringify(m) }));
 
+test("anchored continuation distinguishes repeated identical results at a different ordinal or call", () => {
+    const a: BiliMessage = { ...msg("h_a", "unchanged"), role: "tool", contentType: "tool-result", toolCallId: "first" };
+    for (const b of [{ ...a, id: "h_a_1" }, { ...a, toolCallId: "second" }]) {
+        assert.deepEqual(anchorRender([], [], rowsOf([a, b]), wsTailSignature(a)), { ok: false, reason: "anchor-mismatch" });
+    }
+});
+
 test("#4804 anchored: probe parity renders all rows + verbatim tail (nothing folded)", () => {
     const rows = [msg("r1", "one"), msg("r2", "two"), msg("r3", "three")];
     const tail = [msg("t1", "tail-one"), msg("t2", "tail-two")];
-    const result = anchorRender([], tail, rowsOf(rows), identitySig(rows[2]));
+    const result = anchorRender([], tail, rowsOf(rows), wsTailSignature(rows[2]));
     assert.equal(result.ok, true, JSON.stringify(result));
     if (!result.ok) return;
     assert.deepEqual(result.view.map((m) => m.id), ["r1", "r2", "r3", "t1", "t2"]);
@@ -89,7 +96,7 @@ test("#4804 anchored: probe parity renders all rows + verbatim tail (nothing fol
 
 test("#4804 anchored: covered region suppressed behind its synthetic anchor", () => {
     const rows = [msg("r1", "one"), msg("r2", "folded"), msg("r3", "folded-too"), msg("r4", "four")];
-    const result = anchorRender([{ blockId: "b1", active: true, effectiveMessageIds: ["r2", "r3"] }], [msg("t1", "tail")], rowsOf(rows), identitySig(rows[3]));
+    const result = anchorRender([{ blockId: "b1", active: true, effectiveMessageIds: ["r2", "r3"] }], [msg("t1", "tail")], rowsOf(rows), wsTailSignature(rows[3]));
     assert.equal(result.ok, true, JSON.stringify(result));
     if (!result.ok) return;
     assert.deepEqual(result.view.map((m) => m.id), ["r1", "acp_summary_b1", "r4", "t1"]);
@@ -98,7 +105,7 @@ test("#4804 anchored: covered region suppressed behind its synthetic anchor", ()
 
 test("#4804 anchored: probe mismatch degrades (never guesses across a broken seam)", () => {
     const rows = [msg("r1", "one"), msg("r2", "two")];
-    assert.deepEqual(anchorRender([], [msg("t1", "tail")], rowsOf(rows), identitySig(msg("other", "different"))), { ok: false, reason: "anchor-mismatch" });
+    assert.deepEqual(anchorRender([], [msg("t1", "tail")], rowsOf(rows), wsTailSignature(msg("other", "different"))), { ok: false, reason: "anchor-mismatch" });
 });
 
 test("#4804 anchored: null probe degrades (checkpoint carried no sig)", () => {
@@ -106,12 +113,12 @@ test("#4804 anchored: null probe degrades (checkpoint carried no sig)", () => {
 });
 
 test("#4804 anchored: empty transcript degrades", () => {
-    assert.deepEqual(anchorRender([], [msg("t1", "tail")], [], identitySig(msg("r1", "one"))), { ok: false, reason: "transcript-empty" });
+    assert.deepEqual(anchorRender([], [msg("t1", "tail")], [], wsTailSignature(msg("r1", "one"))), { ok: false, reason: "transcript-empty" });
 });
 
 test("#4804 anchored: unparsable last-row bytes degrade", () => {
     const rows: RawRow[] = [{ seq: 1, msgId: "r1", content: "{not-json" }];
-    assert.deepEqual(anchorRender([], [msg("t1", "tail")], rows, identitySig(msg("r1", "one"))), { ok: false, reason: "row-unparsable" });
+    assert.deepEqual(anchorRender([], [msg("t1", "tail")], rows, wsTailSignature(msg("r1", "one"))), { ok: false, reason: "row-unparsable" });
 });
 
 test("#4804 history: chained commits let expand() reconstruct across levels", () => {
@@ -568,7 +575,7 @@ test("#4804 tailSig: converting the same body twice yields identical last-core s
     const convert = (): string => {
         const { msgs } = responsesToCoreWithToolImages(body as never);
         assert.ok(msgs[msgs.length - 1], "body must convert to at least one core message");
-        return identitySig(msgs[msgs.length - 1]);
+        return wsTailSignature(msgs[msgs.length - 1]);
     };
     assert.equal(convert(), convert());
 });

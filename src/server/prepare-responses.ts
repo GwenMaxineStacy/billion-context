@@ -17,7 +17,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../responses-input-norm.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { buildAnchoredView, getCachedAnchoredTurn, identitySig, maybeSnapshotView, noteAnchoredRender, setCachedAnchoredTurn, setWsCommitTailSig, SnapshotAnchorFallbackError, transcriptTailSig, wsAnchoredPayload } from "./snapshot-render.js";
+import { buildAnchoredView, getCachedAnchoredTurn, wsTailSignature, maybeSnapshotView, noteAnchoredRender, setCachedAnchoredTurn, setWsCommitTailSig, SnapshotAnchorFallbackError, transcriptTailSig, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
@@ -31,7 +31,7 @@ import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, retrieveToolsFor } from "../compress-tool.js";
 import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
-import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
+import { absorbJudgeBaseline, absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, retrieveToolName, snapshotPendingRetrievals } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { externalSummaryEnabled } from "../external-summary-surface.js";
@@ -40,7 +40,7 @@ import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generatio
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../core-estimate.js";
-import { hoistTrappedToolItems } from "../tool-pair-order.js";
+import { hoistedJudgeBaseline, hoistTrappedToolItems } from "../tool-pair-order.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { boundForgeSummaries, buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, normalizeForgedSummaries, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_FORGED_HANDOFF_HEADER, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
@@ -361,7 +361,16 @@ export async function prepareResponses(
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
-        const projection = responsesToCore(parsed);
+        // Verify the append BEFORE converting its tail. A new converter per
+        // delta would restart identical tool results at ordinal zero and
+        // alias both the historical ref and the wire layout slot. A re-prepare
+        // must use the same prefix, even after the first pass saved the delta.
+        const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;
+        const cachedAnchored = wsAnchored ? getCachedAnchoredTurn(req) : undefined;
+        const prefix = wsAnchored && !cachedAnchored ? buildAnchoredView(session, [], wsAnchored.tailSig) : undefined;
+        if (prefix && !prefix.ok) throw new SnapshotAnchorFallbackError(prefix.reason);
+        const prefixIds = cachedAnchored?.prefixIds ?? prefix?.prefixIds;
+        const projection = responsesToCore(parsed, prefixIds ? { prefixIds } : undefined);
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
             const covered = coveredRealHistoryIds(session.state.blocks);
             const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
@@ -464,15 +473,13 @@ export async function prepareResponses(
         // reconcile call below still observes the CLIENT view.
         // #4804 WS delta continuation: the session layer short-circuited a
         // previous_response_id delta onto an augmented body ([...prevOutput,
-        // ...newInput]) and stamped this request with the identitySig of its
+        // ...newInput]) and stamped this request with the wsTailSignature of its
         // last converted message. The prefix renders from the unified
         // transcript, the whole converted body rides verbatim as tail — no
         // chain walk. A verification miss throws the typed fallback error;
         // the session layer turns it into the 400 the client answers with a
         // full replay (lossless recovery).
-        const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;
         const deltaMsgs: BiliMessage[] = msgs;
-        const cachedAnchored = wsAnchored ? getCachedAnchoredTurn(req) : undefined;
         let anchoredTailStart: number | undefined;
         let renderMsgs: BiliMessage[];
         if (wsAnchored) {
@@ -483,13 +490,12 @@ export async function prepareResponses(
                 anchoredDeltaLanded = true;
                 renderMsgs = cachedAnchored.view;
             } else {
-                const anchored = buildAnchoredView(session, deltaMsgs, wsAnchored.tailSig);
-                if (!anchored.ok) throw new SnapshotAnchorFallbackError(anchored.reason);
+                const anchored = prefix!;
                 delete session.metadata["snapshotRenderDegradeReason"];
                 session.metadata["snapshotRenderTailStart"] = anchored.tailStart;
                 anchoredTailStart = anchored.tailStart;
                 noteAnchoredRender(session, log);
-                renderMsgs = anchored.view;
+                renderMsgs = [...anchored.view, ...deltaMsgs];
             }
         } else {
             renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
@@ -658,7 +664,7 @@ export async function prepareResponses(
                         Array.isArray(prevRaw) &&
                         prevRaw.length > 0 &&
                         session.lastMessagesFolded !== true &&
-                        identitySig(prevRaw[prevRaw.length - 1] as BiliMessage) === wsAnchored.tailSig;
+                        wsTailSignature(prevRaw[prevRaw.length - 1] as BiliMessage) === wsAnchored.tailSig;
                     if (prevTailMatches) {
                         snapshotMessages(session, [...prevRaw, ...deltaMsgs]);
                         snapFlush = await SessionStore.flushOrSkip(session);
@@ -666,7 +672,7 @@ export async function prepareResponses(
                         const ok = getStore().ingestAnchoredDelta(session, deltaMsgs, (raw) => {
                             try {
                                 const parsedRow = JSON.parse(raw) as BiliMessage;
-                                return identitySig(parsedRow) === wsAnchored.tailSig;
+                                return wsTailSignature(parsedRow) === wsAnchored.tailSig;
                             } catch {
                                 return false;
                             }
@@ -682,6 +688,7 @@ export async function prepareResponses(
                     }
                     setCachedAnchoredTurn(req, {
                         view: renderMsgs,
+                        prefixIds: prefixIds!,
                         tailStart: anchoredTailStart ?? 0,
                         tailSig: wsAnchored.tailSig,
                     });
@@ -691,7 +698,7 @@ export async function prepareResponses(
                 snapFlush = await SessionStore.flushOrSkip(session);
             }
             const lastDeltaMsg = deltaMsgs[deltaMsgs.length - 1];
-            if (lastDeltaMsg) setWsCommitTailSig(req, identitySig(lastDeltaMsg));
+            if (lastDeltaMsg) setWsCommitTailSig(req, wsTailSignature(lastDeltaMsg));
         }
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
@@ -707,6 +714,7 @@ export async function prepareResponses(
         storeEffectiveBlockOps(session, loopConfig);
         storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
+        judgeBaseline = absorbJudgeBaseline(judgeBaseline, originalMessages, turn.messages, session.state, loopConfig);
         turn.messages = attachSubagentSessions(turn.messages, session);
         if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
         nudge = turn.nudge;
@@ -898,7 +906,14 @@ export async function prepareResponses(
             }
         }
         rebuiltInput = patchResponsesInput(projection, laneCore);
-        if (Array.isArray(rebuiltInput)) rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
+        if (Array.isArray(rebuiltInput)) {
+            const hoisted = hoistTrappedToolItems(rebuiltInput);
+            if (hoisted !== rebuiltInput) {
+                const tail = session.metadata["snapshotRenderTailStart"];
+                judgeBaseline = hoistedJudgeBaseline(judgeBaseline ?? originalMessages, typeof tail === "number" ? tail : 0);
+            }
+            rebuiltInput = mergeAdjacentConfigurationUpdates(hoisted);
+        }
         // #3400 + rolling old-image dehydration: the Responses steady path
         // rebuilds items from RAW parsed input, so dehydrate and rescale at
         // item level on outbound copies only. Refresh the incoming-image index

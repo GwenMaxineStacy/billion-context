@@ -357,6 +357,7 @@ function reasoningText(item: ResponseInputItem): string {
 
 export function responsesToCore(
   body: ResponsesRequestBody,
+  options?: { prefixIds?: Iterable<string> },
 ): ResponsesProjection {
   const msgs: BiliMessage[] = [];
   const systemParts: string[] = [];
@@ -364,7 +365,7 @@ export function responsesToCore(
   const customToolCallIds = new Set<string>();
   const layout: ResponseLayoutSlot[] = [];
   let droppedReasoning = 0;
-  const clusters = new ClusterCounter();
+  const clusters = new ClusterCounter(options?.prefixIds);
   // Backfill toolName onto call outputs from their paired calls — kernel
   // guards are name-based. Not part of the identity seed (id stability).
   const toolNames = new Map<string, string>();

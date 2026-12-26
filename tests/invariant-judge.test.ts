@@ -432,6 +432,23 @@ test("#4241 POS bug-repro: covered region replaced by server view + intact tail 
   assert.equal(v.folded, true);
 });
 
+test("render: repeated tool inputs identify the current pair even when an earlier call has the same bytes", () => {
+  const pair = (toolCallId: string, text: string) => [
+    mk("assistant", "tool-call", '{"cmd":"same"}', { toolName: "exec", toolCallId }),
+    mk("tool", "tool-result", text, { toolName: "exec", toolCallId }),
+  ];
+  const prior = pair("prior", "ok");
+  const tail = pair("now", "error");
+  const entry = [...prior, ...tail];
+  const opts = { renderTailStart: 2 };
+  assert.equal(judgeInboundOutbound(entry, entry, opts).ok, true);
+  const inserted = [...prior, tail[0], mk("assistant", "text", "spurious"), tail[1]];
+  assert.ok(judgeInboundOutbound(entry, inserted, opts).violations.some(v => v.kind === "mid-insertion"));
+  assert.equal(judgeInboundOutbound(entry, [...prior, { ...tail[0], text: "changed" }, tail[1]], opts).ok, false);
+  assert.equal(judgeInboundOutbound(entry, [...prior, ...pair("now", "changed")], opts).ok, false);
+  assert.equal(judgeInboundOutbound(entry, pair("reminted", "error"), opts).ok, true);
+});
+
 test("#4241 NEG control: a corrupted tail message still goes red on the render lane (teeth remain)", () => {
   const entry = [mk("user", "text", "old"), mk("user", "text", "original words")];
   const exit = [mk("user", "text", "canon"), renderCarrier(), mk("user", "text", "rewritten words")];

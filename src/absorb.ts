@@ -1,5 +1,7 @@
 import {
     ABSORB_TOOL_NAME,
+    ABSORB_PROMPT_MARKER,
+    buildAbsorbPrompt,
     applyAbsorb,
     appendAbsorbPrompts,
     defaultCountTokens,
@@ -149,6 +151,37 @@ export function applyAbsorbView(messages: CoreMessage[], state: CompressionState
     const hidden = hideAbsorbedMessages(messages, state);
     const prompted = appendAbsorbPrompts(hidden, state, config, tokenCount, defaultCountTokens);
     return prompted.messages;
+}
+
+// The wire judge needs the exact expected instruction, never a text-based
+// exemption. Only project a suffix when this turn emitted the SAME result,
+// call, original bytes, ref, token estimate and configured tool name.
+export function absorbJudgeBaseline(
+    baseline: readonly CoreMessage[] | undefined,
+    entry: readonly CoreMessage[],
+    visible: readonly CoreMessage[],
+    state: CompressionState,
+    config: Config,
+): readonly CoreMessage[] | undefined {
+    if (!absorbEnabled(config)) return baseline;
+    const candidates = new Map<string, CoreMessage>();
+    for (const m of visible) {
+        if (m.contentType === "tool-result" && m.text?.includes(ABSORB_PROMPT_MARKER)) candidates.set(m.id, m);
+    }
+    if (!candidates.size) return baseline;
+    const source = baseline ?? entry;
+    let result: CoreMessage[] | undefined;
+    for (let i = 0; i < source.length; i++) {
+        const m = source[i];
+        const shown = candidates.get(m.id);
+        if (!shown || m.contentType !== "tool-result" || !m.toolCallId || m.toolCallId !== shown.toolCallId) continue;
+        const ref = state.messageRefs.byRaw[m.id];
+        const raw = m.text ?? "";
+        if (!ref || raw.includes(ABSORB_PROMPT_MARKER)) continue;
+        const expected = raw + "\n\n" + buildAbsorbPrompt(ref, defaultCountTokens(raw), absorbToolName(config));
+        if (shown.text === expected) (result ??= source.slice())[i] = { ...m, text: expected };
+    }
+    return result ?? baseline;
 }
 
 type AbsorbExecCtx = {

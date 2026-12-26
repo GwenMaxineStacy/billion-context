@@ -66,8 +66,10 @@ test("findActiveAncestor walks nested lineage to nearest active parent", () => {
       block({ blockId: "b3", directBlockIds: ["b2"], active: true }),
     ],
   };
-  assert.equal(findActiveAncestor(state, "b3"), "b1");
-  assert.equal(findActiveAncestor(state, "b2"), "b1");
+  assert.equal(findActiveAncestor(state, "b1"), "b3");
+  assert.equal(findActiveAncestor(state, "b2"), "b3");
+  assert.equal(findActiveAncestor(state, "b3"), null);
+  assert.equal(findActiveAncestor(state, "missing"), null);
 });
 
 test("deactivateBlock returns new state with target inactive (immutable)", () => {

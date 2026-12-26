@@ -10,7 +10,7 @@ process.env.NODE_ENV = "test";
 import { createCore, defaultConfig, defaultPrompts, type CompressionBlock, type PackSurface } from "acp-kernel";
 import { prepareResponses } from "../src/server/prepare-responses.ts";
 import { prepareAnthropic } from "../src/server/prepare-anthropic.ts";
-import { WS_ANCHORED_REQ_PROP, identitySig } from "../src/server/snapshot-render.ts";
+import { WS_ANCHORED_REQ_PROP, wsTailSignature } from "../src/server/snapshot-render.ts";
 import { getSession, resetSessionCompression, snapshotMessages } from "../src/session.ts";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { CODEX_COMPACT_SENTINEL, mergeForgedSummaries, renderForgedSummary } from "../src/codex-compact.ts";
@@ -144,7 +144,7 @@ test("WS-B1: 4 consecutive wsAnchored delta turns must NOT orphan-reap active bl
     await store.writeNow(session);
 
     const fpBefore = session.metadata.systemPromptFingerprint;
-    let tailSig = identitySig(p0.originalMessages[p0.originalMessages.length - 1]! as never);
+    let tailSig = wsTailSignature(p0.originalMessages[p0.originalMessages.length - 1]! as never);
 
     // Run 4 consecutive wsAnchored delta turns (ORPHAN_THRESHOLD = 3)
     for (let t = 1; t <= 4; t++) {
@@ -174,7 +174,7 @@ test("WS-B1: 4 consecutive wsAnchored delta turns must NOT orphan-reap active bl
         pDelta.originalMessages.length >= 6,
         `turn ${t}: originalMessages must be canonical full view, not 2-msg delta (got ${pDelta.originalMessages.length})`,
       );
-      tailSig = identitySig(pDelta.originalMessages[pDelta.originalMessages.length - 1]! as never);
+      tailSig = wsTailSignature(pDelta.originalMessages[pDelta.originalMessages.length - 1]! as never);
     }
 
     assert.equal(
@@ -235,7 +235,7 @@ test("WS-B2: wsAnchored prepareResponses is idempotent on re-prepare (preflight 
     snapshotMessages(session, p0.originalMessages);
     await store.writeNow(session);
 
-    const tailSig = identitySig(p0.originalMessages[p0.originalMessages.length - 1]! as never);
+    const tailSig = wsTailSignature(p0.originalMessages[p0.originalMessages.length - 1]! as never);
     const reqDelta = makeFakeReq({ "user-agent": "codex_cli_rs/0.116.0" }, tailSig);
     const body = { model: "gpt-5", stream: true, input: [{ type: "message", role: "user", content: "new delta turn" }] };
 
@@ -360,7 +360,7 @@ test("WS-B3c: wsAnchored delta turn keeps forgedSummaries suppressed when prior 
     snapshotMessages(session, pFull.originalMessages);
     await store.writeNow(session);
 
-    const tailSig = identitySig(pFull.originalMessages[pFull.originalMessages.length - 1]! as never);
+    const tailSig = wsTailSignature(pFull.originalMessages[pFull.originalMessages.length - 1]! as never);
     const pDelta = await prepareResponses(
       { model: "gpt-5", stream: true, input: [{ type: "message", role: "user", content: "next delta" }] } as never,
       makeFakeReq({ "user-agent": "codex_cli_rs/0.116.0" }, tailSig),

@@ -5,6 +5,7 @@ import type { BlockStatus } from "acp-kernel";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName } from "./driver.js";
 import { StorageEngine } from "./engine.js";
 import { UnifiedStore } from "./store.js";
+import { claimV1, liveWriterPid } from "./writer-presence.js";
 import { resolveCcrContentStore } from "./ingest.js";
 import type { CcrLedgerRow } from "./slim.js";
 
@@ -103,24 +104,7 @@ function sniffMediaType(bytes: Buffer): string {
     return "application/octet-stream";
 }
 
-/** #4175 pid discipline: the live pid holding <db>.lock, if any.
- *  A dead pid (stale lock) or unreadable file = no live writer. */
-export function liveWriterPid(dbPath: string): number | null {
-    const lockPath = `${dbPath}.lock`;
-    if (!existsSync(lockPath)) return null;
-    try {
-        const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-        if (typeof parsed.pid !== "number" || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) return null;
-        try {
-            process.kill(parsed.pid, 0);
-            return parsed.pid;
-        } catch (err) {
-            return (err as NodeJS.ErrnoException).code === "ESRCH" ? null : parsed.pid;
-        }
-    } catch {
-        return null;
-    }
-}
+export { liveWriterPid };
 
 function requireOfflineSource(dbPath: string): void {
     const writer = liveWriterPid(dbPath);
@@ -135,10 +119,16 @@ function requireOfflineSource(dbPath: string): void {
  *  `<targetDir>/bili.v2.db.migrating`, verifies row counts + foreign keys +
  *  `PRAGMA quick_check`, and atomically promotes to `<targetDir>/bili.db`. */
 export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
-    const t0 = Date.now();
     if (!existsSync(opts.legacyIndexPath)) {
         throw new Error(`[migrate-v2] legacy index.db not found: ${opts.legacyIndexPath}`);
     }
+    const release = claimV1(opts.legacyIndexPath, "maintenance");
+    try { return migrateOffline(opts); }
+    finally { release(); }
+}
+
+function migrateOffline(opts: MigrateV1ToV2Options): MigrationReport {
+    const t0 = Date.now();
     requireOfflineSource(opts.legacyIndexPath);
     mkdirSync(opts.targetDir, { recursive: true });
     const stagingName = `bili.v2.db.migrating.${randomUUID()}`;
@@ -648,7 +638,7 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
         // For an in-place cutover reserve the writer slot through publication.
         // Keep the version probe on the original read-only connection. The
         // reservation performs no writes and its close rolls it back.
-        const inPlace = path.resolve(opts.targetDir) === path.dirname(path.resolve(opts.legacyIndexPath));
+        const inPlace = path.relative(opts.targetDir, path.dirname(path.resolve(opts.legacyIndexPath))) === "";
         const reservation = inPlace ? openSqliteDatabase(opts.legacyIndexPath, opts.engine).db : undefined;
         try {
             reservation?.exec("BEGIN IMMEDIATE");

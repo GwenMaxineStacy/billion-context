@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.js";
 import { UnifiedStore } from "../src/storage/store.js";
+import { liveWriterPid, migrateV1ToV2 } from "../src/storage/migrate-v2.js";
 import { openSqliteDatabase } from "../src/storage/driver.js";
 import { dataDir } from "../src/paths.js";
 
@@ -158,6 +159,35 @@ test("#8167: lockfile lifetime is the first writer's — no overwrite on open, n
     const code1 = await exitOf(ch1);
     assert.equal(code1, 0, "first writer exited cleanly");
     assert.ok(!existsSync(lock), "first writer's close removed its own lock record");
+});
+
+test("later v1 writers remain visible to the first writer and block migration after it exits", async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "bili-later-peer-"));
+    const file = path.join(dir, "index.db");
+    const first = UnifiedStore.open(file);
+    let closed = false;
+    const child = spawnChild(dir, "2");
+    t.after(async () => {
+        if (!closed) first.close();
+        if (child.exitCode === null && child.signalCode === null) {
+            const exit = exitOf(child);
+            child.kill();
+            await exit;
+        }
+        rmSync(dir, { recursive: true, force: true, maxRetries: 4 });
+    });
+    await waitFor(() => existsSync(path.join(dir, "ready-2")), 60000, "later writer opens");
+    assert.equal(lockPid(file + ".lock"), process.pid);
+    assert.equal(first.activeForeignWriter(), child.pid);
+    first.close();
+    closed = true;
+    assert.equal(liveWriterPid(file), child.pid);
+    assert.throws(() => migrateV1ToV2({ legacyIndexPath: file, targetDir: dir }), /active v1 writer/);
+    assert.ok(!existsSync(path.join(dir, "bili.db")));
+    const exited = exitOf(child);
+    writeFileSync(path.join(dir, "close-2"), "1");
+    assert.equal(await exited, 0);
+    assert.equal(liveWriterPid(file), null);
 });
 
 test("#8167/#4175: a stale lock (dead pid) is still taken over by the next opener", async (t) => {

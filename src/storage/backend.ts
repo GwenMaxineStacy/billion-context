@@ -149,7 +149,7 @@ export class SqliteBackend implements StorageBackend {
     }
 
     static open(indexPath: string, engine?: SqliteEngineName): SqliteBackend {
-        return new SqliteBackend(UnifiedStore.open(indexPath, engine));
+        return new SqliteBackend(UnifiedStore.open(indexPath, engine, { requireV1Authority: true }));
     }
 
     ingestSession(input: IngestSessionInput, delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] }, opts?: { completeLog?: boolean; envelopeImport?: boolean; preserveExistingCcr?: boolean; preserveRawTail?: boolean }): Promise<boolean> {

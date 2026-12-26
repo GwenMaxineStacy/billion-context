@@ -308,7 +308,12 @@ function resolveImageRestore(args: Record<string, unknown>, ctx: ProxyToolCtx): 
     if (!index) {
         return toolFail(`[decompress FAILED: no image history is indexed for this request — cannot restore "${raw}".]`);
     }
-    const imgs = index.get(raw);
+    // describeRestorable prints the zero-based suffix for non-first slots.
+    // Bare refs retain their historical meaning (all files in the group).
+    const slot = /^(m\d+)\[-([1-9]\d*)\]$/.exec(raw);
+    const group = index.get(slot?.[1] ?? raw);
+    const image = slot && group?.[Number(slot[2])];
+    const imgs = slot ? (image ? [image] : undefined) : group;
     if (!imgs || imgs.length === 0) {
         return toolFail(`[decompress FAILED: no restorable image for ref "${raw}" (it carries no image, is URL-sourced with no stored bytes, or is not in this request's history). Call decompress({ imageRef: "list" }) to see what is available.]`);
     }

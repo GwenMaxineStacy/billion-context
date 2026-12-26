@@ -18,7 +18,8 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, fstatSync, writeFileSync, appendFileSync, readFileSync, readSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
+import { claimV1, liveWriterPid } from "./writer-presence.js";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
 import { renderCoreId } from "../msgid-pin.js";
@@ -662,6 +663,7 @@ export class UnifiedStore {
     private pendingWalTickIngest = 0;
     private lastWalCheckpointAt = 0;
     private closed = false;
+    private releaseWriter?: () => void;
     /** #5744: last periodic checkpoint result (plus its wall time) for the
      * slow-ingest warn line — lets an operator attribute a stall spike to a
      * checkpoint burst instead of guessing. Null until the first tick. */
@@ -725,7 +727,7 @@ export class UnifiedStore {
         // #8167: the shared-topology class is a static fact about the PATH
         // (is this the dir every peer's sessionsDir() resolves to?), never a
         // probe for live peers — see the field comment above.
-        this.sharedTopology = dbPath === join(sessionsDir(), "index.db");
+        this.sharedTopology = relative(dbPath, join(sessionsDir(), "index.db")) === "";
         // KDD #25: probe the legacy group ONCE per open (it is created
         // atomically, so one table answers for all twelve); a fault means
         // "assume present" (pre-gate behavior — every query stays live).
@@ -767,13 +769,33 @@ export class UnifiedStore {
     static open(
         path: string,
         engine?: SqliteEngineName,
-        opts?: { walJournalSizeLimitBytes?: number; legacyTables?: boolean },
+        opts?: { walJournalSizeLimitBytes?: number; legacyTables?: boolean; requireV1Authority?: boolean },
     ): UnifiedStore {
         mkdirSync(dirname(path), { recursive: true });
+        const release = claimV1(path, "writer");
+        try {
+            // A queued session writer may have selected v1 before a cutover.
+            if (opts?.requireV1Authority && existsSync(join(dirname(path), "bili.db"))) {
+                throw new Error("[storage] bili.db is authoritative, reopen the session store as v2");
+            }
+            const store = UnifiedStore.openClaimed(path, engine, opts);
+            store.releaseWriter = release;
+            return store;
+        } catch (err) {
+            release();
+            throw err;
+        }
+    }
+
+    private static openClaimed(
+        path: string,
+        engine?: SqliteEngineName,
+        opts?: { walJournalSizeLimitBytes?: number; legacyTables?: boolean },
+    ): UnifiedStore {
         // #8167: is THIS open at the shared sessions dir (the one path every
         // peer resolves by default)? Failure paths below close the handle
         // only when NO peer can be sharing the WAL — see close().
-        const sharedHere = path === join(sessionsDir(), "index.db");
+        const sharedHere = relative(path, join(sessionsDir(), "index.db")) === "";
         const { db, engine: used, source } = openSqliteDatabase(path, engine);
         // The pre-migration quick_check below runs BEFORE the storagePragmas
         // loop installs the connection's busy handler — on a bare handle the
@@ -815,17 +837,7 @@ export class UnifiedStore {
         // written by exactly such a scan while the wedged predecessor was
         // still writing). Fail-open like the #4175 block: unreadable means
         // "no evidence".
-        let foreignLockPidAtBoot: number | null = null;
-        try {
-            const bootLockPath = `${path}.lock`;
-            if (existsSync(bootLockPath)) {
-                const parsed = JSON.parse(readFileSync(bootLockPath, "utf8")) as { pid?: unknown };
-                const pid = typeof parsed.pid === "number" ? parsed.pid : null;
-                if (pid !== null && pid !== process.pid && processAlive(pid)) foreignLockPidAtBoot = pid;
-            }
-        } catch {
-            /* unreadable lockfile: no evidence of a foreign writer */
-        }
+        const foreignLockPidAtBoot = liveWriterPid(path, process.pid);
         let bootVerdictFresh = false; // this lifetime actually scanned ok (sync or background)
         const mode = integrityModeFor(path);
         if (mode.kind === "cached-ok") {
@@ -1115,6 +1127,7 @@ export class UnifiedStore {
     }
 
     close(): void {
+        if (this.closed) return;
         this.closed = true;
         if (this.walCheckpointScheduled !== null) {
             clearImmediate(this.walCheckpointScheduled);
@@ -1181,11 +1194,6 @@ export class UnifiedStore {
         // moved outside this process's verified writes: skip the refresh so the
         // next boot re-scans fresh. A read-only foreign opener is a safe false
         // positive (it only costs one extra rescan, never a wrong verdict).
-        if (this.walCheckpointScheduled !== null) {
-            clearImmediate(this.walCheckpointScheduled);
-            this.walCheckpointScheduled = null;
-        }
-        this.closed = true;
         if (!backgroundIntegrityInflightForTests(this.dbPath)) {
             if (this.lastIntegrityOk && !this.sawForeignWriter) {
                 const foreign = this.activeForeignWriter();
@@ -1220,6 +1228,7 @@ export class UnifiedStore {
                 /* best-effort: a missing or unreadable lock needs no cleanup; a stale one is taken over at next open */
             }
         }
+        this.releaseWriter?.();
     }
 
     /** #4175: the live foreign pid seen holding <db>.lock at open, or null. */
@@ -1227,35 +1236,12 @@ export class UnifiedStore {
         return this.foreignLockHolder;
     }
 
-    /** #4612: a live pid besides ours currently writing this db — the union of
-     *  two evidence sources: (1) the foreign holder captured at open, re-validated
-     *  for liveness (it may have exited since); (2) a fresh read of <db>.lock
-     *  pointing at another live pid — #8167: the file records the FIRST live
-     *  writer (later openers no longer overwrite it), so this source proves the
-     *  first writer's liveness even when we opened second. A LATER writer is
-     *  invisible to the file, so this guard cannot see it: the #4612 refusal is
-     *  best-effort, only as strong as the two sources above. The #394 instance
-     *  warning and the per-session split-brain contest are informational alarms
-     *  — neither refuses a full VACUUM, so neither backs this guard up.
-     *  Null when no live foreign writer is provably present; an unreadable
-     *  lockfile means "no evidence" (fail-open) — callers need proof of
-     *  liveness to refuse, not certainty of absence. */
+    /** #4612: the first live holder, plus later opens that preserve its .lock. */
     activeForeignWriter(): number | null {
         if (this.foreignLockHolder !== null && processAlive(this.foreignLockHolder.pid)) {
             return this.foreignLockHolder.pid;
         }
-        if (this.lockPath !== null) {
-            try {
-                if (existsSync(this.lockPath)) {
-                    const parsed = JSON.parse(readFileSync(this.lockPath, "utf8")) as { pid?: unknown };
-                    const pid = typeof parsed.pid === "number" ? parsed.pid : null;
-                    if (pid !== null && pid !== process.pid && processAlive(pid)) return pid;
-                }
-            } catch {
-                /* unreadable lockfile: no evidence of a writer */
-            }
-        }
-        return null;
+        return liveWriterPid(this.dbPath, process.pid);
     }
 
     private dbFileSize(): number {

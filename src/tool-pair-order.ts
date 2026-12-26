@@ -5,6 +5,9 @@
 // trapped item is hoisted just before the earliest call it sits between. No-op on
 // healthy input, so well-formed sessions stay byte-stable for the prefix cache.
 
+import type { CoreMessage } from "acp-kernel";
+import type { BiliMessage } from "acp-kernel/wire";
+
 interface ToolPairItem {
     type?: string;
     call_id?: string;
@@ -23,6 +26,18 @@ function isOutput(type: string | undefined): boolean {
 
 function idOf(item: ToolPairItem): string {
     return typeof item.call_id === "string" ? item.call_id : "";
+}
+
+// Apply the same permutation to the original evidence ONLY when the wire
+// producer actually had to move items. Never sort the observed exit: a
+// subsequent swap, insertion or text edit must still fail the comparison.
+export function hoistedJudgeBaseline(entry: readonly CoreMessage[], tailStart = 0): readonly CoreMessage[] {
+    const items = entry.slice(tailStart).map(core => {
+        const raw = (core as BiliMessage).rawResponsesItem as ToolPairItem | undefined;
+        return { type: raw?.type, call_id: raw?.call_id, core };
+    });
+    const ordered = hoistTrappedToolItems(items);
+    return ordered === items ? entry : [...entry.slice(0, tailStart), ...ordered.map(item => item.core)];
 }
 
 export function hoistTrappedToolItems<T extends ToolPairItem>(items: T[]): T[] {

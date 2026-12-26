@@ -50,6 +50,21 @@ export function deriveMessageId(
 export class ClusterCounter {
   private counts = new Map<string, number>();
 
+  /** Continue the converter's numbering on an authenticated append. Folded
+   * rows still own their ids. Gaps must not recycle a surviving ordinal. */
+  constructor(prefixIds?: Iterable<string>) {
+    if (!prefixIds) return;
+    for (const id of prefixIds) {
+      const match = /^(h_[0-9a-f]{16})(?:_(\d+))?$/.exec(id);
+      if (!match) continue;
+      const base = match[1]!;
+      const next = Number(match[2] ?? 0) + 1;
+      if (Number.isSafeInteger(next) && next > (this.counts.get(base) ?? 0)) {
+        this.counts.set(base, next);
+      }
+    }
+  }
+
   next(baseId: string): string {
     const n = this.counts.get(baseId) ?? 0;
     this.counts.set(baseId, n + 1);

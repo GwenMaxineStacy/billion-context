@@ -472,6 +472,7 @@ export class UnifiedShadow {
         try {
             try {
                 store = UnifiedStore.open(`${dir}/index.db`, undefined, {
+                    requireV1Authority: true,
                     walJournalSizeLimitBytes: walLimit,
                     // KDD #25 (discussions/7735): an eg-mode fresh database gets
                     // only the core trio + egress groups; the 12 legacy tables

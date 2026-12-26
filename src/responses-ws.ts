@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import http from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import {
     extractResponsesPreservedPrefix,
     partitionResponsesPreservedPrefix,
@@ -14,7 +15,7 @@ import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
-import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, wsCommitTailSig } from "./server/snapshot-render.js";
+import { wsTailSignature, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, wsCommitTailSig } from "./server/snapshot-render.js";
 import { estimateJsonBytes, estimateJsonBytesBounded, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe, serializeJsonToBuffer } from "./large-json.js";
 import { abortRequest, interruptRequest } from "./request-abort.js";
 export { estimateJsonBytes };
@@ -234,7 +235,7 @@ interface Checkpoint {
     chainBytes?: number;
     /** Number of linked nodes in this checkpoint chain (bounded by MAX_WS_CHECKPOINT_CHAIN_DEPTH). */
     chainDepth?: number;
-    /** #4804: identitySig of the last core message of `request`'s conversion —
+    /** #4804: wsTailSignature of the last core message of `request`'s conversion —
      *  pins the transcript's last row to this exact turn body. */
     tailSig?: string;
     /** #4804: this turn's NEW input items only. A level with a tail carried an
@@ -402,14 +403,14 @@ const ECHOABLE_OUTPUT_ITEM_TYPES = new Set([
     "compaction_summary",
 ]);
 
-/** #4804: identitySig of the LAST core message of a converted body (null when
+/** #4804: wsTailSignature of the LAST core message of a converted body (null when
  *  it converts to nothing or fails — the next delta then takes the legacy
  *  path). The same converter runs on the stored-row side, so parity is exact. */
 function computeTailSig(body: JsonObject): string | null {
     try {
         const { msgs } = responsesToCoreWithToolImages(body as ResponsesRequestBody);
         const last = msgs[msgs.length - 1];
-        return last ? identitySig(last) : null;
+        return last ? wsTailSignature(last) : null;
     } catch {
         return null;
     }
@@ -443,6 +444,11 @@ class ResponsesWsOutput {
                 const slot = object(item) && typeof item.id === "string" ? indexes.get(item.id) : undefined;
                 if (slot !== undefined) {
                     output.set(slot, item);
+                } else if (object(item) && typeof item.id !== "string" && isDeepStrictEqual(this.items.get(index)?.item, item)) {
+                    // Some endpoints send only call_id. The exact done item at
+                    // this slot has already been counted. Distinct items in a
+                    // sparse terminal frame still take the append path below.
+                    return;
                 } else if (!output.has(index)) {
                     output.set(index, item);
                     if (index >= nextIndex) nextIndex = index + 1;
@@ -1592,6 +1598,15 @@ export class ResponsesWsSession implements WsBridgeSession {
                 anchoredTailSig = cp.tailSig;
                 deltaContinuation = { id: continuedId!, tail: frame.input as unknown[] };
             } else {
+                if (continuedId !== undefined && (continuedId !== cp?.id || cp.anchorOnly)) {
+                    // Distinguish admission failures from SQLite anchor misses
+                    // without logging ids, prompts or arbitrary item payloads.
+                    const reason = !cp ? "no-checkpoint" : continuedId !== cp.id ? "id-mismatch"
+                        : !Array.isArray(frame.input) ? "non-array-input"
+                        : !cp.output.every(item => object(item) && ECHOABLE_OUTPUT_ITEM_TYPES.has(String(item.type))) ? "unsupported-output"
+                        : "anchor-unavailable";
+                    this.context.log("warn", `client continuation unavailable reason=${reason} anchorOnly=${cp?.anchorOnly === true}`);
+                }
                 body = { ...this.history.expand(frame), stream: true };
             }
             // The normalized body may grow (history expansion) or shrink

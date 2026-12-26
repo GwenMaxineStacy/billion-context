@@ -343,6 +343,7 @@ test("wrong-typed enabled/percent are IGNORED (fall to bucket) and the warn name
             junk: "oops",
             overPct: 200,
             fine: 50,
+            egressPlane: 100,
             typoFeature2: { salt: "x" },
         } } };
         setConfig(badConfig);
@@ -363,6 +364,7 @@ test("wrong-typed enabled/percent are IGNORED (fall to bucket) and the warn name
         assert.match(warn, /typoFeature2 \(no effect: feature not under rollout/);
         assert.match(warn, /overPct \(ignored: must be a number 0–100, got 200\)/);
         assert.doesNotMatch(warn, /fine \(/, "in-range shorthand is valid config, never flagged");
+        assert.match(warn, /egressPlane .*no effect.*enabled: true/);
         assert.equal(lines.length, 1, "warn fires once per signature");
     });
 });

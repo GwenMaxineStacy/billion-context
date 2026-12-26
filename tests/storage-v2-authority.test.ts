@@ -11,6 +11,7 @@ import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { migrateV1ToV2 } from "../src/storage/migrate-v2.ts";
 import { SessionRepository } from "../src/storage/session-repository.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
+import { claimV1 } from "../src/storage/writer-presence.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { INLINE_BLOB_THRESHOLD_BYTES } from "../src/storage/blob-cas.ts";
 
@@ -69,6 +70,40 @@ test("v2 auto-migration refuses a live v1 store and succeeds after the writer cl
     } finally { writer.close(); }
     const repo = SessionRepository.open(dir);
     try { assert.equal(repo.migratedFromV1, true); } finally { repo.close(); }
+});
+
+test("maintenance waits for the last v1 connection, including another handle in this process", async (t) => {
+    const { dir, index, migrate } = fixture(t);
+    const first = UnifiedStore.open(index);
+    const second = UnifiedStore.open(index);
+    first.close();
+    try {
+        assert.throws(() => SessionRepository.open(dir).close(), /active v1 writer/);
+        assert.throws(migrate, /active v1 writer/);
+        const repair = await runStorageRepairCommand({ dir });
+        assert.match(repair.text, /pid \d+/);
+        assert.ok(!existsSync(join(dir, "bili.db")));
+        assert.ok(!existsSync(join(dir, "index.db.pre-v2.bak")));
+        second.ingestSession(planIngest(createSession("final-write") as unknown as LegacySessionLike));
+    } finally { second.close(); }
+    const repo = SessionRepository.open(dir);
+    try {
+        assert.equal(repo.migratedFromV1, true);
+        assert.ok(repo.loadSession("final-write"));
+    } finally { repo.close(); }
+});
+
+test("published maintenance claim excludes new writers and competing cutovers", async t => {
+    const { dir, index, migrate } = fixture(t);
+    const release = claimV1(index, "maintenance");
+    try {
+        assert.throws(() => UnifiedStore.open(index).close(), /maintenance/);
+        assert.throws(migrate, /maintenance/);
+        assert.match((await runStorageRepairCommand({ dir })).text, /maintenance/);
+    } finally { release(); }
+    UnifiedStore.open(index).close();
+    migrate();
+    assert.throws(() => UnifiedStore.open(index, undefined, { requireV1Authority: true }).close(), /authoritative/);
 });
 
 test("stats cannot create or initialize a destination", async (t) => {

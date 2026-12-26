@@ -475,8 +475,11 @@ export function warnRolloutConfigProblems(): void {
         // baked-in plan), so name it like every other ignored entry.
         if (raw === true || raw === false) continue;
         if (typeof raw === "number") {
-            if (percentBp(raw) !== undefined) continue;
-            problems.push(`${name} (ignored: must be a number 0–100, got ${JSON.stringify(raw)})`);
+            if (percentBp(raw) === undefined) {
+                problems.push(`${name} (ignored: must be a number 0–100, got ${JSON.stringify(raw)})`);
+            } else if (name === "egressPlane") {
+                problems.push(`${name} (no effect: the egress plane ignores percentages — use enabled: true or BILI_ROLLOUT_EGRESS_PLANE=1)`);
+            }
             continue;
         }
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) {

@@ -68,6 +68,7 @@ import { migrateSchema, STORAGE_SCHEMA_VERSION } from "./storage/schema.js";
 import { integrityCachePath } from "./storage/integrity-check.js";
 import { StorageEngine } from "./storage/engine.js";
 import { liveWriterPid, migrateV1ToV2 } from "./storage/migrate-v2.js";
+import { claimV1 } from "./storage/writer-presence.js";
 import { decryptBytes, parseEncryptionKey } from "./encrypt.js";
 import { hmacSha256Raw, sha256Raw } from "./storage/hash.js";
 import { STORAGE_V2_SCHEMA_VERSION } from "./storage/schema-v2.js";
@@ -914,11 +915,20 @@ export async function runStorageRepairCommand(opts: { from?: string; dir?: strin
     if (existsSync(join(dir, "bili.db"))) return fail("refused: repair supports v1 index.db only, v2 bili.db is present");
     const dbPath = indexDbPath(dir);
     if (!existsSync(dbPath)) return fail(`no index.db at ${dbPath} — nothing to repair`);
+    let release: () => void;
+    try { release = claimV1(dbPath, "maintenance"); }
+    catch (err) { return fail(String(err)); }
+    try { return repairOffline(opts, dir, dbPath); }
+    finally { release(); }
+}
+
+function repairOffline(opts: { from?: string; json?: boolean }, dir: string, dbPath: string): CmdResult {
+    if (existsSync(join(dir, "bili.db"))) return fail("refused: repair supports v1 index.db only, v2 bili.db is present");
     const writer = liveWriterPid(dbPath);
     if (writer !== null) {
         const backupsDir = join(dir, "backups");
         const hint = existsSync(backupsDir) ? ` (backups live in ${backupsDir})` : "";
-        return fail(`refused: another live process (pid ${writer}) holds ${dbPath}.lock — stop it (e.g. kill the bili proxy, and any 'bili pi' children) before repairing; the quarantined file would be stolen out from under an active writer${hint}`);
+        return fail(`refused: active writer (pid ${writer}) recorded by ${dbPath}.lock or ${dbPath}.opens — stop all writers before repairing${hint}`);
     }
     const ts = utcStamp();
     // Safety: a HEALTHY index must never be swapped for a possibly-older

@@ -44,7 +44,7 @@ import { egressBlockAppend, egressBlockView, type EgressBlockSnapshot } from "..
 import { BatchedViewVerification } from "../src/storage/shadow.ts";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { matchWindow, windowOf } from "../src/snapshot/identity.ts";
-import { buildAnchoredView, identitySig } from "../src/server/snapshot-render.ts";
+import { buildAnchoredView, wsTailSignature } from "../src/server/snapshot-render.ts";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY } from "../src/util.ts";
 import { learnedImageReserve, noteForwardedImageFacts, settleUsageReport } from "../src/cache-ledger.ts";
 import { countNewBiliToolUses, evaluateSelfHealRound, pluginLaneDegraded } from "../src/session-self-heal.ts";
@@ -761,7 +761,7 @@ test("S4: pure-SQLite 1,200-message marathon, resident memory spill, rid=0 egres
       assert.equal(sess.blockContents.get("b40")?.full.text, "Block b40 full summary");
 
       // Benchmark buildAnchoredView over 1,200 messages + 40 active blocks (15 runs)
-      const tailSig = identitySig(msgs1200[1199]!);
+      const tailSig = wsTailSignature(msgs1200[1199]!);
       const deltaTail: BiliMessage[] = [{ id: "sm_new", role: "user", contentType: "text", text: "next step" }];
       const times: number[] = [];
       for (let r = 0; r < 15; r++) {

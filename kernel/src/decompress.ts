@@ -38,22 +38,8 @@ export function findActiveAncestor(
   state: CompressionState,
   blockId: string,
 ): string | null {
-  const start = state.blocks.find((b) => b.blockId === blockId);
-  if (!start) return null;
-  const queue: string[] = [...start.directBlockIds];
-  const visited = new Set<string>();
-  while (queue.length > 0) {
-    const currentId = queue.shift()!;
-    if (visited.has(currentId)) continue;
-    visited.add(currentId);
-    const current = state.blocks.find((b) => b.blockId === currentId);
-    if (!current) continue;
-    if (current.active) return current.blockId;
-    for (const ancestorId of current.directBlockIds) {
-      if (!visited.has(ancestorId)) queue.push(ancestorId);
-    }
-  }
-  return null;
+  if (!state.blocks.some((b) => b.blockId === blockId)) return null;
+  return activeAncestorIds(state, blockId)[0] ?? null;
 }
 
 export interface DeactivateOptions {

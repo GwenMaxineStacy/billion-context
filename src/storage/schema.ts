@@ -653,7 +653,7 @@ CREATE INDEX IF NOT EXISTS idx_egress_usage_at ON egress_usage (session_id, at, 
  *  INTERNAL_ONLY — callers pass an object literal (structural typing);
  *  no other module imports the name. */
 interface MigrateSchemaOptions {
-    /** When false, the 9 legacy unified-projection tables are NOT created
+    /** When false, the 12 legacy tables (9 projections + l1/orphan/state) are not created
      *  on a fresh database (only the core trio sessions/session_ext/
      *  kv_store plus the probed l1/orphan/state/egress groups follow the
      *  gates below). Already-created tables are NEVER dropped, and an

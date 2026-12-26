@@ -79,6 +79,14 @@ export function identitySig(m: BiliMessage): string {
     return `${m.role}|${m.contentType}|${m.toolName ?? ""}|${text}${img}`;
 }
 
+// A WS checkpoint continues THIS exact transcript. General history matching
+// tolerates re-minted ids, whereas a single-row probe cannot disambiguate two
+// equal results without the occurrence id and its call. Keep the checkpoint
+// bounded even when the last message itself is hundreds of MiB.
+export function wsTailSignature(m: BiliMessage): string {
+    return sha256Hex(JSON.stringify([m.id, m.toolCallId, sha256Hex(identitySig(m))]));
+}
+
 // Split Responses images carry only their own part. Use the same payload
 // before and after storage/identity replaces a data URL body with its CAS key.
 function imageIdentity(m: BiliMessage): unknown {
@@ -196,7 +204,9 @@ type ViewResult = {
     /** Index in `clientMsgs` where the live client tail begins (everything at
      *  or above `clientJoin` must appear in `view` verbatim; never exempted). */
     clientJoin: number;
-    /** Fold-time ids and identitySig of ALL uncovered transcript rows across the
+    /** Anchored append reserves ALL row ids (including folded rows) and
+     *  needs no signature set. For ordinary snapshots these are the
+     *  fold-time ids and identitySig of ALL uncovered transcript rows across the
      *  stored transcript (not just rows[0..d)), so a premature seam that cuts
      *  off stored uncovered rows is still detected as `lostTail > 0`. */
     prefixIds: ReadonlySet<string>;
@@ -536,7 +546,7 @@ export function wsAnchoredPayload(req: http.IncomingMessage): WsAnchoredPayload 
 /** Non-enumerable envelope property stamped by prepare-responses once the
  *  exact persisted tail message is converted: avoids re-running
  *  responsesToCoreWithToolImages over a multi-hundred-MiB body at WS commit
- *  time while guaranteeing 100% identitySig parity with the stored last row. */
+ *  time while guaranteeing signature parity with the stored last row. */
 const WS_COMMIT_TAIL_SIG_PROP = Symbol.for("bili.wsCommitTailSig");
 
 export function setWsCommitTailSig(req: http.IncomingMessage, tailSig: string): void {
@@ -561,7 +571,7 @@ export function transcriptTailSig(session: Session): string | undefined {
     if (!store) return undefined;
     const line = store.unifiedMessageRows(session.id, [last.msgId])?.find((r) => r.msgId === last.msgId && r.seq === last.seq);
     const probeMsg = line ? parseRow(line.content, line.seq) : null;
-    return probeMsg ? identitySig(probeMsg) : undefined;
+    return probeMsg ? wsTailSignature(probeMsg) : undefined;
 }
 
 /** Per-request cache for an already-verified and persisted #4804 anchored WS
@@ -573,6 +583,7 @@ interface CachedAnchoredTurn {
     readonly view: BiliMessage[];
     readonly tailStart: number;
     readonly tailSig: string;
+    readonly prefixIds: ReadonlySet<string>;
 }
 
 const anchoredTurnByReq = new WeakMap<http.IncomingMessage, CachedAnchoredTurn>();
@@ -594,7 +605,7 @@ export function noteAnchoredRender(session: Session, log?: (level: string, msg: 
 
 /**
  * #4804 anchored snapshot render. The client vouched the transcript up to its
- * LAST row by protocol assertion: the checkpoint recorded the identitySig of
+ * LAST row by protocol assertion: the checkpoint recorded the wsTailSignature of
  * the last core message of the EXACT body whose conversion produced those rows
  * (commit-time, same converter), so no chain walk runs — the join is the
  * transcript end and the whole converted body rides verbatim as the tail. Any
@@ -616,11 +627,11 @@ export function buildAnchoredView(session: Session, tailMsgs: BiliMessage[], pro
     const line = store.unifiedMessageRows(session.id, [last.msgId])?.find((r) => r.msgId === last.msgId && r.seq === last.seq);
     const probeMsg = line ? parseRow(line.content, line.seq) : null;
     if (!probeMsg) return { ok: false, reason: "row-unparsable" };
-    if (identitySig(probeMsg) !== probeSig) return { ok: false, reason: "anchor-mismatch" };
+    if (wsTailSignature(probeMsg) !== probeSig) return { ok: false, reason: "anchor-mismatch" };
     const d = rows.length;
     const merged = assembleView(rows, blockSeeds, coveredSeqUnion, d, tailMsgs);
     if (merged === null) return { ok: false, reason: "row-unparsable" };
-    return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length, clientJoin: 0, prefixIds: new Set<string>(), prefixSigs: new Set<string>() };
+    return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length, clientJoin: 0, prefixIds: new Set(rows.map(r => r.msgId)), prefixSigs: new Set<string>() };
 }
 
 export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {

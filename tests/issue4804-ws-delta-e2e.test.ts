@@ -14,11 +14,14 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
-import { defaultConfig } from "acp-kernel";
+import { defaultConfig, DEFAULT_ABSORB_CONFIG } from "acp-kernel";
+import { _setInvariantJudgeForTest, _setInvariantJudgeFaultForTest, type JudgeVerdict } from "../src/invariant-judge.ts";
+import type { ResponseInputItem } from "acp-kernel/wire";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { peekSession } from "../src/session.ts";
+import { responsesToCoreWithToolImages } from "../src/responses-tool-output.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { validateCodexResponsesWsCreate } from "./wire-contract-fakes.ts";
 
@@ -38,7 +41,7 @@ process.env.BILI_ROLLOUT_WS_DELTA_CONTINUATION = "1";
 
 const user = (text: string): Item => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
 
-async function fixture() {
+async function fixture(repeatTool = false, media = false) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-4804-delta-"));
     _setStoreForTest(new SessionStore({ enabled: true, debounceMs: 0 }));
     setRegistryForTest({});
@@ -58,6 +61,14 @@ async function fixture() {
             send("response.completed", { response: { id, status: "completed", output: [], usage: { input_tokens: 0, output_tokens: 1, total_tokens: 1 } } });
             return;
         }
+        if (repeatTool) {
+            // Alternate conforming item ids and a provider emitting just call_id.
+            const item = { type: "function_call", ...(serial % 2 ? { id: `fc_${id}` } : {}), call_id: `call_${serial}`, name: "read", arguments: "{}", status: "completed" };
+            send("response.created", { response: { id, status: "in_progress", output: [] } });
+            send("response.output_item.done", { output_index: 0, item });
+            send("response.completed", { response: { id, status: "completed", output: [item], usage: { input_tokens: 500, output_tokens: 10, total_tokens: 510 } } });
+            return;
+        }
         const item: Item = { type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: `ok-${serial}` }] };
         send("response.created", { response: { id, status: "in_progress", output: [] } });
         send("response.output_item.added", { output_index: 0, item: { ...item, status: "in_progress", content: [] } });
@@ -71,6 +82,7 @@ async function fixture() {
     const config = defaultConfig(200000);
     config.preserveRecentTokens = 0;
     const opts: ProxyOptions = { host: "127.0.0.1", port: 0, upstream: "http://127.0.0.1", routes: {}, modelContextLimit: 200000, kernelConfig: config, compress: { injectTool: true, injectNudge: false }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: true, logFile: path.join(tmp, "bili.log"), debug: false, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } };
+    if (media) opts.compress.absorb = config.absorb = { ...DEFAULT_ABSORB_CONFIG, enabled: true, mediaOnly: true };
     const proxy = await startServer(opts);
     await once(proxy, "listening");
     const proxyOrigin = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
@@ -167,6 +179,80 @@ test("#4804: a small previous_response_id continuation keeps the full conversati
         assert.ok(session);
         assert.equal(session.stats.requests, 2);
     } finally { await f.close(); }
+});
+
+test("#4804: repeated WS tool pairs keep separate refs and match full replay across deltas", { timeout: 30000 }, async () => {
+    const f = await fixture(true);
+    try {
+        await f.probe();
+        const history = [user("start")];
+        let response = completed(await f.turn(history));
+        let items = f.rows.at(-1)!.request.input as Item[];
+        for (let n = 2; n <= 6; n++) {
+            const result = { type: "function_call_output", call_id: `call_${n}`, output: "the same error" };
+            const previous = response;
+            history.push(...response.output as Item[], result);
+            response = completed(await f.continueTurn(String(response.id), [result]));
+            const rows = getStore().unifiedMessageIdRows(f.sid);
+            const expected = responsesToCoreWithToolImages({ input: history as ResponseInputItem[] }).msgs.map(m => m.id);
+            assert.deepEqual(rows?.map(r => r.msgId), expected);
+            const session = peekSession(f.sid)!;
+            const refs = expected.map(id => session.state.messageRefs.byRaw[id]);
+            assert.ok(refs.every(Boolean));
+            assert.equal(new Set(refs).size, refs.length);
+            // The upstream can itself continue by id when all prefix bytes
+            // match. Reconstruct only against the exact acknowledged turn.
+            const request = f.rows.at(-1)!.request;
+            if (request.previous_response_id !== undefined) {
+                assert.equal(request.previous_response_id, previous.id);
+                items = [...items, ...previous.output as Item[], ...request.input as Item[]];
+            } else items = request.input as Item[];
+            for (const type of ["function_call", "function_call_output"]) {
+                assert.deepEqual(items.filter(i => i.type === type).map(i => i.call_id), Array.from({ length: n - 1 }, (_, j) => `call_${j + 2}`));
+            }
+        }
+        assert.equal(peekSession(f.sid)!.metadata.wsDeltaTurns, 5);
+    } finally { await f.close(); }
+});
+
+test("Responses history judge accounts for exact generated absorb instructions and strict tool order only", { timeout: 30000 }, async () => {
+    const f = await fixture(false, true);
+    const verdicts: JudgeVerdict[] = [];
+    _setInvariantJudgeForTest(true, v => verdicts.push(v));
+    const input = [
+        user("start"),
+        { type: "custom_tool_call", name: "view_image", call_id: "a", input: "image" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "still here" }] },
+        { type: "custom_tool_call_output", call_id: "a", output: [
+            { type: "input_text", text: "original tool output" },
+            { type: "input_image", image_url: "data:image/png;base64,aGk=" },
+        ] },
+        user("continue"),
+    ];
+    try {
+        await f.probe();
+        for (const fault of ["none", "output", "prompt", "order"]) {
+            verdicts.length = 0;
+            _setInvariantJudgeFaultForTest(exit => {
+                const i = exit.findIndex(m => m.toolCallId === "a" && m.contentType === "tool-result");
+                if (fault === "output" || fault === "prompt") exit[i] = { ...exit[i], text: exit[i].text!.replace(fault === "prompt" ? "IMMEDIATE" : "original", "modified") };
+                if (fault === "order") [exit[i - 2], exit[i - 1]] = [exit[i - 1], exit[i - 2]];
+                return exit;
+            });
+            completed(await f.turn(input));
+            const text = JSON.stringify(f.rows.at(-1)!.request.input);
+            assert.match(text, /original tool output.*\[ACP absorb\].*IMMEDIATE/);
+            assert.ok(text.indexOf("still here") < text.indexOf("custom_tool_call"));
+            const v = verdicts.find(v => v.lane === "main");
+            assert.ok(v);
+            if (fault === "none") assert.deepEqual(v.violations, []);
+            else assert.ok(v.violations.length > 0, fault);
+        }
+    } finally {
+        _setInvariantJudgeFaultForTest(null);
+        _setInvariantJudgeForTest(false);
+        await f.close();
+    }
 });
 
 test("#4804: an unknown checkpoint id gets the standard 400 and the full replay recovers losslessly", { timeout: 30000 }, async () => {

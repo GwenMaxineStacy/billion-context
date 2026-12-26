@@ -19,7 +19,7 @@ import { getSession, snapshotMessages } from "../src/session.ts";
 import { buildIncomingImageIndexFromCores, refreshIncomingImageIndexFromCores } from "../src/image-restore.ts";
 import { effectiveTokenCount } from "../src/server.ts";
 import { codexResponsesCodec, ResponsesWsHistory, ResponsesWsSession } from "../src/responses-ws.ts";
-import { buildAnchoredView, identitySig, setWsCommitTailSig, SnapshotAnchorFallbackError, wsAnchoredPayload } from "../src/server/snapshot-render.ts";
+import { buildAnchoredView, wsTailSignature, setWsCommitTailSig, SnapshotAnchorFallbackError, wsAnchoredPayload } from "../src/server/snapshot-render.ts";
 
 function mkTempDb(): { dir: string; dbPath: string } {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-deep-live-"));
@@ -207,7 +207,7 @@ test("P4.3: oversize anchor-only WS checkpoint enables multi-turn #4804 anchored
         ];
         snapshotMessages(sess, turn1Msgs);
         ss.ingestRowsNow(sess);
-        const sig1 = identitySig(turn1Msgs[turn1Msgs.length - 1]!);
+        const sig1 = wsTailSignature(turn1Msgs[turn1Msgs.length - 1]!);
 
         // Simulate inter-turn foldResidentTail dropping raw tail from RAM
         sess.lastMessages = turn1Msgs.slice(-1);
@@ -223,11 +223,11 @@ test("P4.3: oversize anchor-only WS checkpoint enables multi-turn #4804 anchored
             assert.deepEqual(anchoredView.view.map((m) => m.id), ["t1_u1", "t1_a1", "t1_u2", "t2_a2", "t2_u3"]);
         }
 
-        const landed = ss.ingestAnchoredDelta(sess, turn2Delta, (raw) => identitySig(JSON.parse(raw) as BiliMessage) === sig1);
+        const landed = ss.ingestAnchoredDelta(sess, turn2Delta, (raw) => wsTailSignature(JSON.parse(raw) as BiliMessage) === sig1);
         assert.equal(landed, true, "ingestAnchoredDelta must append ONLY the 2 new rows atomically");
 
         // Turn 3 must verify sig2 against the appended SQLite transcript!
-        const sig2 = identitySig(turn2Delta[turn2Delta.length - 1]!);
+        const sig2 = wsTailSignature(turn2Delta[turn2Delta.length - 1]!);
         const turn3Delta: BiliMessage[] = [
             { id: "t3_a3", role: "assistant", contentType: "text", text: "added sails" },
             { id: "t3_u4", role: "user", contentType: "text", text: "ship it" },

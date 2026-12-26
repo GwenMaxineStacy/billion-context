@@ -147,6 +147,31 @@ test("#2626: explicit \"list\" (any case, padded) still selects image mode", () 
     }
 });
 
+test("every listed image handle resolves to its own verified file and bare refs still restore all", () => {
+    const files = [0, 1, 2].map(i => {
+        const path = join(process.env.XDG_STATE_HOME!, `image-${i}.png`);
+        const bytes = Buffer.from([i]);
+        writeFileSync(path, bytes);
+        return { mediaType: "image/png", bytes: 1, path, sha256: createHash("sha256").update(bytes).digest("hex") };
+    });
+    const ctx = imgCtx(new Map([["m00042", files]]));
+    const listed = resolveDecompress({ imageRef: "list" }, ctx);
+    for (const i of [1, 2]) {
+        const imageRef = `m00042[-${i}]`;
+        assert.ok(listed.text.includes(imageRef));
+        const r = resolveDecompress({ imageRef }, ctx);
+        assert.equal(r.outcome, "success");
+        for (const [j, f] of files.entries()) assert.equal(r.text.includes(f.path), i === j);
+    }
+    const all = resolveDecompress({ imageRef: "m00042" }, ctx);
+    assert.ok(files.every(f => all.text.includes(f.path)));
+    for (const imageRef of ["m00042[-0]", "m00042[-3]", "m00042[-01]", "m00042[-1]junk"]) {
+        assert.equal(resolveDecompress({ imageRef }, ctx).outcome, "failure");
+    }
+    fs.unlinkSync(files[1].path);
+    assert.equal(resolveDecompress({ imageRef: "m00042[-1]" }, ctx).outcome, "failure");
+});
+
 test("a replaced spill cannot pass direct restore after the index verified it", (t) => {
     const path = join(process.env.XDG_STATE_HOME!, "changed.png");
     const bytes = Buffer.from([1, 2, 3]);

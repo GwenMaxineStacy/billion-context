@@ -650,6 +650,14 @@ export function judgeInboundOutbound(
       // cross the entire server-rendered prefix); once located, tail messages
       // are contiguous and the normal carrier-gap budget applies again.
       const cap = located ? maxGap : Number.POSITIVE_INFINITY;
+      // A rendered prefix can contain earlier byte-identical invocations.
+      // When a call id survives re-projection, use its position to locate the
+      // start of the tail, then still check its bytes and all intervening
+      // messages. Re-minted ids retain the normal content-first fallback.
+      if (!located && e.toolCallId && (e.contentType === "tool-call" || e.contentType === "tool-result")) {
+        const anchor = exit.findIndex((x, k) => k >= j && x.contentType === e.contentType && x.toolCallId === e.toolCallId);
+        if (anchor >= 0) j = anchor;
+      }
       for (let k = j; k < exit.length; k++) {
         const x = exit[k];
         if (isReasoning(x)) continue;
