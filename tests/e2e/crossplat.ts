@@ -16,6 +16,17 @@ import path from "node:path";
 
 export const IS_WIN = process.platform === "win32";
 
+/** A spawned dist agent reads its own build stamp. Importing src/paths from
+ *  a tsx test always selects dev, even when the child is a main build. */
+export function builtSessionsDir(dataHome: string, distDir = path.resolve(import.meta.dirname, "../../dist")): string {
+    const stamp = path.join(distDir, "build-info.json");
+    const { channel } = JSON.parse(fs.readFileSync(stamp, "utf8")) as { channel?: unknown };
+    if (typeof channel !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(channel)) {
+        throw new Error(`Invalid data channel in ${stamp}`);
+    }
+    return path.join(dataHome, channel === "main" ? "billion-context" : `billion-context-${channel}`, "sessions");
+}
+
 /** npm's cli.js next to the running node — the standard layout on every
  *  platform and CI runner (nodejs dir / hostedtoolcache / nvm symlinks). */
 export function npmCliPath(): string | undefined {

@@ -8,11 +8,27 @@ import * as os from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { VERSION, BUILD_COMMIT, BUILD_INFO, versionWithCommit, PACKAGE_NAME, gitFallbackExecOptions, parseBuildSource, buildLine, describeChannel } from "../src/version.js";
 import type { PinRecord } from "../src/update-pin.js";
+import { builtSessionsDir } from "./e2e/crossplat.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distEntry = path.join(root, "dist", "index.js");
 // The CI runner builds and stamps dist before the parallel phase. A direct
 // source-only test invocation can still lack a build.
+
+test("native E2E reads only the spawned artifact's session directory", (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-test-channel-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const stamp = path.join(dir, "build-info.json");
+    const data = path.join(dir, "xdg-data");
+    for (const [channel, name] of [["main", "billion-context"], ["dev", "billion-context-dev"], ["ci.42", "billion-context-ci.42"]] as const) {
+        fs.writeFileSync(stamp, JSON.stringify({ channel }));
+        assert.equal(builtSessionsDir(data, dir), path.join(data, name, "sessions"));
+    }
+    for (const channel of ["", undefined, "../main"]) {
+        fs.writeFileSync(stamp, JSON.stringify({ channel }));
+        assert.throws(() => builtSessionsDir(data, dir), /Invalid data channel/);
+    }
+});
 
 test("BUILD_COMMIT resolves to a short hash (dev checkout) or explicit unknown", () => {
     // In this repo's test environment the source tree IS a git checkout, so the

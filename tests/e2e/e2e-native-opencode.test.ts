@@ -40,7 +40,7 @@ import path from "node:path";
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { assertPortDead } from "../port-race.js";
-import { dataDirName } from "../../src/paths.js";
+import { builtSessionsDir } from "./crossplat.js";
 
 const OC_BIN = process.env.E2E_OC_BIN ?? "opencode";
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -485,7 +485,7 @@ type SessionFile = {
 };
 
 function sessionFiles(ctx: Ctx): { file: string; parsed: SessionFile }[] {
-  const dir = path.join(ctx.xdg.data, dataDirName(), "sessions");
+  const dir = builtSessionsDir(ctx.xdg.data);
   const out: { file: string; parsed: SessionFile }[] = [];
   try {
     for (const prov of fs.readdirSync(dir)) {
