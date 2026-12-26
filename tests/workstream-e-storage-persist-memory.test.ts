@@ -204,7 +204,7 @@ test("WS-E3: diffBlockSet detects PR-B field changes and blockViewCache isolates
     compressedTokens: 500,
     createdAt: 1000,
     survivedCount: 1,
-    generation: 1,
+    generation: "young",
     expanded: false,
   };
   const updated: EgressBlockSnapshot = {

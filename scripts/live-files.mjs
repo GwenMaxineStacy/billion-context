@@ -177,6 +177,8 @@ export const LIVE_FILES = [
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the
     // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
     "tests/issue8167-lock-lifecycle.test.ts",
+    // Reads repository attributes in a synchronous git child. No sockets.
+    "tests/storage-preflight-regressions.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

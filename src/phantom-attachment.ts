@@ -66,6 +66,16 @@ function ledgerFor(sessionId: string): PhantomLedger {
     return l;
 }
 
+function remember(known: Set<string>, id: string): boolean {
+    if (known.has(id)) return false;
+    if (known.size >= MAX_IDS_PER_SESSION) {
+        const oldest = known.values().next();
+        if (!oldest.done) known.delete(oldest.value);
+    }
+    known.add(id);
+    return true;
+}
+
 /** Request side: every attachment-shaped identifier in the shipped request
  *  text becomes known for this session. Role-agnostic by design — the scan
  *  only ever runs over fresh model output, so anything the host shipped is
@@ -76,16 +86,13 @@ export function noteKnownAttachmentIds(sessionId: string | undefined, text: stri
     extractIds(text, found);
     if (found.size === 0) return;
     const l = ledgerFor(sessionId);
-    for (const id of found) {
-        if (l.known.size >= MAX_IDS_PER_SESSION) break;
-        l.known.add(id);
-    }
+    for (const id of found) remember(l.known, id);
 }
 
 /** Response side: warn once per unique identifier that appears in this turn's
  *  model output but nowhere in the session's request history. Each warned id
  *  joins the known set at warn time, so repeats within the same output or in
- *  later turns do not re-warn. */
+ *  later turns do not re-warn while retained in the bounded ledger. */
 export function scanModelOutputForPhantomAttachments(sessionId: string | undefined, text: string): void {
     if (!sessionId || text.length === 0) return;
     const found = new Set<string>();
@@ -94,9 +101,7 @@ export function scanModelOutputForPhantomAttachments(sessionId: string | undefin
     const l = ledgerFor(sessionId);
     const phantoms: string[] = [];
     for (const id of found) {
-        if (l.known.has(id)) continue;
-        l.known.add(id);
-        phantoms.push(id);
+        if (remember(l.known, id)) phantoms.push(id);
     }
     if (phantoms.length === 0) return;
     const shown = phantoms.slice(0, MAX_SHOWN_IN_WARN).join(", ");

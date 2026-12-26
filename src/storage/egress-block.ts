@@ -68,7 +68,7 @@ import type { SqliteDatabase } from "./driver.js";
 import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, invalidateEgressViewCache, type EgressViewRow } from "./egress-state.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
-import type { CompressionState } from "acp-kernel";
+import type { BlockGeneration, CompressionBlock, CompressionState } from "acp-kernel";
 import type { BlockView } from "../session.js";
 
 /**
@@ -256,8 +256,7 @@ export function buildEgressBlockSnapshots(
             compressedTokens: typeof b.compressedTokens === "number" ? b.compressedTokens : null,
             createdAt: typeof b.createdAt === "number" ? b.createdAt : null,
             survivedCount: typeof b.survivedCount === "number" ? b.survivedCount : null,
-            generation: typeof b.generation === "number" ? b.generation : null,
-            expanded: b.expanded === true ? true : null,
+            ...blockLifecycle(b),
         });
     }
     return out;
@@ -342,7 +341,6 @@ export function rebuildEgressKstateOverlay(
                 blockId,
                 runId: s.runId ?? "",
                 tier: s.tier,
-                topic: undefined,
                 summary: s.summaryText ?? "",
                 directMessageIds: s.directMessageIds ?? [],
                 effectiveMessageIds: s.effectiveMessageIds ?? [],
@@ -350,8 +348,9 @@ export function rebuildEgressKstateOverlay(
                 compressedTokens: s.compressedTokens ?? 0,
                 createdAt: s.createdAt ?? 0,
                 survivedCount: s.survivedCount ?? 0,
-                generation: (s.generation ?? 1) as 1,
+                generation: s.generation ?? "young",
                 active: s.active,
+                ...s.lifecycle,
                 ...(s.expanded === true ? { expanded: true } : {}),
             };
         });
@@ -438,7 +437,9 @@ export interface EgressBlockSnapshot {
     compressedTokens?: number | null | undefined;
     createdAt?: number | null | undefined;
     survivedCount?: number | null | undefined;
-    generation?: number | null | undefined;
+    generation?: BlockGeneration | null | undefined;
+    /** Kernel proof of exact coverage is distinct from the egress rid envelope. */
+    lifecycle?: BlockLifecycle | undefined;
     /** Host-set decompress flag (CompressionBlock.expanded) — the ledger is
      *  its only durable home (it is not in the kstate residual sidecar). */
     expanded?: boolean | null | undefined;
@@ -508,6 +509,32 @@ function flowWatermark(db: SqliteDatabase, sessionId: string): number {
     return Number(flow?.o) || 0;
 }
 
+const stringFields = ["topic", "previousSummary", "compressCallId", "startRef", "endRef"] as const;
+const numberFields = ["rewrittenAt", "durationMs", "startSeq", "endSeq"] as const;
+const flagFields = ["retired", "restoredInline"] as const;
+const lifecycleFields = [...stringFields, ...numberFields, ...flagFields];
+type BlockLifecycle = Pick<CompressionBlock, typeof lifecycleFields[number]>;
+
+function lifecycleData(value: unknown): BlockLifecycle | undefined {
+    if (!value || typeof value !== "object") return undefined;
+    const source = value as Record<string, unknown>;
+    const out: BlockLifecycle = {};
+    for (const k of stringFields) if (typeof source[k] === "string") out[k] = source[k];
+    for (const k of numberFields) if (typeof source[k] === "number") out[k] = source[k];
+    for (const k of flagFields) if (source[k] === true) out[k] = true;
+    return Object.keys(out).length ? out : undefined;
+}
+
+// Both writers use kernel semantics. Older snapshots lost the generation or
+// persisted the former load default (1). They cannot prove an older age.
+export function blockLifecycle(b: CompressionBlock | Record<string, unknown>): Pick<EgressBlockSnapshot, "generation" | "expanded" | "lifecycle"> {
+    return {
+        generation: b.generation === "old" ? "old" : "young",
+        expanded: b.expanded === true ? true : null,
+        lifecycle: lifecycleData(b),
+    };
+}
+
 function sameStringArray(a: readonly string[] | null | undefined, b: readonly string[] | null | undefined): boolean {
     const an = a ?? null;
     const bn = b ?? null;
@@ -536,8 +563,9 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && (a.compressedTokens ?? null) === (b.compressedTokens ?? null)
         && (a.createdAt ?? null) === (b.createdAt ?? null)
         && (a.survivedCount ?? null) === (b.survivedCount ?? null)
-        && (a.generation ?? null) === (b.generation ?? null)
-        && (a.expanded ?? null) === (b.expanded ?? null);
+        && (a.generation ?? "young") === (b.generation ?? "young")
+        && (a.expanded === true) === (b.expanded === true)
+        && lifecycleFields.every(k => a.lifecycle?.[k] === b.lifecycle?.[k]);
 }
 
 function parseSnapshot(sessionId: string, opSeq: number, payload: string): EgressBlockSnapshot {
@@ -570,7 +598,8 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
         compressedTokens: typeof p.compressedTokens === "number" ? p.compressedTokens : null,
         createdAt: typeof p.createdAt === "number" ? p.createdAt : null,
         survivedCount: typeof p.survivedCount === "number" ? p.survivedCount : null,
-        generation: typeof p.generation === "number" ? p.generation : null,
+        generation: p.generation === "old" ? "old" : "young",
+        lifecycle: lifecycleData(p.lifecycle),
         expanded: typeof p.expanded === "boolean" ? p.expanded : null,
     };
 }

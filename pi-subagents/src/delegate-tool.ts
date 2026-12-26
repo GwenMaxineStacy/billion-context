@@ -19,6 +19,7 @@ import { debug, logError, logInfo, logWarn } from "./log.js";
 import { DEFAULT_DELEGATE_POLICY, type DelegatePolicy, type DelegateRoleConfig } from "./config.js";
 import { attachWatchdogs } from "./delegate-watchdog.js";
 import { parseEventLine, activityLines, newPortion, ThinkingCollector, type Usage } from "./delegate-events.js";
+import { accumulateUsage, addDelegateUsage, getDelegateUsage } from "./delegate-usage.js";
 import { isPiHost } from "./host.js";
 import {
   exitLabel,
@@ -30,6 +31,7 @@ import {
   type DelegateRenderMeta,
 } from "./delegate-render.js";
 export { exitLabel }; // public surface: tests/embedders import it from this module
+export { accumulateUsage, addDelegateUsage, getDelegateUsage, resetDelegateUsage } from "./delegate-usage.js";
 
 const EOF_GRACE_MS = 10_000;
 const SETTLED_GRACE_MS = 10_000;
@@ -251,24 +253,9 @@ interface DelegateRun {
    *  so wait/recovery never re-surface the result. */
   readSuppressed?: boolean;
 }
+// Process-wide index for fleet snapshots, read tracking and resume checks.
+// Delivery, wait and cancel use only the owning session's registry.
 const runs = new Map<string, DelegateRun>();
-
-/** Cumulative delegate usage across the session (separate display mode). */
-let delegateUsageTotal: Usage | undefined;
-
-export function addDelegateUsage(u: Usage): void {
-  delegateUsageTotal = delegateUsageTotal
-    ? accumulateUsage(delegateUsageTotal, u)
-    : u;
-}
-
-export function getDelegateUsage(): Usage | undefined {
-  return delegateUsageTotal;
-}
-
-export function resetDelegateUsage(): void {
-  delegateUsageTotal = undefined;
-}
 
 let delegateDisplayUsage: "merged" | "separate" = "separate";
 
@@ -751,27 +738,6 @@ function safeCost(u: Usage): Usage["cost"] | undefined {
   return undefined;
 }
 
-export function accumulateUsage(a: Usage | undefined, b: Usage): Usage {
-  if (!a) return b;
-  return {
-    input: a.input + b.input,
-    output: a.output + b.output,
-    cacheRead: a.cacheRead + b.cacheRead,
-    cacheWrite: a.cacheWrite + b.cacheWrite,
-    cacheWrite1h: (a.cacheWrite1h ?? 0) + (b.cacheWrite1h ?? 0),
-    reasoning: (a.reasoning ?? 0) + (b.reasoning ?? 0),
-    totalTokens: a.totalTokens + b.totalTokens,
-    cost: {
-      input: a.cost.input + b.cost.input,
-      output: a.cost.output + b.cost.output,
-      cacheRead: a.cost.cacheRead + b.cost.cacheRead,
-      cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
-      total: a.cost.total + b.cost.total,
-    },
-  };
-}
-
-
 const agentListLine = (name: string): string => {
   const def = AGENTS[name];
   if (!def) return "";
@@ -829,10 +795,9 @@ The delegate runs in its own clean pi process — it does NOT see this conversat
     renderResult: (result, options, theme, ctx) => renderDelegateResult(result, options, theme, ctx),
     async execute(toolCallId, params, signal, _onUpdate, ctx): Promise<AgentToolResult<DelegateRenderMeta>> {
       const args = params as DelegateArgs;
-      const { text, meta } = await runDelegate(pi, args, ctx, signal, toolCallId);
-      const notice = undeliveredNotice();
-      const outcome = notice ? `${notice}\n\n${text}` : text;
-      return { details: meta, content: [{ type: "text", text: outcome }] };
+      const session = notificationSession(pi, ctx);
+      const { text, meta } = await runDelegate(pi, session, args, ctx, signal, toolCallId);
+      return withUndeliveredNotice(pi, session, { details: meta, content: [{ type: "text", text }] });
     },
   };
 }
@@ -842,8 +807,8 @@ export function formatRunResult(run: DelegateRun): string {
   const exit = exitLabel(run.exitCode ?? null, run.exitSignal);
   const header =
     run.status === "completed"
-      ? `Delegate **${run.agent}** (runId \`${run.runId}\`) completed (${exit})${timeoutNote}${remainingLineForWait(run.runId)}`
-      : `Delegate **${run.agent}** (runId \`${run.runId}\`) ${run.status === "failed" ? "FAILED ⚠️" : run.status} (${exit})${timeoutNote}${remainingLineForWait(run.runId)}`;
+      ? `Delegate **${run.agent}** (runId \`${run.runId}\`) completed (${exit})${timeoutNote}${remainingLineForWait(run)}`
+      : `Delegate **${run.agent}** (runId \`${run.runId}\`) ${run.status === "failed" ? "FAILED ⚠️" : run.status} (${exit})${timeoutNote}${remainingLineForWait(run)}`;
   return formatPayload(header, run.result?.file ?? "", run.task, run.result?.body, run.status === "failed" ? run.activityFile : undefined);
 }
 
@@ -854,8 +819,13 @@ export function cancelledFileNote(runId: string, file: string): string {
 }
 
 /** Count of OTHER delegates still in flight (running or queued), excluding self. */
-function remainingLineForWait(selfRunId: string): string {
-  const remaining = Array.from(runs.values()).filter((r) => (r.status === "running" || r.status === "queued") && r.runId !== selfRunId).length;
+function remainingRuns(session?: NotificationSession, excludeRunId?: string): number {
+  if (!session) return 0;
+  return Array.from(session.runs.values()).filter((r) => (r.status === "running" || r.status === "queued") && r.runId !== excludeRunId).length;
+}
+
+function remainingLineForWait(run: DelegateRun): string {
+  const remaining = remainingRuns(runSessions.get(run), run.runId);
   return remaining > 0 ? ` ${remaining} delegate${remaining === 1 ? " is" : "s are"} still running.` : "";
 }
 
@@ -900,10 +870,6 @@ export function undeliveredNoticeFrom(all: DelegateRun[], excludeRunId?: string)
   return text;
 }
 
-function undeliveredNotice(excludeRunId?: string): string {
-  return undeliveredNoticeFrom(Array.from(runs.values()), excludeRunId);
-}
-
 // ─── Completion notifications: boundary commits (#157, #2301, #2320, #2546) ─
 // Two delivery tiers, both read-checked AT COMMIT time (never earlier), both
 // sending through sendUserMessage(steer) so the notification is a PERSISTED
@@ -928,15 +894,24 @@ function undeliveredNotice(excludeRunId?: string): string {
 //      for; ONE merged steering message goes out immediately and starts a turn.
 // Delegates finishing close together share ONE message in either tier (#157).
 // Failed runs are never read-suppressed (their file holds no failure marker);
-// failures stay loud. State is scoped PER HOST INSTANCE so a session switch can
-// never deliver one session's notifications into another's context.
+// failures stay loud. Keep both the queue and recovery registry with the
+// launch session, even if the host switches sessions before the child exits.
 
 interface HostNotificationState {
+  sessions: Map<string | undefined, NotificationSession>;
+  manager?: ExtensionContext["sessionManager"];
+  closed: boolean;
+  handlersRegistered: boolean;
+}
+
+interface NotificationSession {
+  id?: string;
+  runs: Map<string, DelegateRun>;
   /** Terminal runs awaiting their next commit boundary (revocable until then). */
   queue: DelegateRun[];
-  /** agent_start..agent_settled runs in flight on THIS host. */
+  /** agent_start..agent_settled runs in flight in this session. */
   activeRuns: number;
-  /** Idle-tier flush already armed for this host. */
+  /** Idle-tier flush already armed for this session. */
   flushScheduled: boolean;
 }
 
@@ -949,11 +924,39 @@ const knownHosts = new Set<ExtensionAPI>();
 function hostNotificationState(pi: ExtensionAPI): HostNotificationState {
   let st = hostNotificationStates.get(pi);
   if (!st) {
-    st = { queue: [], activeRuns: 0, flushScheduled: false };
+    st = { sessions: new Map(), closed: false, handlersRegistered: false };
     hostNotificationStates.set(pi, st);
     knownHosts.add(pi);
   }
   return st;
+}
+
+const runSessions = new WeakMap<DelegateRun, NotificationSession>();
+
+function sessionFor(host: HostNotificationState, id: string | undefined): NotificationSession {
+  let session = host.sessions.get(id);
+  if (!session) {
+    session = { id, runs: new Map(), queue: [], activeRuns: 0, flushScheduled: false };
+    host.sessions.set(id, session);
+  }
+  return session;
+}
+
+// Re-read the live manager at delivery time. Some embedders reuse an API
+// across switches, while others expose no session id at all.
+function notificationSession(pi: ExtensionAPI, ctx?: ExtensionContext): NotificationSession {
+  const host = hostNotificationState(pi);
+  if (ctx?.sessionManager) host.manager = ctx.sessionManager;
+  return sessionFor(host, safeSourceSessionId(host.manager));
+}
+
+function isCurrentSession(pi: ExtensionAPI, session: NotificationSession): boolean {
+  return !hostNotificationState(pi).closed && notificationSession(pi) === session;
+}
+
+function registerRun(session: NotificationSession, run: DelegateRun): void {
+  session.runs.set(run.runId, run);
+  runSessions.set(run, session);
 }
 
 /** Register the host hooks that drive notification commits. Called from
@@ -967,37 +970,54 @@ function ensureHostNotificationHandlers(pi: ExtensionAPI): void {
   // tier or a later carrier recovery, so degrade instead of failing tool
   // registration.
   if (typeof pi.on !== "function") return;
-  if (hostNotificationStates.has(pi)) return;
-  const st = hostNotificationState(pi);
-  pi.on("agent_start", () => {
-    st.activeRuns += 1;
+  const host = hostNotificationState(pi);
+  if (host.handlersRegistered) return;
+  host.handlersRegistered = true;
+  pi.on("session_shutdown", () => {
+    host.closed = true;
+    knownHosts.delete(pi);
   });
-  pi.on("agent_settled", () => {
+  pi.on("session_start", (_event, ctx) => {
+    host.closed = false;
+    knownHosts.add(pi);
+    // An anonymous session cannot be identified again across a switch.
+    host.sessions.delete(undefined);
+    host.manager = ctx?.sessionManager;
+    const st = notificationSession(pi);
+    st.activeRuns = 0;
+    if (st.runs.size) maybeFlushNotifications(pi, st);
+  });
+  pi.on("agent_start", (_event, ctx) => {
+    notificationSession(pi, ctx).activeRuns += 1;
+  });
+  pi.on("agent_settled", (_event, ctx) => {
+    const st = notificationSession(pi, ctx);
     if (st.activeRuns > 0) st.activeRuns -= 1;
-    maybeFlushNotifications(pi);
+    maybeFlushNotifications(pi, st);
   });
   // Busy-tier commit point: fires when a turn's tool execution finishes on
   // this host — before the loop drains steering for the next LLM call, so the
   // sent steering message is injected at exactly that call. Inert on hosts
   // that lack the event (registration stays a harmless no-op then; their
   // pending set waits for the idle tier instead).
-  pi.on("turn_end", () => commitAtTurnEnd(pi, st));
+  pi.on("turn_end", (_event, ctx) => {
+    if (!host.closed) commitAtTurnEnd(pi, notificationSession(pi, ctx));
+  });
 }
 
 /** Schedule the idle-tier flush on the next macrotask if THIS host is idle.
  *  Deferred (setTimeout 0) so the sendUserMessage-driven turn starts only after
  *  the settling finally has fully unwound, avoiding two overlapping agent runs.
- *  At most one flush is ever pending per host, so same-tick finishes coalesce
+ *  At most one flush is pending per session, so same-tick finishes coalesce
  *  into one. No-op while the host is busy: the `turn_end` handler commits at
  *  the next turn boundary instead. */
-function maybeFlushNotifications(pi: ExtensionAPI): void {
-  const st = hostNotificationState(pi);
-  if (st.activeRuns > 0) return;
+function maybeFlushNotifications(pi: ExtensionAPI, st: NotificationSession): void {
+  if (st.activeRuns > 0 || !isCurrentSession(pi, st)) return;
   if (st.flushScheduled) return;
   st.flushScheduled = true;
   const t = setTimeout(() => {
     st.flushScheduled = false;
-    flushHostNotifications(pi);
+    if (st.activeRuns === 0 && isCurrentSession(pi, st)) flushHostNotifications(pi, st);
   }, 0);
   t.unref?.();
 }
@@ -1006,10 +1026,18 @@ function maybeFlushNotifications(pi: ExtensionAPI): void {
  *  entry stays REVOCABLE until the next `turn_end` boundary re-checks it; when
  *  the host is idle an immediate deferred flush is armed (idle tier). */
 export function scheduleRunNotification(pi: ExtensionAPI, run: DelegateRun): void {
-  const st = hostNotificationState(pi);
+  let st = runSessions.get(run);
+  if (!st) {
+    // Direct callers may queue a terminal run without launching via the tool.
+    const host = hostNotificationState(pi);
+    st = host.manager && run.sourceSessionId !== undefined
+      ? sessionFor(host, run.sourceSessionId)
+      : notificationSession(pi);
+    registerRun(st, run);
+  }
   if (!st.queue.includes(run)) st.queue.push(run);
   run.notifyQueued = true;
-  maybeFlushNotifications(pi);
+  maybeFlushNotifications(pi, st);
 }
 
 /** Busy-tier commit: fires at each `turn_end` of this host — the moment a
@@ -1025,7 +1053,7 @@ export function scheduleRunNotification(pi: ExtensionAPI, run: DelegateRun): voi
  *  another way (waiter/consumed/read-after-finish suppression). If the send
  *  fails, the batch stays scheduled for the next boundary (retry at the next
  *  turn_end or the idle flush). */
-function commitAtTurnEnd(pi: ExtensionAPI, st: HostNotificationState): void {
+function commitAtTurnEnd(pi: ExtensionAPI, st: NotificationSession): void {
   if (st.queue.length === 0) return;
   const deliverable: DelegateRun[] = [];
   for (const r of st.queue) {
@@ -1049,6 +1077,7 @@ function commitAtTurnEnd(pi: ExtensionAPI, st: HostNotificationState): void {
   if (deliverable.length === 1) {
     const r = deliverable[0]!;
     const built = buildInjectText(
+      st,
       r.agent, r.runId, r.task, r.status,
       r.result?.code ?? null, r.result?.file ?? "", r.timedOut,
       r.usage, mode, r.usageReported,
@@ -1086,7 +1115,7 @@ function commitAtTurnEnd(pi: ExtensionAPI, st: HostNotificationState): void {
   logInfo("delegate", { event: "notify-turn-end-commit", count: deliverable.length, failed: deliverable.filter((r) => r.status === "failed").length, sent });
 }
 
-/** Idle-tier delivery: every undelivered terminal run of ONE host (queued +
+/** Idle-tier delivery: every undelivered terminal run of ONE session (queued +
  *  any earlier lost ones) as a single injected message. Called with no argument
  *  (tests/embedders) to flush every known host. Runs that gained a waiter or
  *  were consumed while queued are skipped — their result is owned by the
@@ -1097,8 +1126,8 @@ export function flushDelegateNotifications(target?: ExtensionAPI): void {
   for (const h of hosts) flushHostNotifications(h);
 }
 
-function flushHostNotifications(pi: ExtensionAPI): void {
-  const st = hostNotificationState(pi);
+function flushHostNotifications(pi: ExtensionAPI, st = notificationSession(pi)): void {
+  if (hostNotificationState(pi).closed) return;
   const queued = new Set(st.queue.splice(0));
   for (const r of queued) r.notifyQueued = false;
   const owned = (r: DelegateRun): boolean => {
@@ -1123,7 +1152,7 @@ function flushHostNotifications(pi: ExtensionAPI): void {
       deliverable.push(r);
     }
   }
-  for (const r of findUndeliveredRuns(Array.from(runs.values()))) {
+  for (const r of findUndeliveredRuns(Array.from(st.runs.values()))) {
     if (!seen.has(r)) {
       seen.add(r);
       deliverable.push(r);
@@ -1136,6 +1165,7 @@ function flushHostNotifications(pi: ExtensionAPI): void {
   if (deliverable.length === 1) {
     const r = deliverable[0]!;
     const built = buildInjectText(
+      st,
       r.agent, r.runId, r.task, r.status,
       r.result?.code ?? null, r.result?.file ?? "", r.timedOut,
       r.usage, mode, r.usageReported,
@@ -1196,7 +1226,7 @@ function buildBatchText(deliverable: DelegateRun[], mode: "merged" | "separate",
 }
 
 function buildBatchTrailer(batch: DelegateRun[], anyFailed: boolean, mode: "merged" | "separate"): string {
-  const remaining = Array.from(runs.values()).filter((r) => (r.status === "running" || r.status === "queued")).length;
+  const remaining = remainingRuns(runSessions.get(batch[0]!));
   const remainingLine = remaining > 0
     ? `${remaining} delegate${remaining === 1 ? " is" : "s are"} still running; keep doing other work and their notifications will arrive as they finish.`
     : "No delegates are currently running.";
@@ -1223,10 +1253,12 @@ function buildBatchTrailer(batch: DelegateRun[], anyFailed: boolean, mode: "merg
 
 /** Attach the recovery notice (if any) to a delegate tool result, so a lost
  *  notification resurfaces at the next delegate interaction. */
-function withUndeliveredNotice<T>(result: AgentToolResult<T>): AgentToolResult<T> {
-  const notice = undeliveredNotice();
+function withUndeliveredNotice<T>(pi: ExtensionAPI, session: NotificationSession, result: AgentToolResult<T>): AgentToolResult<T> {
   const first = result.content[0];
-  if (notice && first && first.type === "text") first.text = `${notice}\n\n${first.text}`;
+  if (first?.type === "text" && isCurrentSession(pi, session)) {
+    const notice = undeliveredNoticeFrom(Array.from(session.runs.values()));
+    if (notice) first.text = `${notice}\n\n${first.text}`;
+  }
   return result;
 }
 
@@ -1299,8 +1331,8 @@ export function buildCancelResult(
 }
 
 export function makeDelegateWaitTool(pi: ExtensionAPI): ToolDefinition<typeof WaitParams, DelegateRenderMeta> {
-  const exec = async (args: { runId: string; timeout?: number }, signal?: AbortSignal): Promise<AgentToolResult<DelegateRenderMeta>> => {
-    const run = runs.get(args.runId);
+  const exec = async (session: NotificationSession, args: { runId: string; timeout?: number }, signal?: AbortSignal): Promise<AgentToolResult<DelegateRenderMeta>> => {
+    const run = session.runs.get(args.runId);
     if (!run) {
       return { details: { kind: "delegate" }, content: [{ type: "text" as const, text: `No delegate run with runId \`${args.runId}\`. It may have already been reported or never existed.` }] };
     }
@@ -1310,7 +1342,7 @@ export function makeDelegateWaitTool(pi: ExtensionAPI): ToolDefinition<typeof Wa
     if (run.status === "cancelled") {
       run.consumed = true;
       const file = run.result?.file || join(OUT_DIR, `${args.runId}.out`);
-      const res = buildWaitResult(run, `Delegate \`${args.runId}\` was cancelled. ${cancelledFileNote(args.runId, file)}${remainingLineForWait(args.runId)}`, displayMode);
+      const res = buildWaitResult(run, `Delegate \`${args.runId}\` was cancelled. ${cancelledFileNote(args.runId, file)}${remainingLineForWait(run)}`, displayMode);
       emitInlineUsageNote(pi, run, displayMode);
       return res;
     }
@@ -1319,7 +1351,7 @@ export function makeDelegateWaitTool(pi: ExtensionAPI): ToolDefinition<typeof Wa
       // its result as a system notification (it fired before this wait was
       // called), don't re-deliver the full payload — point at the file
       // instead, so the model never sees the same result twice.
-      const dedup = injectedWaitMessage(run, args.runId, remainingLineForWait(args.runId));
+      const dedup = injectedWaitMessage(run, args.runId, remainingLineForWait(run));
       if (dedup) {
         run.consumed = true;
         return buildWaitResult(run, dedup, displayMode);
@@ -1365,7 +1397,7 @@ export function makeDelegateWaitTool(pi: ExtensionAPI): ToolDefinition<typeof Wa
           // usage (if any) is accumulated per displayMode like the early-return
           // path.
           const file = run.result?.file || join(OUT_DIR, `${run.runId}.out`);
-          const res = buildWaitResult(run, `Delegate \`${run.runId}\` was cancelled. ${cancelledFileNote(run.runId, file)}${remainingLineForWait(run.runId)}`, displayMode);
+          const res = buildWaitResult(run, `Delegate \`${run.runId}\` was cancelled. ${cancelledFileNote(run.runId, file)}${remainingLineForWait(run)}`, displayMode);
           emitInlineUsageNote(pi, run, displayMode);
           finish(res);
           return;
@@ -1395,16 +1427,17 @@ export function makeDelegateWaitTool(pi: ExtensionAPI): ToolDefinition<typeof Wa
     renderShell: "self",
     renderCall: (args, theme) => renderDelegateCall({ task: args.runId }, theme),
     renderResult: (result, options, theme, ctx) => renderDelegateResult(result, options, theme, ctx),
-    async execute(_toolCallId, params, signal): Promise<AgentToolResult<DelegateRenderMeta>> {
-      return withUndeliveredNotice(await exec(params as { runId: string; timeout?: number }, signal));
+    async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<AgentToolResult<DelegateRenderMeta>> {
+      const session = notificationSession(pi, ctx);
+      return withUndeliveredNotice(pi, session, await exec(session, params, signal));
     },
   };
 }
 
 export function makeDelegateCancelTool(pi: ExtensionAPI): ToolDefinition<typeof CancelParams, DelegateRenderMeta> {
-  const exec = async (params: Static<typeof CancelParams>): Promise<AgentToolResult<DelegateRenderMeta>> => {
+  const exec = async (session: NotificationSession, params: Static<typeof CancelParams>): Promise<AgentToolResult<DelegateRenderMeta>> => {
     const { runId } = params;
-    const run = runs.get(runId);
+    const run = session.runs.get(runId);
     if (!run) {
       return { details: { kind: "delegate" }, content: [{ type: "text", text: `Unknown runId "${runId}".` }] };
     }
@@ -1445,8 +1478,9 @@ export function makeDelegateCancelTool(pi: ExtensionAPI): ToolDefinition<typeof 
     renderShell: "self",
     renderCall: (args, theme) => renderDelegateCall({ task: args.runId }, theme),
     renderResult: (result, options, theme, ctx) => renderDelegateResult(result, options, theme, ctx),
-    async execute(toolCallId, params): Promise<AgentToolResult<DelegateRenderMeta>> {
-      return withUndeliveredNotice(await exec(params as Static<typeof CancelParams>));
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<DelegateRenderMeta>> {
+      const session = notificationSession(pi, ctx);
+      return withUndeliveredNotice(pi, session, await exec(session, params));
     },
   };
 }
@@ -1475,9 +1509,9 @@ function spawnDelegateChild(opts: {
 
 /** Host session id for launch provenance; best-effort (undefined when the host
  *  exposes no session id or the call throws) so capture never breaks a launch. */
-function safeSourceSessionId(ctx: ExtensionContext): string | undefined {
+function safeSourceSessionId(manager?: ExtensionContext["sessionManager"]): string | undefined {
   try {
-    return ctx.sessionManager?.getSessionId?.();
+    return manager?.getSessionId?.();
   } catch {
     return undefined;
   }
@@ -1485,6 +1519,7 @@ function safeSourceSessionId(ctx: ExtensionContext): string | undefined {
 
 async function runDelegate(
   pi: ExtensionAPI,
+  session: NotificationSession,
   args: DelegateArgs,
   ctx: ExtensionContext,
   signal: AbortSignal | undefined,
@@ -1565,8 +1600,9 @@ async function runDelegate(
       status: "queued",
       resumedFrom: args.resumeFrom,
       originToolCallId,
-      sourceSessionId: safeSourceSessionId(ctx),
+      sourceSessionId: session.id,
     };
+    registerRun(session, run);
     runs.set(runId, run);
     delegateStatusWidget.poke();
 
@@ -2179,6 +2215,7 @@ function suppressIfReadNow(run: DelegateRun): void {
  *  the FAILED/completed decision; the raw code is diagnostic display only
  *  ("exit ?"), so the notification can never disagree with run.status. */
 function buildInjectText(
+  session: NotificationSession,
   agent: string,
   runId: string,
   task: string,
@@ -2200,7 +2237,7 @@ function buildInjectText(
   // the 2nd to return → "3 still running" → the model knows to keep waiting).
   // The current run is already non-running (status flipped just before this),
   // so counting in-flight runs (running or queued) gives exactly the remaining ones.
-  const remaining = Array.from(runs.values()).filter((r) => (r.status === "running" || r.status === "queued")).length;
+  const remaining = remainingRuns(session);
   const remainingLine =
     remaining > 0
       ? ` ${remaining} delegate${remaining === 1 ? " is" : "s are"} still running; keep doing other work and their notifications will arrive as they finish.`
@@ -2212,7 +2249,7 @@ function buildInjectText(
     ? "This delegate did NOT complete its task — its result is missing from your work. Read the error excerpt (and the result file if present), then decide whether to re-dispatch the task before wrapping up. This is an automated system notification, NOT a user message."
     : "This is an automated system notification, NOT a user message. Read the result file if you need the details, then continue your original task; do not treat this as a new user request. It ends no task and grants no new scope — if your objective is still open, resume it from your recorded progress.";
   const header = `[acp_delegate ${statusLabel}] **${agent}** (runId \`${runId}\`, ${exitLabel(code, signal)})${timeoutNote}${remainingLine}${usageNote} ${closing}`;
-  const { text: recoveryText, covered } = buildRecoveryNotice(Array.from(runs.values()), runId);
+  const { text: recoveryText, covered } = buildRecoveryNotice(Array.from(session.runs.values()), runId);
   const text = formatPayload(header, file, task, failed ? body : undefined, failed ? activityFile : undefined) + (recoveryText ? `\n\n${recoveryText}` : "");
   return { text, covered };
 }
@@ -2276,9 +2313,11 @@ export function injectResult(
     logWarn("delegate", { event: "inject-skipped", runId, reason: "no send channel available" });
     return false;
   }
-  const { text, covered } = buildInjectText(agent, runId, task, status, code, file, timedOut, usage, mode, usageAlreadyReported, body, activityFile, signal);
+  const session = notificationSession(pi);
+  if (hostNotificationState(pi).closed) return false;
+  const { text, covered } = buildInjectText(session, agent, runId, task, status, code, file, timedOut, usage, mode, usageAlreadyReported, body, activityFile, signal);
   // Envelope lists the primary run plus any recovery runs folded into the text.
-  const primary = runs.get(runId);
+  const primary = session.runs.get(runId);
   const represented = primary ? [primary, ...covered] : covered;
   const sent = sendDelegateNotification(pi, text, buildNotificationDetails("terminal", represented), "inject-result");
   // Commit the recovery marking only on success: a failed send leaves the covered
@@ -2300,6 +2339,8 @@ export function injectResult(
 export function emitInlineUsageNote(pi: ExtensionAPI, run: DelegateRun, mode: "merged" | "separate"): void {
   if (mode !== "separate") return;
   if (run.injected || run.usageNoted) return;
+  const session = runSessions.get(run);
+  if (session && !isCurrentSession(pi, session)) return;
   const block = renderDelegateUsageNote(undefined, "separate", true);
   if (!block.trim()) return;
   const label = run.status === "failed" ? "FAILED ⚠️" : run.status === "cancelled" ? "cancelled" : "completed";

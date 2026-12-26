@@ -12,6 +12,10 @@ import type { BiliMessage } from "acp-kernel/wire";
 
 export const MSG_IDS_BODY_FIELD = "biliMsgIds";
 
+// Internal only. All four envelope lanes pass the same array to the pin,
+// including those that route it through the full-list body field.
+export const APPEND_PREFIX_ELEMENTS = Symbol("appendPrefixElements");
+
 // #4316 layer 3 (PR 2/3): the plugin lane rides the server-owned ledger
 // seqs next to the ids (same parallel-array transport, same lifecycle:
 // stripped before the upstream, validated strictly, degraded to unstamped

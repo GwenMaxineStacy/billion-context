@@ -1105,7 +1105,16 @@ export async function prepareResponses(
     const rebuilt: ResponsesRequestBody = { ...parsed, input: rebuiltInput, tools: toolsOut };
     warnResponsesReasoningPairs(Array.isArray(rebuiltInput) ? rebuiltInput : [], log, sessionId);
     if (!isCompactionTrigger) {
-        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", { systemText: responsesDevContent ?? (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", {
+            systemText: responsesDevContent ?? (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages,
+            lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource,
+            lastInputTokensOrigin: session.stats.lastInputTokensOrigin, lastInputTokensModel: session.stats.lastInputTokensModel, model: modelIdOf(parsed),
+            nativeWindow, headroomWindow: config.modelContextLimit,
+            imageTokens: imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin),
+            kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin,
+            origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata),
+            knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed))
+        }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     }
     // Route with the upstream THIS request goes to — session.meta.upstreamOrigin
     // is first-wins and would keep injecting pck toward a relay we switched
@@ -1295,10 +1304,12 @@ export function prepareResponsesCompact(
     // mutation as a side effect of a compact that will not be intercepted).
     // #3686: host policy, not wire profile — declared plugin hosts are exempt.
     const compactMode = codexCompactMode();
+    if (!codexCompactIntercepts(compactMode) || !isCodexHost(req.headers) || !Array.isArray(parsed.input)) {
+        return base;
+    }
     const gatePre = codexCompactGatePre(session, config.modelContextLimit);
     const takeoverWithoutBlocks = compactMode === "takeover" && !session.state.blocks.some((b) => b.active);
-    if (!codexCompactIntercepts(compactMode) || !isCodexHost(req.headers) || !Array.isArray(parsed.input)
-        || (!gatePre && !takeoverWithoutBlocks && !codexTakeoverArmed)) {
+    if (!gatePre && !takeoverWithoutBlocks && !codexTakeoverArmed) {
         return base;
     }
     // The state commit below is all-or-nothing: every non-forge path restores

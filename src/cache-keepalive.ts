@@ -252,11 +252,6 @@ export function keepaliveStatusFor(sessionId: string): KeepaliveStatus | undefin
 
 function armInternal(inp: KeepaliveArmInput): void {
     if (inp.protocol !== "anthropic" || inp.reqMethod !== "POST" || inp.sidePassthrough || inp.resignLane) return;
-    if (typeof inp.wireBody !== "string" || inp.wireBody.length === 0) return;
-    if (inp.wireBody.length > MAX_SNAPSHOT_BYTES) {
-        loggerLog("warn", `[${inp.sessionId}] [keepalive] snapshot skipped: body ${inp.wireBody.length} bytes exceeds ${MAX_SNAPSHOT_BYTES} cap`);
-        return;
-    }
     // Fast path while the feature is off everywhere: decide WITHOUT parsing
     // the (potentially multi-MiB) body. A per-model tier may still enable it,
     // so only skip when no route declares one.
@@ -265,6 +260,18 @@ function armInternal(inp: KeepaliveArmInput): void {
         return;
     }
 
+    const credFp = credentialFingerprint(inp.headers);
+    let prev = registry.get(inp.sessionId);
+    if (prev && prev.credFp !== credFp) {
+        disarm(inp.sessionId, "credential-rotated");
+        prev = undefined;
+    }
+    if (typeof inp.wireBody !== "string" || inp.wireBody.length === 0) return;
+    const bodyBytes = Buffer.byteLength(inp.wireBody);
+    if (bodyBytes > MAX_SNAPSHOT_BYTES) {
+        loggerLog("warn", `[${inp.sessionId}] [keepalive] snapshot skipped: body ${bodyBytes} bytes exceeds ${MAX_SNAPSHOT_BYTES} cap`);
+        return;
+    }
     let parsed: unknown;
     try {
         parsed = JSON.parse(inp.wireBody);
@@ -290,11 +297,6 @@ function armInternal(inp: KeepaliveArmInput): void {
     }
 
     const now = clock();
-    const credFp = credentialFingerprint(inp.headers);
-    const prev = registry.get(inp.sessionId);
-    // Credential rotated since the snapshot (#2131): the old body was signed
-    // for another key — drop it before deciding about the new one.
-    if (prev && prev.credFp !== credFp) disarm(inp.sessionId, "credential-rotated");
 
     const breakpointTier = detectKeepaliveTier(parsed);
     let cadenceMs: number;
@@ -350,7 +352,7 @@ function armInternal(inp: KeepaliveArmInput): void {
     entry.timerId = scheduleFn(() => {
         void firePing(entry);
     }, entry.cadenceMs);
-    loggerLog("info", `[${entry.sessionId}] [keepalive] armed tier=${tierLabel} cadence=${Math.round(entry.cadenceMs / 1000)}s body=${Math.ceil(entry.body.length / 1024)}KiB`);
+    loggerLog("info", `[${entry.sessionId}] [keepalive] armed tier=${tierLabel} cadence=${Math.round(entry.cadenceMs / 1000)}s body=${Math.ceil(bodyBytes / 1024)}KiB`);
 }
 
 async function firePing(entry: KeepaliveEntry): Promise<void> {

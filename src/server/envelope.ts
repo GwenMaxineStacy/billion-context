@@ -62,7 +62,7 @@
 
 import type { BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "../logger.js";
-import { validateMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { APPEND_PREFIX_ELEMENTS, validateMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { getStore } from "../persist.js";
@@ -482,7 +482,12 @@ export function envelopePinHandoff(
     } else if (env.ids.length > elCount) {
         reject(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) > ${elCount} wire element(s)`);
     }
-    return { incomingTailIds: [env.anchorId!, ...env.ids] };
+    // The splice proved this cut. For a full-body client the pin also checks
+    // the inferred cut against the live anchor before using it.
+    const incomingTailIds = Object.assign([env.anchorId!, ...env.ids], {
+        [APPEND_PREFIX_ELEMENTS]: prefixEls ?? elCount - env.ids.length,
+    });
+    return { incomingTailIds };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

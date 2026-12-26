@@ -1,3 +1,4 @@
+import { ToolExchanges } from "./tool-pairs.js";
 /**
  * Recommendation engine — compression protection + recommendation.
  *
@@ -170,6 +171,7 @@ export function computeProtectedRefs(
       const ref = m.id ? state.messageRefs.byRaw[m.id] : undefined;
       if (ref && ref !== "BLOCKED") msgByRef.set(ref, m);
     }
+    const exchanges = new ToolExchanges(messages);
     const callRefByToolCallId = new Map<string, string>();
     const resultRefByToolCallId = new Map<string, string>();
     for (const m of messages) {
@@ -177,17 +179,17 @@ export function computeProtectedRefs(
       if (isSyntheticOrPruned(m, covered)) continue;
       const ref = state.messageRefs.byRaw[m.id];
       if (!ref || ref === "BLOCKED") continue;
-      if (m.contentType === "tool-call") callRefByToolCallId.set(m.toolCallId, ref);
-      else if (m.contentType === "tool-result") resultRefByToolCallId.set(m.toolCallId, ref);
+      if (m.contentType === "tool-call") callRefByToolCallId.set(exchanges.key(m), ref);
+      else if (m.contentType === "tool-result") resultRefByToolCallId.set(exchanges.key(m), ref);
     }
     for (const ref of [...result]) {
       const m = msgByRef.get(ref);
       if (!m || typeof m.toolCallId !== "string") continue;
       if (m.contentType === "tool-call") {
-        const r = resultRefByToolCallId.get(m.toolCallId);
+        const r = resultRefByToolCallId.get(exchanges.key(m));
         if (r) result.add(r);
       } else if (m.contentType === "tool-result") {
-        const c = callRefByToolCallId.get(m.toolCallId);
+        const c = callRefByToolCallId.get(exchanges.key(m));
         if (c) result.add(c);
       }
     }
@@ -302,11 +304,11 @@ export function buildCompressibleRanges(
 
   // Pairing: a tool-result may carry only toolCallId (no toolName). Collect the
   // callIds of protected tool-calls first, then protect matching results too.
-  const protectedCallIds = collectProtectedToolCallIds(messages, config);
   // #4289: failed compress exchanges (zero ranges applied) must be advertised
   // as compressible like ordinary messages — without this set their call half
   // stays "protected" here while assignRefs already gave it a foldable ref.
   const failedCompressCallIds = collectFailedCompressCallIds(messages, config);
+  const protectedCallIds = collectProtectedToolCallIds(messages, config, failedCompressCallIds);
   // Latest-only protected calls: their results are covered by the pairing
   // union; the calls themselves need the explicit check below (pairing only
   // matches tool-results).

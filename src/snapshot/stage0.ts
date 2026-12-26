@@ -37,7 +37,7 @@
 import type { BiliMessage } from "acp-kernel/wire";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
-import { applyMsgIdPin, applyWireMsgIdPin, SIBMARK, elementOfCore, renderCoreId, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { APPEND_PREFIX_ELEMENTS, applyMsgIdPin, applyWireMsgIdPin, SIBMARK, elementOfCore, renderCoreId, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
 import { checkR3Identity, FoundationRejectError, r3FaultTracker } from "./plane.js";
@@ -114,6 +114,14 @@ export interface Stage0Result {
     pinMode: "full" | "incremental" | null;
 }
 
+export function classifyMsgIdList(msgs: BiliMessage[], ids: string[] | null) {
+    const groups = wirePinGroups(msgs);
+    const wireG = groups?.split ? groups : null;
+    const fullForm = ids !== null && (ids.length === msgs.length || ids.length === wireG?.size);
+    const bodyTail = ids !== null && !fullForm && ids.length > 0 ? ids : null;
+    return { wireG, fullForm, bodyTail, incremental: featureEnabled("pluginMsgIdIncremental") };
+}
+
 export function runStage0(opts: Stage0Input): Stage0Result {
     const { sessionId, lane, msgs, incomingMsgIds, incomingSeqs, incomingTailIds, pluginMode, log } = opts;
     // Identity consolidation (discussions/7591): the lane-supplied
@@ -146,16 +154,11 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // unambiguous by construction: every host that CAN'T prove the split
     // only ever emits the per-core length, so a declared length that
     // matches the group count (not the core count) IS the wire form.
-    const wireG = (() => {
-        const g = wirePinGroups(msgs);
-        return g !== null && g.split ? g : null;
-    })();
-    const fullForm = declaredIds !== null && (declaredIds.length === msgs.length || (wireG !== null && declaredIds.length === wireG.size));
-    const bodyTail = declaredIds !== null && !fullForm && declaredIds.length > 0 ? declaredIds : null;
+    const { wireG, fullForm, bodyTail, incremental } = classifyMsgIdList(msgs, declaredIds);
     // #7064 §8: the incremental pin is its OWN rollout on top of the lane's
     // (the full-list pin below is untouched). Off = byte-identical to
     // pre-§8 behavior.
-    const incrementalOn = rollout && pluginMode && featureEnabled("pluginMsgIdIncremental");
+    const incrementalOn = rollout && pluginMode && incremental;
     // M1: the arm rides the SAME rollout as the pin — under the default
     // (rollout off) the whole 2×2 path is unreachable, so R3 is not dead
     // code waiting for a rollout that never arms it. #7064 D3: the
@@ -174,6 +177,28 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     if (armed0 && !armed) {
         log("debug", `[${sessionId}] [2x2:${lane}] sid is R3-latched — legacy path this turn`);
     }
+    const rejectPin = (v: { ok: false; reason: string }, width: number): void => {
+        if (checkR3Identity(armed, width, v)) {
+            log("warn", `[${sessionId}] [msgid] ${lane}-wire pin rejected (${v.reason}) — falling back to content-derived ids (#4491/#5825)`);
+            return;
+        }
+        if (convBound()) {
+            log("warn", `[${sessionId}] [msgid] ${lane}-wire pin rejected (${v.reason}) — conversation-bound sid skips the R3 fault, content-derived ids this turn`);
+            return;
+        }
+        const { latched } = r3FaultTracker.recordFault(sessionId);
+        if (latched) {
+            armed = false;
+            try {
+                getStore()?.snapR3Latch(sessionId);
+            } catch { /* the in-memory latch already fires; persistence is best-effort */ }
+            log("error", `[${sessionId}] [2x2:${lane}] R3 identity fault ×3 in window (${v.reason}) — sid latched to the legacy path (persisted)`);
+        } else {
+            const strike = r3FaultTracker.strikes(sessionId);
+            log("warn", `[${sessionId}] [2x2:${lane}] R3 identity fault — strike ${strike}/${r3FaultTracker.strikeCap} in window (${v.reason}) — 400 sent; the sid latches to the legacy path after ${r3FaultTracker.strikeCap - strike} more`);
+            throw new FoundationRejectError(`inbound msgid envelope failed validation (${v.reason})`);
+        }
+    };
     let pinned: BiliMessage[] | null = null;
     // #7064 §8: the pin-mode signal (see Stage0Result.pinMode). Set wherever
     // EITHER declared form arrives; the full form ALWAYS wins when present
@@ -189,56 +214,20 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     if (pluginMode && declaredIds !== null) {
         if (rollout) {
             if (fullForm) {
-            // Wire form when the declared length is the GROUP count (a split
-            // group guarantees group count < core count, so the two modes
-            // never overlap); per-core form byte-identical to before.
-            const wireHit = wireG !== null && declaredIds.length !== msgs.length;
-            const v = wireHit
-                ? validateWireMsgIds(declaredIds, wireG!)
-                : validateMsgIds(declaredIds, msgs.length);
-            if (v.ok) {
-                pinned = wireHit
-                    ? applyWireMsgIdPin(msgs, wireG!, v.ids)
-                    : applyMsgIdPin(msgs, v.ids);
-            } else if (armed) {
-                // #7064 D2: conversation-bound sids never take the R3 fault
-                // path — the host conversation identity IS the identity and
-                // the cursor is bookkeeping; a short/missing msgid array
-                // degrades to content-derived ids (the log below) instead of
-                // 400/latch.
-                if (convBound()) {
-                    log("warn", `[${sessionId}] [msgid] ${lane}-wire pin rejected (${v.reason}) — conversation-bound sid skips the R3 fault, content-derived ids this turn`);
-                } else if (!checkR3Identity(true, msgs.length, Array.isArray(incomingMsgIds) ? (incomingMsgIds as string[]) : null)) {
-                    // R3: a cohort host that DECLARED the dual-channel but
-                    // did not collect every element → hard 400 BEFORE any
-                    // kernel side effect; the fault feeds the breaker
-                    // (10-minute window, 3 strikes → the sid latches to the
-                    // legacy path, PERSISTED across restarts (M3), instead
-                    // of bricking the session on a misbehaving host).
-                    const { latched } = r3FaultTracker.recordFault(sessionId);
-                    if (latched) {
-                        armed = false;
-                        try {
-                            getStore()?.snapR3Latch(sessionId);
-                        } catch { /* the in-memory latch already fires; persistence is best-effort */ }
-                        log("error", `[${sessionId}] [2x2:${lane}] R3 identity fault ×3 in window (${v.reason}) — sid latched to the legacy path (persisted)`);
-                    } else {
-                        // The pre-latch strikes are otherwise SILENT — the
-                        // 400 funnel (server.ts) does not log — so surface
-                        // the progress toward the latch with the identity
-                        // verdict: an operator needs to see a miscounting
-                        // host BEFORE its sid latches to the legacy path
-                        // for good (persisted across restarts).
-                        const strike = r3FaultTracker.strikes(sessionId);
-                        log("warn", `[${sessionId}] [2x2:${lane}] R3 identity fault — strike ${strike}/${r3FaultTracker.strikeCap} in window (${v.reason}) — 400 sent; the sid latches to the legacy path after ${r3FaultTracker.strikeCap - strike} more`);
-                        throw new FoundationRejectError(`inbound msgid envelope failed validation (${v.reason})`);
-                    }
+                // Wire form when the declared length is the GROUP count (a split
+                // group guarantees group count < core count, so the two modes
+                // never overlap); per-core form byte-identical to before.
+                const wireHit = wireG !== null && declaredIds.length !== msgs.length;
+                const v = wireHit
+                    ? validateWireMsgIds(declaredIds, wireG!)
+                    : validateMsgIds(declaredIds, msgs.length);
+                if (v.ok) {
+                    pinned = wireHit
+                        ? applyWireMsgIdPin(msgs, wireG!, v.ids)
+                        : applyMsgIdPin(msgs, v.ids);
                 } else {
-                    log("warn", `[${sessionId}] [msgid] ${lane}-wire pin rejected (${v.reason}) — falling back to content-derived ids (#4491/#5825)`);
+                    rejectPin(v, declaredIds.length);
                 }
-            } else {
-                log("warn", `[${sessionId}] [msgid] ${lane}-wire pin rejected (${v.reason}) — falling back to content-derived ids (#4491/#5825)`);
-            }
             } else {
                 // TAIL form on the declared channel (responses / anthropic
                 // steady state, or the openai body field carrying the tail):
@@ -274,25 +263,8 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                     const v = validateMsgIds(bodyTail, bodyTail.length);
                     if (v.ok) {
                         log("warn", `[${sessionId}] [msgid] ${lane}-wire tail form on an empty ledger — nothing to anchor against: the turn runs without the pin, the response asks for the full list (#7574)`);
-                    } else if (armed) {
-                        if (convBound()) {
-                            log("warn", `[${sessionId}] [msgid] ${lane}-wire pin rejected (${v.reason}) — conversation-bound sid skips the R3 fault, content-derived ids this turn`);
-                        } else if (!checkR3Identity(true, msgs.length, bodyTail)) {
-                            const { latched } = r3FaultTracker.recordFault(sessionId);
-                            if (latched) {
-                                armed = false;
-                                try {
-                                    getStore()?.snapR3Latch(sessionId);
-                                } catch { /* best-effort */ }
-                                log("error", `[${sessionId}] [2x2:${lane}] R3 identity fault ×3 in window (${v.reason}) — sid latched to the legacy path (persisted)`);
-                            } else {
-                                const strike = r3FaultTracker.strikes(sessionId);
-                                log("warn", `[${sessionId}] [2x2:${lane}] R3 identity fault — strike ${strike}/${r3FaultTracker.strikeCap} in window (${v.reason}) — 400 sent; the sid latches to the legacy path after ${r3FaultTracker.strikeCap - strike} more`);
-                                throw new FoundationRejectError(`inbound msgid envelope failed validation (${v.reason})`);
-                            }
-                        } else {
-                            log("warn", `[${sessionId}] [msgid] ${lane}-wire pin rejected (${v.reason}) — falling back to content-derived ids (#4491/#5825)`);
-                        }
+                    } else {
+                        rejectPin(v, bodyTail.length);
                     }
                 } else {
                     const inc = incrementalOn && bodyTail !== null ? tryIncrementalPin(sessionId, lane, msgs, bodyTail, log, liveIds) : null;
@@ -430,7 +402,8 @@ export function tryIncrementalPin(
     // counts identically — the old math is recovered exactly.
     const ledgerEl = wireElementIds(liveIds);
     const C = ledgerEl.length;
-    const T = wirePinGroups(msgs)?.size ?? msgs.length;
+    const groups = wirePinGroups(msgs);
+    const T = groups?.size ?? msgs.length;
     const L = tailIds.length;
     if (C === 0) {
         log("debug", `[${sessionId}] [2x2:${lane}] incremental form on an empty ledger — full signal (bootstrap)`);
@@ -542,9 +515,19 @@ export function tryIncrementalPin(
     // The split path needs the prefix to re-split into the ledger's element
     // shape (same wire structure, same split) — otherwise the positional
     // restamp would cross element boundaries.
-    if (C0 > C) {
-        const prefix = wirePinGroups(msgs.slice(0, C0));
-        if (prefix === null || prefix.size !== C) {
+    if (C0 > C || groups?.split) {
+        let element = -1;
+        let previous: string | undefined;
+        for (let i = 0; i < C0; i++) {
+            const current = elementOfCore(liveIds[i]!).element;
+            if (current !== previous) element++;
+            previous = current;
+            if (!groups || msgs[i]!.wireIndex !== groups.min + element || current !== ledgerEl[element]) {
+                log("info", `[${sessionId}] [2x2:${lane}] incremental prefix boundary mismatch at core ${i} — full signal (reanchor next turn)`);
+                return null;
+            }
+        }
+        if (!groups || element + 1 !== C || msgs.slice(C0).some(m => m.wireIndex! < groups.min + C)) {
             log("info", `[${sessionId}] [2x2:${lane}] incremental prefix does not re-split into the ledger's element shape (ledger elements=${C}) — full signal (reanchor next turn)`);
             return null;
         }
@@ -633,7 +616,7 @@ function tryEgressPin(
     sessionId: string,
     lane: string,
     msgs: BiliMessage[],
-    tailIds: string[],
+    tailIds: string[] & { [APPEND_PREFIX_ELEMENTS]?: number },
     log: (level: string, msg: string) => void,
     liveIds: string[],
 ): BiliMessage[] {
@@ -688,6 +671,8 @@ function tryEgressPin(
     }
 
     // 3. Classify the client's list against the ledger.
+    const cut = tailIds[APPEND_PREFIX_ELEMENTS];
+    const append = cut !== undefined && cut > 0 && elRank.get(tailIds[0]!) === cut - 1;
     const matched: { j: number; p: number }[] = [];
     for (let j = 0; j < tailIds.length; j++) {
         const id = tailIds[j]!;
@@ -729,6 +714,9 @@ function tryEgressPin(
     const idFor = (k: number): string | undefined => {
         const el = viewEls[k]!;
         if (el.summary) return undefined; // fold summary keeps its content-derived id
+        // A live anchor can be in the middle of the old branch. Only the
+        // prefix through that anchor belongs to the ledger on this turn.
+        if (append) return k < cut ? elHostId.get(ledgerEls[k]!) : tailIds[1 + k - cut];
         if (anchored && k < ledgerEls.length) {
             return elHostId.get(ledgerEls[k]!) ?? undefined; // fold-summary rank → content-derived
         }

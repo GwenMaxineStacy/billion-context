@@ -451,3 +451,21 @@ test("#4307 unit shapes: refused receipts recognized as failed by both prefixes"
   assert.ok(!protectedIds.has("call-failed"), "failed compress call is not re-protected via pairing");
   assert.ok(protectedIds.has("call-ok"), "successful compress call stays in the protected set");
 });
+
+test("reused call ids never lend a failed receipt to another exchange", () => {
+  for (const tool of ["read", "compress"]) {
+    const messages = [
+      call("c1", "x", "{}", tool), result("r1", "x", "ok", tool),
+      call("c2", "x", "{}"), result("r2", "x", "[Compression FAILED: refused]"), user("tail"),
+    ];
+    const config = cfg({ protectedTools: ["read"] });
+    const { state } = createCore().processTurn({ messages, state: createInitialState(), config, tokenCount: 100 });
+    for (const id of ["c1", "r1"]) assert.equal(state.messageRefs.byRaw[id], BLOCKED_REF, id);
+    for (const id of ["c2", "r2"]) assert.match(state.messageRefs.byRaw[id]!, /^m\d+$/);
+    const fold = createCore().applyCompression({
+      messages, state, config,
+      ranges: [{ startRef: state.messageRefs.byRaw.c2!, endRef: state.messageRefs.byRaw.r2!, summary: validSummary }],
+    });
+    assert.deepEqual(fold.state.blocks[0]!.effectiveMessageIds, ["c2", "r2"]);
+  }
+});

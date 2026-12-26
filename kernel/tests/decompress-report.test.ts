@@ -1,3 +1,4 @@
+import { buildStoredPlaceholder } from "../src/ccr.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -299,9 +300,8 @@ test("collectBlockContent: full=true recurses to all original messages", () => {
   assert.ok(!result.text.includes("[Compressed"));
 });
 
-test("collectBlockContent: full=false with inactive nested child shows child's messages directly", () => {
-  // If the nested child is inactive (e.g. already decompressed), its messages
-  // are NOT considered covered and are shown in full — only ACTIVE children fold.
+test("collectBlockContent: full=false with explicitly expanded child shows child's messages directly", () => {
+  // Explicit expansion is distinct from consumption by a parent.
   const messages: CoreMessage[] = [
     { id: "m1", role: "user", contentType: "text", text: "hello" },
     { id: "m2", role: "assistant", contentType: "text", text: "world" },
@@ -313,6 +313,7 @@ test("collectBlockContent: full=false with inactive nested child shows child's m
         blockId: "b1",
         effectiveMessageIds: ["m1"],
         active: false,
+        expanded: true,
         summary: "inactive child",
       }),
       block({
@@ -355,4 +356,25 @@ test("collectBlockContent: empty block returns empty", () => {
   const result = collectBlockContent(state, state.blocks[0]!, []);
   assert.equal(result.count, 0);
   assert.equal(result.text, "");
+});
+
+test("partial originals cannot masquerade as either restore depth", () => {
+  const state = createInitialState();
+  const b = block({ effectiveMessageIds: ["a", "b"] });
+  const a: CoreMessage = { id: "a", role: "user", contentType: "text", text: "original" };
+  for (const full of [false, true]) {
+    assert.deepEqual(collectBlockContent(state, b, [a, a], { full }), { count: 0, text: "" });
+    assert.equal(collectBlockContent(state, b, [a, { ...a, id: "b" }], { full }).count, 2);
+  }
+});
+
+test("restore rejects own placeholders but preserves quoted foreign examples (#1456)", () => {
+  const state = createInitialState();
+  state.messageRefs = { byRaw: { r: "m00001" }, byRef: { m00001: "r" } };
+  const b = block({ effectiveMessageIds: ["r"] });
+  for (const ref of ["m00001", "m00002"]) {
+    const text = buildStoredPlaceholder({ ref, kind: "shell output", tokens: 5000, head: "preview", retrieveToolName: "acp_retrieve" });
+    const view = collectBlockContent(state, b, [{ id: "r", contentType: "tool-result", role: "tool", text }], { full: true });
+    assert.equal(view.count, ref === "m00001" ? 0 : 1);
+  }
 });

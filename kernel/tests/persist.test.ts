@@ -484,16 +484,24 @@ test("mergeCompressionState fills missing fields from a fresh state", () => {
   assert.equal(merged.nextBlockId, fresh.nextBlockId);
   assert.equal(merged.nextRunId, fresh.nextRunId);
   assert.deepEqual(merged.tokenSnapshot, fresh.tokenSnapshot);
+  assert.equal(merged.deadRefs, undefined);
+  assert.ok(!("timestampsHighWaterRefSeq" in merged));
 });
 
 test("mergeCompressionState keeps parsed values over defaults", () => {
   const parsed: CompressionState = {
     ...createInitialState(),
     nextBlockId: 41,
+    deadRefs: ["m00012"],
+    timestampsHighWaterRefSeq: 0,
+    suppressMintingOnce: true,
     stats: { tokensCompressed: 1234, compressionCount: 7 },
   };
   const merged = mergeCompressionState(parsed);
   assert.equal(merged.nextBlockId, 41);
+  assert.deepEqual(merged.deadRefs, ["m00012"]);
+  assert.equal(merged.timestampsHighWaterRefSeq, 0);
+  assert.ok(!("suppressMintingOnce" in merged));
   assert.deepEqual(merged.stats, {
     tokensCompressed: 1234,
     compressionCount: 7,

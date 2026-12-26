@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
-import { executeSearchContextTarget } from "../src/decompress-shared.ts";
-import { getSession, _resetSessionsForTest, type Session } from "../src/session.ts";
+import { executeSearchContextTarget, resolveDecompress } from "../src/decompress-shared.ts";
+import { ensureCanonicalId, getSession, _resetSessionsForTest, type Session } from "../src/session.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 
 const core = createCore({ countTokens: (text) => Math.ceil(text.length / 4) });
@@ -28,6 +28,30 @@ function folded(id: string, original: string): Session {
 test.beforeEach(() => { _resetSessionsForTest(); _setStoreForTest(new SessionStore({ enabled: false })); });
 test.afterEach(() => { _resetSessionsForTest(); _resetStoreForTest(); });
 
+function restore(child: Session, blockId: string, full = true) {
+    return resolveDecompress({ blockId, full }, { core, config, session: child, messages: [], log: () => {} });
+}
+
+function inheritedId(text: string): string {
+    const hit = /^(\S+) \((?:original text|T\d)/m.exec(text);
+    assert.ok(hit, text);
+    return hit[1]!;
+}
+
+test("canonical alias, current and real id all inherit the same original on a local miss", () => {
+    const parent = folded("alias-source", "archivealiasneedle");
+    const child = session("alias-child");
+    child.metadata.derivedFromSessionId = parent.id;
+    const query = "archivealiasneedle";
+    const expected = executeSearchContextTarget({ query }, core, child.id, child.state);
+    assert.match(expected.text, /in session alias-source/);
+    for (const conversation_id of [child.id, "Current", ensureCanonicalId(child)]) {
+        assert.deepEqual(executeSearchContextTarget({ query, conversation_id }, core, child.id, child.state), expected);
+    }
+    assert.equal(restore(child, inheritedId(expected.text)).text.split("\n")[1], query);
+    assert.equal(restore(child, parent.state.blocks[0]!.blockId).text.split("\n")[1], query);
+});
+
 test("a derived child can find text retained only in its parent's folded originals", () => {
     const parent = folded("original-parent", "The deployment codename is zephyronlyarchive.");
     const child = session("original-child");
@@ -35,6 +59,7 @@ test("a derived child can find text retained only in its parent's folded origina
     const before = JSON.stringify({ state: parent.state, contents: [...parent.blockContents] });
     const direct = executeSearchContextTarget({ query: "zephyronlyarchive", conversation_id: parent.id }, core, child.id, child.state);
     assert.match(direct.text, /Original-text hit\(s\)/);
+    assert.doesNotMatch(direct.text, /decompress\(\{|decompress the block|restores it/);
     const inherited = executeSearchContextTarget({ query: "zephyronlyarchive" }, core, child.id, child.state);
     assert.match(inherited.text, /Original-text hit\(s\)/);
     assert.match(inherited.text, /in session original-parent/);
@@ -51,6 +76,50 @@ test("ancestor fallback continues past a parent with no match to a grandparent's
     const found = executeSearchContextTarget({ query: "grandarchivekey" }, core, child.id, child.state);
     assert.match(found.text, /in session original-grandparent/);
     assert.match(found.text, /Original-text hit\(s\)/);
+    const ref = inheritedId(found.text);
+    const result = restore(child, ref);
+    assert.equal(result.text, "[Block b1 content — 8 item(s), full · read-only from derived session original-grandparent (#1333)]\nThe earlier launch key is grandarchivekey.");
+    assert.equal(restore(child, "b1").outcome, "failure", "two ancestors own b1");
+    assert.equal(restore(session("unlinked-sibling"), ref).outcome, "failure");
+    parent.metadata.derivedFromSessionId = undefined;
+    assert.equal(restore(child, ref).outcome, "failure", "a stale reference must not fall through to the nearer b1");
+});
+
+test("ancestor results bypass local namesakes only when qualified and only within the chain", () => {
+    const parent = folded("parent / 🔎", "ancestoronlykey\r\n原始文本  ");
+    const child = folded("local", "childonlykey");
+    child.metadata.derivedFromSessionId = parent.id;
+    const ctx = { session: child, config, messages: [], log: () => {} };
+    const search = (query: string) => executeSearchContextTarget({ query }, core, child.id, child.state, ctx).text;
+    const ref = inheritedId(search("ancestoronlykey"));
+    assert.match(search("ancestoronlykey"), /decompress\(\{blockId:"b1@[A-Za-z0-9_-]+",full:true\}\)/);
+    assert.ok(restore(child, ref).text.endsWith("\nancestoronlykey\r\n原始文本  "));
+    assert.match(restore(child, ref, false).text, /A general discussion\.$/);
+    assert.equal(inheritedId(search("childonlykey")), "b1");
+    assert.match(restore(child, "b1").text, /childonlykey/);
+    assert.equal(restore(child, ref + "x").outcome, "failure");
+    parent.metadata.preCompactionArchive = { b1: { reason: "native compaction", at: 1 } };
+    assert.equal(restore(child, ref).outcome, "failure");
+    const archived = search("ancestoronlykey");
+    assert.match(archived, /archive.*native compaction.*unavailable/);
+    assert.doesNotMatch(archived, /decompress the block|restores it/);
+});
+
+test("ancestor summary hits use the matching id past an unrelated block and reject missing snapshots", () => {
+    const grand = folded("grand", "full record");
+    const parent = folded("other", "wrong record");
+    parent.state.blocks[0]!.blockId = "b2";
+    parent.metadata.derivedFromSessionId = grand.id;
+    const child = session("descendant");
+    child.metadata.derivedFromSessionId = parent.id;
+    grand.state.blocks[0]!.summary = "grandunique";
+    const search = () => executeSearchContextTarget({ query: "grandunique" }, core, child.id, child.state).text;
+    const ref = inheritedId(search());
+    assert.match(restore(child, ref).text, /full record$/);
+    assert.match(restore(child, "b1").text, /full record$/);
+    grand.blockContents.set("b1", { one: null, full: { count: 0, text: "grandunique" } });
+    assert.match(search(), /snapshot unavailable/);
+    assert.equal(restore(child, ref).outcome, "failure");
 });
 
 test("current-session original hits win, and unlinked sessions remain isolated", () => {

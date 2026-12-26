@@ -289,6 +289,28 @@ test("no session id: both sides are safe no-ops (#3456)", () => {
     assert.ok(!logs.some((l) => l.includes(WARN_TAG)), `anonymous session must not warn: ${logs.join(" | ")}`);
 });
 
+for (const prime of [noteKnownAttachmentIds, scanModelOutputForPhantomAttachments]) {
+    test(`per-session ledger stays bounded and deduplicates recent ids via ${prime.name}`, () => {
+        resetPhantomLedgersForTest();
+        const logs: string[] = [];
+        setLogCapture((_level, msg) => { if (msg.includes(WARN_TAG)) logs.push(msg); });
+        try {
+            const ids = Array.from({ length: 8193 }, (_, i) => "file-api-pad" + String(i).padStart(4, "0"));
+            prime("bounded", ids.join(" "));
+            logs.length = 0;
+            scanModelOutputForPhantomAttachments("bounded", ids[8192] + " " + ids[8192]);
+            assert.equal(logs.length, 0);
+            scanModelOutputForPhantomAttachments("bounded", ids[0]);
+            assert.equal(logs.length, 1);
+            scanModelOutputForPhantomAttachments("bounded", ids[0]);
+            assert.equal(logs.length, 1);
+        } finally {
+            setLogCapture(null);
+            resetPhantomLedgersForTest();
+        }
+    });
+}
+
 test("ledger map is bounded: oldest session evicts past the cap (#3456)", () => {
     resetPhantomLedgersForTest();
     const CAP = 2048;

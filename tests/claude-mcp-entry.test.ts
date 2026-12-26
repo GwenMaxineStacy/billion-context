@@ -10,7 +10,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { main, startWatchdog, watchdogTick, type MutableWatchdogState, type WatchdogDeps } from "../src/claude-mcp-entry.ts";
-import { pluginInstall, readClaudeManagedBaseUrl, selfPackageRoot } from "../src/plugin-install.ts";
+import { inspectLanePresence, pluginInstall, pluginRemove, readClaudeManagedBaseUrl, selfPackageRoot } from "../src/plugin-install.ts";
+import { fetchManifest, forwardTool, resolveProxyOrigin } from "../src/mcp.ts";
 import { LAUNCHER_DEFAULT_HOST, ensureProxyRunning, type LauncherDeps } from "../src/launcher.ts";
 
 type LaunchOpts = Parameters<typeof ensureProxyRunning>[0];
@@ -266,17 +267,22 @@ test("main: passthrough posture (opt-out) serves tools only", async () => {
     }
 });
 
-test("main: native posture arms the watchdog on the managed-block origin", async () => {
+test("main: native posture arms the watchdog on the managed-block origin", async (t) => {
     const box = sandbox();
     fs.writeFileSync(box.settings, JSON.stringify({ env: { ANTHROPIC_BASE_URL: `${ORIGIN}/bili/https://api.anthropic.com` } }));
     let stdio = 0;
     const probes: string[] = [];
+    const urls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (input: string) => {
+        urls.push(input);
+        return Response.json({ ok: true, result: "ok", tools: { anthropic: [{ name: "search" }] } });
+    });
     try {
         await withEnv(
-            { NODE_TEST_CONTEXT: undefined, BILI_NATIVE_CLAUDE: undefined, BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined, BILI_PROVIDER_REWRITES: undefined, BILI_MCP_PROXY: undefined },
+            { NODE_TEST_CONTEXT: undefined, BILI_NATIVE_CLAUDE: undefined, BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined, BILI_PROVIDER_REWRITES: undefined, BILI_MCP_PROXY: DRIFTED },
             async () => {
                 await main({
-                    runStdio: () => { stdio += 1; },
+                    runStdio: () => { stdio += 1; urls.push(resolveProxyOrigin()); },
                     probe: async (o) => { probes.push(o); return true; },
                     intervalMs: 5,
                 });
@@ -284,8 +290,29 @@ test("main: native posture arms the watchdog on the managed-block origin", async
                 while (probes.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
                 assert.ok(probes.length >= 1, "watchdog armed and probing");
                 assert.equal(probes[0], ORIGIN, "tracks the origin the running session dialed");
+                assert.equal(stdio, 1);
+                await fetchManifest();
+                await forwardTool("search", {});
+                assert.deepEqual(urls, [ORIGIN, ORIGIN + "/__bili/plugin/manifest", ORIGIN + "/__bili/plugin/tool"]);
             },
         );
+    } finally {
+        rmrf(box.dir);
+    }
+});
+
+test("main: missing and matching pins use settings, attach keeps its own pin", async () => {
+    const box = sandbox();
+    try {
+        fs.writeFileSync(box.settings, JSON.stringify({ env: { ANTHROPIC_BASE_URL: ORIGIN + "/bili/https://api.anthropic.com" } }));
+        for (const pin of [undefined, ORIGIN, DRIFTED]) {
+            const attach = pin === DRIFTED ? DRIFTED : undefined;
+            await withEnv({ NODE_TEST_CONTEXT: undefined, BILLION_CONTEXT_PROXY: attach, BILI_MCP_PROXY: pin }, async () => {
+                let actual: string | undefined;
+                await main({ runStdio: () => { actual = resolveProxyOrigin(); }, probe: async () => true });
+                assert.equal(actual, attach ?? ORIGIN);
+            });
+        }
     } finally {
         rmrf(box.dir);
     }
@@ -419,10 +446,47 @@ test("installer: a foreign bili server keeps its registration untouched", () => 
         assert.match(note, /foreign bili server/);
         assert.equal(cliLog(logFile).length, 0);
         assert.equal(fs.readFileSync(box.mcpJson, "utf8"), before);
+        pluginRemove("claude");
+        assert.equal(cliLog(logFile).length, 0);
+        assert.equal(fs.readFileSync(box.mcpJson, "utf8"), before);
+        assert.equal(inspectLanePresence("claude").installed, false);
     } finally {
         cleanup();
     }
 });
+
+test("removal rejects unrelated node scripts and non-node launchers", () => {
+    const { box, logFile, cleanup } = mcpFaceSandbox();
+    try {
+        const ours = path.join(selfPackageRoot(), "dist", "claude-mcp-entry.js");
+        for (const entry of [
+            { command: "node", args: [path.join(box.dir, "dist", "mcp.js")] },
+            { command: "node", args: ["foreign.js", ours] },
+            { command: "other-node", args: [ours] },
+        ]) {
+            writeMcpBili(box, entry);
+            assert.equal(inspectLanePresence("claude").installed, false);
+            pluginRemove("claude");
+            assert.deepEqual(cliLog(logFile), []);
+        }
+    } finally {
+        cleanup();
+    }
+});
+
+for (const script of ["mcp.js", "claude-mcp-entry.js"]) {
+    test("removal recognizes our " + script, () => {
+        const { box, logFile, cleanup } = mcpFaceSandbox();
+        try {
+            writeMcpBili(box, { command: process.execPath, args: [path.join(selfPackageRoot(), "dist", script)] });
+            assert.equal(inspectLanePresence("claude").installed, true);
+            pluginRemove("claude");
+            assert.deepEqual(cliLog(logFile), ["mcp remove bili --scope user"]);
+        } finally {
+            cleanup();
+        }
+    });
+}
 
 test("installer: unreadable .claude.json falls back to plain add", () => {
     const { box, logFile, cleanup } = mcpFaceSandbox();

@@ -140,3 +140,11 @@ export function parseDataUrl(
   if (!m) return undefined;
   return { mediaType: m[1]!.trim(), base64: m[2]! };
 }
+
+/** KDD #10. A signed part must retain its original payload. */
+export function hasGoogleSignature(message: BiliMessage): boolean {
+  return typeof message.googleThoughtSignature === "string" ||
+    !!message.rawGoogleParts?.some(part =>
+      !!part && typeof part === "object" && "thoughtSignature" in part &&
+      typeof part.thoughtSignature === "string");
+}

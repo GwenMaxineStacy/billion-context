@@ -39,23 +39,23 @@ entries:
     desc_zh: "#5825 身份信道接线的采集开关（灰度门控下的回环本地转录/SQLite 采集）：缺省关闭、完全惰性；`all` 或逗号列表（`claude,codebuddy,mcode`）开启对应来源，且仅对回环身份请求生效，同时要求 pluginLaneServerHistory 灰度为开。任何无法判定的情形整轮退化为接线前路径，绝不做部分映射。设计上是开发/验证开关而非调参旋钮。"
     desc_ja: "安定したメッセージ ID レーン (#5825) 向けクライアントローカルトランスクリプト/sqlite のロールアウトゲート付きループバックハーベスト。未設定/空 = OFF (完全に不活性)。`all` またはソース ID のカンマ区切りリスト (`claude,codebuddy,mcode`) は、アイデンティティがループバックであるリクエストの一致するソースを有効化する; すべての一致には `pluginLaneServerHistory` ロールアウトが ON であることも必要。判定不能なものは、ターン全体で配線前のパスにデグレード — 部分的なマッピングは決して行われない。設計上の開発/検証スイッチ (レーンはすでにクライアントごとに安全であるため)、調整ノブではない。"
   - key: BILI_STORAGE_BACKEND
-    type: "sqlite|mysql"
+    type: "sqlite"
     default: "sqlite"
     kind: env-only
     audience: user
     group: envonly
-    desc_en: "Env tier for storage.backend (#3931): sqlite (default) or mysql (fully wired, #3388 steps 2+3 - saves ingest through the async shadow queue, sync reads ride the JSON envelope, replicas/ext/GC/fork via the async twins (#4911); export too). Wins over the file tier."
-    desc_zh: "storage.backend 的环境变量层（#3931）：sqlite（默认）或 mysql（已接线，#3388 第二+三步 —— 保存经异步影子队列入 mysql,同步读走 JSON 信封,replicas/ext/GC/fork 走异步孪生（#4911）;export 同样支持）。优先于文件层。"
-    desc_ja: "storage.backend (#3931) の環境変数ティア: sqlite (デフォルト) または mysql (完全配線済み, #3388 ステップ 2+3 - 非同期シャドウキュー経由でインジェストを保存、同期読み取りは JSON エンベロープに乗る、レプリカ/拡張/GC/フォークは非同期ツイン経由 (#4911); エクスポートも)。ファイルティアに優先する。"
+    desc_en: "Local SQLite is the only supported backend. A nonempty BILI_STORAGE_BACKEND takes precedence over storage.backend. Unsupported names produce a notice on proxy startup and select SQLite. Explicit backend opens and JSONL export reject unsupported names."
+    desc_zh: "只支持本地 SQLite。非空的 BILI_STORAGE_BACKEND 优先于 storage.backend。代理启动时若遇不支持的名称，会提示并选择 SQLite。显式打开后端或导出 JSONL 时会拒绝该名称。"
+    desc_ja: "使用できるのはローカル SQLite のみです。空でない BILI_STORAGE_BACKEND が storage.backend より優先されます。未対応の名前はプロキシ起動時に通知され、SQLite が選ばれます。バックエンドの明示的なオープンと JSONL エクスポートではエラーになります。"
   - key: BILI_MYSQL_DSN
-    type: string
+    type: "string"
     default: "unset"
     kind: env-only
     audience: user
     group: envonly
-    desc_en: "MySQL DSN (mysql://user:pass@host:3306/db) for storage.backend=\"mysql\" (#3388, #3931). Wins over the file key storage.mysql.dsn. Empty = the mysql backend cannot open; the documented error names both knobs. The pool opens lazily; closeQuietlyAsync drains the ingest queue and closes it."
-    desc_zh: "storage.backend=\"mysql\" 的 MySQL DSN（mysql://user:pass@host:3306/db）（#3388，#3931）。优先于文件键 storage.mysql.dsn。留空 = mysql 后端无法打开;文档化错误会列出两个旋钮。连接池惰性打开;closeQuietlyAsync 排空入队事务并关闭。"
-    desc_ja: "storage.backend=\"mysql\" (#3388, #3931) 用の MySQL DSN (mysql://user:pass@host:3306/db)。ファイルキー storage.mysql.dsn に優先する。空 = mysql バックエンドが開けない; 文書化されたエラーは両方のノブを名指しする。プールは遅延で開かれる; closeQuietlyAsync はインジェストキューをドレインして閉じる。"
+    desc_en: "Retired with the MySQL backend. Ignored even if set. Remove old connection strings from the configuration and environment."
+    desc_zh: "MySQL 后端已移除。此设置不再生效，请从配置和环境中移除旧连接串。"
+    desc_ja: "MySQL バックエンドの廃止により、この値は無視されます。設定と環境から旧接続文字列を削除してください。"
   - key: BILI_STORAGE_ARCHIVE_AFTER_DAYS
     type: integer
     default: "365"
@@ -642,15 +642,6 @@ entries:
     desc_en: "Spawn channel: marks a plugin-agent process."
     desc_zh: "派生通道：标记插件 agent 进程。"
     desc_ja: "スポンチャネル: プラグインエージェントプロセスを示す。"
-  - key: BILI_IMAGE_RESCALE_MAX_DIM
-    type: integer
-    default: "1600"
-    kind: env-only
-    audience: user
-    group: envonly
-    desc_en: "Longest-edge trigger threshold (px) for the egress image downscale pass (#3400); non-numeric or below 128 ignored (default applies). Env-only by design."
-    desc_zh: "出站图片降采样 pass 的最长边触发阈值（像素，#3400）；非数字或低于 128 的取值按默认处理。设计上仅环境变量。"
-    desc_ja: "エグレス画像のダウンスケールパスのトリガー閾値（px）（#3400）; 数値でない場合または 128 未満の場合は無視される（デフォルトが適用される）。設計上、環境変数のみ。"
   - key: BILI_PLUGIN_BYPASS
     type: string
     default: "auto (unset = the inbound header decides)"

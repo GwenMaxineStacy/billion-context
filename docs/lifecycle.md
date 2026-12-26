@@ -221,7 +221,8 @@
 | `BILI_IMAGE_TOKEN_CAP` | 单图成本上限 live-read（#1843 L3） |
 | `BILI_ZCODE_ROUTE` | zcode 路由兼容逃生舱（`=none` / kill-switch → 降级路由） |
 | `BILI_ZCODE_SIGNING_FIXED` | zcode 固定签名 |
-| `BILI_IMAGE_RESCALE` / `BILI_IMAGE_RESCALE_MAX_DIM` | imageRescale（默认 on）/ rescale 最长边目标（默认 1600，floor 128，env-only）——出站图像降尺度：大图缩小发送、原件留本地会话存储（`0` 全尺寸透传，#3400 owner 决定） |
+| `BILI_IMAGE_RESCALE` / `BILI_IMAGE_RESCALE_MAX_DIM` | `imageRescale` 默认开启，设为 `0` 禁用缩放。`imageRescaleMaxDim` 控制出站缩图最长边像素数，小于 128 时使用默认 1600，最大 16384。原件保存在本地会话存储。 |
+| `BILI_IMAGE_RETENTION_MAX_IMAGES` | `imageRetentionMaxImages` 逐请求控制已查看图片的滚动归档阈值，默认 16，最大 1000，设为 0 关闭。 |
 
 ### 2.9 插件工具 guardrails / 压缩车道开关
 

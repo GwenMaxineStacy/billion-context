@@ -1,3 +1,4 @@
+import { ToolExchanges } from "./tool-pairs.js";
 import { clampPrefix } from "./truncate.js";
 import { isToolMessage } from "./message-kind.js";
 import { BLOCKED_REF, orderedRefPair, refForRaw } from "./refs.js";
@@ -122,6 +123,7 @@ function collectVisible(
   messages: CoreMessage[],
   state: CompressionState,
   countTokens: (t: string) => number,
+  original = messages,
 ): {
   visible: VisibleMessageInfo[];
   summaryTokens: number;
@@ -146,16 +148,7 @@ function collectVisible(
   // their call so the tool bucket attributes result payload (#386: with
   // `toolName ?? "text"` every tool-result landed in the text bucket and
   // the tool bucket showed ~0.6% of the real volume).
-  const toolCallNames = new Map<string, string>();
-  for (const message of messages) {
-    if (
-      message.contentType === "tool-call" &&
-      message.toolCallId &&
-      message.toolName
-    ) {
-      toolCallNames.set(message.toolCallId, message.toolName);
-    }
-  }
+  const exchanges = new ToolExchanges(original);
   // A numbered-ref message that is not shown (covered by a block) consumes a
   // slot and opens a gap — same array-adjacency rule buildCompressibleRanges
   // applies to its skipped entries. Unrefed / BLOCKED / zero-token entries
@@ -187,7 +180,7 @@ function collectVisible(
       const tool = isTool
         ? (message.toolName ??
           (message.toolCallId
-            ? toolCallNames.get(message.toolCallId)
+            ? exchanges.callFor(message)?.toolName
             : undefined) ??
           "tool")
         : "text";
@@ -199,7 +192,7 @@ function collectVisible(
         index,
         isUser: message.role === "user",
         gapBefore: pendingGap,
-        toolCallId: message.toolCallId,
+        toolCallId: message.toolCallId ? exchanges.key(message) : undefined,
       });
       // #2663: a live checkpoint carrier stays listed (it IS visible mass) but
       // must not be bridged across by a range row — the apply side refuses to
@@ -278,6 +271,7 @@ export function buildStatusReport(
     messages,
     state,
     countTokens,
+    options.originalMessages,
   );
 
   if (scope === "uncompressed") {

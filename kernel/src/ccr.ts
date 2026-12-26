@@ -1,3 +1,5 @@
+import { ToolExchanges } from "./tool-pairs.js";
+import { hasGoogleSignature } from "./wire/bili-message.js";
 import type {
   CcrConfig,
   Config,
@@ -460,23 +462,12 @@ export function storeLargeResults(
 
   let current = input.store;
   let storedCount = 0;
-  const callById = new Map<string, CoreMessage>();
-  for (const message of input.messages) {
-    if (message.contentType === "tool-call" && message.toolCallId) {
-      callById.set(message.toolCallId, message);
-    }
-  }
-  const protectedCallIds = collectProtectedToolCallIds(
-    input.messages,
-    input.config,
-  );
-  const failedCompressCallIds = collectFailedCompressCallIds(
-    input.messages,
-    input.config,
-  );
+  const failedCompressCallIds = collectFailedCompressCallIds(input.messages, input.config);
+  const { exchanges } = failedCompressCallIds;
+  const protectedCallIds = collectProtectedToolCallIds(input.messages, input.config, failedCompressCallIds);
 
   const updated = input.messages.map((message) => {
-    if (message.contentType !== "tool-result") return message;
+    if (message.contentType !== "tool-result" || hasGoogleSignature(message)) return message;
     const text = message.text ?? "";
     if (text.length === 0) return message;
     const ref = refForRaw(input.state.messageRefs, message.id);
@@ -487,7 +478,7 @@ export function storeLargeResults(
     const placeholder = parseStoredPlaceholder(text);
     if (placeholder && (!ref || placeholder.ref === ref)) return message;
     if (!message.toolCallId) return message;
-    const toolName = message.toolName;
+    const toolName = message.toolName ?? exchanges.callFor(message)?.toolName;
     // #5765: opt-in block ops are out of ACP_TOOL_NAMES but still bili-owned
     // receipts — they bypass ccr storage like every other ACP tool result.
     if (
@@ -525,13 +516,16 @@ export function storeLargeResults(
     }
     const existing = current.byRef[ref];
     if (existing) {
+      // A frozen alias from before alignment (#4733) cannot recover this
+      // message. Keep its original visible instead of advertising the alias.
+      if (existing.rawId !== message.id) return message;
       return {
         ...message,
         text: restoreStoredPlaceholderText(
           ref,
           existing,
           cfg.toolName,
-          callById.get(message.toolCallId)?.text,
+          exchanges.callFor(message)?.text,
           cfg.maxHeadChars,
         ),
       };
@@ -539,7 +533,7 @@ export function storeLargeResults(
     const kind = classifyKind(toolName);
     const head = normalizeHead(text, cfg.maxHeadChars);
     const command = extractCommand(
-      callById.get(message.toolCallId)?.text,
+      exchanges.callFor(message)?.text,
       cfg.maxHeadChars,
     );
     current = storeOriginal(current, {
@@ -628,12 +622,7 @@ export function storeCoveredOriginals(
     for (const id of block.effectiveMessageIds) covered.add(id);
   }
   let current = store;
-  const callArgsById = new Map<string, string>();
-  for (const message of messages) {
-    if (message.contentType === "tool-call" && message.toolCallId) {
-      callArgsById.set(message.toolCallId, stripLeadingTag(message.text ?? ""));
-    }
-  }
+  const exchanges = new ToolExchanges(messages);
   for (const message of messages) {
     if (!covered.has(message.id)) continue;
     if (message.contentType === "reasoning") continue;
@@ -662,7 +651,7 @@ export function storeCoveredOriginals(
       head: normalizeHead(text, maxHeadChars),
       command:
         message.contentType === "tool-result" && message.toolCallId
-          ? extractCommand(callArgsById.get(message.toolCallId), maxHeadChars)
+          ? extractCommand(stripLeadingTag(exchanges.callFor(message)?.text ?? ""), maxHeadChars)
           : undefined,
     });
   }

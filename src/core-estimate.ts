@@ -1,4 +1,5 @@
 import { countMessageTokens, defaultCountTokens, type CoreMessage } from "acp-kernel";
+import { safePrefix, safeSuffix } from "./text-safe.js";
 
 // CJK-aware: the fast chars/4 estimator undercounts CJK ~4x (CJK is ~1
 // token/char), which made the fit check believe an oversized CJK payload
@@ -25,7 +26,11 @@ const KERNEL_MINTED_ID = /^h_[0-9a-f]{16}(?:_\d+)?$/;
 function edgeWitness(text: string | undefined): { head: string; tail: string } {
     if (text === undefined || text.length === 0) return { head: "", tail: "" };
     if (text.length <= 64) return { head: text, tail: text };
-    return { head: text.slice(0, 32), tail: text.slice(-32) };
+    // A V8 sliced string can keep its entire source alive in the LRU.
+    return {
+        head: Buffer.from(safePrefix(text, 32), "utf16le").toString("utf16le"),
+        tail: Buffer.from(safeSuffix(text, 32), "utf16le").toString("utf16le"),
+    };
 }
 
 export function estimateCoreMessages(messages: CoreMessage[]): number {

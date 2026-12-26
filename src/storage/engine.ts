@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import type { BlockStatus } from "acp-kernel";
 import { decryptBytes, encryptBytes } from "../encrypt.js";
@@ -167,6 +167,8 @@ interface CommitTurnInput {
     opRefId?: string | null;
     opPayload?: Buffer | string | null;
     upsertMessages?: readonly V2MessageInput[];
+    /** Full session saves retain displaced raw messages for historian reads. */
+    snapshotMessages?: boolean;
     retireRids?: readonly number[];
     /** Delete/retire `session_messages` with `rid >= retireAfterRid` (full snapshot sync). */
     retireAfterRid?: number;
@@ -179,6 +181,7 @@ interface CommitTurnInput {
     upsertRefs?: readonly V2RefInput[];
     /** Replace the session's `session_refs` set with `upsertRefs` (removes pruned refs & prevents ord-shift PK collisions). */
     replaceRefs?: boolean;
+    clearStateDomains?: readonly string[];
     stateDomains?: Readonly<Record<string, unknown>>;
     conversationBinding?: { namespace: string; conversationId: string } | null;
 }
@@ -230,6 +233,7 @@ export class StorageEngine {
         inlineThreshold: number,
         encryptionKey: Buffer | null,
         compress: boolean,
+        private readonly readOnly = false,
     ) {
         this.encryptionKey = encryptionKey;
         this.compress = compress;
@@ -252,13 +256,25 @@ export class StorageEngine {
             inlineThresholdBytes?: number;
             encryptionKey?: Buffer | null;
             compress?: boolean;
+            readOnly?: boolean;
         },
     ): StorageEngine {
-        mkdirSync(dataDir, { recursive: true });
+        if (!opts?.readOnly) mkdirSync(dataDir, { recursive: true });
         const dbPath = path.join(dataDir, opts?.dbFilename ?? "bili.db");
         const blobsDir = path.join(dataDir, "blobs");
-        const opened = openSqliteDatabase(dbPath, opts?.engine);
-        applyV2Schema(opened.db);
+        const existing = existsSync(dbPath);
+        const opened = openSqliteDatabase(dbPath, opts?.engine, { readOnly: opts?.readOnly });
+        try {
+            if (opts?.readOnly || existing) {
+                const version = opened.db.prepare("PRAGMA user_version").get() as { user_version: number };
+                if (version.user_version !== STORAGE_V2_SCHEMA_VERSION) throw new Error("Not a supported v2 database");
+                opened.db.prepare("SELECT tip_op_seq FROM sessions LIMIT 0").all();
+            }
+            if (!opts?.readOnly) applyV2Schema(opened.db);
+        } catch (err) {
+            opened.db.close();
+            throw err;
+        }
         return new StorageEngine(
             opened.db,
             dbPath,
@@ -267,6 +283,7 @@ export class StorageEngine {
             opts?.inlineThresholdBytes ?? INLINE_BLOB_THRESHOLD_BYTES,
             opts?.encryptionKey ?? null,
             opts?.compress ?? false,
+            opts?.readOnly,
         );
     }
 
@@ -356,6 +373,19 @@ export class StorageEngine {
                 .run(s.id, nextOpSeq, input.opKind ?? "turn", input.opRefId ?? null, opPayloadHash, now);
 
             if (input.upsertMessages && input.upsertMessages.length > 0) {
+                // Never overwrite a different original just because its old
+                // ordinal is reused by a shortened/reordered tail.
+                type Previous = { rid: number; pos: number; body_hash: Uint8Array };
+                const previous = new Map<number, Previous>();
+                let nextRid = 0;
+                if (input.snapshotMessages) {
+                    const max = this.db.prepare("SELECT MAX(rid) AS high FROM session_messages WHERE session_id = ?")
+                        .get(s.id) as { high: number | null };
+                    nextRid = (max.high ?? -1) + 1;
+                    const rows = this.db.prepare(`SELECT rid, pos, body_hash FROM session_messages
+                        WHERE session_id = ? AND retired_at IS NULL ORDER BY pos, rid`).all(s.id) as Previous[];
+                    rows.forEach((row, i) => previous.set(i, row));
+                }
                 const stmt = this.db.prepare(`
                     INSERT INTO session_messages (
                         session_id, rid, pos, msgid, role, content_type, tokens,
@@ -373,10 +403,23 @@ export class StorageEngine {
                 `);
                 for (const m of input.upsertMessages) {
                     const bodyHash = this.blobs.put(m.body, m.bodyMediaType ?? "application/json", now);
+                    let rid = m.rid;
+                    if (input.snapshotMessages) {
+                        const prior = previous.get(m.rid);
+                        if (prior && bodyHash.equals(prior.body_hash)) {
+                            if (prior.pos !== m.pos) {
+                                this.db.prepare("UPDATE session_messages SET pos = ? WHERE session_id = ? AND rid = ?")
+                                    .run(m.pos, s.id, prior.rid);
+                            }
+                            previous.delete(m.rid);
+                            continue;
+                        }
+                        rid = nextRid++;
+                    }
                     const mediaHash = m.media ? this.blobs.put(m.media.data, m.media.mediaType, now) : null;
                     stmt.run(
                         s.id,
-                        m.rid,
+                        rid,
                         m.pos,
                         m.msgid,
                         m.role,
@@ -387,6 +430,10 @@ export class StorageEngine {
                         m.retiredAt ?? null,
                         m.createdAt ?? now,
                     );
+                }
+                if (previous.size) {
+                    const retire = this.db.prepare("UPDATE session_messages SET retired_at = ? WHERE session_id = ? AND rid = ?");
+                    for (const row of previous.values()) retire.run(now, s.id, row.rid);
                 }
             }
 
@@ -525,6 +572,10 @@ export class StorageEngine {
                 }
             }
 
+            if (input.clearStateDomains?.length) {
+                const clear = this.db.prepare("DELETE FROM session_state WHERE session_id = ? AND domain = ?");
+                for (const domain of input.clearStateDomains) clear.run(s.id, domain);
+            }
             if (input.stateDomains) {
                 const stStmt = this.db.prepare(`
                     INSERT INTO session_state (session_id, domain, data_json, updated_at)
@@ -957,8 +1008,10 @@ export class StorageEngine {
     }
 
     deleteSession(sessionId: string): boolean {
-        const res = this.db.prepare("DELETE FROM sessions WHERE id = ?").run(sessionId);
-        return res.changes > 0;
+        return this.db.transaction(() => {
+            this.db.prepare("DELETE FROM session_checkpoints WHERE session_id = ? AND pinned = 0").run(sessionId);
+            return this.db.prepare("DELETE FROM sessions WHERE id = ?").run(sessionId).changes > 0;
+        });
     }
 
     listSessions(opts?: { limit?: number; includeArchived?: boolean }): V2SessionHeader[] {
@@ -1178,7 +1231,9 @@ export class StorageEngine {
 
     close(): void {
         if (this.db.open) {
-            try { this.db.exec("PRAGMA optimize"); } catch { /* best-effort */ }
+            if (!this.readOnly) {
+                try { this.db.exec("PRAGMA optimize"); } catch { /* best-effort */ }
+            }
             this.db.close();
         }
     }

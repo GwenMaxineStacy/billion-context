@@ -22,12 +22,11 @@
 //    3. Both BiliMessage (OpenAI/Anthropic/Google) and Responses wire items
 //       preserve 1-to-1 CoreMessage bijection with `invariant-judge.ts`.
 
-import { createHash } from "node:crypto";
-import { BLOCKED_REF, extractImageMedia, type CoreMessage } from "acp-kernel";
+import { BLOCKED_REF, type CoreMessage } from "acp-kernel";
 import { parseDataUrl, type BiliMessage } from "acp-kernel/wire";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
 import { matchesOriginalImageReceipt } from "./image-rescale.js";
-import type { IndexedImage } from "./image-restore.js";
+import { matchesIndexedImage, responsesImageLookup, type IndexedImage } from "./image-restore.js";
 import { decodeImageDims } from "./image-tokens.js";
 import { imageRetentionMaxImages } from "./knobs.js";
 import type { Logger } from "./logger.js";
@@ -35,17 +34,12 @@ import { markDirty, type Session } from "./session.js";
 
 export const ARCHIVED_IMAGE_NOTE_PREFIX = "[bili][archived-image] ";
 
-const REF_NUM_RE = /^m(\d+)$/;
+const REF_NUM_RE = /^m(\d{5,})$/;
 
 type Part = Record<string, unknown>;
 
 function asPart(v: unknown): Part | undefined {
     return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Part) : undefined;
-}
-
-function b64Bytes(b64: string): number {
-    const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
-    return Math.max(0, Math.floor(b64.length / 4) * 3 - pad);
 }
 
 function formatKb(bytes: number): number {
@@ -77,13 +71,6 @@ function setWatermark(session: Session, next: number): boolean {
     session.metadata.imageDehydrateWatermarkRefSeq = next;
     markDirty(session);
     return true;
-}
-
-function indexedEntryFor(session: Session, ref: string | undefined, imgIndex: number): IndexedImage | undefined {
-    if (!ref) return undefined;
-    const entries = session.incomingImageIndex?.get(ref);
-    if (!entries || entries.length === 0) return undefined;
-    return entries[Math.max(0, imgIndex - 1)] ?? entries[0];
 }
 
 /** Deterministic archived-image placeholder note. Contains zero timestamps or
@@ -165,39 +152,27 @@ function isModelTurnResponsesItem(item: unknown): boolean {
     return (i.type === "message" || i.type === undefined) && i.role === "assistant";
 }
 
-function countInlineImagesInCore(m: CoreMessage): number {
-    if (m.toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return 0;
-    const items = extractImageMedia(m);
-    let n = 0;
-    for (const item of items) {
-        if (item.kind !== "inline" || !item.base64) continue;
-        if (item.source === "google-part" && item.mediaType && !item.mediaType.startsWith("image/")) continue;
-        n += 1;
-    }
-    return n;
-}
-
 function noteForInline(
     ctx: DehydrateCtx,
     ref: string | undefined,
     imgIndex: number,
-    mediaType: string | undefined,
+    mediaType: string,
     b64: string,
-): string {
-    const entry = indexedEntryFor(ctx.session, ref, imgIndex);
-    const dims = entry?.width && entry?.height
+): string | undefined {
+    const entry = ref ? ctx.session.incomingImageIndex?.get(ref)?.[imgIndex - 1] : undefined;
+    if (!matchesIndexedImage(entry, mediaType, b64)) return undefined;
+    const dims = entry.width && entry.height
         ? { w: entry.width, h: entry.height }
         : decodeImageDims(b64);
-    const bytes = entry?.bytes ?? b64Bytes(b64);
     return buildArchivedImageNote({
         ref,
         ...(imgIndex > 1 ? { index: imgIndex } : {}),
         toolArmed: ctx.toolArmed,
         origWidth: dims?.w,
         origHeight: dims?.h,
-        origKb: formatKb(bytes),
-        mediaType: entry?.mediaType ?? mediaType,
-        path: entry?.path,
+        origKb: formatKb(entry.bytes),
+        mediaType: entry.mediaType,
+        path: entry.path,
     });
 }
 
@@ -208,6 +183,7 @@ function dehydrateAnthropicCore(m: BiliMessage, ref: string | undefined, ctx: De
         const src = asPart(block.source);
         if (!src || src.type !== "base64" || typeof src.data !== "string") return undefined;
         const note = noteForInline(ctx, ref, 1, typeof src.media_type === "string" ? src.media_type : "image/png", src.data);
+        if (!note) return undefined;
         const copy: BiliMessage = { id: m.id, role: m.role, contentType: "text", text: note };
         if (m.ts !== undefined) copy.ts = m.ts;
         return { msg: copy, count: 1 };
@@ -225,6 +201,7 @@ function dehydrateAnthropicCore(m: BiliMessage, ref: string | undefined, ctx: De
                     imgIndex += 1;
                     if (!matchesOriginalImageReceipt(src.data, content)) {
                         const note = noteForInline(ctx, ref, imgIndex, typeof src.media_type === "string" ? src.media_type : "image/png", src.data);
+                        if (!note) return undefined;
                         changed.push({ type: "text", text: note });
                         count += 1;
                         continue;
@@ -259,6 +236,7 @@ function dehydrateOpenaiCore(m: BiliMessage, ref: string | undefined, ctx: Dehyd
                     const d = parseDataUrl(url);
                     if (d && !matchesOriginalImageReceipt(d.base64, parts)) {
                         const note = noteForInline(ctx, ref, imgIndex, d.mediaType, d.base64);
+                        if (!note) return undefined;
                         changed.push({ type: "text", text: note });
                         count += 1;
                         continue;
@@ -286,6 +264,7 @@ function dehydrateOpenaiCore(m: BiliMessage, ref: string | undefined, ctx: Dehyd
         const d = parseDataUrl(url);
         if (!d) return undefined;
         const note = noteForInline(ctx, ref, 1, d.mediaType, d.base64);
+        if (!note) return undefined;
         const copy: BiliMessage = { ...m, contentType: "text", text: note };
         delete copy.rawOpenaiContent;
         delete copy.imageBase64;
@@ -296,8 +275,11 @@ function dehydrateOpenaiCore(m: BiliMessage, ref: string | undefined, ctx: Dehyd
 }
 
 function dehydrateGoogleCore(m: BiliMessage, ref: string | undefined, ctx: DehydrateCtx): { msg: BiliMessage; count: number } | undefined {
-    if (!Array.isArray(m.rawGoogleParts)) return undefined;
+    if (!Array.isArray(m.rawGoogleParts) || m.googleThoughtSignature !== undefined) return undefined;
     const parts = m.rawGoogleParts as unknown[];
+    // A legacy core can own several parts. Replacing only an unsigned
+    // sibling can still force the codec to rebuild the signed part.
+    if (parts.some(part => asPart(part)?.thoughtSignature !== undefined)) return undefined;
     const kept: unknown[] = [];
     const notes: string[] = [];
     let imgIndex = 0;
@@ -307,13 +289,15 @@ function dehydrateGoogleCore(m: BiliMessage, ref: string | undefined, ctx: Dehyd
         const inline = p ? asPart(p.inlineData) : undefined;
         if (inline && typeof inline.data === "string") {
             const mime = typeof inline.mimeType === "string" ? inline.mimeType : "image/png";
+            imgIndex += 1;
             if (!mime.startsWith("image/")) {
                 kept.push(part);
                 continue;
             }
-            imgIndex += 1;
             if (!matchesOriginalImageReceipt(inline.data, parts)) {
-                notes.push(noteForInline(ctx, ref, imgIndex, mime, inline.data));
+                const note = noteForInline(ctx, ref, imgIndex, mime, inline.data);
+                if (!note) return undefined;
+                notes.push(note);
                 count += 1;
                 continue;
             }
@@ -328,6 +312,9 @@ function dehydrateGoogleCore(m: BiliMessage, ref: string | undefined, ctx: Dehyd
     const copy: BiliMessage = { ...m, text };
     if (kept.length > 0) copy.rawGoogleParts = kept;
     else delete copy.rawGoogleParts;
+    // The Google encoder suppresses text on image cores. The archived
+    // message now carries a recovery note in place of the image.
+    delete copy.imagePart;
     delete copy.imageBase64;
     delete copy.imageMediaType;
     return { msg: copy, count };
@@ -339,6 +326,7 @@ function dehydrateResponsesCore(m: BiliMessage, ref: string | undefined, ctx: De
         const d = parseDataUrl(part.image_url);
         if (!d) return undefined;
         const note = noteForInline(ctx, ref, 1, d.mediaType, d.base64);
+        if (!note) return undefined;
         const copy: BiliMessage = { ...m, contentType: "text", text: note };
         delete copy.rawResponseImagePart;
         delete copy.imageBase64;
@@ -360,7 +348,9 @@ function dehydrateResponsesCore(m: BiliMessage, ref: string | undefined, ctx: De
             imgIndex += 1;
             const d = parseDataUrl(p.image_url);
             if (d && !(toolOutput && matchesOriginalImageReceipt(d.base64, content))) {
-                changed.push({ type: "input_text", text: noteForInline(ctx, ref, imgIndex, d.mediaType, d.base64) });
+                const note = noteForInline(ctx, ref, imgIndex, d.mediaType, d.base64);
+                if (!note) return undefined;
+                changed.push({ type: "input_text", text: note });
                 count += 1;
                 continue;
             }
@@ -388,12 +378,24 @@ function dehydrateResponsesCore(m: BiliMessage, ref: string | undefined, ctx: De
 function dehydrateBareCore(m: BiliMessage, ref: string | undefined, ctx: DehydrateCtx): { msg: BiliMessage; count: number } | undefined {
     if (typeof m.imageBase64 !== "string" || m.imageBase64.length === 0) return undefined;
     const note = noteForInline(ctx, ref, 1, m.imageMediaType ?? "image/png", m.imageBase64);
+    if (!note) return undefined;
     const baseText = (m.text ?? "").trim();
     const text = baseText.length > 0 && baseText !== "[image]" ? `${baseText}\n${note}` : note;
     const copy: BiliMessage = { ...m, text };
     delete copy.imageBase64;
     delete copy.imageMediaType;
     return { msg: copy, count: 1 };
+}
+
+/** Count only images the wire writer can actually replace. This also keeps
+ *  receipt exemptions and unsupported nested carriers out of emergency counts. */
+function prepareArchive(m: BiliMessage, ref: string, ctx: DehydrateCtx) {
+    if (m.toolName === READ_ORIGINAL_IMAGE_TOOL_NAME || !ctx.session.incomingImageIndex?.get(ref)?.length) return;
+    if (m.rawAnthropicBlock !== undefined) return dehydrateAnthropicCore(m, ref, ctx);
+    if (Array.isArray(m.rawGoogleParts)) return dehydrateGoogleCore(m, ref, ctx);
+    if (m.rawResponseImagePart !== undefined || m.rawResponsesItem !== undefined) return dehydrateResponsesCore(m, ref, ctx);
+    if (m.rawOpenaiContentParts !== undefined || m.rawOpenaiContent !== undefined) return dehydrateOpenaiCore(m, ref, ctx);
+    if (m.imageBase64 !== undefined) return dehydrateBareCore(m, ref, ctx);
 }
 
 /** Egress dehydration pass over generic BiliMessage[] (OpenAI / Anthropic /
@@ -415,14 +417,17 @@ export function dehydrateOlderImagesCore(messages: BiliMessage[], ctx: Dehydrate
     let watermark = currentWatermark(ctx.session);
     const liveSeenRefSeqs: number[] = [];
     let hasBelowWatermark = false;
+    const prepared = new Map<number, { seq: number; msg: BiliMessage; count: number }>();
 
     for (let i = 0; i < lastModelIdx; i++) {
         const m = messages[i]!;
-        const count = countInlineImagesInCore(m);
-        if (count === 0) continue;
         const ref = refFor(ctx.session, m.id);
         const seq = refSeqOf(ref);
-        if (seq === undefined) continue;
+        if (!ref || seq === undefined) continue;
+        const result = prepareArchive(m, ref, ctx);
+        if (!result) continue;
+        prepared.set(i, { seq, ...result });
+        const count = result.count;
         if (seq <= watermark) {
             hasBelowWatermark = true;
         } else {
@@ -442,18 +447,8 @@ export function dehydrateOlderImagesCore(messages: BiliMessage[], ctx: Dehydrate
 
     let totalArchived = 0;
     const out = messages.map((m, idx): BiliMessage => {
-        if (idx >= lastModelIdx) return m;
-        if (m.toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return m;
-        const ref = refFor(ctx.session, m.id);
-        const seq = refSeqOf(ref);
-        if (seq === undefined || seq > watermark) return m;
-        let res: { msg: BiliMessage; count: number } | undefined;
-        if (m.rawAnthropicBlock !== undefined) res = dehydrateAnthropicCore(m, ref, ctx);
-        else if (Array.isArray(m.rawGoogleParts)) res = dehydrateGoogleCore(m, ref, ctx);
-        else if (m.rawResponseImagePart !== undefined || m.rawResponsesItem !== undefined) res = dehydrateResponsesCore(m, ref, ctx);
-        else if (m.rawOpenaiContentParts !== undefined || m.rawOpenaiContent !== undefined) res = dehydrateOpenaiCore(m, ref, ctx);
-        else if (m.imageBase64 !== undefined) res = dehydrateBareCore(m, ref, ctx);
-        if (!res) return m;
+        const res = prepared.get(idx);
+        if (!res || res.seq > watermark) return m;
         totalArchived += res.count;
         return res.msg;
     });
@@ -461,102 +456,6 @@ export function dehydrateOlderImagesCore(messages: BiliMessage[], ctx: Dehydrate
     if (totalArchived === 0) return messages;
     ctx.log("debug", `[${ctx.sessionId}] [image-dehydrate] core pass archived ${totalArchived} older seen image(s) (watermark=m${String(watermark).padStart(5, "0")})`);
     return out;
-}
-
-interface ChronologicalImageEntry {
-    ref: string;
-    refSeq: number;
-    imgIndex: number;
-    mediaType: string;
-    bytes: number;
-    sha256?: string;
-    width?: number;
-    height?: number;
-    path?: string;
-}
-
-/** Build chronological lookup structures for Responses item-level dehydration:
- *  - `callIdToRef`: exact tool `call_id` -> `mNNNNN` from `originalMessages`
- *  - `byKey`: `(bytes|mediaType)` -> chronologically sorted entries (ascending
- *    `refSeq`) so duplicate image bytes match earliest-first in wire order. */
-function buildResponsesImageLookup(
-    session: Session,
-    originalMessages?: readonly CoreMessage[],
-): {
-    callIdToRef: Map<string, { ref: string; refSeq: number }>;
-    byKey: Map<string, ChronologicalImageEntry[]>;
-} {
-    const callIdToRef = new Map<string, { ref: string; refSeq: number }>();
-    if (originalMessages) {
-        for (const m of originalMessages) {
-            if (m.contentType !== "tool-result" || !m.toolCallId) continue;
-            const ref = refFor(session, m.id);
-            const seq = refSeqOf(ref);
-            if (ref && seq !== undefined) callIdToRef.set(m.toolCallId, { ref, refSeq: seq });
-        }
-    }
-    const all: ChronologicalImageEntry[] = [];
-    const index = session.incomingImageIndex;
-    if (index) {
-        for (const [ref, entries] of index.entries()) {
-            const seq = refSeqOf(ref);
-            if (seq === undefined) continue;
-            for (let k = 0; k < entries.length; k++) {
-                const e = entries[k]!;
-                all.push({
-                    ref,
-                    refSeq: seq,
-                    imgIndex: k + 1,
-                    mediaType: e.mediaType,
-                    bytes: e.bytes,
-                    sha256: e.sha256,
-                    width: e.width,
-                    height: e.height,
-                    path: e.path,
-                });
-            }
-        }
-    }
-    all.sort((a, b) => a.refSeq - b.refSeq || a.imgIndex - b.imgIndex);
-    const byKey = new Map<string, ChronologicalImageEntry[]>();
-    for (const entry of all) {
-        const key = `${entry.bytes}|${entry.mediaType}`;
-        let list = byKey.get(key);
-        if (!list) {
-            list = [];
-            byKey.set(key, list);
-        }
-        list.push(entry);
-    }
-    return { callIdToRef, byKey };
-}
-
-function resolveChronologicalEntry(
-    byKey: Map<string, ChronologicalImageEntry[]>,
-    consumed: WeakSet<ChronologicalImageEntry>,
-    mediaType: string,
-    b64: string,
-): ChronologicalImageEntry | undefined {
-    const bytes = b64Bytes(b64);
-    const candidates = byKey.get(`${bytes}|${mediaType}`);
-    if (!candidates || candidates.length === 0) return undefined;
-    let wantSha256: string | undefined;
-    const getSha = (): string => {
-        if (wantSha256 === undefined) {
-            wantSha256 = createHash("sha256").update(Buffer.from(b64, "base64")).digest("hex");
-        }
-        return wantSha256;
-    };
-    let lastMatch: ChronologicalImageEntry | undefined;
-    for (const c of candidates) {
-        if (typeof c.sha256 === "string" && c.sha256.length > 0 && c.sha256 !== getSha()) continue;
-        lastMatch = c;
-        if (!consumed.has(c)) {
-            consumed.add(c);
-            return c;
-        }
-    }
-    return lastMatch;
 }
 
 function isExemptOriginalImageCarrierItem(item: Part, nameByCallId: Map<string, string>): boolean {
@@ -602,19 +501,19 @@ export function dehydrateOlderImagesResponsesItems(items: unknown[], ctx: Dehydr
     }
     if (lastModelIdx <= 0) return items;
 
-    const { callIdToRef, byKey } = buildResponsesImageLookup(ctx.session, ctx.originalMessages);
-    const consumed = new WeakSet<ChronologicalImageEntry>();
-
+    const calls = new Map<string, string>();
+    for (const m of ctx.originalMessages ?? []) {
+        if (m.contentType !== "tool-result" || !m.toolCallId) continue;
+        const ref = refFor(ctx.session, m.id);
+        if (ref) calls.set(m.toolCallId, ref);
+    }
+    const lookup = responsesImageLookup(ctx.session.incomingImageIndex, calls);
     type ResolvedPart = {
         ref: string;
         refSeq: number;
         imgIndex: number;
-        mediaType: string;
         b64: string;
-        width?: number;
-        height?: number;
-        bytes: number;
-        path?: string;
+        entry: IndexedImage;
     };
     const resolvedByItem = new Map<number, Map<number, ResolvedPart>>();
     let watermark = currentWatermark(ctx.session);
@@ -628,49 +527,24 @@ export function dehydrateOlderImagesResponsesItems(items: unknown[], ctx: Dehydr
         const partsKey = it.type === "message" ? "content" : isToolOutput ? "output" : undefined;
         if (!partsKey || !Array.isArray(it[partsKey])) continue;
         const parts = it[partsKey] as unknown[];
-        const callMatch = isToolOutput && typeof it.call_id === "string" ? callIdToRef.get(it.call_id) : undefined;
+        const callId = isToolOutput && typeof it.call_id === "string" ? it.call_id : undefined;
         let imgIndex = 0;
         let itemMap: Map<number, ResolvedPart> | undefined;
         for (let pIdx = 0; pIdx < parts.length; pIdx++) {
             const p = asPart(parts[pIdx]);
             if (p?.type !== "input_image" || typeof p.image_url !== "string" || !p.image_url.startsWith("data:")) continue;
-            imgIndex += 1;
             const d = parseDataUrl(p.image_url);
-            if (!d) continue;
+            if (!d?.base64) continue;
+            imgIndex += 1;
             if (isToolOutput && matchesOriginalImageReceipt(d.base64, parts)) continue;
-            let ref: string | undefined;
-            let refSeq: number | undefined;
-            let entry: IndexedImage | undefined;
-            if (callMatch) {
-                ref = callMatch.ref;
-                refSeq = callMatch.refSeq;
-                entry = indexedEntryFor(ctx.session, ref, imgIndex);
-            } else {
-                const matched = resolveChronologicalEntry(byKey, consumed, d.mediaType, d.base64);
-                if (matched) {
-                    ref = matched.ref;
-                    refSeq = matched.refSeq;
-                    entry = matched.path
-                        ? { mediaType: matched.mediaType, bytes: matched.bytes, width: matched.width, height: matched.height, path: matched.path, sha256: matched.sha256 }
-                        : undefined;
-                }
-            }
-            if (!ref || refSeq === undefined) continue;
+            const match = lookup(d.mediaType, d.base64, imgIndex, callId);
+            const refSeq = refSeqOf(match?.ref);
+            if (!match || refSeq === undefined) continue;
             if (!itemMap) {
                 itemMap = new Map();
                 resolvedByItem.set(i, itemMap);
             }
-            itemMap.set(pIdx, {
-                ref,
-                refSeq,
-                imgIndex,
-                mediaType: entry?.mediaType ?? d.mediaType,
-                b64: d.base64,
-                width: entry?.width,
-                height: entry?.height,
-                bytes: entry?.bytes ?? b64Bytes(d.base64),
-                path: entry?.path,
-            });
+            itemMap.set(pIdx, { ...match, refSeq, b64: d.base64 });
             if (refSeq <= watermark) hasBelowWatermark = true;
             else liveSeenRefSeqs.push(refSeq);
         }
@@ -714,16 +588,16 @@ export function dehydrateOlderImagesResponsesItems(items: unknown[], ctx: Dehydr
         }
 
         const makeNote = (info: ResolvedPart): string => {
-            const dims = info.width && info.height ? { w: info.width, h: info.height } : decodeImageDims(info.b64);
+            const dims = info.entry.width && info.entry.height ? { w: info.entry.width, h: info.entry.height } : decodeImageDims(info.b64);
             return buildArchivedImageNote({
                 ref: info.ref,
                 ...(info.imgIndex > 1 ? { index: info.imgIndex } : {}),
                 toolArmed: ctx.toolArmed,
                 origWidth: dims?.w,
                 origHeight: dims?.h,
-                origKb: formatKb(info.bytes),
-                mediaType: info.mediaType,
-                path: info.path,
+                origKb: formatKb(info.entry.bytes),
+                mediaType: info.entry.mediaType,
+                path: info.entry.path,
             });
         };
 
@@ -828,11 +702,10 @@ export function emergencyDehydrateSessionImages(
     const liveSeenRefSeqs: number[] = [];
     for (let i = 0; i < lastModelIdx; i++) {
         const m = originalMessages[i]!;
-        const count = countInlineImagesInCore(m);
-        if (count === 0) continue;
         const ref = refFor(session, m.id);
         const seq = refSeqOf(ref);
-        if (seq === undefined || seq <= prevWatermark) continue;
+        if (!ref || seq === undefined || seq <= prevWatermark) continue;
+        const count = prepareArchive(m, ref, { session, sessionId: session.id, log, toolArmed: true })?.count ?? 0;
         for (let k = 0; k < count; k++) liveSeenRefSeqs.push(seq);
     }
     const nextWatermark = computeNextWatermark(liveSeenRefSeqs, Math.max(0, keepImages), true);

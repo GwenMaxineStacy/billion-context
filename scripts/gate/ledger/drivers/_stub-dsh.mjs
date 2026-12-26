@@ -4,15 +4,8 @@
 // cells that were ENV-BLOCKED on the local model (sglang serves IC only)
 // finally get a real cell run.
 //
-// Step sequence mirrors s0-dsh.mjs (t1 → shrink → t2 → t5a → t6), with the
-// fold-pressure turns sized for the stub: the stub answers chunked reads with
-// real `read` tool calls (plan parsed from the prompt, argument names from
-// the host's own tool declaration) and answers a bili nudge with a `compress`
-// tool call over the ACP-tagged history — the plugin lane executes both
-// server-side (KDD #7). Fold sources are deterministic: t2 and t5a each read
-// ~40-46 chunks (≈50K tokens) of a growth file, crossing the flat-50K nudge
-// step (stub-initiated compress) and/or the stub small window (product's own
-// preflight overflow compress) mid-turn — either fires a fold IN the turn.
+// The stub requests a real compress over ACP-tagged history after 24 reads
+// in a turn. The plugin lane executes it server-side (KDD #7).
 // The stub also answers the kernel's internal summary calls (compression
 // system prompt) with plain summary text — never a tool call.
 //
@@ -40,25 +33,21 @@ export const match = (cell) =>
   cell.door !== "PRX";
 
 export async function run(ctx) {
-  const { G, cell, workDir } = ctx;
+  const { G, cell } = ctx;
   const model = G.sglangModel;
 
   if (!checkDsh(G.dshBin)) throw new EnvBlocked(`dsh binary not available (${G.dshBin})`);
   // No wireProbe: the stub serves every egress wire by construction.
 
-  const corpus = buildCorpus(G.corpusTokens);
-  const corpusPath = `${workDir}/corpus.md`;
-  fs.writeFileSync(corpusPath, corpus);
-  // Growth file: deterministic 5000 lines (~1.9K tokens per 35-line chunk,
-  // measured from run7 usage). t2/t5a read DISJOINT ranges — the stub's plan
-  // issuance is a global
-  // idempotent set: a re-read of an already-served chunk is not re-issued,
-  // so it would not count as new growth. Each EF turn's ~75-87K of read
-  // growth carries the kernel's 22.5K growth floor (minGrowthRatio 0.45 ×
-  // 50K step) crossed while ≥50K of pending T1 mass accumulates, so the
-  // nudge fires mid-turn and the stub's big fold harvests it (one fold per
-  // EF turn).
-  const corpus5Path = `${workDir}/corpus5.md`;
+  const shrink = async (c) => {
+    await c.killProxy();
+    writeConfig(c, { window: G.smallWindow, ew: cell.ew, model });
+    if (!(await c.startProxy())) throw new Error("bili proxy did not come up (shrink)");
+    c.scen({ kind: "proxy-restart", window: G.smallWindow });
+  };
+
+  const { corpusPath, corpus5Path, steps } = stubDshPlan(ctx, shrink);
+  fs.writeFileSync(corpusPath, buildCorpus(G.corpusTokens));
   fs.writeFileSync(corpus5Path,
     Array.from({ length: 5000 }, (_, i) => `EXTRA-${i % 37}-${Math.floor(i / 37)}: gate growth line ${i} (word-${(i * 7) % 97}, word-${(i * 13) % 89}).`).join("\n"));
 
@@ -68,6 +57,15 @@ export async function run(ctx) {
   // ---- t1: BIG window, 13 chunked reads + final answer (no fold) ----
   writeConfig(ctx, { window: G.bigWindow, ew: cell.ew, model });
   if (!(await ctx.startProxy())) throw new Error("bili proxy did not come up (t1)");
+
+  const failed = await runSteps(ctx, steps);
+  if (failed) throw new Error("stub S0 dsh: turn failed — see scenario.jsonl + summary.md");
+  log(`stub S0 dsh ${cell.id} steps complete`);
+}
+
+export function stubDshPlan({ workDir }, shrink) {
+  const corpusPath = `${workDir}/corpus.md`;
+  const corpus5Path = `${workDir}/corpus5.md`;
   const reads = [];
   for (let i = 0; i < 13; i++) reads.push(`read ${corpusPath} (offset ${1 + i * 35}, limit 35)`);
   const t1p = [
@@ -75,14 +73,6 @@ export async function run(ctx) {
     ...reads,
     "When done, answer with the exact title line of section S40 (it starts with GATE-MARK-). Nothing else.",
   ].join("\n");
-
-  // ---- shrink: small window + proxy restart (the fold-pressure setup) ----
-  const shrink = async (c) => {
-    await c.killProxy();
-    writeConfig(c, { window: G.smallWindow, ew: cell.ew, model });
-    if (!(await c.startProxy())) throw new Error("bili proxy did not come up (shrink)");
-    c.scen({ kind: "proxy-restart", window: G.smallWindow });
-  };
 
   // ---- t2 / t5a: growth-file reads (the deterministic fold pressure) ----
   // startOffset keeps the two EF turns' plans DISJOINT (the stub serves each
@@ -95,21 +85,16 @@ export async function run(ctx) {
     "When done, reply with the single word DONE.",
   ].join("\n");
 
-  // Lane calibration: the IR (Responses) wire is more compact than IC/AM —
-  // 40 reads only push the stub's meter to ~45% of the small window
-  // (battery15 IR: usage=45%, pendingT1 flat 3325, no nudge, folds=0).
-  // 64/66 reads reach the same emergency band IC/AM hit at 40/46.
-  const ir = cell.ew === "ir";
-  const failed = await runSteps(ctx, [
+  // All wires use the same cadence. The old nudge-based IR calibration
+  // (64/66) would request a second compress at read 48 in each growth turn.
+  const steps = [
     { label: "t1", prompt: t1p, start: { turn: 1, expectNoFold: true }, expected: [] },
     { label: "shrink", action: shrink },
-    { label: "t2", prompt: growthPrompt(ir ? 64 : 40, 1), start: { turn: 2, expectFold: true }, expected: [] },
+    { label: "t2", prompt: growthPrompt(40, 1), start: { turn: 2, expectFold: true }, expected: [] },
     { label: "t2b", prompt: "Reply with the single word DONE.", start: { turn: "2b", expectNoFold: true }, expected: [] },
-    { label: "t5a", prompt: growthPrompt(ir ? 66 : 46, ir ? 2451 : 1401), start: { turn: 5, expectFold: true }, expected: [] },
+    { label: "t5a", prompt: growthPrompt(46, 1401), start: { turn: 5, expectFold: true }, expected: [] },
     { label: "t5b", prompt: "Without using any tools, answer with BOTH section title lines, one per line: S07 first (starts with GATE-MARK-), then S40. Nothing else.", start: { turn: "5b", expectNoFold: true }, expected: [] },
     { label: "t6", prompt: "Reply with the single word OK.", start: { turn: 6, expectNoFold: true }, expected: [] },
-  ]);
-
-  if (failed) throw new Error("stub S0 dsh: turn failed — see scenario.jsonl + summary.md");
-  log(`stub S0 dsh ${cell.id} steps complete`);
+  ];
+  return { corpusPath, corpus5Path, steps };
 }

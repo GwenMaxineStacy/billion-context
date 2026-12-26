@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getDelegateUsage } from "./delegate-tool.js";
+import { getDelegateUsage } from "./delegate-usage.js";
 
 const DEFAULT_FOOTER_STATUS_KEY = "billion-context-pi-subagents";
 let ui: ExtensionContext["ui"] | undefined;

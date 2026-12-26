@@ -1,3 +1,4 @@
+import { hasGoogleSignature } from "./wire/bili-message.js";
 import type { CoreMessage, CompressionState, MessageRefMap } from "./types.js";
 import { refForRaw, BLOCKED_REF } from "./refs.js";
 import { thinkingTokenValue } from "./tokenize.js";
@@ -119,7 +120,7 @@ function renderMessage(
   if (deferred?.has(ref)) return message;
 
   // "none": host reads the ref map directly — never pollute text.
-  if (strategy === "none") return message;
+  if (strategy === "none" || hasGoogleSignature(message)) return message;
 
   // text-only: never tag structured tool content. Refs are still assigned.
   if (strategy === "text-only" && message.contentType !== "text") {

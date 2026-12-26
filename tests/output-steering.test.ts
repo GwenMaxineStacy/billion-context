@@ -104,6 +104,42 @@ test("skip-if-absent: no system carrier means no fabrication, byte-identical", (
     }
 });
 
+test("steering leaves quoted or unclosed sentinel text intact on level changes", () => {
+    for (const original of [`解释 ${SENTINEL} 的用途，保留后文  \r\n`, `${SENTINEL}custom${SUFFIX}quoted`]) {
+        const obj = { instructions: original };
+        assert.deepEqual(applyOutputSteeringJson(obj, "responses", STEER_ONLY), ["steering:L2"]);
+        assert.equal(obj.instructions, original + "\n\n" + steeringText(2));
+        assert.deepEqual(applyOutputSteeringJson(obj, "responses", STEER_ONLY), []);
+        applyOutputSteeringJson(obj, "responses", { ...STEER_ONLY, verbosityLevel: 3 });
+        assert.equal(obj.instructions, original + "\n\n" + steeringText(3));
+    }
+});
+
+test("array steering replaces only the recognized directive, retaining suffix and metadata", () => {
+    for (const wire of ["anthropic", "openai", "google"] as const) {
+        const suffix = "\r\n  keep these instructions " + SENTINEL + "  ";
+        const parts = [{ type: "text", text: SENTINEL + "quoted" }, { type: "text", text: steeringText(1) + suffix, cache_control: { type: "ephemeral" } }];
+        const obj = wire === "google" ? { systemInstruction: { parts } } : wire === "openai"
+            ? { messages: [{ role: "system", content: parts }] } : { system: parts };
+        const expected = structuredClone(parts);
+        expected[1].text = steeringText(2) + suffix;
+        assert.deepEqual(applyOutputSteeringJson(obj, wire, STEER_ONLY), ["steering:L2"]);
+        assert.deepEqual(parts, expected, wire);
+        assert.deepEqual(applyOutputSteeringJson(obj, wire, STEER_ONLY), []);
+    }
+});
+
+test("steering skips non-text and thought parts even if their text looks like a directive", () => {
+    const thought = { thoughtSignature: "opaque", text: steeringText(1) };
+    const thinking = { type: "thinking", text: steeringText(1) };
+    const google = { systemInstruction: { parts: [structuredClone(thought)] } };
+    const anthropic = { system: [structuredClone(thinking)] };
+    applyOutputSteeringJson(google, "google", STEER_ONLY);
+    applyOutputSteeringJson(anthropic, "anthropic", STEER_ONLY);
+    assert.deepEqual(google.systemInstruction.parts, [thought, { text: steeringText(2) }]);
+    assert.deepEqual(anthropic.system, [thinking, { type: "text", text: steeringText(2) }]);
+});
+
 test("idempotent: same-level re-apply is a byte-stable no-op", () => {
     const base = JSON.stringify({ model: "m", instructions: "You are terse." });
     const first = applyOutputSteering(base, "responses", ON);

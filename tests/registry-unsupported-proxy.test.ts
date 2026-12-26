@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, utimes } from "node:fs/promises";
+import { cacheDir } from "../src/paths.ts";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { proxyDispatcher, resetProxyCache } from "../src/upstream-proxy.ts";
@@ -32,6 +33,89 @@ async function isolateLoaderEnv(): Promise<() => Promise<void>> {
         }
     };
 }
+
+function interruptedResponse(): Response {
+    return new Response(new ReadableStream({ start(controller) { controller.error(new Error("body interrupted")); } }));
+}
+
+test("disk and network registry TTLs survive warm reads, concurrent refresh and stale fallback", async (t) => {
+    const restore = await isolateLoaderEnv();
+    const reg = await import("../src/registry.ts");
+    const day = 86_400_000;
+    let now = Date.UTC(2090, 0, 1);
+    t.mock.method(Date, "now", () => now);
+    let calls = 0;
+    let clears = 0;
+    let offline = false;
+    reg._resetForTest();
+    reg._setRegistryFetchForTest(async () => {
+        calls++;
+        const response = offline ? interruptedResponse() : Response.json({
+            models: { "test/model": { limit: { context: calls * 100_000 } } },
+            providers: { test: { models: { model: { cost: { input: calls } } } } },
+        });
+        return { response, clearTimer: () => { clears++; }, stopIdleTimer: () => {} };
+    });
+    const read = () => reg.contextFromRegistry("test/model");
+    try {
+        assert.equal(await read(), 100_000);
+        assert.equal(clears, 1);
+        const file = path.join(cacheDir(), "models-dev.json");
+        const stamp = new Date(now - day + 1000);
+        await utimes(file, stamp, stamp);
+        reg._resetForTest();
+        assert.equal(await read(), 100_000);
+        assert.equal(calls, 1);
+        now += 1000;
+        assert.deepEqual(await Promise.all([read(), read()]), [200_000, 200_000]);
+        assert.equal(calls, 2);
+        now += day - 1;
+        assert.equal(await read(), 200_000);
+        assert.equal(calls, 2);
+        const stale = new Date(now - day);
+        await utimes(file, stale, stale);
+        now++;
+        offline = true;
+        assert.equal(await read(), 200_000);
+        assert.equal(calls, 3);
+        assert.equal(clears, 3);
+        offline = false;
+        now += 599_999;
+        reg.refreshRegistryIfNeeded();
+        assert.equal(await read(), 200_000);
+        assert.equal(calls, 3);
+        now++;
+        reg.refreshRegistryIfNeeded();
+        reg.refreshRegistryIfNeeded();
+        assert.equal(calls, 4);
+        assert.equal(reg.peekRegistryContext("test/model"), 200_000);
+        assert.equal(await read(), 400_000);
+        assert.equal(clears, 4);
+    } finally {
+        reg._setRegistryFetchForTest(undefined);
+        reg._resetForTest();
+        await restore();
+    }
+});
+
+test("registry releases the response timer when reading the body rejects", async () => {
+    const restore = await isolateLoaderEnv();
+    const reg = await import("../src/registry.ts");
+    reg._resetForTest();
+    let clears = 0;
+    reg._setRegistryFetchForTest(async () => {
+        const response = interruptedResponse();
+        return { response, clearTimer: () => { clears++; }, stopIdleTimer: () => {} };
+    });
+    try {
+        await reg.loadRegistry();
+        assert.equal(clears, 1);
+    } finally {
+        reg._setRegistryFetchForTest(undefined);
+        reg._resetForTest();
+        await restore();
+    }
+});
 
 test("proxyDispatcher degrades to direct for an unsupported proxy scheme", () => {
     resetProxyCache();

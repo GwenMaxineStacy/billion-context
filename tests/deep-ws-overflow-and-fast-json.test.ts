@@ -293,15 +293,14 @@ test("preflightCompressIfNeeded: non-Codex managed turn respects one-shot gate (
         routes: {},
         compress: { enabled: true, injectTool: true, modelContextLimit: 50_000 },
         debug: false,
-    } as unknown as Parameters<typeof preflightCompressIfNeeded>[5];
-    const route = { rewrittenUrl: "http://127.0.0.1:9/responses" } as Parameters<typeof preflightCompressIfNeeded>[12];
+    } as unknown as Parameters<typeof preflightCompressIfNeeded>[4];
+    const route = { rewrittenUrl: "http://127.0.0.1:9/responses" } as Parameters<typeof preflightCompressIfNeeded>[11];
 
     // 1. Non-Codex normal turn (<2x window, isOverflowRefold=false): blocked by one-shot gate
     const normalOut = await preflightCompressIfNeeded(
         prepared,
         async () => prepared,
         reqNonCodex,
-        Buffer.from("{}"),
         res,
         opts,
         core,
@@ -327,7 +326,6 @@ test("preflightCompressIfNeeded: non-Codex managed turn respects one-shot gate (
         prepared,
         async () => prepared,
         reqNonCodex,
-        Buffer.from("{}"),
         res,
         opts,
         core,
@@ -359,7 +357,6 @@ test("preflightCompressIfNeeded: non-Codex managed turn respects one-shot gate (
         prepared,
         async () => prepared,
         reqCodex,
-        Buffer.from("{}"),
         new http.ServerResponse(reqCodex),
         opts,
         core,
@@ -398,7 +395,6 @@ test("preflightCompressIfNeeded: non-Codex managed turn respects one-shot gate (
             throwingPrepared,
             async () => throwingPrepared,
             reqNonCodex,
-            Buffer.from("{}"),
             boomRes,
             opts,
             core,

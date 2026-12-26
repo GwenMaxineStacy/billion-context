@@ -3,7 +3,7 @@
 // without spawning the suite (same precedent as scripts/live-files.mjs, #3182);
 // the runner stays the only place these feed a process.exit.
 //
-// Five shapes, in priority order:
+// A concrete failure vetoes retry, even alongside a swallowed file.
 //   'swallowed'      — a top-level `not ok <file.test.ts>` whose only payload is
 //                      `error: 'test failed'`: the child DIED silently (OOM kill,
 //                      worker death, race exit under concurrency) and node --test
@@ -50,18 +50,7 @@
 // `error: 'test failed'` marker isolates the swallowed/silent-death shape from
 // real assertion failures (named by test name, carrying a real message).
 export function extractSwallowedFiles(output, baseToFile) {
-    const lines = output.split(/\r?\n/);
-    const found = new Set();
-    for (let i = 0; i < lines.length; i++) {
-        const m = lines[i].match(/^not ok \d+ - (.+?)\s*$/);
-        if (!m) continue;
-        const window = lines.slice(i, i + 20).join("\n");
-        if (!/error:\s*'test failed'/.test(window)) continue;
-        const base = m[1].trim().split(/[\\/]/).pop();
-        const rel = baseToFile.get(base);
-        if (rel) found.add(rel);
-    }
-    return [...found];
+    return scanFailures(output, baseToFile).files;
 }
 
 // The tap reporter ends every run with column-0 comment lines:
@@ -113,6 +102,13 @@ const TIMING_WINDOW_ERROR =
 // one entry ends where the next `ok`/`not ok` line starts, so the error
 // lookup can never bleed into a neighbor entry.
 export function countNotOkEntries(output) {
+    const { lock, timing, other, cancelled } = scanFailures(output);
+    return { lock, timing, other: other + cancelled.length };
+}
+
+function scanFailures(output, baseToFile) {
+    const files = new Set();
+    const cancelled = [];
     const lines = output.split(/\r?\n/);
     let lock = 0;
     let timing = 0;
@@ -128,25 +124,29 @@ export function countNotOkEntries(output) {
             j++;
         }
         const text = block.join("\n");
-        if (TRANSIENT_LOCK_ERROR.test(text) && /rimraf/.test(text)) lock++;
+        const rel = baseToFile?.get(m[1].trim().split(/[\\/]/).pop());
+        if (rel && /^  error: 'test failed'\s*$/m.test(text) && !/code: 'ERR_ASSERTION'/.test(text)) files.add(rel);
+        else if (/^  failureType: 'cancelledByParent'\s*$/m.test(text) && !/code: 'ERR_ASSERTION'/.test(text)) cancelled.push(m[1].trim());
+        else if (TRANSIENT_LOCK_ERROR.test(text) && /rimraf/.test(text)) lock++;
         else if (TIMING_WINDOW_ERROR.test(text)) timing++;
         else other++;
     }
-    return { lock, timing, other };
+    return { files: [...files], lock, timing, other, cancelled };
 }
 
 export function classifyPhaseFailure(output, baseToFile) {
-    const swallowed = extractSwallowedFiles(output, baseToFile);
-    if (swallowed.length > 0) return { kind: "swallowed", files: swallowed };
     const counts = extractTapCounts(output);
-    if (counts !== null && counts.fail === 0 && counts.cancelled > 0) {
+    const entries = scanFailures(output, baseToFile);
+    if (entries.other > 0) return { kind: "concrete", counts };
+    if (entries.files.length > 0) return { kind: "swallowed", files: entries.files };
+    if (counts !== null && counts.fail === 0 && counts.cancelled > 0 && !entries.lock && !entries.timing) {
         return { kind: "cancelled-drain", counts };
     }
-    const entries = countNotOkEntries(output);
-    if (entries.lock > 0 && entries.timing === 0 && entries.other === 0) {
+    if (entries.cancelled.length > 0) return { kind: "concrete", counts };
+    if (entries.lock > 0 && entries.timing === 0) {
         return { kind: "cleanup-lock", locks: entries.lock };
     }
-    if (entries.timing > 0 && entries.lock === 0 && entries.other === 0) {
+    if (entries.timing > 0 && entries.lock === 0) {
         return { kind: "timing-window", timing: entries.timing };
     }
     return { kind: "concrete", counts };
@@ -190,16 +190,7 @@ export function shouldDrainPass(first, retry, eventName) {
 // just counts them. Nested subtests are indented, so they never match
 // column-0; concrete failures carry a different failureType.
 export function extractDrainCancelledTests(output) {
-    const lines = output.split(/\r?\n/);
-    const found = new Set();
-    for (let i = 0; i < lines.length; i++) {
-        const m = lines[i].match(/^not ok \d+ - (.+?)\s*$/);
-        if (!m) continue;
-        const window = lines.slice(i, i + 20).join("\n");
-        if (!/failureType:\s*'cancelledByParent'/.test(window)) continue;
-        found.add(m[1].trim());
-    }
-    return [...found];
+    return [...new Set(scanFailures(output).cancelled)];
 }
 
 export function describeDrainPass(first, retry, cancelledTests, eventName) {

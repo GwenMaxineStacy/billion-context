@@ -13,9 +13,9 @@ export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { parseJsonBodySafe, parseJsonBuffer, serializeJsonToBuffer } from "./large-json.js";
-import { withExitDeadline } from "./exit-deadline.js";
+import { exitAfterLoggerClose, withExitDeadline } from "./exit-deadline.js";
 import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
-import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
+import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile, refreshRegistryIfNeeded } from "./registry.js";
 import { BILI_INTERNAL_SIDE_CALL_HEADER, fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { abortRequest, peekRequestAbort, registerRequestAbort, registerRequestInterrupt, unregisterRequestAbort } from "./request-abort.js";
 export { abortRequest, peekRequestAbort, registerRequestAbort, registerRequestInterrupt, unregisterRequestAbort };
@@ -102,7 +102,7 @@ import { reapOrphanBlocks } from "./orphan-gc.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "./thirdparty-scan.js";
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
-import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
+import { log as loggerLog, configureLogger, getLogPath, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
 import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
@@ -370,12 +370,18 @@ export interface EngineContext {
     /** #3544: shutdown seam wired by startServer (admin POST /__bili/shutdown → rotation). */
     lifecycleHooks: { requestShutdown?: (reason: string) => void };
     /** #2941 health gate — the owning lane flips this once ITS announce step is done. */
-    markBootReady(): void;
+    markBootReady(ready?: boolean): void;
     bootReady(): boolean;
     adminCtx: Parameters<typeof handleAdminRoute>[2];
 }
 
-export async function createEngineContext(opts: ProxyOptions): Promise<EngineContext> {
+function startInterval(task: () => void, ms: number): NodeJS.Timeout {
+    const timer = setInterval(task, ms);
+    timer.unref?.();
+    return timer;
+}
+
+export async function createEngineContext(opts: ProxyOptions, schedule: (task: () => void, ms: number) => void = startInterval): Promise<EngineContext> {
     // Resolve the private-log retention policy BEFORE the logger opens a file:
     // this is the acyclic startup boundary (config.ts + knobs.ts import logger.ts,
     // so the logger can never read them itself). Env > config file > default.
@@ -461,7 +467,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         await getStore().ready();
     } catch (e) {
         log("error", `[storage] refusing to start: ${String(e)}`);
-        process.exit(1);
+        return exitAfterLoggerClose(1);
     }
     loadConversations();
     // #5753: layer the sqlite routing-table row over the file view and migrate
@@ -504,10 +510,9 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     const gcCfg = gcConfigFromEnv();
     if (gcCfg.enabled && getStore().enabled) {
         void gcSessionFiles().catch((err) => log("warn", `[gc] sweep failed: ${String(err)}`));
-        const gcTimer = setInterval(() => {
+        schedule(() => {
             void gcSessionFiles().catch((err) => log("warn", `[gc] sweep failed: ${String(err)}`));
         }, gcCfg.intervalMs);
-        gcTimer.unref?.();
     }
     // #405 (silent env knobs): the tunnel allowlist is security-relevant —
     // surface it at startup so a remote-client deployment shows WHY private
@@ -547,7 +552,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         watcherLastSeen,
         initialWatcherPid,
         lifecycleHooks,
-        markBootReady: () => { bootReady = true; },
+        markBootReady: (ready = true) => { bootReady = ready; },
         bootReady: () => bootReady,
         adminCtx,
     };
@@ -591,11 +596,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // plugin-injection mode never calls startServer, so the host process can
     // still never trip the self-exit.
     const watchLogFile = configureLogger(opts.logFile ?? defaultLogFile());
-    armEventLoopWatchdog({
+    const startWatchdog = () => armEventLoopWatchdog({
         logFile: watchLogFile,
         version: VERSION,
         onSpawnFailure: (err) => logMsg(opts, "warn", `[event-loop-watchdog] could not arm (${String(err)}) — continuing unwatched (#4762)`),
     });
+    let watchdog = startWatchdog();
 
     // #2412 default-on age cap: one best-effort sweep of the canonical dump
     // dirs at boot — hot-path GC only runs when a dump is WRITTEN, so dumps
@@ -616,8 +622,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         configureLogger(opts.logFile ?? defaultLogFile());
         logMsg(opts, "error", listenLine);
         if (launchToken !== undefined) writeSpawnPortLog(opts.port, `${logTimestamp()} [error] [v=${VERSION}] ${listenLine}`);
-        await closeLogger();
-        process.exit(eaddrinuseExitCode("twin-collision"));
+        return exitAfterLoggerClose(eaddrinuseExitCode("twin-collision"));
     };
     const earlyTwin = await findVerifiedSameLaneTwin(
         instances,
@@ -658,11 +663,19 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         await exitBeforePersistence(` — port ${opts.port} is still held by a same-build bili instance (pid ${presentTwin.pid}, lane ${launcherLane}) whose health probe is silent while its socket accepts connections: it is dying or event-loop-wedged (#3654), not serving — exiting before persistence initialization instead of opening index.db under it (#3923/#3959 two-writer window); the spawner reads this exit as an adopt signal and retries once the port frees (#4811/#4977).`);
     }
 
-    const engine = await createEngineContext(opts);
+    const tasks: Array<() => NodeJS.Timeout> = [];
+    const timers: NodeJS.Timeout[] = [];
+    const schedule = (task: () => void, ms: number) => {
+        const start = () => startInterval(task, ms);
+        tasks.push(start);
+        timers.push(start());
+    };
+    const engine = await createEngineContext(opts, schedule);
     const { core, config, log, instanceId, instanceStartedAt, proxyWatchers, watcherLastSeen, initialWatcherPid, adminCtx } = engine;
 
     const dispatch = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
         armRequestWatchdog(req, res, log);
+        refreshRegistryIfNeeded();
         const connRec = connRecords.get(req.socket);
         if (connRec) {
             connRec.requests++;
@@ -1148,12 +1161,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     const exposureIntervalMs = knobExposureLogIntervalMs();
     if (exposureIntervalMs > 0) {
         const exposureStartedAt = Date.now();
-        const exposureTimer = setInterval(() => {
+        schedule(() => {
             const handles = process.getActiveResourcesInfo();
             const tcpHandles = handles.reduce((n, h) => n + (h === "TCPWrap" || h === "TLSSocket" ? 1 : 0), 0);
             log("info", `[exposure] uptime=${Math.round(((Date.now() - exposureStartedAt) / 3_600_000) * 10) / 10}h liveConns=${connRecords.size} tcpHandles=${tcpHandles} handles=${handles.length} sessions=${listSessions().length} blindTunnels=${liveBlindTunnels()} inFlight=${totalInFlight()}`);
         }, exposureIntervalMs);
-        exposureTimer.unref?.();
     }
     setMaskHostsEnabled(opts.maskHosts ?? true);
     if (opts.mitm.enabled) {
@@ -1251,7 +1263,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         const originHost = opts.host === "0.0.0.0" || opts.host === "::" || opts.host === "localhost" ? "127.0.0.1" : opts.host.includes(":") && !opts.host.startsWith("[") ? `[${opts.host}]` : opts.host;
         return `http://${originHost}:${actualPort}`;
     };
-    const announceListening = async (): Promise<void> => {
+    let generation = 0;
+    let retryTimer: NodeJS.Timeout | undefined;
+    let peerTimer: NodeJS.Timeout | undefined;
+    let initialized = false;
+    const currentBind = (id: number) => id === generation && server.listening && !shuttingDown;
+    const announceListening = async (id: number): Promise<void> => {
         // #2941: closed between bind and announce (fast exit, test teardown) —
         // announcing would register a dead listener under the configured port
         // (port 0 → bogus http://host:0 banners/registry records); skip entirely.
@@ -1283,8 +1300,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // #2265: simhash chain-alignment adoption (identity ladder rung 2)
             //  — on by default; affinitySimhash: false / BILI_AFFINITY_SIMHASH=0
             //  restores the pre-#2265 exact-hash-only resolution (hot kill-switch).
-            setSimhashAdoptionEnabled(opts.affinitySimhash ?? true);
-            hydratePrefixAffinity();
+            if (!initialized) {
+                setSimhashAdoptionEnabled(opts.affinitySimhash ?? true);
+                hydratePrefixAffinity();
+                initialized = true;
+            }
             // #2941: never clobber a live pointer on this port — a foreign
             // instance health-verified as serving here keeps it; our registry
             // entry below still records us for lane-aware discovery.
@@ -1295,6 +1315,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 isAlive: isPidAlive,
                 healthOf: probeOwnerInfo,
             });
+            if (!currentBind(id)) return;
             if (guard.allow) {
                 atomicWriteInstanceFile(instanceRecord);
             } else if (guard.holder !== undefined) {
@@ -1303,6 +1324,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         } catch {
             // best-effort discovery hint for host-spawned MCP shells
         }
+        if (!currentBind(id)) return;
         // #1232: the registry marker carries the same identity (minus the
         // launcher-private launchToken) so lane-aware attach discovery and
         // the #394 warning can reason about EVERY live instance — the single
@@ -1325,7 +1347,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         {
             const warnedPeers = new Set<string>(warnedAtRegistration);
             const peerRescanMs = 60_000;
-            const peerTimer = setInterval(() => {
+            clearInterval(peerTimer);
+            peerTimer = startInterval(() => {
                 for (const id of warnOnNewPeers(
                     { instanceId, lane: launcherLane, sessionsDir: sessionsDir() },
                     warnedPeers,
@@ -1335,7 +1358,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     warnedPeers.add(id);
                 }
             }, peerRescanMs);
-            peerTimer.unref?.();
         }
         // #3923: per-session writer marker — the machine-level warnings above
         // stay as-is; this adds SESSION-level visibility: when another live
@@ -1344,6 +1366,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         // [v=…] diff of the shared log. Pure observability (served-markers.ts).
         {
             const markerDir = writerMarkerDir(stateDir());
+            servedWriter?.dispose();
             servedWriter = createServedMarkerWriter(
                 { instanceId, pid: process.pid, origin, version: VERSION, lane: launcherLane, startedAt: processStartMs(Date.now()) },
                 markerDir,
@@ -1494,6 +1517,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // enforces exclusivity (EADDRINUSE ladder below), so this is a defensive
     // second layer — see src/port-owner.ts.
     const claimOrAnnounce = (): void => {
+        const id = ++generation;
         void (async () => {
             const addr = server.address();
             if (addr !== null && typeof addr === "object") {
@@ -1504,6 +1528,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     listenAttempts,
                     maxListenAttempts: MAX_LISTEN_ATTEMPTS,
                 });
+                if (!currentBind(id)) return;
                 if (outcome.kind === "ladder") {
                     listenAttempts += 1;
                     log("warn", `port ${lastTriedPort} shared with foreign listener (pid ${outcome.foreign.pid}) — ${outcome.nextPort === 0 ? "retrying on an ephemeral port" : `retrying on port ${outcome.nextPort}`} (#2941)`);
@@ -1522,26 +1547,18 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                             await flushConversations();
                             await flushAllSessions();
                         })());
-                        closeLogger();
-                        process.exit(1);
+                        await exitAfterLoggerClose(1);
                     })();
                     return;
                 }
             }
-            await announceListening();
+            if (currentBind(id)) await announceListening(id);
         })();
     };
     const attemptListen = (port: number): void => {
         lastTriedPort = port;
-        // #2941: a failed listen never fires 'listening', so each attempt's
-        // callback stacks on the server and a later successful bind fires ALL
-        // accumulated claimOrAnnounce closures at once (double announce,
-        // double registration, MaxListenersExceededWarning on long waits).
-        server.removeAllListeners("listening");
-        server.on("listening", installProcessHandlers);
-        server.listen(port, opts.host, claimOrAnnounce);
+        server.listen(port, opts.host);
     };
-    attemptListen(opts.port);
     // Listen errors (EADDRINUSE port taken, EACCES privileged port, EAFNOSUPPORT
     // bad host) surface as an 'error' event on the server. Without a listener
     // Node treats it as an unhandled 'error' and throws, aborting before the
@@ -1555,6 +1572,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         void handleListenError(err);
     });
     const handleListenError = async (err: NodeJS.ErrnoException): Promise<void> => {
+        const id = generation;
+        const cancelled = () => shuttingDown || id !== generation;
         try {
             let busyReason: FailFastReason | undefined;
             let peer: SameLanePeer | undefined;
@@ -1587,13 +1606,13 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 }
                 // shutdown() may have raced the probe — its own exit path owns
                 // the outcome from here on.
-                if (shuttingDown) return;
+                if (cancelled()) return;
                 // #4125: before judging the EADDRINUSE, check whether the
                 // contended port holds a STRICTLY NEWER same-lane build — the
                 // upward-adoption verdict (registry claim + answered health
                 // agreeing on pid, version strictly above ours).
                 newerHolds = await findNewerSameLaneHolder(lastTriedPort);
-                if (shuttingDown) return;
+                if (cancelled()) return;
                 const action = decideEaddrinuse({
                     upgradeReplacement,
                     twinHolds,
@@ -1608,7 +1627,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 });
                 if (action.kind === "wait-predecessor") {
                     predecessorTicksLeft -= 1;
-                    setTimeout(() => attemptListen(action.port), PREDECESSOR_WAIT_MS);
+                    retryTimer = setTimeout(() => {
+                        if (!cancelled()) attemptListen(action.port);
+                    }, PREDECESSOR_WAIT_MS);
                     return;
                 }
                 if (action.kind === "ladder") {
@@ -1652,6 +1673,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // bounded by HOLDER_PROBE_TIMEOUT_MS on a process that is dying anyway.
             if (busyReason !== undefined) {
                 const holderFragment = await probeHolderForHint({ origin: holderProbeOrigin(opts.host, lastTriedPort), knownPid: peer?.entry.pid });
+                if (cancelled()) return;
                 const diagLine = `[eaddrinuse-diag] ${holderFragment}`;
                 log("error", diagLine);
                 if (launchToken !== undefined) writeSpawnPortLog(opts.port, `${logTimestamp()} [error] [v=${VERSION}] ${diagLine}`);
@@ -1663,10 +1685,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     await flushConversations();
                     await flushAllSessions();
                 })());
-                closeLogger();
-                process.exit(eaddrinuseExitCode(busyReason));
+                await exitAfterLoggerClose(eaddrinuseExitCode(busyReason));
             })();
         } catch (e) {
+            if (cancelled()) return;
             // The listen already failed; a crash here must still end the process
             // cleanly instead of leaving a dead listener running.
             log("error", `listen-error handling crashed: ${String(e)}`);
@@ -1677,8 +1699,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     await flushConversations();
                     await flushAllSessions();
                 })());
-                closeLogger();
-                process.exit(1);
+                await exitAfterLoggerClose(1);
             })();
         }
     };
@@ -1733,8 +1754,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             servedWriter?.dispose();
             clearProxyInstanceFile(instanceId);
             unregisterInstance(instanceId);
-            closeLogger();
-            process.exit(0);
+            await exitAfterLoggerClose(0);
         })();
     };
     let drainFinished = false;
@@ -1848,8 +1868,32 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // A closed embedded server must not retain signal-driven shutdown of the
     // hosting process. Port-claim retries can close and re-listen this server.
     installProcessHandlers();
+    // One listener across failed bind attempts, manual re-listens and restart recovery.
+    server.on("listening", () => {
+        if (shuttingDown) return;
+        installProcessHandlers();
+        if (!watchdog) watchdog = startWatchdog();
+        if (!timers.length) {
+            for (const start of tasks) timers.push(start());
+        }
+        claimOrAnnounce();
+    });
     server.on("close", () => {
+        if (server.listening) return;
+        generation++;
+        clearTimeout(retryTimer);
+        engine.markBootReady(false);
+        for (const timer of timers.splice(0)) clearInterval(timer);
+        clearInterval(peerTimer);
+        peerTimer = undefined;
         if (shuttingDown) defaultSummarizationCoordinator.shutdown();
+        else {
+            watchdog?.stop();
+            watchdog = undefined;
+            servedWriter?.dispose();
+            servedWriter = undefined;
+            markPortReleased(instanceId);
+        }
         removeProcessHandlers();
     });
     // Launcher children have no console and TerminateProcess leaves no room
@@ -1885,7 +1929,14 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         };
         // #4994: consecutive stale-while-alive readings per pid (see WATCHER_HEARTBEAT_CONFIRM_TICKS).
         const hbStreaks = new Map<number, number>();
-        const watcher = setInterval(() => {
+        server.on("close", () => {
+            // Observations separated by a pause are not consecutive ticks.
+            idleSince = prevTickAt = null;
+            deadStreak.clear();
+            hbStreaks.clear();
+        });
+        schedule(() => {
+            if (!server.listening || shuttingDown) return;
             const dead: number[] = [];
             const staleByHeartbeat: number[] = [];
             const tickNow = Date.now();
@@ -1972,8 +2023,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 shutdown(reason);
             }
         }, WATCHER_TICK_MS);
-        watcher.unref?.();
     }
+    attemptListen(opts.port);
     return server;
 }
 

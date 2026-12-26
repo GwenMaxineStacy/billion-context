@@ -46,7 +46,6 @@ export { resolveVerbosityLevel } from "acp-kernel";
 /** Sentinel wrapping the steering directive. Bili-owned (distinct from
  *  headroom's) so a body that passed through both proxies never collides. */
 const SENTINEL = "<bili_output_steering>";
-const SUFFIX = "</bili_output_steering>";
 
 /** Steering directive block for a level, rendered by acp-kernel (single source of
  *  truth for the wording, shared with the agent side). L0 returns null (no
@@ -56,24 +55,42 @@ export function steeringText(level: number): string | null {
     return renderSteeringBlock(level, SENTINEL);
 }
 
-/** Idempotently place `block` in `existing`: replace the existing sentinel block
- *  in place (preserving surrounding text) if one is present, else append at the
- *  tail. Returns [updated, changed]. The slice skips PAST the old SUFFIX so a
- *  re-apply neither duplicates the closing tag nor grows the block. */
-function replaceOrAppend(existing: string, block: string): [string, boolean] {
-    const start = existing.indexOf(SENTINEL);
-    if (start >= 0) {
-        const found = existing.indexOf(SUFFIX, start);
-        const end = found < 0 ? existing.length : found + SUFFIX.length;
-        const prefix = existing.slice(0, start).replace(/\s+$/, "");
-        const suffix = existing.slice(end).replace(/^\n+/, "");
-        const parts = [prefix, block, suffix].filter((p) => p.length > 0);
-        const updated = parts.join("\n\n");
-        return [updated, updated !== existing];
+const steeringBlocks = [1, 2, 3, 4].map(steeringText).filter((s): s is string => s !== null);
+
+// Only replace complete directives we emit, at a part or paragraph boundary.
+// A quoted sentinel (even a balanced pair) is ordinary prompt text.
+function replaceDirective(existing: string, block: string): string | undefined {
+    let before = existing.length;
+    while (before > 0) {
+        const at = existing.lastIndexOf(SENTINEL, before - 1);
+        if (at < 0) break;
+        before = at;
+        if (at > 0 && existing.slice(at - 2, at) !== "\n\n") continue;
+        const old = steeringBlocks.find((s) => existing.startsWith(s, at));
+        if (old) return existing.slice(0, at) + block + existing.slice(at + old.length);
     }
-    const trimmed = existing.trim();
-    const updated = trimmed.length > 0 ? `${existing.replace(/\s+$/, "")}\n\n${block}` : block;
+    return undefined;
+}
+
+function replaceOrAppend(existing: string, block: string): [string, boolean] {
+    const updated = replaceDirective(existing, block) ?? (existing ? existing + "\n\n" + block : block);
     return [updated, updated !== existing];
+}
+
+function steerParts(parts: unknown[], block: string, wire: "anthropic" | "openai" | "google"): boolean {
+    for (const raw of parts) {
+        const part = asRecord(raw);
+        if (!part || typeof part.text !== "string") continue;
+        if (wire !== "google" && part.type !== "text") continue;
+        if (part.thought === true || part.thoughtSignature !== undefined) continue;
+        const updated = replaceDirective(part.text, block);
+        if (updated === undefined) continue;
+        if (updated === part.text) return false;
+        part.text = updated;
+        return true;
+    }
+    parts.push(wire === "google" ? { text: block } : { type: "text", text: block });
+    return true;
 }
 
 // ---- Config ----
@@ -253,18 +270,7 @@ function steerAnthropicSystem(obj: Record<string, unknown>, block: string): bool
         return changed;
     }
     if (Array.isArray(sys)) {
-        for (const raw of sys) {
-            const b = asRecord(raw);
-            if (!b) continue;
-            const t = typeof b.text === "string" ? b.text : "";
-            if (t.startsWith(SENTINEL)) {
-                if (t === block) return false;
-                b.text = block;
-                return true;
-            }
-        }
-        (sys as unknown[]).push({ type: "text", text: block });
-        return true;
+        return steerParts(sys, block, "anthropic");
     }
     return false;
 }
@@ -293,17 +299,7 @@ function steerOpenAiSystem(obj: Record<string, unknown>, block: string): boolean
         return changed;
     }
     if (Array.isArray(content)) {
-        for (const raw of content) {
-            const b = asRecord(raw);
-            if (!b) continue;
-            if (b.type === "text" && typeof b.text === "string" && b.text.startsWith(SENTINEL)) {
-                if (b.text === block) return false;
-                b.text = block;
-                return true;
-            }
-        }
-        (content as unknown[]).push({ type: "text", text: block });
-        return true;
+        return steerParts(content, block, "openai");
     }
     return false;
 }
@@ -322,18 +318,7 @@ function steerGoogleSystem(obj: Record<string, unknown>, block: string): boolean
     if (!si) return false; // skip-if-absent
     const parts = si.parts;
     if (!Array.isArray(parts)) return false;
-    for (const raw of parts) {
-        const p = asRecord(raw);
-        if (!p) continue;
-        const t = typeof p.text === "string" ? p.text : "";
-        if (t.startsWith(SENTINEL)) {
-            if (t === block) return false;
-            p.text = block;
-            return true;
-        }
-    }
-    (parts as unknown[]).push({ text: block });
-    return true;
+    return steerParts(parts, block, "google");
 }
 
 // ---- Effort routing (clamp-only; never inject, never toggle thinking.type) ----

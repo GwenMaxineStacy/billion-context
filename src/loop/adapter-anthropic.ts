@@ -733,6 +733,10 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                     maybeWarnDegenerate(stopReason);
                     maybeSummarizeStrips();
                     yield { kind: "done", finishReason: stopReason ?? "end_turn", thinking: sawThinking, ...(stopExtras ? { terminalExtra: stopExtras } : {}) } as ParsedStreamEvent;
+                } else if (type === "error") {
+                    yield { kind: "meta", chunk: rawBuf, terminal: true };
+                    yield { kind: "done", finishReason: "error", suppressCompletion: true };
+                    return;
                 } else if (round === 1) {
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 }

@@ -1,3 +1,4 @@
+import { parseStoredPlaceholder } from "./ccr.js";
 import { resolveBlockSpan } from "./block-map.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import { clampPrefix } from "./truncate.js";
@@ -151,7 +152,7 @@ export interface CollectedContentResult {
 }
 
 export interface CollectContentOptions {
-  /** When true, recurse through all nested tiers to original messages. Default: false (one tier up — nested active children stay folded, their summaries shown). */
+  /** When true, recurse through all nested tiers to original messages. Default: false (one tier up — consumed children stay folded, their summaries shown). */
   full?: boolean;
 }
 
@@ -164,14 +165,14 @@ export interface CollectContentOptions {
  * conversation). Unlike deactivateBlock + prune, this does not mutate the
  * message-array prefix, so prompt cache is preserved.
  *
- * full=false (default): one tier up. Nested ACTIVE children of this block
+ * full=false (default): one tier up. Direct child blocks of this block
  *   stay folded; their summaries are rendered in place of their messages.
- *   The block's own direct messages (not covered by any active child) are
+ *   The block's own direct messages (not covered by a child) are
  *   rendered in full.
  * full=true: recurse through all nested tiers; every effective message is
  *   rendered in full.
  *
- * Returns { text: "", count: 0 } when the block covers no messages.
+ * Returns { text: "", count: 0 } when requested coverage is empty or incomplete.
  */
 export function collectBlockContent(
   state: CompressionState,
@@ -179,45 +180,59 @@ export function collectBlockContent(
   messages: CoreMessage[],
   options: CollectContentOptions = {},
 ): CollectedContentResult {
-  const full = options.full ?? false;
-  const targetIds = new Set(block.effectiveMessageIds);
-
-  if (full) {
-    const msgs = messages.filter((m) => targetIds.has(m.id));
-    if (msgs.length === 0) return { text: "", count: 0 };
-    return { text: msgs.map(formatMessage).join("\n\n"), count: msgs.length };
-  }
-
-  // One tier up: messages covered by nested ACTIVE children stay folded
-  // (their summaries shown); the block's own direct messages shown in full.
-  const nestedChildren: CompressionBlock[] = [];
-  const nestedCovered = new Set<string>();
-  for (const childId of block.directBlockIds) {
-    const child = state.blocks.find((b) => b.blockId === childId);
-    if (!child?.active) continue;
-    nestedChildren.push(child);
-    for (const id of child.effectiveMessageIds) nestedCovered.add(id);
-  }
-
-  const parts: string[] = [];
-  for (const child of nestedChildren) {
-    const label = child.topic
-      ? `${child.blockId}: ${child.topic}`
-      : child.blockId;
-    parts.push(`${SUMMARY_HEADER} — ${label}\n${child.summary}`);
-  }
-
-  let directCount = 0;
+  const { originals, summaries } = blockContentPlan(state, block, options.full);
+  const parts = [...summaries];
+  // A duplicate cannot stand in for a missing id. A partial rendering must
+  // never enter the durable cache as a successful restore.
   for (const m of messages) {
-    if (targetIds.has(m.id) && !nestedCovered.has(m.id)) {
-      parts.push(formatMessage(m));
-      directCount++;
+    if (!originals.has(m.id)) continue;
+    if (m.contentType === "tool-result") {
+      const placeholder = parseStoredPlaceholder(m.text ?? "");
+      const ref = state.messageRefs.byRaw[m.id];
+      if (placeholder && (!ref || placeholder.ref === ref)) continue;
+    }
+    originals.delete(m.id);
+    parts.push(formatMessage(m));
+  }
+  if (originals.size > 0) return { text: "", count: 0 };
+  return { text: parts.join("\n\n"), count: parts.length };
+}
+
+function blockContentPlan(
+  state: CompressionState,
+  block: CompressionBlock,
+  full = false,
+): { originals: Set<string>; summaries: string[] } {
+  const originals = new Set(block.effectiveMessageIds);
+  const summaries: string[] = [];
+  if (!full && block.directBlockIds.length > 0) {
+    const blocks = new Map(state.blocks.map((b) => [b.blockId, b]));
+    for (const id of block.directBlockIds) {
+      const child = blocks.get(id);
+      // Consumption clears active. Only explicit expansion asks to see
+      // the child's originals instead of its summary.
+      if (!child || child.expanded || !child.summary.trim()) continue;
+      const label = child.topic ? `${id}: ${child.topic}` : id;
+      summaries.push(`${SUMMARY_HEADER} — ${label}\n${child.summary}`);
+      for (const raw of child.effectiveMessageIds) originals.delete(raw);
     }
   }
+  return { originals, summaries };
+}
 
-  const count = directCount + nestedChildren.length;
-  if (count === 0) return { text: "", count: 0 };
-  return { text: parts.join("\n\n"), count };
+/** Old caches may contain partial originals or a deduplicated full view
+ * even for a merge. Check both coverage and the actual one-tier prefix. */
+export function matchesBlockContent(
+  state: CompressionState,
+  block: CompressionBlock,
+  view: CollectedContentResult,
+  full: boolean,
+): boolean {
+  const { originals, summaries } = blockContentPlan(state, block, full);
+  if (!view.text || !view.count || view.count !== originals.size + summaries.length) return false;
+  if (!summaries.length) return true;
+  const prefix = summaries.join("\n\n");
+  return originals.size ? view.text.startsWith(prefix + "\n\n") : view.text === prefix;
 }
 
 function formatMessage(message: CoreMessage): string {

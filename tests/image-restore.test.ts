@@ -152,10 +152,16 @@ test("buildIncomingImageIndex: skips unref'd tail messages and image-free bodies
 });
 
 test("describeRestorable: one line per image, sorted, capped", () => {
-    const meta = (mediaType: string): IndexedImage => ({ mediaType, bytes: Buffer.byteLength(PNG, "base64"), width: 1, height: 1, path: "/nonexistent/x.png" });
+    const gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    const meta = (ref: string, slot: number, mediaType: string, b64: string): IndexedImage => {
+        const bytes = Buffer.byteLength(b64, "base64");
+        const path = writeRestoredImage(ref, slot, { b64, bytes, mediaType }, "listing");
+        assert.ok(path);
+        return { mediaType, bytes, width: 1, height: 1, path };
+    };
     const idx = new Map<string, IndexedImage[]>([
-        ["m00005", [meta("image/png"), meta("image/gif")]],
-        ["m00002", [meta("image/png")]],
+        ["m00005", [meta("m00005", 0, "image/png", PNG), meta("m00005", 1, "image/gif", gif)]],
+        ["m00002", [meta("m00002", 0, "image/png", PNG)]],
     ]);
     const lines = describeRestorable(idx);
     assert.equal(lines.length, 3);

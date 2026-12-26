@@ -55,7 +55,8 @@ import path from "node:path";
 import type http from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { cacheDir } from "./paths.js";
-import { closeLogger, log, type Logger } from "./logger.js";
+import type { Logger } from "./logger.js";
+import { exitAfterLoggerClose, withExitDeadline } from "./exit-deadline.js";
 import { flushAllSessions, totalInFlight } from "./session.js";
 import { wsBridgeActiveCount } from "./ws-bridge.js";
 import { flushConversations } from "./plugin.js";
@@ -64,6 +65,9 @@ import { flushResignPending } from "./apig-resign.js";
 import { findInstallDir, isVersionNewer, verifyInstallLoadable } from "./update.js";
 import { isPidAlive, listInstances } from "./instance.js";
 import { UPGRADE_REPLACEMENT_ENV } from "./listen-policy.js";
+import { holderProbeOrigin, probeOwnerInfo, verifyEntryOwnsPort } from "./port-owner.js";
+
+export { withExitDeadline };
 
 const MARKER_FILE = path.join(cacheDir(), ".auto-restart");
 
@@ -339,43 +343,53 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     });
     child.once("error", (err) => { exitReason = String(err); });
 
-    // Readiness signal ladder (#3044). The authoritative proof that the
-    // handover landed is the replacement's OWN registry record (its pid plus
-    // the port it ACTUALLY bound, written on announceListening). A raw TCP
-    // answer on our port can come from a racing peer (a host respawn during
-    // our drain window) — trusting it made us exit believing the upgrade had
-    // landed while the real replacement idled on a drifted port serving no
-    // client. The TCP probe remains as fallback only (pre-registry children,
-    // and children that have not announced yet).
+    // One probe for all claims on the socket. Re-read after the await: even a
+    // matching owner may have released the port while its reply was in flight.
     type HandoverOutcome =
         | { kind: "ready" }
         | { kind: "misplaced"; boundPort: number }
         | { kind: "superseded"; peerPid: number }
         | { kind: "not-ready"; exitReason?: string };
     const childPid = child.pid;
+    const origin = holderProbeOrigin(probeHostFor(host), port);
+    const liveRecords = () => listInstances().filter((e) => e.port === port && e.pid !== process.pid && isPidAlive(e.pid));
+    const verifiedOwner = async (final: boolean) => {
+        const candidates = liveRecords().filter((e) => e.portReleasedAt === undefined && (!final || e.pid !== childPid));
+        if (!candidates.length) return;
+        const [first] = candidates;
+        // Use the standard silent-probe retry budget for the terminal decision.
+        // Multiple claims share one probe instead of multiplying the deadline.
+        if (candidates.length === 1 && !await verifyEntryOwnsPort(origin, first, final ? {} : { attempts: 1 })) return;
+        const info = candidates.length === 1 ? first : await probeOwnerInfo(origin);
+        if (info?.pid === undefined || (final && info.pid === childPid)) return;
+        return liveRecords().find((e) => e.portReleasedAt === undefined && e.pid === info.pid && e.instanceId === info.instanceId);
+    };
     const readyDeadline = Date.now() + readyTimeoutMs;
     let outcome: HandoverOutcome = { kind: "not-ready", exitReason };
     while (Date.now() < readyDeadline) {
         if (exitReason !== undefined) { outcome = { kind: "not-ready", exitReason }; break; }
         const ownRecord = childPid !== undefined ? listInstances().find((e) => e.pid === childPid) : undefined;
-        if (ownRecord !== undefined) {
-            outcome = ownRecord.port === port
-                ? { kind: "ready" }
-                : { kind: "misplaced", boundPort: ownRecord.port };
+        if (ownRecord?.portReleasedAt !== undefined) break;
+        if (ownRecord && ownRecord.port !== port) {
+            outcome = { kind: "misplaced", boundPort: ownRecord.port };
             break;
         }
         if (await probeReady(probeHostFor(host), port)) {
-            // Our OWN registry record (written at our announceListening) still
-            // claims this port while we drain — without excluding process.pid a
-            // healthy not-yet-announced replacement reads as "superseded by us"
-            // and gets killed (pinned by the #2895 tunnel handover test).
-            const foreignPeer = listInstances().find((e) => e.port === port && e.pid !== childPid && e.pid !== process.pid && isPidAlive(e.pid));
-            if (foreignPeer !== undefined) {
-                outcome = { kind: "superseded", peerPid: foreignPeer.pid };
-            } else {
+            // Keep TCP compatibility for unregistered children only when
+            // there is no competing claim (#2895).
+            if (childPid !== undefined && !ownRecord && !liveRecords().length && exitReason === undefined) {
                 outcome = { kind: "ready" };
+                break;
             }
-            break;
+            const owner = await verifiedOwner(false);
+            if (owner && owner.pid !== childPid) {
+                outcome = { kind: "superseded", peerPid: owner.pid };
+                break;
+            }
+            if (owner && exitReason === undefined) {
+                outcome = { kind: "ready" };
+                break;
+            }
         }
         await sleep(POLL_MS);
     }
@@ -397,8 +411,8 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     // port nobody routes to — the zombie half of the reported leak. The
     // upgrade effectively landed elsewhere; exit cleanly instead. A foreign
     // non-bili squatter keeps today's resume behavior.
-    const biliPeer = listInstances().find((e) => e.port === port && e.pid !== process.pid && isPidAlive(e.pid));
-    if (biliPeer !== undefined) {
+    const biliPeer = await verifiedOwner(true);
+    if (biliPeer) {
         log("warn", `[restart] port ${port} is served by bili instance pid ${biliPeer.pid} — exiting instead of resuming (a resumed old-code copy would drift to a new port and leak, #3044)`);
         (deps.finish ?? defaultFinish)();
         return { ok: true, childPid };
@@ -450,33 +464,6 @@ function resumeListening(server: http.Server, host: string, port: number, log: L
     }
 }
 
-/** #5757 review fix: unified-store flushes await sqlite; a wedged volume must
- *  not hold a graceful exit (or a restart hand-over) hostage forever. The
- *  pre-migration world flushed to files synchronously and always returned.
- *  The in-memory view plus whatever landed already is the documented
- *  fallback on timeout (next boot re-hydrates). */
-const EXIT_FLUSH_DEADLINE_MS = 5000;
-export function withExitDeadline(label: string, op: Promise<unknown>): Promise<void> {
-    return new Promise<void>((resolve) => {
-        let settled = false;
-        const t = setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            log("warn", `[restart] ${label} still pending after ${EXIT_FLUSH_DEADLINE_MS}ms — proceeding`);
-            resolve();
-        }, EXIT_FLUSH_DEADLINE_MS);
-        t.unref?.();
-        void Promise.resolve(op)
-            .catch((err) => log("warn", `[restart] ${label} failed: ${err instanceof Error ? err.message : String(err)}`))
-            .then(() => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(t);
-                resolve();
-            });
-    });
-}
-
 /** #1724: durable-state set captured before the replacement boots — mirrors
  *  what the normal shutdown path persists (conversations + sessions +
  *  prefix-affinity + session-order skeletons #3397). */
@@ -499,8 +486,7 @@ function defaultFinish(): void {
             await flushResignPending();
             await flushAllSessions();
         })());
-        closeLogger();
-        process.exit(0);
+        await exitAfterLoggerClose(0);
     })();
 }
 

@@ -46,10 +46,11 @@ import { resolveClaudeNativePort } from "./config.js";
 import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFile } from "./instance.js";
 import { DSH_PACKAGE, dshBundleInstalled, dshHasLegacyManagedBlock, dshProfileDependsOnBili, dshProfileDepSpec, dshProfileDirs, isRegistryDepSpec, planDshSpawn, refreshDshProfileBundles, runDshPlugin, stripLegacyManagedBlock } from "./dsh-channel.js";
 import { piNpmCopyRoot } from "./pi-channel.js";
+import { laneCopyRoot } from "./plugin-spec.js";
 import { clearOwnerLaneBackoff, fetchRegistryVersion } from "./update.js";
-import { restoreKimiBackup, unrouteKimi } from "./kimi/unroute.js";
+import { restoreKimiBackup } from "./kimi/unroute.js";
 import { inspectZcodeRouting, resolveZcodeDataDir } from "./zcode/json-edit.js";
-import { restoreZcodeBackup, unrouteZcode } from "./zcode/unroute.js";
+import { restoreZcodeBackup } from "./zcode/unroute.js";
 
 /** Build a SessionStart hook command line that parses in every shell the
  *  supported agents run hooks through. Two Windows traps, both measured on
@@ -196,10 +197,19 @@ function piSettingsFile(): string {
 // plugin moved into billion-context itself). install() replaces every match
 // so exactly one bili plugin is live after `bili plugin install pi`.
 export function isPiEntry(entry: string, root: string): boolean {
-    return entry === root
-        || /^npm:billion-context(-pi)?(@|$)/.test(entry)
-        || /(^|[/\\])node_modules[/\\]billion-context(-pi)?([\/\\]|$)/.test(entry)
-        || /(^|[/\\])billion-context(-pi)?$/.test(entry);
+    return isBiliPiEntry(entry, root)
+        || /^npm:billion-context-pi(@|$)/.test(entry)
+        || /(^|[/\\])node_modules[/\\]billion-context-pi([\/\\]|$)/.test(entry)
+        || /(^|[/\\])billion-context-pi$/.test(entry);
+}
+
+function isPiGitCopy(entry: string): boolean {
+    if (!path.isAbsolute(entry) || path.relative(laneCopyRoot("pi", path.basename(entry)), entry) !== "") return false;
+    try {
+        return readJson(path.join(entry, "package.json")).name === "billion-context";
+    } catch {
+        return false;
+    }
 }
 
 // Entries that load THIS package's pi plugin (billion-context proper).
@@ -211,7 +221,8 @@ export function isBiliPiEntry(entry: string, root: string): boolean {
     return entry === root
         || /^npm:billion-context(@|$)/.test(entry)
         || /(^|[/\\])node_modules[/\\]billion-context([\/\\]|$)/.test(entry)
-        || /(^|[/\\])billion-context$/.test(entry);
+        || /(^|[/\\])billion-context$/.test(entry)
+        || isPiGitCopy(entry);
 }
 
 // #925 pi form of the npm-standard entry: for npm installs (package root
@@ -266,8 +277,8 @@ function piInstall(spec?: LaneInstallSpec): string {
     } else {
         entry = piEntryFor(root);
     }
-    if (strings.includes(entry)) return `pi: already installed (${file})`;
     const removed = strings.filter((p) => isPiEntry(p, root));
+    if (removed.length === 1 && removed[0] === entry) return `pi: already installed (${file})`;
     const kept = rawPackages.filter((p) => !isBiliPiString(p, root));
     kept.push(entry);
     settings.packages = kept;
@@ -948,6 +959,18 @@ function defaultWhereRunner(name: string): { stdout: string | null } {
 // checkouts and pnpm stores rename the package dir) counts as ours; anything
 // else keeps the name and is never touched. An unreadable .claude.json falls
 // back to the legacy behavior (plain add; the CLI owns its own file errors).
+function claudeMcpOwner(entry: unknown): "current" | "legacy" | undefined {
+    if (!isPlainMcpObject(entry) || (entry.type !== undefined && entry.type !== "stdio")) return;
+    if (typeof entry.command !== "string" || !/^node(?:\.(?:exe|cmd))?$/i.test(path.win32.basename(entry.command))) return;
+    const script = Array.isArray(entry.args) ? entry.args[0] : undefined;
+    if (typeof script !== "string") return;
+    if (/(?:^|[\\/])dist[\\/]claude-mcp-entry\.(?:js|mjs)$/.test(script)) return "current";
+    if (/(?:^|[\\/])dist[\\/]mcp\.(?:js|mjs)$/.test(script)
+        && (path.dirname(path.dirname(script)) === selfPackageRoot()
+            || /(?:^|[\\/])billion-context[\\/]dist[\\/]/.test(script)
+            || (isPlainMcpObject(entry.env) && typeof entry.env.BILI_MCP_PROXY === "string"))) return "legacy";
+}
+
 function claudeMcpFaceAction(entryJs: string, stableOrigin: string):
     { kind: "current" } | { kind: "fresh" } | { kind: "replace"; reason: string } | { kind: "foreign" } {
     let data: Record<string, unknown>;
@@ -960,14 +983,12 @@ function claudeMcpFaceAction(entryJs: string, stableOrigin: string):
     const bili = servers.bili;
     if (typeof bili !== "object" || bili === null) return { kind: "fresh" };
     const entry = bili as { command?: unknown; args?: unknown; env?: unknown };
-    const isNodeCommand = typeof entry.command === "string" && /node(?:\.(?:exe|cmd))?$/i.test(path.basename(entry.command));
+    const owner = claudeMcpOwner(entry);
+    if (!owner) return { kind: "foreign" };
+    if (owner === "legacy") return { kind: "replace", reason: "migrated from dist/mcp.js" };
     const args = Array.isArray(entry.args) ? entry.args.filter((a): a is string => typeof a === "string") : [];
-    const ours = isNodeCommand && args.some((a) => /dist[\\/]claude-mcp-entry\.(?:js|mjs)$/.test(a));
-    const legacy = isNodeCommand && args.some((a) => /dist[\\/]mcp\.(?:js|mjs)$/.test(a));
-    if (!ours && !legacy) return { kind: "foreign" };
-    if (!ours) return { kind: "replace", reason: "migrated from dist/mcp.js" };
     const pin = typeof entry.env === "object" && entry.env !== null ? (entry.env as Record<string, unknown>).BILI_MCP_PROXY : undefined;
-    if (pin === stableOrigin && args.includes(entryJs)) return { kind: "current" };
+    if (pin === stableOrigin && args[0] === entryJs) return { kind: "current" };
     return { kind: "replace", reason: "re-pinned" };
 }
 
@@ -1115,7 +1136,7 @@ function claudeRemove(): string {
 
 function claudeMcpInstalled(): boolean {
     const data = readJson(claudeMcpJson()) as { mcpServers?: Record<string, unknown> };
-    return isPlainMcpObject(data.mcpServers) && "bili" in data.mcpServers;
+    return claudeMcpOwner(data.mcpServers?.bili) !== undefined;
 }
 
 function claudeStatus(): string {
@@ -1147,12 +1168,48 @@ function codexToml(): string {
     return homeFile(".codex/config.toml");
 }
 
+export function codexBiliTable(text: string): { start: number; body: number; end: number } | undefined {
+    let found: { start: number; body: number } | undefined;
+    let quote = "";
+    let depth = 0;
+    for (let start = text.charCodeAt(0) === 0xfeff ? 1 : 0; start < text.length;) {
+        const nl = text.indexOf("\n", start);
+        const end = nl < 0 ? text.length : nl + 1;
+        const line = text.slice(start, end).trim();
+        if (!quote && depth === 0 && line.startsWith("[")) {
+            if (found) return { ...found, end: start };
+            if (/^\[\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*(?:bili|"bili"|'bili')\s*\]\s*(?:#.*)?$/.test(line)) {
+                found = { start, body: end };
+            }
+        } else {
+            // Bracketed lines inside multiline strings and arrays are values.
+            for (let i = 0; i < line.length; i++) {
+                const ch = line[i];
+                if (quote) {
+                    if (quote[0] === '"' && ch === "\\") i++;
+                    else if (line.startsWith(quote, i)) {
+                        i += quote.length - 1;
+                        quote = "";
+                    }
+                } else if (ch === "#") break;
+                else if (ch === '"' || ch === "'") {
+                    quote = line.startsWith(ch.repeat(3), i) ? ch.repeat(3) : ch;
+                    i += quote.length - 1;
+                } else if (ch === "[") depth++;
+                else if (ch === "]" && depth > 0) depth--;
+            }
+        }
+        start = end;
+    }
+    return found && { ...found, end: text.length };
+}
+
 function codexBlock(): string {
     // #1660: no baked origin — the MCP shell discovers the live proxy at
     // startup (env > live instance file > 8787 user-zone default), so the
     // block never goes stale when the proxy's port drifts or the machine
     // reboots. BILI_MCP_PROXY in the user's environment still wins.
-    return `\n[mcp_servers.bili]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(path.join(selfPackageRoot(), "dist", "mcp.js"))}]\n`;
+    return `command = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(path.join(selfPackageRoot(), "dist", "mcp.js"))}]\n`;
 }
 
 function malformedCodexArgs(block: string): boolean {
@@ -1162,29 +1219,19 @@ function malformedCodexArgs(block: string): boolean {
 function codexInstall(): string {
     const file = codexToml();
     const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-    const existing = /^[ \t]*\[mcp_servers\.bili\][ \t]*\r?$/m.exec(text);
-    if (existing !== null) {
-        // End the block at the next TABLE header line (optional indent + `[`),
-        // matching codexRemove. A plain indexOf("\n[") misses an indented next
-        // table and lets the block run to EOF, deleting everything after it.
-        const after = text.slice(existing.index);
-        const firstNewline = after.indexOf("\n");
-        const nextTable = firstNewline < 0 ? -1 : after.slice(firstNewline + 1).search(/^[ \t]*\[/m);
-        const blockEnd = nextTable >= 0 ? existing.index + firstNewline + 1 + nextTable : text.length;
-        const block = text.slice(existing.index, blockEnd);
-        const canonical = codexBlock().replace(/^\n/, "");
+    const existing = codexBiliTable(text);
+    const eol = text.includes("\r\n") ? "\r\n" : "\n";
+    const canonical = codexBlock().replaceAll("\n", eol);
+    if (existing) {
+        const block = text.slice(existing.body, existing.end);
         if (block.trimEnd() === canonical.trimEnd()) return `codex: already installed (${file})`;
-        const refreshed = text.slice(0, existing.index) + canonical + text.slice(existing.index + block.length);
+        const prefix = text.slice(0, existing.body);
+        const refreshed = prefix + (prefix.endsWith("\n") ? "" : eol) + canonical + text.slice(existing.end);
         writeConfigText(file, refreshed);
         const healed = malformedCodexArgs(block) ? " (repaired args: was not an array)" : "";
         return `codex: refreshed [mcp_servers.bili] -> ${file}${healed}`;
     }
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    backupBeforeWrite(file);
-    fs.writeFileSync(file, text + (text.endsWith("\n") || text.length === 0 ? "" : "\n") + codexBlock());
-    try {
-        fs.writeFileSync(`${file}.bili-last`, `${hashText(fs.readFileSync(file, "utf8"))}\n`);
-    } catch {}
+    writeConfigText(file, text + (text.endsWith("\n") || !text ? "" : eol) + "[mcp_servers.bili]" + eol + canonical);
     return `codex: installed -> ${file} [mcp_servers.bili]`;
 }
 
@@ -1192,24 +1239,16 @@ function codexRemove(): string {
     const file = codexToml();
     if (!fs.existsSync(file)) return `codex: not installed (${file})`;
     const text = fs.readFileSync(file, "utf8");
-    const start = (() => {
-        const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*\r?$/m.exec(text);
-        return m === null ? -1 : m.index;
-    })();
-    if (start < 0) return `codex: not installed (${file})`;
-    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
-    const after = text.slice(start);
-    const firstNewline = after.indexOf("\n");
-    const nextTable = firstNewline < 0 ? -1 : after.slice(firstNewline + 1).search(/^[ \t]*\[/m);
-    const end = nextTable >= 0 ? start + firstNewline + 1 + nextTable : text.length;
-    const cleaned = (text.slice(0, lineStart).replace(/\n+$/, "\n") + text.slice(end)).replace(/^\n+/, "");
+    const table = codexBiliTable(text);
+    if (!table) return `codex: not installed (${file})`;
+    const cleaned = text.slice(0, table.start) + text.slice(table.end);
     writeConfigText(file, cleaned);
     return `codex: removed from ${file}`;
 }
 
 function codexStatus(): string {
     const text = fs.existsSync(codexToml()) ? fs.readFileSync(codexToml(), "utf8") : "";
-    return /^[ \t]*\[mcp_servers\.bili\]\s*$/m.test(text) ? "installed" : "not installed";
+    return codexBiliTable(text) ? "installed" : "not installed";
 }
 
 // — opencode ————————————————————————————————————————————————————————————
@@ -1429,6 +1468,23 @@ export const OPENCODE_NPM_ENTRY = "billion-context";
 // name (host npm slot `npm/billion-context@<spec>`), just version-pinned.
 const OPENCODE_PIN_RE = /^billion-context@[\w.+-]+$/;
 
+function removeOpencodeEntries(data: Record<string, unknown>, key: string, hit: (entry: string) => boolean, touched: Set<string>): string[] {
+    const removed = pluginEntries(data, key).filter(hit);
+    if (!removed.length) return removed;
+    const raw = data[key];
+    if (Array.isArray(raw)) {
+        const kept = raw.filter((x) => typeof x !== "string" || !hit(x));
+        if (kept.length) data[key] = kept;
+        else delete data[key];
+    } else {
+        const map = raw as Record<string, unknown>;
+        for (const k of removed) delete map[k];
+        if (!Object.keys(map).length) delete data[key];
+    }
+    touched.add(key);
+    return removed;
+}
+
 const DEV_FORM_NOTE = "dev form: machine-local shim, not portable across machines — an npm install writes the bare package name instead";
 
 const V2_NPM_SHIM_NOTE = "OpenCode 2.x host: machine-local shim dir instead of the bare package name — 2.x loads bare names via the package main field, which is not the plugin (#3976)";
@@ -1468,24 +1524,17 @@ export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; 
     const isOurs = (x: unknown): boolean =>
         typeof x === "string" && (ours.includes(x) || (wideOurs && OPENCODE_PIN_RE.test(x)));
     const raw = data[key];
-    const oursIn = (): string[] => {
-        if (Array.isArray(raw)) return raw.filter((x): x is string => isOurs(x));
-        if (raw !== null && typeof raw === "object") return Object.keys(raw as Record<string, unknown>).filter((k) => isOurs(k));
-        return [];
-    };
-    const replaced = oursIn();
-    // #NNNN single-owner guard: a PINNED entry (written by a spec install or
-    // hand-pinned by the user) already owns this lane. A default install must
-    // not stack the bare/shim entry next to it — two bili plugins loading at
-    // once = two compression owners in one host. Leave the key untouched.
-    const pinIn = ((): string[] => {
-        if (Array.isArray(raw)) return raw.filter((x): x is string => OPENCODE_PIN_RE.test(x));
-        if (raw !== null && typeof raw === "object") return Object.keys(raw as Record<string, unknown>).filter((k) => OPENCODE_PIN_RE.test(k));
-        return [];
-    })();
+    const other = key === "plugin" ? "plugins" : "plugin";
+    const pinIn = PLUGIN_KEYS.flatMap((k) => pluginEntries(data, k)).filter((p) => OPENCODE_PIN_RE.test(p));
     if (!wideOurs && pinIn.length > 0) {
-        return [`${key} present (pinned ${pinIn.join(", ")}) — left in place; reinstall with a spec to change the version`];
+        const removed = PLUGIN_KEYS.flatMap((k) => removeOpencodeEntries(data, k, isOurs, touched));
+        const owner = pluginEntries(data, key).some((p) => OPENCODE_PIN_RE.test(p)) ? key : other;
+        const note = removed.length ? `; removed duplicates: ${removed.join(", ")}` : "";
+        return [`${owner} present (pinned ${pinIn.join(", ")}) — left in place; reinstall with a spec to change the version${note}`];
     }
+    const local = pluginEntries(data, key).filter(isOurs);
+    const migrated = removeOpencodeEntries(data, other, isOurs, touched);
+    const replaced = [...local, ...migrated];
     if (!useShim && replaced.includes(shimDir)) fs.rmSync(shimDir, { recursive: true, force: true });
     if (useShim) {
         fs.mkdirSync(shimDir, { recursive: true });
@@ -1498,7 +1547,9 @@ export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; 
     }
     // Exactly our one entry, already the right form — nothing to migrate:
     // leave the key (and the file) untouched.
-    if (replaced.length === 1 && replaced[0] === entry) return [`${key} present`];
+    if (local.length === 1 && local[0] === entry) {
+        return [migrated.length ? `${key} present; removed duplicates from ${other}: ${migrated.join(", ")}` : `${key} present`];
+    }
     if (Array.isArray(raw)) {
         data[key] = [...raw.filter((x) => !isOurs(x)), entry];
     } else if (raw !== null && typeof raw === "object") {
@@ -1753,30 +1804,8 @@ function opencodeRemove(): string {
     // the key dies only when NOTHING raw survives — foreign object entries
     // and map-form options are preserved verbatim, never collapsed.
     const dir = opencodePluginDir(file);
-    const removed: string[] = [];
-    for (const key of PLUGIN_KEYS) {
-        const v = data[key];
-        const hit = (x: string): boolean => x === OPENCODE_NPM_ENTRY || x === dir || OPENCODE_PIN_RE.test(x);
-        if (Array.isArray(v)) {
-            const survivors = v.filter((x) => !(typeof x === "string" && hit(x)));
-            if (survivors.length === v.length) continue;
-            for (const x of v) if (typeof x === "string" && hit(x)) removed.push(x);
-            if (survivors.length === 0) delete data[key];
-            else data[key] = survivors;
-            touched.add(key);
-        } else if (v !== null && typeof v === "object") {
-            const map = v as Record<string, unknown>;
-            const hits = Object.keys(map).filter(hit);
-            if (hits.length === 0) continue;
-            for (const k of hits) {
-                delete map[k];
-                removed.push(k);
-            }
-            if (Object.keys(map).length === 0) delete data[key];
-            else data[key] = map;
-            touched.add(key);
-        }
-    }
+    const hit = (x: string): boolean => x === OPENCODE_NPM_ENTRY || x === dir || OPENCODE_PIN_RE.test(x);
+    const removed = PLUGIN_KEYS.flatMap((key) => removeOpencodeEntries(data, key, hit, touched));
     if (removed.length > 0) {
         if (removed.includes(dir)) fs.rmSync(dir, { recursive: true, force: true });
         notes.push(`plugin removed (${removed.join(", ")})`);
@@ -2072,9 +2101,8 @@ function kimiRemove(): string {
         const rest = reg.plugins.filter((p) => p.id !== KIMI_PLUGIN_ID);
         if (rest.length !== reg.plugins.length) writeJsonAtomic(kimiRegistryFile(), { version: reg.version, plugins: rest });
     } catch {}
-    const restored = restoreKimiBackup({ log: (msg) => notes.push(msg) });
-    if (restored.restored) notes.push("restored config.toml from the pre-install snapshot");
-    else unrouteKimi({ log: (msg) => notes.push(msg) });
+    restoreKimiBackup({ log: (msg) => notes.push(msg) });
+    if (!removed && notes.length > 0) return notes.join("; ");
     return removed ? `removed the billion-context plugin${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — start a new Kimi Code session to finish` : "not installed";
 }
 
@@ -2301,8 +2329,7 @@ function zcodeRemove(): string {
         }
         for (const r of removed) notes.push(`removed ${r}`);
     } catch {}
-    const restored = restoreZcodeBackup({ log: (msg) => notes.push(msg) });
-    if (!restored.restored) unrouteZcode({ log: () => {} });
+    restoreZcodeBackup({ log: (msg) => notes.push(msg) });
     return notes.length > 0 ? `removed the billion-context zcode lane (${notes.join("; ")}) — start a new ZCode session to finish` : "not installed";
 }
 
@@ -2660,7 +2687,7 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         try {
             const mcpData = readJson(claudeMcpJson()) as { mcpServers?: Record<string, unknown> };
             const bili = mcpData.mcpServers?.bili;
-            if (bili !== null && typeof bili === "object" && !Array.isArray(bili)) {
+            if (claudeMcpOwner(bili)) {
                 const s = bili as Record<string, unknown>;
                 out.installed = true;
                 const args = Array.isArray(s.args) ? (s.args as unknown[]).map(String) : [];
@@ -2682,11 +2709,9 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         } catch {
             return laneAbsent();
         }
-        if (!/^\[mcp_servers\.bili\]\s*$/m.test(text)) return laneAbsent();
-        const start = text.indexOf("[mcp_servers.bili]");
-        const rest = text.slice(start);
-        const nextSection = /^\[[^\]\n]+\]/m.exec(rest.slice(1));
-        const block = nextSection !== null ? rest.slice(0, 1 + nextSection.index) : rest;
+        const table = codexBiliTable(text);
+        if (!table) return laneAbsent();
+        const block = text.slice(table.body, table.end);
         const unquote = (raw: string): string => {
             try {
                 const parsed: unknown = JSON.parse(raw);

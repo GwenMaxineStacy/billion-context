@@ -280,6 +280,14 @@ interface ShadowRecordOptions {
 }
 
 export class UnifiedShadow {
+    /** A resident image may be replaced by accounting notes only after its
+     *  raw row is committed. Retain two small proofs, never the wire bytes.
+     *  A later edit to the resident copy invalidates its proof as well. */
+    static rememberSpill(original: CoreMessage, resident: CoreMessage): void {
+        const source = verifiedSpillSignature(original);
+        spillProofs.set(resident, { source, residentDigest: messageSignature(resident).digest });
+    }
+
     readonly mode: StorageMode;
     readonly stats: ShadowStats = { ingests: 0, deltaIngests: 0, verifySamples: 0, verifyOk: 0, verifyDrift: 0, imports: 0, disabled: false, lastError: null, orphanSkips: 0 };
     /** #3135 ④/#3818: sessions whose last sampled verify drifted. Members are
@@ -630,6 +638,13 @@ export class UnifiedShadow {
         return this.mode === "full";
     }
 
+    /** A fresh egress-only DB can commit a session without storing any
+     *  transcript rows. Neither the core row nor an async enqueue proves
+     *  that the raw tail can be reloaded by the snapshot renderer. */
+    get hasMessageProjection(): boolean {
+        return this.sync?.hasLegacyTables() === true;
+    }
+
     // engine/engineSource introspection lives in engineInfo (sqlite-only
     // diagnostics widened for network backends); runtime-status reads that.
 
@@ -643,12 +658,14 @@ export class UnifiedShadow {
      *  accounting stays honest. */
     /** Explicit caller intent for tail/ccr preservation; never inferred from
      *  the record shape (convergeToDisk and resets must not preserve). */
-    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore, opts?: ShadowRecordOptions): void {
+    // Only a synchronous commit with a trustworthy projection entitles a host
+    // to discard the original tail. Enqueueing alone proves no such thing.
+    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore, opts?: ShadowRecordOptions): boolean {
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
             this.enqueueAsyncRecord(record, rawTail, liveCcr, opts);
-            return;
+            return false;
         }
         // #5627: which stage is running — the failure forensics must name
         // the operation that died, not just the engine's one-line verdict.
@@ -656,7 +673,7 @@ export class UnifiedShadow {
         let sessionId: string | undefined;
         try {
             const loaded = this.legacyLoad(record);
-            if (!loaded) return;
+            if (!loaded) return false;
             sessionId = loaded.id;
             // #4216/#4242: the reap shape (blockContents without their
             // state.blocks entries) is now REPRESENTABLE — planIngest
@@ -892,8 +909,10 @@ export class UnifiedShadow {
                 }
             }
             this.consecutiveFailures = 0;
+            return !this.driftedSessions.has(legacy.id);
         } catch (err) {
             this.noteIngestFailure(err, phase, sessionId);
+            return false;
         }
     }
 
@@ -2227,7 +2246,11 @@ export class BatchedViewVerification {
                 continue;
             }
             const wantIndex = index - offset;
-            const want = expected !== undefined && wantIndex >= 0 && wantIndex < expected.length ? messageSignature(expected[wantIndex]) : undefined;
+            const message = expected?.[wantIndex];
+            const want = message === undefined ? undefined
+                : key === "lastMessages" && this.preserveRawTail
+                    ? verifiedSpillSignature(message)
+                    : messageSignature(message);
             if (want !== undefined && want.digest !== rec.sig.digest) {
                 this.changed(key);
                 if (key === "lastMessages" && expected && !this.tailSlot) {
@@ -2326,6 +2349,14 @@ function normalizeMessageForDigest(value: unknown): unknown {
         if (changed) return copy;
     }
     return stripped;
+}
+
+const spillProofs = new WeakMap<CoreMessage, { source: ReturnType<typeof messageSignature>; residentDigest: string }>();
+
+function verifiedSpillSignature(message: CoreMessage): ReturnType<typeof messageSignature> {
+    const proof = spillProofs.get(message);
+    const actual = messageSignature(message);
+    return proof && actual.digest === proof.residentDigest ? proof.source : actual;
 }
 
 function messageSignature(value: unknown): { digest: string; slot: DriftSlotFingerprint } {

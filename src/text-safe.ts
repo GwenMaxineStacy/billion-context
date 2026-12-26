@@ -43,8 +43,8 @@ export function scrubLoneSurrogates(text: string): string {
  *  the full body twice by construction without ever replacing anything.
  *  Serialized-body call sites use this escape-only form — keep the full
  *  OnWire scrub for strings of unproven provenance. */
-export function scrubLoneSurrogateEscapesOnJson(text: string): string {
-    return scrubLoneSurrogateEscapes(text);
+export function scrubLoneSurrogateEscapesOnJson(text: string | Buffer): string | Buffer {
+    return scrubSerializedEscapes(text);
 }
 
 /** Escape-text counterpart for ALREADY-SERIALIZED JSON bodies. JSON.stringify
@@ -57,59 +57,68 @@ export function scrubLoneSurrogateEscapesOnJson(text: string): string {
  *  U+FFFD escape. Strict upstream parsers reject the ENTIRE body for one
  *  unpaired escape (#1615 family: an ACP-status report re-decoded into a real
  *  half, which then re-serialized unpaired on every later request). */
-export function scrubLoneSurrogateEscapes(text: string): string {
-    if (text.indexOf("\\u") === -1) return text;
-    const n = text.length;
-    // Copy each unchanged span whole (slice) and hop between backslashes via
-    // indexOf instead of walking char-by-char: per-char `out +=` builds a
-    // quadratic chain, so one stray `\u` forced the ENTIRE body through
-    // per-character allocation and blew a 2 GiB heap (#2957).
-    const parts: string[] = [];
-    let pos = 0; // last emitted index — start of the pending unchanged span
-    let i = 0;
-    while ((i = text.indexOf("\\", i)) !== -1) {
-        if (i > pos) parts.push(text.slice(pos, i));
-        let j = i;
-        while (j < n && text.charCodeAt(j) === 0x5c) j += 1;
-        const run = j - i;
-        parts.push(text.slice(i, j));
-        pos = j;
-        if (run % 2 === 0) { i = j; continue; } // even run: no escape starts here
-        if (text.charCodeAt(j) !== 0x75) { i = j; continue; } // \n, \t, \" ...
-        const hex = text.slice(j + 1, j + 5);
-        if (!/^[0-9a-fA-F]{4}$/.test(hex)) { i = j; continue; }
-        const cp = parseInt(hex, 16);
-        if (cp >= 0xdc00 && cp <= 0xdfff) {
-            parts.push("ufffd"); // lone low (the backslash is already emitted)
-            pos = j + 5; i = j + 5;
+function scrubSerializedEscapes(value: string | Buffer): string | Buffer {
+    let i = value.indexOf("\\u");
+    if (i < 0) return value;
+    // A literal "\\u" may end a longer backslash run. Search the runs,
+    // copy only on an actual repair and keep unchanged spans intact.
+    const codeAt = typeof value === "string"
+        ? (index: number) => value.charCodeAt(index)
+        : (index: number) => value[index];
+    const escapeAt = (index: number): number => {
+        if (codeAt(index) !== 0x5c || codeAt(index + 1) !== 0x75 || index + 6 > value.length) return -1;
+        let point = 0;
+        for (let k = index + 2; k < index + 6; k++) {
+            const c = codeAt(k);
+            const lower = c | 0x20;
+            const digit = c >= 48 && c <= 57 ? c - 48 : lower >= 97 && lower <= 102 ? lower - 87 : -1;
+            if (digit < 0) return -1;
+            point = point * 16 + digit;
+        }
+        return point;
+    };
+    let out: Buffer | undefined;
+    const spans: string[] = [];
+    let start = 0;
+    while (i !== -1) {
+        let run = i;
+        while (run > 0 && codeAt(run - 1) === 0x5c) run--;
+        const cp = (i - run) % 2 === 0 ? escapeAt(i) : -1;
+        if (cp < 0xd800 || cp > 0xdfff) {
+            i = value.indexOf("\\u", i + 2);
             continue;
         }
-        if (cp >= 0xd800 && cp <= 0xdbff) {
-            const nextHex = text.slice(j + 7, j + 11);
-            if (text.charCodeAt(j + 5) === 0x5c && text.charCodeAt(j + 6) === 0x75 && /^[0-9a-fA-F]{4}$/.test(nextHex)) {
-                const lo = parseInt(nextHex, 16);
-                if (lo >= 0xdc00 && lo <= 0xdfff) {
-                    parts.push(text.slice(j, j + 11)); // valid pair — keep verbatim
-                    pos = j + 11; i = j + 11;
-                    continue;
-                }
-            }
-            parts.push("ufffd"); // lone high
-            pos = j + 5; i = j + 5;
+        const next = cp < 0xdc00 ? escapeAt(i + 6) : -1;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+            i = value.indexOf("\\u", i + 12);
             continue;
         }
-        parts.push(text.slice(j, j + 5)); // non-surrogate escape — keep
-        pos = j + 5; i = j + 5;
+        if (typeof value === "string") {
+            spans.push(value.slice(start, i), "\\ufffd");
+            start = i + 6;
+        } else {
+            out ??= Buffer.from(value);
+            out.write("\\ufffd", i, 6, "ascii");
+        }
+        i = value.indexOf("\\u", i + 6);
     }
-    if (pos < n) parts.push(text.slice(pos)); // trailing unchanged span
-    return parts.join("");
+    if (typeof value !== "string") return out ?? value;
+    if (start === 0) return value;
+    spans.push(value.slice(start));
+    return spans.join("");
 }
 
-/** Wire-level scrub for a serialized request body: real lone halves AND
- *  unpaired escape text both become U+FFFD. Use this at every upstream send
- *  seam; use scrubLoneSurrogates alone when the text is not yet JSON-encoded. */
-export function scrubLoneSurrogatesOnWire(text: string): string {
-    return scrubLoneSurrogateEscapes(scrubLoneSurrogates(text));
+export function scrubLoneSurrogateEscapes(text: string): string {
+    return scrubSerializedEscapes(text) as string;
+}
+
+/** For processed JSON only. UTF-8 buffers cannot contain raw UTF-16 halves,
+ * but serialized JSON escapes are ASCII and may occur at any byte offset. */
+export function scrubLoneSurrogatesOnWire(text: string): string;
+export function scrubLoneSurrogatesOnWire(text: Buffer): Buffer;
+export function scrubLoneSurrogatesOnWire(text: string | Buffer): string | Buffer;
+export function scrubLoneSurrogatesOnWire(text: string | Buffer): string | Buffer {
+    return scrubSerializedEscapes(typeof text === "string" ? scrubLoneSurrogates(text) : text);
 }
 
 /** One bounded display line out of text this process did not write (remote

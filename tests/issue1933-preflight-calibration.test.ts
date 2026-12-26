@@ -50,6 +50,45 @@ test("normalizeUpstreamOrigin: URL forms collapse to origin, garbage degrades sa
     assert.equal(normalizeUpstreamOrigin("not a url"), "not a url");
 });
 
+test("e2e: same route, new model does not inherit the previous model's usage floor or clamp", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const a = makeUpstream(1);
+    a.server.listen(0, "127.0.0.1");
+    await once(a.server, "listening");
+    const port = (a.server.address() as { port: number }).port;
+    const origin = "http://127.0.0.1:" + port;
+    const proxy = await startServer(proxyOptions({
+        [origin]: { models: { "gpt-test": { context: WINDOW }, "gpt-next": { context: WINDOW } } },
+    }));
+    await once(proxy, "listening");
+    try {
+        const url = "http://127.0.0.1:" + (proxy.address() as { port: number }).port + "/bili/" + origin + "/chat/completions";
+        const send = async (model: string, messages: unknown[], max_tokens?: number) => {
+            const r = await fetch(url, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-acp-session": "i1933-model-switch" },
+                body: JSON.stringify({ model, stream: true, messages, max_tokens }),
+            });
+            const answer = await r.text();
+            assert.equal(r.status, 200, answer.slice(0, 250));
+            assert.match(answer, /forwarded answer/);
+        };
+        await send("gpt-test", longMessages(10, 4000));
+        const session = listSessions().find(s => s.id.includes("i1933-model-switch"));
+        assert.ok(session && session.stats.lastInputTokens >= 10_000, "turn 1 settled a usage floor");
+        assert.equal(session.stats.lastInputTokensModel, "gpt-test");
+        await send("gpt-next", [{ role: "user", content: "hello" }], 8192);
+        assert.equal(a.calls.length, 2);
+        assert.equal(a.calls[1]!.maxTokens, 8192);
+    } finally {
+        proxy.close();
+        proxy.closeAllConnections?.();
+        a.server.close();
+        a.server.closeAllConnections?.();
+    }
+});
+
 test("applyEstimateCalibration: scales only on the learned route, passes raw otherwise", () => {
     assert.equal(applyEstimateCalibration(10000, 0.5, "http://a", "http://a/v1"), 5000);
     assert.equal(applyEstimateCalibration(10000, undefined, "http://a", "http://a"), 10000);
@@ -202,7 +241,7 @@ const WINDOW = 20_000;
 const SUMMARY_TEXT =
     "PREFLIGHT SUMMARY: this segment is a load-growth fixture whose every marker is derivable from its turn index.";
 
-type Call = { summary: boolean; stream: boolean };
+type Call = { summary: boolean; stream: boolean; maxTokens?: number };
 
 function chatSse(text: string, usage?: { prompt_tokens: number; completion_tokens: number }): string {
     const chunk = (delta: Record<string, unknown>, finish: string | null, extra?: Record<string, unknown>): string =>
@@ -236,7 +275,7 @@ function makeUpstream(factor: number): { server: http.Server; calls: Call[] } {
             const isSummary = /TASK: The conversation segment below/.test(raw);
             try {
                 const parsed = JSON.parse(raw) as { stream?: boolean; messages?: Array<{ content?: unknown }> };
-                calls.push({ summary: isSummary, stream: !!parsed.stream });
+                calls.push({ summary: isSummary, stream: !!parsed.stream, maxTokens: (parsed as { max_tokens?: number }).max_tokens });
                 if (!isSummary) {
                     const chars = (parsed.messages ?? []).reduce((n, m) => n + (typeof m.content === "string" ? m.content.length : 0), 0);
                     const billed = Math.round((chars / 4) * factor);

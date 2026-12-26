@@ -246,7 +246,7 @@ function readCanonicalFromStore(sessionId: string): { kind: "ok"; msgs: BiliMess
     // — report bad and let the lane force an honest client resync.
     const ptrs = readCanonicalPointers(sessionId);
     // Pointer freshness is guarded at the WRITE side, not here: a resync
-    // invalidates them durably (null, pre-response) and the wrap-up chain
+    // invalidates them on acceptance and the wrap-up chain
     // re-records the new branch's rows. A null here therefore means either
     // "no pointers yet" or "invalidated, rewrite lost to a crash" — both
     // fall to the legacy epoch slice, which serves the CURRENT branch by
@@ -494,7 +494,7 @@ export function recordCanonicalPointers(sessionId: string, msgs: BiliMessage[], 
     }
 }
 
-async function recordResyncBaseSeq(sessionId: string, log: (l: string, m: string) => void): Promise<void> {
+async function measureResyncBaseSeq(sessionId: string, log: (l: string, m: string) => void): Promise<number | undefined> {
     try {
         const store = getStore();
         // Settle any debounced save of the outgoing branch FIRST, so the
@@ -503,23 +503,21 @@ async function recordResyncBaseSeq(sessionId: string, log: (l: string, m: string
         const warm = peekSession(sessionId);
         if (warm) await store.writeNow(warm);
         const rows = store.unifiedRawMessages(sessionId);
-        const count = rows ? rows.length : 0;
-        if (count > 0) {
-            store.setSessionExt(sessionId, EXT_KEY_BASE_SEQ, count);
-            // #3798: the old branch's pointers are now meaningless — dropping
-            // them HERE (pre-response, durable with the epoch) means a crash
-            // can never resurrect the replaced branch through stale pointers;
-            // the post-turn chain re-records the new branch's pointers.
-            store.setSessionExt(sessionId, EXT_KEY_CANONICAL_PTRS, null);
-        }
+        return rows?.length;
     } catch (err) {
         log("warn", `[incremental] resync epoch not recorded for ${sessionId}: ${String(err)} — cold rebuilds will serve the full row union until the next resync`);
+        return undefined;
     }
 }
 
-function persistLaneState(sessionId: string, system: unknown, systemSet: boolean, marks: Map<string, unknown>, log: (l: string, m: string) => void): void {
+function persistLaneState(sessionId: string, system: unknown, systemSet: boolean, marks: Map<string, unknown>, log: (l: string, m: string) => void, resyncBase?: number): void {
     try {
         const store = getStore();
+        if (resyncBase !== undefined) {
+            // Retire the old epoch only after the replacement turn lands.
+            store.setSessionExt(sessionId, EXT_KEY_BASE_SEQ, resyncBase);
+            store.setSessionExt(sessionId, EXT_KEY_CANONICAL_PTRS, null);
+        }
         if (systemSet) store.setSessionExt(sessionId, EXT_KEY_SYSTEM, system as never);
         store.setSessionExt(sessionId, EXT_KEY_CACHE_MARKS, [...marks.entries()] as never);
     } catch (err) {
@@ -904,8 +902,9 @@ export async function handleIncrementalTurn(
     pendingPtrWork.set(conversationId, chain);
     try {
         const sessionId = laneSessionId(conversationId);
-        let entry = canonicalCache.get(conversationId);
-        if (!entry || entry.sessionId !== sessionId) {
+        let confirmed = canonicalCache.get(conversationId);
+        let rebuiltPrefix = false;
+        if (!confirmed || confirmed.sessionId !== sessionId) {
             // Warm cache is per-process; after a restart (or LRU eviction) the
             // canonical prefix is rebuilt from the unified messages table —
             // which normal plugin traffic for this conversation ALSO feeds
@@ -918,12 +917,19 @@ export async function handleIncrementalTurn(
                 log("warn", `[incremental] canonical rebuild failed for ${sessionId}: ${rebuilt.err} — requesting client resync`);
                 return jsonReply(res, 409, { error: "seq-mismatch", serverSeq: 0, reason: rebuilt.err, conversationId });
             }
-            entry = { sessionId, msgs: rebuilt.msgs, marks: loadMarks(sessionId), system: loadSystem(sessionId), systemSet: false, boundary: null, renderPrefix: null, marksVersion: 0, wireSpans: null };
+            confirmed = { sessionId, msgs: rebuilt.msgs, marks: loadMarks(sessionId), system: loadSystem(sessionId), systemSet: false, boundary: null, renderPrefix: null, marksVersion: 0, wireSpans: null };
+            rebuiltPrefix = true;
         }
+        touchCache(conversationId, confirmed);
+        // applyTurn replaces both arrays, but retouch also edits raw blocks.
+        const entry: Canonical = {
+            ...confirmed,
+            marks: new Map(confirmed.marks),
+            msgs: retouch.length > 0 && !resync ? confirmed.msgs.map(m => ({ ...m })) : confirmed.msgs,
+        };
         const msgsBefore = entry.msgs.length;
         const applied = applyTurn(entry, sinceSeq, resync, deltaWire as never, "system" in payload, deltaIds, retouch);
         if (!applied.ok) {
-            touchCache(conversationId, entry);
             log("warn", `[incremental] turn ${conversationId} rejected ${String(applied.status)} ${applied.error}${applied.detail ? ` (${applied.detail})` : ""} since=${String(sinceSeq)} serverSeq=${String(applied.serverSeq)}${resync ? " resync" : ""} delta=${String(deltaWire.length)} retouch=${String(retouch.length)}`);
             return jsonReply(res, applied.status, { error: applied.error, serverSeq: applied.serverSeq, conversationId });
         }
@@ -931,10 +937,7 @@ export async function handleIncrementalTurn(
             entry.system = system;
             entry.systemSet = true;
         }
-        touchCache(conversationId, entry);
-        // Record the epoch BEFORE the forward lands the new branch's rows.
-        if (resync) await recordResyncBaseSeq(sessionId, log);
-        persistLaneState(sessionId, entry.system, entry.systemSet, entry.marks, log);
+        const resyncBase = resync ? await measureResyncBaseSeq(sessionId, log) : undefined;
 
         const body: Record<string, unknown> = { ...forwarded };
         // #5155: the messages array is spliced from the pre-serialized prefix
@@ -972,9 +975,9 @@ export async function handleIncrementalTurn(
             let maxSeq = -1; // 0-based store seq of the last stamped message
             for (const m of entry.msgs) if (typeof m.ledgerSeq === "number") maxSeq = Math.max(maxSeq, m.ledgerSeq - 1);
             let next = maxSeq + 1;
-            for (const m of entry.msgs) {
+            for (const [i, m] of entry.msgs.entries()) {
                 if (typeof m.ledgerSeq !== "number") {
-                    m.ledgerSeq = next + 1;
+                    entry.msgs[i] = { ...m, ledgerSeq: next + 1 };
                     next++;
                 }
             }
@@ -1038,27 +1041,54 @@ export async function handleIncrementalTurn(
         // on 200 already, so this tightens the contract rather than changing
         // any live behavior.
         const appliedSeq = applied.appliedSeq;
-        const originalWriteHead = res.writeHead.bind(res) as (...args: never[]) => ReturnType<typeof res.writeHead>;
+        const originalWriteHead = res.writeHead;
+        let accepted = false;
         (res as { writeHead?: unknown }).writeHead = (...args: unknown[]) => {
-            const status = typeof args[0] === "number" ? args[0] : 200;
-            if (status >= 200 && status < 300) {
+            const status = args[0];
+            const success = typeof status === "number" && status >= 200 && status < 300;
+            if (success) {
                 try {
                     res.setHeader("x-bili-applied-seq", String(appliedSeq));
                 } catch {
                     // header injection is best-effort; the seq is also in the log line
                 }
             }
-            return (originalWriteHead as (...a: unknown[]) => ReturnType<typeof res.writeHead>)(...args);
-        };
-        const releaseWriteHead = (): void => {
-            (res as { writeHead?: unknown }).writeHead = originalWriteHead as unknown as never;
+            try {
+                const result = Reflect.apply(originalWriteHead, res, args);
+                accepted = success;
+                return result;
+            } catch (err) {
+                if (success && !res.headersSent) res.removeHeader?.("x-bili-applied-seq");
+                throw err;
+            }
         };
         log("info", `[incremental] turn ${conversationId} since=${String(sinceSeq)} applied=${String(appliedSeq)} agent=${agent} model=${String(model)} → forward ${path}`);
         // Best-effort durability close-out: flush the session once the
         // response has fully left so the canonical table catches up with the
         // ack before the client can act on the next turn.
-        await forward(synthetic, res);
-        releaseWriteHead();
+        let completed = false;
+        try {
+            await forward(synthetic, res);
+            completed = accepted;
+        } finally {
+            res.writeHead = originalWriteHead;
+            // The ordinary pipeline may ingest raw rows even on an error.
+            // Fence a pointer-less cold rebuild to the previous prefix only.
+            if (!completed && readCanonicalPointers(sessionId) === null) {
+                if (rebuiltPrefix || confirmed.msgs.length === 0) {
+                    try {
+                        getStore().setSessionExt(sessionId, EXT_KEY_CANONICAL_PTRS, confirmed.msgs.map(m => m.ledgerSeq! - 1));
+                    } catch (err) {
+                        log("warn", `[incremental] could not preserve confirmed pointers for ${sessionId}: ${String(err)}`);
+                    }
+                } else {
+                    recordCanonicalPointers(sessionId, confirmed.msgs, log);
+                }
+            }
+        }
+        if (!completed) return;
+        touchCache(conversationId, entry);
+        persistLaneState(sessionId, entry.system, entry.systemSet, entry.marks, log, resyncBase);
         // #3798: forward() completing means the response phase is over — the
         // holder leaves inFlight here, and the wrap-up chain (rows + pointer
         // durability) floats behind the ack; the next turn awaits it at

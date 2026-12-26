@@ -32,6 +32,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { BLOCKED_REF } from "acp-kernel";
 import { parseDataUrl, type BiliMessage } from "acp-kernel/wire";
+import { indexedDigest, matchesIndexedImage, responsesImageLookup, spillAvailable } from "./image-restore.js";
 import { decodeImageDims } from "./image-tokens.js";
 import { imageRescaleEnabled, imageRescaleMaxDim } from "./knobs.js";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
@@ -42,8 +43,9 @@ import { loadNativeCore } from "./native/loader.js";
 
 /** Trigger gate: longest edge above maxDim OR decoded bytes above this. */
 const RESCALE_TRIGGER_BYTES = 100 * 1024;
-/** Keep-smaller rule: adopt the re-encoding only when it saves ≥20%. */
-const KEEP_RATIO = 0.8;
+function beatsOriginal(candidateBytes: number, originalBytes: number): boolean {
+    return candidateBytes * 5 < originalBytes * 4;
+}
 /** Explicit JPEG quality — pinned so the output is deterministic. */
 const JPEG_QUALITY = 80;
 /** Process-lifetime encode cache cap (unique images per process). */
@@ -278,22 +280,21 @@ async function doRescale(mime: RescaledMime, b64: string, origBytes: number, max
 
         // Try same-format encode first so flat/uncompressed PNGs stay lossless
         // and pixel-exact (#7146). When an opaque PNG is photographic/3D-rendered
-        // (so lossless PNG fails KEEP_RATIO or stays heavy >200 KiB while JPEG
+        // (so lossless PNG saves ≤20% or stays heavy >200 KiB while JPEG
         // halves it further), transcode to JPEG q=80; originals remain lossless
         // on disk for acp_read_original_image. Transparent PNGs never lose alpha.
         const sameBuf = mime === "image/jpeg"
             ? await img.getBuffer("image/jpeg", { quality: JPEG_QUALITY })
             : await img.getBuffer(mime);
-        const sameWins = sameBuf.length < origBytes * KEEP_RATIO;
+        const sameWins = beatsOriginal(sameBuf.length, origBytes);
         let out: Buffer | null = sameWins ? sameBuf : null;
         let outMime: RescaledMime = mime;
         if (mime === "image/png" && !hasNonOpaqueAlpha(img.bitmap.data)) {
             const needJpegFallback = !sameWins || sameBuf.length > 200 * 1024;
             if (needJpegFallback) {
                 const jpegBuf = await img.getBuffer("image/jpeg", { quality: JPEG_QUALITY });
-                const beatsOriginal = jpegBuf.length < origBytes * KEEP_RATIO;
-                const beatsSame = !sameWins || jpegBuf.length < sameBuf.length * 0.5;
-                if (beatsOriginal && beatsSame) {
+                const beatsSame = !sameWins || jpegBuf.length * 2 < sameBuf.length;
+                if (beatsOriginal(jpegBuf.length, origBytes) && beatsSame) {
                     out = jpegBuf;
                     outMime = "image/jpeg";
                 }
@@ -461,15 +462,23 @@ export function matchesOriginalImageReceipt(b64: string, parts: unknown[]): bool
     return hashes.has(createHash("sha256").update(Buffer.from(b64, "base64")).digest("hex"));
 }
 
+async function rescaleCoreImage(ctx: RescaleCtx, ref: string | undefined, index: number, mediaType: string, b64: string): Promise<RescaledImage | null> {
+    const result = await rescaleImage(mediaType, b64, ctx.maxDim);
+    if (result && ctx.toolArmed && ref && (!REF_PATTERN.test(ref) || !matchesIndexedImage(ctx.session.incomingImageIndex?.get(ref)?.[index - 1], mediaType, b64))) {
+        return null;
+    }
+    return result;
+}
+
 async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessage[] | undefined> {
     const block = asPart(m.rawAnthropicBlock);
     if (!block) return undefined;
     if (block.type === "image") {
         const src = asPart(block.source);
         if (!src || src.type !== "base64" || typeof src.data !== "string") return undefined;
-        const r = await rescaleImage(typeof src.media_type === "string" ? src.media_type : "image/png", src.data, ctx.maxDim);
-        if (!r) return undefined;
         const ref = refFor(ctx.session, m.id);
+        const r = await rescaleCoreImage(ctx, ref, 1, typeof src.media_type === "string" ? src.media_type : "image/png", src.data);
+        if (!r) return undefined;
         logCompression(ctx, ref, r);
         const copy: BiliMessage = { ...m, rawAnthropicBlock: { ...block, source: { ...src, media_type: r.mime, data: r.base64 } } };
         // The codec drops m.text ("[image]") when rawAnthropicBlock is set, so
@@ -491,7 +500,7 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
                 if (src?.type === "base64" && typeof src.data === "string") {
                     imgIndex += 1;
                     if (!matchesOriginalImageReceipt(src.data, content)) {
-                        const r = await rescaleImage(typeof src.media_type === "string" ? src.media_type : "image/png", src.data, ctx.maxDim);
+                        const r = await rescaleCoreImage(ctx, ref, imgIndex, typeof src.media_type === "string" ? src.media_type : "image/png", src.data);
                         if (r) {
                             any = true;
                             logCompression(ctx, ref, r);
@@ -525,7 +534,7 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
                     imgIndex += 1;
                     const d = parseDataUrl(url);
                     if (d) {
-                        const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
+                        const r = await rescaleCoreImage(ctx, ref, imgIndex, d.mediaType, d.base64);
                         if (r) {
                             any = true;
                             logCompression(ctx, ref, r);
@@ -548,7 +557,7 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
         if (typeof url !== "string" || !url.startsWith("data:")) return undefined;
         const d = parseDataUrl(url);
         if (!d) return undefined;
-        const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
+        const r = await rescaleCoreImage(ctx, ref, 1, d.mediaType, d.base64);
         if (!r) return undefined;
         logCompression(ctx, ref, r);
         // Convert the singular sidecar to the plural one carrying the note —
@@ -570,7 +579,7 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
 }
 
 async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessage[] | undefined> {
-    if (!Array.isArray(m.rawGoogleParts)) return undefined;
+    if (!Array.isArray(m.rawGoogleParts) || m.googleThoughtSignature !== undefined) return undefined;
     const parts = m.rawGoogleParts as unknown[];
     const changed: unknown[] = [];
     let any = false;
@@ -582,8 +591,8 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
         const inline = p ? asPart(p.inlineData) : undefined;
         if (inline && typeof inline.data === "string") {
             imgIndex += 1;
-            if (!matchesOriginalImageReceipt(inline.data, parts)) {
-                const r = await rescaleImage(typeof inline.mimeType === "string" ? inline.mimeType : "image/png", inline.data, ctx.maxDim);
+            if (p?.thoughtSignature === undefined && !matchesOriginalImageReceipt(inline.data, parts)) {
+                const r = await rescaleCoreImage(ctx, ref, imgIndex, typeof inline.mimeType === "string" ? inline.mimeType : "image/png", inline.data);
                 if (r) {
                     any = true;
                     logCompression(ctx, ref, r);
@@ -596,10 +605,14 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
         changed.push(part);
     }
     if (!any) return undefined;
-    // The note appends to the core TEXT (never as a raw text part): the
-    // codec's re-render path drops raw text parts whose joined value diverges
-    // from m.text, but a changed m.text re-renders cleanly with every
-    // non-text part kept verbatim.
+    // coreToGoogle suppresses text on image cores. A separate same-role
+    // note also avoids re-rendering signed text on mixed legacy cores.
+    if (m.imagePart || parts.some(part => asPart(part)?.thoughtSignature !== undefined)) {
+        return [
+            { ...m, rawGoogleParts: changed },
+            { id: `acp_imgnote_${m.id}`, role: m.role, contentType: "text", text: notes.join("\n") },
+        ];
+    }
     const text = (m.text ?? "") + ((m.text ?? "").length > 0 ? "\n\n" : "") + notes.join("\n");
     return [{ ...m, rawGoogleParts: changed, text }];
 }
@@ -622,7 +635,7 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
             imgIndex += 1;
             const d = parseDataUrl(p.image_url);
             if (d && !(toolOutput && matchesOriginalImageReceipt(d.base64, content))) {
-                const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
+                const r = await rescaleCoreImage(ctx, ref, imgIndex, d.mediaType, d.base64);
                 if (r) {
                     anyRescaled = true;
                     logCompression(ctx, ref, r);
@@ -666,9 +679,9 @@ async function rescaleResponseImagePart(m: BiliMessage, ctx: RescaleCtx): Promis
     if (!part || part.type !== "input_image" || typeof part.image_url !== "string" || !part.image_url.startsWith("data:")) return undefined;
     const d = parseDataUrl(part.image_url);
     if (!d) return undefined;
-    const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
-    if (!r) return undefined;
     const ref = refFor(ctx.session, m.id);
+    const r = await rescaleCoreImage(ctx, ref, 1, d.mediaType, d.base64);
+    if (!r) return undefined;
     logCompression(ctx, ref, r);
     const copy: BiliMessage = {
         ...m,
@@ -680,9 +693,9 @@ async function rescaleResponseImagePart(m: BiliMessage, ctx: RescaleCtx): Promis
 
 async function rescaleBareSidecar(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessage[] | undefined> {
     if (typeof m.imageBase64 !== "string" || m.imageBase64.length === 0) return undefined;
-    const r = await rescaleImage(m.imageMediaType ?? "image/png", m.imageBase64, ctx.maxDim);
-    if (!r) return undefined;
     const ref = refFor(ctx.session, m.id);
+    const r = await rescaleCoreImage(ctx, ref, 1, m.imageMediaType ?? "image/png", m.imageBase64);
+    if (!r) return undefined;
     logCompression(ctx, ref, r);
     const note = noteFor(ctx, ref, r);
     const text = (m.text ?? "") + ((m.text ?? "").length > 0 ? "\n\n" : "") + note;
@@ -781,6 +794,11 @@ export async function refForItemBytes(session: Session, mediaType: string, b64: 
 export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx): Promise<unknown[]> {
     if (!imageRescaleEnabled()) return items;
     // call_id → tool name, for the structural exemption on tool outputs.
+    // A fresh, unreferenced conversation supports size-only notes. Once refs
+    // exist, an absent index can mean a failed spill, so preserve the input.
+    const lookup = ctx.toolArmed && (ctx.session.incomingImageIndex || Object.keys(ctx.session.state.messageRefs.byRaw).length)
+        ? responsesImageLookup(ctx.session.incomingImageIndex)
+        : undefined;
     const nameByCallId = new Map<string, string>();
     for (const item of items) {
         const i = asPart(item);
@@ -814,15 +832,8 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
             const partsKey = i?.type === "message" ? "content" : i?.type === "function_call_output" || i?.type === "custom_tool_call_output" ? "output" : undefined;
             if (partsKey !== undefined && i !== undefined && Array.isArray(i[partsKey])) {
                 const parts = i[partsKey] as unknown[];
-                let nextImgIdx = 0;
-                const imgIndexByPart = parts.map((part) => {
-                    const p = asPart(part);
-                    if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
-                        nextImgIdx += 1;
-                        return nextImgIdx;
-                    }
-                    return 0;
-                });
+                const callId = partsKey === "output" && typeof i.call_id === "string" ? i.call_id : undefined;
+                let ordinal = 0;
                 const partResults = await Promise.all(
                     parts.map(async (part, index) => {
                         const p = asPart(part);
@@ -832,14 +843,20 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
                             && next.text.startsWith("[bili][resized]");
                         if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
                             const d = parseDataUrl(p.image_url);
-                            if (d && !alreadyAnnotated && !(partsKey === "output" && matchesOriginalImageReceipt(d.base64, parts))) {
+                            if (d?.base64) ordinal++;
+                            if (d?.base64 && !alreadyAnnotated && !(partsKey === "output" && matchesOriginalImageReceipt(d.base64, parts))) {
+                                const slot = lookup?.(d.mediaType, d.base64, ordinal, callId);
+                                if (lookup && !slot) return [part];
                                 const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
                                 if (r) {
-                                    const ref = await refForItemBytes(ctx.session, d.mediaType, d.base64);
+                                    // The index may have been refreshed or pruned during encoding.
+                                    if (slot && (ctx.session.incomingImageIndex?.get(slot.ref)?.[slot.imgIndex - 1] !== slot.entry
+                                        || !spillAvailable(slot.entry))) return [part];
+                                    const ref = slot?.ref;
                                     logCompression(ctx, ref, r);
                                     return [
                                         { ...p, image_url: `data:${r.mime};base64,${r.base64}` },
-                                        { type: "input_text", text: noteFor(ctx, ref, r, imgIndexByPart[index]) },
+                                        { type: "input_text", text: noteFor(ctx, ref, r, slot?.imgIndex) },
                                     ];
                                 }
                             }
@@ -886,16 +903,22 @@ export async function executeReadOriginalImage(
     if (!entries || entries.length === 0) {
         return toolFail(`acp_read_original_image: no original image stored for ${ref} (it may no longer ride the conversation history). Work from the downscaled version you already have.`);
     }
-    const rawIdx = typeof args.index === "number" && Number.isFinite(args.index) ? Math.floor(args.index) : 1;
-    if (rawIdx < 1 || rawIdx > entries.length) {
+    const rawIdx = args.index === undefined ? 1 : args.index;
+    if (typeof rawIdx !== "number" || !Number.isSafeInteger(rawIdx) || rawIdx < 1 || rawIdx > entries.length) {
         return toolFail(`acp_read_original_image: index ${rawIdx} out of range for ${ref} (message carries ${entries.length} image(s), valid range 1..${entries.length}).`);
     }
-    const entry = entries[rawIdx - 1]!;
+    const entry = entries[rawIdx - 1];
+    if (!entry) return toolFail(`acp_read_original_image: no original image stored for ${ref} at index ${rawIdx}.`);
     let buf: Buffer;
     try {
         buf = await readFile(entry.path);
     } catch {
         return toolFail(`acp_read_original_image: the original for ${ref} was evicted from local storage; it becomes readable again while the image rides the resent history.`);
+    }
+    const digest = createHash("sha256").update(buf).digest("hex");
+    const expected = indexedDigest(entry);
+    if (!buf.length || buf.length !== entry.bytes || (expected && expected !== digest)) {
+        return toolFail(`acp_read_original_image: stored bytes for ${ref} do not match the indexed original.`);
     }
     const counterMeta = session.metadata.imageRescaleReads;
     const counter = counterMeta && typeof counterMeta === "object"
@@ -911,7 +934,7 @@ export async function executeReadOriginalImage(
     // carries TEXT only — the host agent opens this file with its own tools.
     const dims = `${entry.width ?? "?"}x${entry.height ?? "?"}`;
     return {
-        ...toolOk(`Original image for ${ref} restored (${dims}, ${formatKb(buf.length)}KB${entry.mediaType ? `, ${entry.mediaType}` : ""}). Local copy: ${entry.path}. It is larger than the downscaled copy you saw — use it for fine detail (small text, colors, alignment).\nBillion original image receipt v1 sha256=${createHash("sha256").update(buf).digest("hex")}`),
+        ...toolOk(`Original image for ${ref} restored (${dims}, ${formatKb(buf.length)}KB${entry.mediaType ? `, ${entry.mediaType}` : ""}). Local copy: ${entry.path}. It is larger than the downscaled copy you saw — use it for fine detail (small text, colors, alignment).\nBillion original image receipt v1 sha256=${digest}`),
         image: { base64: buf.toString("base64"), mediaType: entry.mediaType },
     };
 }

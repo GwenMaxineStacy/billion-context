@@ -8,8 +8,7 @@ import type { HandoffReply } from "../server/handoff-response.js";
 import { estimateCoreMessages } from "../core-estimate.js";
 import { estimateWireOverhead } from "../server/budget.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
-import { clearCalibrationPair, credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, settleUsageReport } from "../cache-ledger.js";
-import { billOutputUsage } from "../billing.js";
+import { clearCalibrationPair, credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, settleOutputUsage, settleUsageReport } from "../cache-ledger.js";
 import { maybeJudgeContinuity } from "../invariant-judge.js";
 import type { SeparatorSlot } from "../server/responses-ordering.js";
 import { countVisualImagesInParsedBody, countVisualImagesInRawBody, imageTokensInParsedBody, imageTokensInRawBody } from "../image-tokens.js";
@@ -42,6 +41,7 @@ import { promptInputTotal, type WireProtocol } from "../util.js";
 import { DEGENERATE_RETRY_NUDGE } from "../degenerate-retry.js";
 import { endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
+import { unsuccessfulFinish } from "./round-outcome.js";
 
 export const MAX_LOOP_ROUNDS = 10;
 
@@ -365,7 +365,8 @@ export type ParsedStreamEvent =
     // content_block_start — from this moment the block exists in the CLIENT'S
     // stream until its signature_delta arrives, so a truncation before the
     // signature bars every re-fetch on a signing upstream (see the gates).
-    | { kind: "meta"; chunk: Buffer; firstRoundOnly?: boolean; stateless?: boolean; thinkingStart?: boolean };
+    // A passthrough terminal and its trailers must follow all proxy markers.
+    | { kind: "meta"; chunk: Buffer; terminal?: boolean; firstRoundOnly?: boolean; stateless?: boolean; thinkingStart?: boolean };
 
 export interface EmitCompletionOpts {
     finishReason?: string;
@@ -445,9 +446,7 @@ function recordUsage(
     // lane does not double-count an inclusive relay's input_tokens.
     const total = promptInputTotal(ctx.protocol, prompt, cached, usage.creationTokens, usage.declaredInclusive);
     if (typeof out === "number") {
-        ctx.session.stats.outputTokens += out;
-        // #4899: output USD billed at the stamped price, in lockstep with the token counter.
-        billOutputUsage(ctx.session, out);
+        settleOutputUsage(ctx.session, out);
     }
     const hitPct =
         reportedCached !== null && total > 0 ? Math.round((reportedCached / total) * 100) : 0;
@@ -519,7 +518,7 @@ export async function* runCompressLoop(
         // replace the serialized body with an opaque envelope; every downstream
         // consumer below accepts string|Buffer except noteForwardedBody (coerced).
         const rawWire = serializeBodySafe(wireObj);
-        let wireBodyStr: string | Buffer = typeof rawWire === "string" ? scrubLoneSurrogateEscapesOnJson(rawWire) : rawWire;
+        let wireBodyStr: string | Buffer = scrubLoneSurrogateEscapesOnJson(rawWire);
         let wireShedRewrote = false;
         // #6003 phase 2: user egress-transform pipeline on the loop lane's own
         // re-request bodies — before resign, so the
@@ -531,6 +530,7 @@ export async function* runCompressLoop(
             wireBodyStr = await requestOptions.egress(wireBodyStr);
             if (wireBodyStr !== beforeEgress) wireShedRewrote = true;
         }
+        stopAfterRoundSignal?.throwIfAborted();
         requestOptions.resign?.(requestOptions.headers, wireBodyStr);
         // #2131 follow-up: the message array lives under `messages` (chat),
         // `input` (Responses) or `contents` (Google) depending on wire shape.
@@ -805,7 +805,8 @@ export async function* runCompressLoop(
 
     try {
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
-            if (stopLoopAfterRound()) break;
+            // A soft interrupt only prevents the next send. Drain any response already in flight.
+            if (signal?.aborted) break;
             let assistantText = "";
             let assistantReasoning = "";
             const roundParts: RoundPart[] = [];
@@ -817,6 +818,7 @@ export async function* runCompressLoop(
             let sawDone = false;
             let suppressCompletion = false;
             let truncatedDone = false;
+            const terminalFrames: Buffer[] = [];
             let sawThinking = false;
             // #821: on wires that stream reasoning verbatim (openai/anthropic) a thinking-only
             // turn marks output forwarded before done, making the #732 retry unreachable there.
@@ -877,6 +879,7 @@ export async function* runCompressLoop(
                 sawDone = false;
                 suppressCompletion = false;
                 truncatedDone = false;
+                terminalFrames.length = 0;
                 sawThinking = false;
                 forwardedFraming = false;
                 forwardedVisible = false;
@@ -988,7 +991,8 @@ export async function* runCompressLoop(
                         // the attempt ends, not per forwarded byte.
                         if (ev.thinkingStart) unsignedThinkingOnWire = true;
                         if (round === 1 || !ev.firstRoundOnly) {
-                            yield fwd(ev.chunk, false, ev.stateless === true);
+                            if (ev.terminal || terminalFrames.length > 0) terminalFrames.push(ev.chunk);
+                            else yield fwd(ev.chunk, false, ev.stateless === true);
                         }
                     }
                 }
@@ -1198,9 +1202,7 @@ export async function* runCompressLoop(
                     !truncatedDone &&
                     !suppressCompletion &&
                     typeof finishReason === "string" &&
-                    finishReason !== "failed" &&
-                    finishReason !== "incomplete" &&
-                    finishReason !== "error" &&
+                    !unsuccessfulFinish(finishReason) &&
                     // #732 follow-up: trim, so whitespace-only text ("\n\n") must not bar
                     // the retry — it is invisible to host turn semantics, same class as
                     // the reasoning prefix. (The truncation gates keep the raw
@@ -1269,9 +1271,7 @@ export async function* runCompressLoop(
                     !truncatedDone &&
                     !suppressCompletion &&
                     typeof finishReason === "string" &&
-                    finishReason !== "failed" &&
-                    finishReason !== "incomplete" &&
-                    finishReason !== "error" &&
+                    !unsuccessfulFinish(finishReason) &&
                     (ctx.protocol === "openai" || ctx.protocol === "anthropic") &&
                     !ctx.textProtocol &&
                     assistantText.length > 0 &&
@@ -1335,9 +1335,7 @@ export async function* runCompressLoop(
                 !truncatedDone &&
                 !suppressCompletion &&
                 typeof finishReason === "string" &&
-                finishReason !== "failed" &&
-                finishReason !== "incomplete" &&
-                finishReason !== "error" &&
+                !unsuccessfulFinish(finishReason) &&
                 assistantText.trim().length === 0 &&
                 calls.length === 0 &&
                 !signal?.aborted
@@ -1362,12 +1360,8 @@ export async function* runCompressLoop(
                 resolvedText = extracted.clean;
                 allCalls = [...calls, ...extracted.calls];
             }
-            // #906: gate on allCalls (structured + text-extracted), not just
-            // structured calls — an extracted trigger executes identically, so
-            // its result must ride back as a real tool-call/tool-result pair;
-            // the marker fallback below would become a mid-conversation
-            // developer item the backend may drop (and truncates the result).
-            const functionCallIds = new Set(allCalls.map(c => c.callId));
+            const successful = sawDone && !truncatedDone && streamError === undefined &&
+                !unsuccessfulFinish(finishReason) && (ctx.protocol !== "google" || !finishReason || finishReason === "STOP");
 
             if (ctx.textProtocol && resolvedText.length > 0) {
                 recordReplyText("text", resolvedText);
@@ -1395,6 +1389,7 @@ export async function* runCompressLoop(
                     continue;
                 }
                 if (isProxyToolFor(call.name, ctx.session, ctx.config)) {
+                    if (!successful || stopLoopAfterRound()) continue;
                     let parsedArgs: Record<string, unknown>;
                     let rawArgs: string | undefined;
                     try {
@@ -1437,6 +1432,7 @@ export async function* runCompressLoop(
                 if (realCalls > 0) ctx.log(`[acp-loop] round ${round}: ${realCalls} real tool call(s) forwarded to client`);
             }
 
+            const reRequest = proxyResults.length > 0 && realCalls === 0 && !stopLoopAfterRound();
             // Per-round hygiene (fixes the injection-persistence 炸锅): the
             // philosophy systemPrompt is transient (passed fresh to buildRequest,
             // never in coreMessages), and hideConsumedCompressCalls runs each
@@ -1533,69 +1529,56 @@ export async function* runCompressLoop(
                     ctx.protocol === "google"
                         ? proxyResults.find((p) => typeof p.signature === "string" && p.signature.length > 0)?.signature
                         : undefined;
+                // Structured calls and extracted triggers both need a paired result, even without markers.
                 for (const pr of proxyResults) {
-                    if (functionCallIds.has(pr.callId)) {
-                        const sig = pr.signature || roundProxySignature;
-                        coreMessages.push({
-                            id: `acp_loop_r${round}_asst_tc_${pr.callId}`,
-                            role: "assistant",
-                            contentType: "tool-call",
-                            toolName: pr.name,
-                            toolCallId: pr.callId,
-                            // #3661: guaranteed-valid-JSON replay (see wireArguments); raw model bytes stay in pr.arguments for #156 signatures.
-                            text: pr.wireArguments,
-                            ...(ctx.protocol === "google" && sig ? { googleThoughtSignature: sig } : {}),
-                        });
-                        const toolResultMsg: CoreMessage = {
-                            id: `acp_loop_r${round}_tool_${pr.callId}`,
-                            role: "tool",
-                            contentType: "tool-result",
-                            toolName: pr.name,
-                            toolCallId: pr.callId,
-                            text: pr.result,
-                        };
-                        coreMessages.push(toolResultMsg);
-                        // #2701: on a threads turn this tool_result is the ONLY
-                        // model-visible record of the proxy execution that must
-                        // ride the server-side thread (the assistant tool_use it
-                        // answers already lives there in r_k).
-                        if (threadContinue) threadDelta.push(toolResultMsg);
-                        // #3400: the original image rides an ephemeral user
-                        // message right after its ack. toolName marks it so the
-                        // egress rescale pass exempts it structurally (the loop
-                        // guard — without this, reading an original would just
-                        // get it shrunk again, #3266's cycle). Ephemeral like
-                        // every acp_loop_* record: never persisted, never seen
-                        // by the client (#1548).
-                        if (pr.image) {
-                            const dataUrl = `data:${pr.image.mediaType};base64,${pr.image.base64}`;
-                            const carrierMsg: BiliMessage = {
-                                id: `acp_loop_r${round}_img_${pr.callId}`,
-                                role: "user",
-                                contentType: "text",
-                                text: "[bili] 原图已读取,完整分辨率的原始图片如下。",
-                                toolName: pr.name,
-                                imageBase64: pr.image.base64,
-                                imageMediaType: pr.image.mediaType,
-                                rawResponsesItem: { type: "message", role: "user", content: [{ type: "input_text", text: "[bili] 原图已读取,完整分辨率的原始图片如下。" }, { type: "input_image", image_url: dataUrl }] },
-                            };
-                            coreMessages.push(carrierMsg);
-                            if (threadContinue) threadDelta.push(carrierMsg);
-                        }
-                    } else if (ctx.visibilityMarkers !== false) {
-                        coreMessages.push({
-                            id: `acp_loop_r${round}_marker_${pr.callId}`,
-                            role: "system",
+                    const sig = pr.signature || roundProxySignature;
+                    coreMessages.push({
+                        id: `acp_loop_r${round}_asst_tc_${pr.callId}`,
+                        role: "assistant",
+                        contentType: "tool-call",
+                        toolName: pr.name,
+                        toolCallId: pr.callId,
+                        // #3661: guaranteed-valid-JSON replay (see wireArguments); raw model bytes stay in pr.arguments for #156 signatures.
+                        text: pr.wireArguments,
+                        ...(ctx.protocol === "google" && sig ? { googleThoughtSignature: sig } : {}),
+                    });
+                    const toolResultMsg: CoreMessage = {
+                        id: `acp_loop_r${round}_tool_${pr.callId}`,
+                        role: "tool",
+                        contentType: "tool-result",
+                        toolName: pr.name,
+                        toolCallId: pr.callId,
+                        text: pr.result,
+                    };
+                    coreMessages.push(toolResultMsg);
+                    // #2701: on a threads turn this tool_result is the ONLY
+                    // model-visible record of the proxy execution that must
+                    // ride the server-side thread (the assistant tool_use it
+                    // answers already lives there in r_k).
+                    if (threadContinue) threadDelta.push(toolResultMsg);
+                    // #3400: the original image rides an ephemeral user
+                    // message right after its ack. toolName marks it so the
+                    // egress rescale pass exempts it structurally (the loop
+                    // guard — without this, reading an original would just
+                    // get it shrunk again, #3266's cycle). Ephemeral like
+                    // every acp_loop_* record: never persisted, never seen
+                    // by the client (#1548).
+                    if (pr.image) {
+                        const dataUrl = `data:${pr.image.mediaType};base64,${pr.image.base64}`;
+                        const carrierMsg: BiliMessage = {
+                            id: `acp_loop_r${round}_img_${pr.callId}`,
+                            role: "user",
                             contentType: "text",
-                            text: buildVisibilityMarker(pr.name, pr.result),
-                        });
-                        // #2701: visibility markers are CLIENT-side noise; they
-                        // are streamed to the client (emitMarker) and deliberately
-                        // kept OUT of the thread delta — a server-side thread is
-                        // append-only and would carry them forever.
+                            text: "[bili] 原图已读取,完整分辨率的原始图片如下。",
+                            toolName: pr.name,
+                            imageBase64: pr.image.base64,
+                            imageMediaType: pr.image.mediaType,
+                            rawResponsesItem: { type: "message", role: "user", content: [{ type: "input_text", text: "[bili] 原图已读取,完整分辨率的原始图片如下。" }, { type: "input_image", image_url: dataUrl }] },
+                        };
+                        coreMessages.push(carrierMsg);
+                        if (threadContinue) threadDelta.push(carrierMsg);
                     }
                 }
-                const reRequest = proxyResults.length > 0 && realCalls === 0;
                 // #1097: only drain pendingRetrievals when we are ACTUALLY
                 // re-requesting in this turn (realCalls === 0); when real tool
                 // calls run in parallel, keep pendingRetrievals queued for the
@@ -1656,15 +1639,6 @@ export async function* runCompressLoop(
                 yield adapter.emitToolCall(tc);
             }
 
-            // Re-request so the model receives the proxy-tool result and can
-            // continue (standard function-calling continuation: the proxy acts as
-            // the client, executes compress/decompress/acp_status/search, then
-            // feeds the result back as a normal tool output via functionCallIds
-            // above — success OR failure alike). The model sees the result and
-            // decides its next action (retry a different range, or stop). A failed
-            // compress returns its failure as the tool output, so the model is not
-            // blind to why it failed. MAX_LOOP_ROUNDS bounds runaway loops.
-            const reRequest = proxyResults.length > 0 && realCalls === 0;
             if (!reRequest) {
                 // #887: nothing is learned from a truncated stream — the
                 // window is a deployment property (#987), and stream cuts are
@@ -1678,10 +1652,8 @@ export async function* runCompressLoop(
                     yield adapter.emitError(msg);
                     return;
                 }
-                if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) ctx.reply?.save();
-                // A passthrough round already streamed the upstream's own finish
-                // chunk + [DONE] verbatim (original id + order); re-emitting a
-                // regenerated completion would duplicate them.
+                if (successful && !signal?.aborted) ctx.reply?.save();
+                yield* terminalFrames;
                 if (!suppressCompletion) {
                     yield adapter.emitCompletion({ finishReason, usage, terminalExtra });
                 }
@@ -1731,7 +1703,7 @@ export async function* runCompressLoop(
             }
 
             let ephemeralRetryExtra: CoreMessage[] = [];
-            if (reRequest && failedMutating.length > 0 && failedMutating.length === proxyResults.length) {
+            if (failedMutating.length > 0 && failedMutating.length === proxyResults.length) {
                 const sigs = failedMutating.map((pr) => failedCallSignature(pr.name, pr.arguments));
                 const stuck = sigs.every((s) => failedSigs.has(s));
                 if (stuck || threadContinue) {
@@ -1795,9 +1767,12 @@ export async function* runCompressLoop(
                 }
             }
 
+            if (signal?.aborted) return;
+            if (stopAfterRoundSignal?.aborted) {
+                yield adapter.emitCompletion({ finishReason, usage, terminalExtra });
+                return;
+            }
             ctx.log(`[acp-loop] round ${round}: proxy tool executed; re-requesting so the model sees the result`);
-
-            if (stopLoopAfterRound()) break;
 
             // #2701: threads-continue turns build the delta-shaped body (see
             // buildLoopRequestBody); legacy full-rebuild otherwise.
@@ -1847,6 +1822,10 @@ export async function* runCompressLoop(
                     respResult = await fetchUpstream(newBody);
                 }
             } catch (e) {
+                if (stopAfterRoundSignal?.aborted && e === stopAfterRoundSignal.reason) {
+                    if (!signal?.aborted) yield adapter.emitCompletion({ finishReason, usage, terminalExtra });
+                    return;
+                }
                 if (!(e instanceof UpstreamHttpError)) {
                     // #1453: transport-level failure — no HTTP response ever
                     // arrived. Previously this escaped the loop and surfaced as

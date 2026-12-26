@@ -362,51 +362,46 @@ jobs:
           ACP_TEST_CLAUDE_NATIVE: "1"
           CI_TEST_SHARD: "${{ matrix.shard }}/${{ matrix.shardTotal }}"   # denominator carried per-include by the plan job (#3295)
 
-  # #3388 step 2: the MySQL contract lane. The storage-backend contract
-  # suite runs against a real mysql:8.0 service (BILI_MYSQL_TEST_DSN) in
-  # addition to the always-on sqlite lane inside the main test job. Cheap
-  # (two files, ~1min) so it rides the core scope — every PR proves the
-  # mysql backend still satisfies the operation contract.
-  mysql-contract:
+  storage-contract:
     needs: [plan]
     if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    services:
-      mysql:
-        image: mysql:8.0
-        env:
-          MYSQL_ROOT_PASSWORD: bili-test-root
-          MYSQL_DATABASE: bili
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -uroot -pbili-test-root"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: npm install --ignore-scripts --no-fund --no-audit
-      # #4336: the storage suites transitively import acp-kernel at runtime
-      # (store.ts -> runtime-status -> knobs -> config) since #4177 — tsx
-      # resolves it to the built dist. Same prerequisite as the main test
-      # matrix (run-ci-tests pretest parity) and ci-e2e-dsh.yml.
+      - run: npm ci --ignore-scripts --no-fund --no-audit
       - run: npm --prefix kernel run build
-      # --test-concurrency=1: every mysql lane in these files shares ONE DSN
-      # and database; node's default file parallelism (cores-1) would let two
-      # suites race on the same tables once runners grow past 2 vCPUs.
-      # storage-backend-mysql-e2e.test.ts is deliberately NOT listed: its hot-
-      # path test fails deterministically on real MySQL (pre-existing defect,
-      # not caused by any PR in flight) — tracked in #4926; re-add it there.
-      - run: node --import tsx --test --test-concurrency=1 tests/storage-backend-contract.test.ts tests/storage-backend-knob.test.ts tests/issue4666-migration-dedup.test.ts
-        env:
-          BILI_MYSQL_TEST_DSN: mysql://root:bili-test-root@127.0.0.1:3306/bili
+      - run: npm --prefix pi-subagents run build
+      - run: node --import tsx --test --test-concurrency=1 tests/storage-backend-contract.test.ts tests/storage-backend-knob.test.ts tests/issue4666-migration-dedup.test.ts tests/storage-backend-mysql-e2e.test.ts
 
+  rust-native:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - run: npm --prefix kernel run build
+      - run: npm --prefix pi-subagents run build
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked -p bili-core
+        env:
+          RUSTUP_TOOLCHAIN: stable
+      - run: npm run build:rust
+        env:
+          RUSTUP_TOOLCHAIN: stable
+      - run: node --import tsx --test tests/rust-core-parity.test.ts
+        env:
+          BILI_NATIVE_CORE_PATH: native/bili-core.linux-x64-gnu.node
   # #8046: regression-matrix data selftest (offline, no model, no npm install —
   # pure .mjs over gate-reports/matrix/*.json). Locks the cell counts and the
   # verdict chain (green path + two red paths), so a drift in the matrix data
@@ -948,7 +943,7 @@ jobs:
   # IS the notification. Title deliberately avoids "ci" because the triage
   # bot does not auto-dispatch titles containing it.
   red-signal:
-    needs: [test, static-gates]
+    needs: [test, static-gates, storage-contract, rust-native]
     if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!cancelled() && github.event_name == 'schedule' ) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -964,13 +959,15 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
           TEST_RESULT: ${{ needs.test.result }}
           STATIC_RESULT: ${{ needs.static-gates.result }}
+          STORAGE_RESULT: ${{ needs.storage-contract.result }}
+          RUST_RESULT: ${{ needs.rust-native.result }}
         run: |
           set -euo pipefail
           LABEL=scheduled-red
           gh label create "$LABEL" --color b60205 --description "定时全量失败的自动跟踪" 2>/dev/null || true
           RUN_URL="https://github.com/$REPO/actions/runs/$RUN_ID"
           SHORT="${HEAD_SHA:0:8}"
-          if [ "$TEST_RESULT" = "failure" ] || [ "$STATIC_RESULT" = "failure" ]; then
+          if [[ " $TEST_RESULT $STATIC_RESULT $STORAGE_RESULT $RUST_RESULT " == *" failure "* ]]; then
             FAILS=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --jq '[.jobs[] | select(.conclusion=="failure") | .name] | unique | .[]' | sed 's/^/  - /')
             TITLE="定时全量测试失败: ${SHORT}"
             N=$(gh issue list -R "$REPO" --label "$LABEL" --state open --json number,title --jq '.[] | "\(.number)\t\(.title)"' | grep -F "定时全量测试失败: ${SHORT}" | cut -f1 | head -1 || true)
@@ -985,10 +982,10 @@ jobs:
                 "此 issue 会在下一次定时全量转绿时自动关闭。" > /tmp/red-body.md
               gh issue create -R "$REPO" --title "$TITLE" --body-file /tmp/red-body.md --label "$LABEL"
             fi
-          elif [ "$TEST_RESULT" = "success" ] && [ "$STATIC_RESULT" = "success" ]; then
+          elif [[ "$TEST_RESULT $STATIC_RESULT $STORAGE_RESULT $RUST_RESULT" == "success success success success" ]]; then
             for N in $(gh issue list -R "$REPO" --label "$LABEL" --state open --json number --jq '.[].number'); do
               gh issue close "$N" -R "$REPO" --comment "定时全量已在 ${SHORT} 恢复绿: ${RUN_URL}"
             done
           else
-            echo "results: test=$TEST_RESULT static=$STATIC_RESULT — nothing to report"
+            echo "results: test=$TEST_RESULT static=$STATIC_RESULT storage=$STORAGE_RESULT rust=$RUST_RESULT — nothing to report"
           fi

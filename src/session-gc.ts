@@ -180,6 +180,10 @@ async function walkSessionFiles(dir: string): Promise<string[]> {
     return out;
 }
 
+function logicalSessionFile(file: string): string {
+    return file.endsWith(".fb.json") ? file.slice(0, -".fb.json".length) + ".json" : file;
+}
+
 /** Preserve arbitrary basename suffixes, including legacy cross-namespace names.
  *  Build only when a companion needs matching, and retain disk-walk probe order. */
 function sessionSuffixLookup(files: string[]): (stem: string) => string[] {
@@ -187,7 +191,7 @@ function sessionSuffixLookup(files: string[]): (stem: string) => string[] {
     const reverse = (name: string): string => name.split("").reverse().join("");
     return (stem) => {
         if (!index) {
-            index = files.map((file, order) => ({ reversed: reverse(path.basename(file)), file, order }));
+            index = files.map((file, order) => ({ reversed: reverse(path.basename(logicalSessionFile(file))), file, order }));
             index.sort((a, b) => a.reversed < b.reversed ? -1 : a.reversed > b.reversed ? 1 : 0);
         }
         const prefix = reverse(stem + ".json");
@@ -262,7 +266,7 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
         // #1180: measure the companion BEFORE judging "small enough" — its
         // lossless originals die with this file, so they are part of what a
         // deletion loses.
-        const companion = file.slice(0, -".json".length) + companionSuffix;
+        const companion = logicalSessionFile(file).slice(0, -".json".length) + companionSuffix;
         let compSt: Stats | undefined;
         let companionStatFailed = false;
         try {
@@ -352,18 +356,23 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
             // retrievable originals. Skip when a surviving twin shares the
             // hash stem and has no store of its own; the bytes stay referenced
             // until the twin is swept, then the orphan pass collects them.
-            const stem = path.basename(file, ".json");
+            const stem = path.basename(logicalSessionFile(file), ".json");
             let keepCompanion = false;
             for (const sf of matchingSessions(stem)) {
                 if (sf === file || deletedSessions.has(sf)) continue;
+                const twinStore = logicalSessionFile(sf).slice(0, -".json".length) + companionSuffix;
+                if (twinStore === companion) {
+                    keepCompanion = true;
+                    break;
+                }
                 let twinHasOwnStore = false;
                 try {
-                    const s2 = await stat(sf.slice(0, -".json".length) + companionSuffix);
+                    const s2 = await stat(twinStore);
                     // Existence alone is not adoption: loadContentStore falls
                     // through to _unknown/ when the namespaced store exists but
                     // is UNREADABLE — the stale sibling stays the twin's live
                     // store. Probe the shape, not the inode.
-                    twinHasOwnStore = s2.isFile() && contentStoreTokens(await store.readRawFile(sf.slice(0, -".json".length) + companionSuffix)) !== null;
+                    twinHasOwnStore = s2.isFile() && contentStoreTokens(await store.readRawFile(twinStore)) !== null;
                 } catch { /* no sibling, or unreadable: keep — never guess */ }
                 if (!twinHasOwnStore) {
                     keepCompanion = true;

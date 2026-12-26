@@ -163,6 +163,19 @@ test("steering output: top fetch targets first, repeat-retrieve hint only with h
     assert.match(aware2, new RegExp(`m00003 retrieved 2 times this session \u2014 decompress\\(\\{blockId:"${b1.blockId}",startId:"m00003",endId:"m00003"}\\)`));
 });
 
+test("plan steering keeps archived matches visible but never suggests fetching them", () => {
+    const f = foldBlocks(true);
+    const archived = blockByTopic(f, "token ratelimit").blockId;
+    f.session.metadata.preCompactionArchive = { [archived]: { at: 1, reason: "native compaction" } };
+    recordRetrieveHit(f.session, "m00021");
+    recordRetrieveHit(f.session, "m00021");
+    const result = executeSearchContext({ query: "token" }, f.core, f.session.state, undefined, planOpts(f, [])).text;
+    assert.match(result, /token ratelimit.*archived — native compaction; decompress unavailable/);
+    const steering = result.split("[plan-aware]")[1];
+    assert.ok(steering?.includes("top fetch targets"));
+    assert.ok(!steering.includes(archived) && !steering.includes("m00021"));
+});
+
 test("whole-block restore stats feed the RETRIEVAL QUALITY line", () => {
     const f = foldBlocks(true);
     const b = blockByTopic(f, "token auth history");

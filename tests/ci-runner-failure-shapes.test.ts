@@ -313,6 +313,29 @@ test("swallowed file-level death -> swallowed with the exact file list", () => {
     assert.deepEqual(v.files, ["tests/issue1993-preflight-400.test.ts"]);
 });
 
+test("a swallowed file never masks an assertion in either order", () => {
+    for (const [first, second] of [[CONCRETE_TAP, SWALLOWED_TAP], [SWALLOWED_TAP, CONCRETE_TAP]] as const) {
+        const mixed = first.split("1..")[0] + second.replace("# fail 1", "# fail 2");
+        assert.equal(classifyPhaseFailure(mixed, baseToFile).kind, "concrete");
+    }
+});
+
+test("file-level detection cannot borrow a neighboring test failed payload", () => {
+    const mixed = "not ok 1 - lane-decisions-matrix.test.ts\n" + SWALLOWED_TAP.slice(SWALLOWED_TAP.indexOf("not ok 2"));
+    assert.deepEqual(extractSwallowedFiles(mixed, baseToFile), ["tests/issue1993-preflight-400.test.ts"]);
+    assert.equal(classifyPhaseFailure(mixed, baseToFile).kind, "concrete");
+});
+
+test("a cancelled subtest alongside a swallowed file preserves the isolated retry", () => {
+    const mixed = DRAIN_TAP.split("1..")[0] + SWALLOWED_TAP.replace("# cancelled 0", "# cancelled 1");
+    assert.equal(classifyPhaseFailure(mixed, baseToFile).kind, "swallowed");
+});
+
+test("a drain summary cannot override an actual assertion entry", () => {
+    const mixed = CONCRETE_TAP.split("1..")[0] + DRAIN_TAP;
+    assert.equal(classifyPhaseFailure(mixed, baseToFile).kind, "concrete");
+});
+
 test("real failure alongside drain cancellations -> concrete (a real regression is never masked)", () => {
     const mixed = CONCRETE_TAP.replace("# cancelled 0", "# cancelled 3");
     const v = classifyPhaseFailure(mixed, baseToFile);

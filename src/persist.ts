@@ -436,7 +436,7 @@ const FROZEN_SKIP_NOTICE_COOLDOWN_MS = 10 * 60_000;
 export class SessionStore {
     /** #5188: args of the SYNCHRONOUS first-open path only. When that path ran
      *  and failed, the save path retries maybeOpen on a cooldown; intentional
-     *  opt-outs (persistence off, encryption active) and the mysql async attach
+     *  opt-outs (persistence off, encryption active) and injected shadows
      *  never record args, so they keep their documented one-shot posture. */
     private readonly syncSidecarOpen: { legacyLoad: (rec: unknown) => LegacySessionLike | null } | null = null;
     private sidecarReopenNextAttemptAt = 0;
@@ -524,8 +524,6 @@ export class SessionStore {
      *  this round) — the next save for that id snapshots them first instead of
      *  silently overwriting (see withPreoomSnapshot). */
     private readonly preoomPending = new Set<string>();
-    // #3931 step 3: assigned asynchronously for network backends (mysql) —
-    // see the constructor and ready().
     private shadow?: UnifiedShadow;
     /** Hardened 12-table pure-SQLite v2 repository (`bili.db` + `blobs/`),
      *  supporting native AES-256-GCM encryption and automatic v1->v2 migration. */
@@ -548,21 +546,9 @@ export class SessionStore {
      *  stay ON for the whole life of this process (fail-safe: never a window
      *  with no persistent copy at all). */
     private readonly jsonWriterOff: boolean;
-    /** #3931 step 3: resolves when the async backend (mysql) opened (or
-     *  failed to — the sidecar just stays undefined). Resolved immediately
-     *  for sqlite/legacy boots. */
-    private readonly mysqlReady: Promise<void> = Promise.resolve();
-    /** #4942: true when a network backend (mysql) was selected for
-     *  unified-full mode — the sidecar attaches asynchronously, so before
-     *  ready() resolves this.shadow is still undefined while the DB already
-     *  carries rows. */
-    private readonly networkFullExpected: boolean = false;
-    /** Await the storage backend before first use (mysql pool + DDL). #5046
-     *  owner policy 2026-10-30 (no degradation in any case): a backend that
-     *  cannot come up REJECTS — boot awaits this before listen(); async
-     *  request paths see it on first use. */
+    /** Kept for existing callers. SQLite opens synchronously in the constructor. */
     ready(): Promise<void> {
-        return this.mysqlReady;
+        return Promise.resolve();
     }
     /** #3133: writerOff pending builds, keyed by session id. markDirty fires
      *  several times per request and the writerOff branch used to build
@@ -709,8 +695,10 @@ export class SessionStore {
                     `[storage-v2] active pure-sqlite v2 repository at ${this.v2Repo.engine.dbPath}${key ? " (native AES-256-GCM)" : ""}`,
                 );
             } catch (err) {
-                baseLog("warn", `[storage-v2] open failed (${err instanceof Error ? err.message : String(err)}); falling back to v1 storage`);
-                this.v2Repo = undefined;
+                // An existing v2 store or an unsuccessful migration cannot be
+                // bypassed safely: v1 may be stale or op-log authoritative.
+                baseLog("warn", `[storage-v2] open failed (${err instanceof Error ? err.message : String(err)})`);
+                throw err;
             }
         }
         const unifiedBlockedByEncryption = storageMode !== "legacy" && key !== null && this.v2Repo === undefined;
@@ -742,15 +730,9 @@ export class SessionStore {
             baseLog("warn", "[storage] storage.jsonWriter=off ignored — requires the unified full/sqlite posture on the sqlite backend (shadow/legacy keep the JSON envelope as sole source of truth; network backends keep it as the sync read path)");
         }
         const legacyLoad = recordToLegacyView;
-        // #3931 step 3: network backends (mysql) can only open asynchronously
-        // (pool + DDL), so the sidecar attaches when it resolves — until then
-        // this.shadow stays undefined and every surface keeps its documented
-        // no-sidecar posture (envelope reads/writes, banner, replicas off).
-        // `ready()` gates the async consumers (saves, boot, admin).
         if (opts?.shadow !== undefined) {
             // #4942 test seam: a pre-built sidecar skips the env-driven open.
             this.shadow = opts.shadow;
-            this.networkFullExpected = !!(opts.shadow.readsUnified && opts.shadow.isAsyncBackend);
         } else if (this.v2Repo !== undefined) {
             // Hardened pure-SQLite v2 is live; no v1 UnifiedShadow sidecar needed.
             this.shadow = undefined;
@@ -994,8 +976,7 @@ export class SessionStore {
                 if (session) out.set(id, session);
             }
         }
-        if (this.shadow?.readsUnified || this.networkFullExpected) {
-            if (this.networkFullExpected) await this.ready();
+        if (this.shadow?.readsUnified) {
             for (const id of await this.unionIds()) {
                 if (out.has(id)) continue;
                 const session = await this.loadAsync(id);
@@ -1036,8 +1017,7 @@ export class SessionStore {
                 if (session) out.set(id, session);
             }
         }
-        if (this.shadow?.readsUnified || this.networkFullExpected) {
-            if (this.networkFullExpected) await this.ready();
+        if (this.shadow?.readsUnified) {
             for (const id of await this.unionIds()) {
                 if (out.has(id)) continue;
                 const session = await this.loadAsync(id);
@@ -1200,8 +1180,7 @@ export class SessionStore {
         // #4942: network backends pre-warm through the async twins under the
         // SAME budget (the sync facade misses by design there); newest-first
         // ordering comes from unionIds.
-        if (this.v2Repo !== undefined || this.shadow?.readsUnified || this.networkFullExpected) {
-            if (this.networkFullExpected) await this.ready();
+        if (this.v2Repo !== undefined || this.shadow?.readsUnified) {
             let warmBytes = 0;
             for (const item of warm) warmBytes += item.bytes;
             const candidateIds = this.v2Repo !== undefined
@@ -1674,6 +1653,9 @@ export class SessionStore {
         this.durabilityArms.delete(id); // #6780 P0 (review F5): no arm for a dead session
         if (this.v2Repo !== undefined) {
             const unifiedHadRows = this.v2Repo.deleteSession(id);
+            this.writerOffPending.delete(id);
+            this.deferredPostSnapshot.delete(id);
+            this.drainFlushWaiters(id, false);
             const files = await this.findSessionFiles(id);
             await this.removeSessionFiles(id);
             this.forgetSessionTracking(id);
@@ -2185,30 +2167,8 @@ export class SessionStore {
                 // old map in place keeps refusing live refs forever.
                 delete session.restampSuperseded;
             }
-            // The token snapshot is keyed by ref (#3488 render-refs): renumbered
-            // refs would otherwise inherit the stale count of whichever message
-            // held the new number pre-alignment — the wire tag then disagrees
-            // with the legacy-restart leg beyond citation renumbering (storage
-            // engine-proofs wire-parity, #4599). Two-pass moves: stage all
-            // (oldRef → newRef → count) first, then delete, then write — a
-            // single-pass swap would lose entries whose newRef is another
-            // move's oldRef.
-            const snap = (state as { tokenSnapshot?: Record<string, number> }).tokenSnapshot;
-            if (snap && outcome.superseded.size > 0) {
-                const byRawNow = state.messageRefs.byRaw;
-                const moves: Array<[oldRef: string, newRef: string, count: number]> = [];
-                for (const [oldRef, rawId] of outcome.superseded) {
-                    const count = snap[oldRef];
-                    const newRef = byRawNow[rawId];
-                    if (count === undefined || newRef === undefined || newRef === oldRef) continue;
-                    moves.push([oldRef, newRef, count]);
-                }
-                if (moves.length > 0) {
-                    for (const [oldRef] of moves) delete snap[oldRef];
-                    for (const [, newRef, count] of moves) snap[newRef] = count;
-                    this.log("info", `[persist] remapped ${moves.length} token-snapshot entries onto ledger-aligned refs for ${session.id} (#4599)`);
-                }
-            }
+            // restampRefsToLedger migrates tokenSnapshot atomically with the
+            // ref table. Replaying superseded here can move a count twice.
             state.refLedgerAligned = true;
             this.log("info", `[persist] ledger-aligned refs for ${session.id}: kept=${outcome.kept} restamped=${outcome.restamped} rehomed=${outcome.rehomed} blocked=${outcome.blocked} superseded=${outcome.superseded.size} (#4316 PR3/3)`);
             this.scheduleSave(session);
@@ -2404,12 +2364,10 @@ export class SessionStore {
         }
     }
 
-    /** #4804: true only in FULL mode — the one mode whose unified reads
-     *  (unifiedMessageIdRows/unifiedMessageRows/…) actually serve data. In
-     *  shadow mode every read returns null, so read-dependent lanes gate on
-     *  THIS predicate instead of replicasAvailable(). */
+    /** #4804: WS delta needs synchronous reads of the raw transcript.
+     *  An egress-only store can serve metadata but has no message rows. */
     unifiedReads(): boolean {
-        return this.enabled && this.shadow?.readsUnified === true;
+        return this.enabled && this.shadow?.readsUnified === true && this.shadow.hasMessageProjection;
     }
 
     /** #4316 PR3/3: raw id → canonical seq map for the one-time ledger
@@ -3473,6 +3431,38 @@ export class SessionStore {
         }
     }
 
+    /** A queued or rejected mirror is not proof that the tail is recoverable.
+     *  A dual writer can still save its envelope. With SQLite as the sole
+     *  writer the enclosing flush must report failure and leave the data live. */
+    private recordProjection(session: Session, record: PersistedSession, disk: boolean): boolean {
+        const shadow = this.shadow;
+        if (!shadow || this.egressProjectionFrozen(session)) return false;
+        const payload = disk ? undefined : session.decompositionLog;
+        const tail = disk || session.lastMessagesFolded || session.lastMessagesMediaSpilled ? undefined : session.lastMessages;
+        const liveCcr = disk ? undefined : this.shadowLiveCcr(session);
+        const landed = shadow.record(
+            payload === undefined ? record : { ...record, decompositionLog: payload },
+            tail?.length ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded } : undefined,
+            liveCcr,
+            disk ? undefined : {
+                preserveStoredRawTail: this.shadowPreserveStoredRawTail(session),
+                preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
+            },
+        );
+        if (landed) {
+            if (tail?.length && shadow.hasMessageProjection) this.ingestedRawTailRef.add(tail);
+            if (payload !== undefined) session.decompositionLog = undefined;
+            return true;
+        }
+        this.durabilityArms.delete(session.id);
+        this.durableRevision.delete(session.id);
+        if (this.writerOffActive() || this.envelopeFrozen(session.id)) {
+            this.lastSaveLanded.set(session.id, false);
+            throw new Error(`SQLite projection not committed for ${session.id}`);
+        }
+        return false;
+    }
+
     private guardedBuild(session: Session): () => PersistedSession {
         // #2671: capture the storage-mode stamp EAGERLY, at enqueue time —
         // the kernel write chain may invoke the builder on a later tick than
@@ -3495,36 +3485,7 @@ export class SessionStore {
                 // the delta fast path (#3133) instead of paying full
                 // re-ingests forever. buildRecord omits it, so the disk file
                 // never carries it.
-                const payload = session.decompositionLog;
-                if (payload !== undefined) session.decompositionLog = undefined;
-                // #2960 ⑤: the table holds the RAW tail (full fidelity); the
-                // envelope keeps its bounded folded view for legacy readers.
-                // ②a caveat: once foldResidentTail has folded the resident
-                // tail (lastMessagesFolded), the in-memory copy is a bounded
-                // RE-RENDER, not the live raw log — claiming rawness here
-                // would let the equal-length watermark delta skip the
-                // tail-pointer rebuild while the re-render reorders the
-                // summary (first-render yields to the leading user message,
-                // #2755), and the sampled digest would rightly flag drift.
-                // The raw rows stay interned from the saves that saw them;
-                // folded saves present the envelope render (no override),
-                // which the delta path already routes to the full ingest.
-                const tail = session.lastMessagesFolded !== true && session.lastMessagesMediaSpilled !== true ? session.lastMessages : undefined;
-                if (!this.egressProjectionFrozen(session)) {
-                    const liveCcr = this.shadowLiveCcr(session);
-                    this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
-                        tail && tail.length > 0
-                            ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                            : undefined,
-                        liveCcr,
-                        {
-                            preserveStoredRawTail: this.shadowPreserveStoredRawTail(session),
-                            preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
-                        });
-                    if (tail && tail.length > 0 && this.shadow) {
-                        this.ingestedRawTailRef.add(tail);
-                    }
-                }
+                this.recordProjection(session, record, false);
                 this.noteOwnCommit(session.id, record);
                 return record;
             }
@@ -3544,7 +3505,7 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk);
+            this.recordProjection(session, disk, true);
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -3796,24 +3757,13 @@ export class SessionStore {
                     );
                 }
                 this.convergeToDisk(session, disk);
-                this.shadow.record(disk);
+                if (!this.recordProjection(session, disk, true)) return;
                 this.noteOwnCommit(session.id, disk);
                 this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
                 return;
             }
-            const payload = session.decompositionLog;
-            if (payload !== undefined) session.decompositionLog = undefined;
             const tail = session.lastMessagesFolded !== true && session.lastMessagesMediaSpilled !== true ? session.lastMessages : undefined;
-            const liveCcr = this.shadowLiveCcr(session);
-            this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
-                tail && tail.length > 0
-                    ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                    : undefined,
-                liveCcr,
-                {
-                    preserveStoredRawTail: this.shadowPreserveStoredRawTail(session),
-                    preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
-                });
+            if (!this.recordProjection(session, record, false)) return;
             if (tail && tail.length > 0) {
                 // Pure-SQLite mode: raw messages + CAS media blobs are durable
                 // in index.db now. Strip >4 KiB inline media sidecars in place
@@ -3824,6 +3774,7 @@ export class SessionStore {
                 if (
                     this.writerOffActive() &&
                     this.shadow.readsUnified &&
+                    this.shadow.hasMessageProjection &&
                     !this.shadow.stats.disabled &&
                     hasLargeMediaSidecars(tail)
                 ) {
@@ -3832,8 +3783,6 @@ export class SessionStore {
                     session.lastMessagesMediaSpilled = true;
                     this.ingestedRawTailRef.add(stripped);
                     invalidateSessionWeight(session);
-                } else {
-                    this.ingestedRawTailRef.add(tail);
                 }
             }
             this.noteOwnCommit(session.id, record);
@@ -4349,7 +4298,14 @@ export class SessionStore {
             this.writerOffPending.delete(session.id);
             this.durabilityArms.delete(session.id);
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
-            const rec = this.guardedBuild(session)();
+            let rec: PersistedSession;
+            try {
+                rec = this.guardedBuild(session)();
+            } catch (err) {
+                this.lastSaveLanded.set(session.id, false);
+                this.drainFlushWaiters(session.id, false);
+                throw err;
+            }
             this.maybeCutForkBase(session);
             this.noteMetaFp(session.id, rec.metadata ?? {}); // #5506: index-only build landed
             if (!this.egressProjectionFrozen(session)) {
@@ -4816,6 +4772,8 @@ export class SessionStore {
                 // error boundary and relies on false to keep the session
                 // resident — a throw would escape the sync eviction path.
                 this.log("error", `[persist] writerOff flushSync build failed for ${session.id}: ${String(err)}`);
+                this.lastSaveLanded.set(session.id, false);
+                this.drainFlushWaiters(session.id, false);
                 return false;
             }
             this.maybeCutForkBase(session);
@@ -4999,13 +4957,8 @@ export class SessionStore {
         this.shadow?.close();
     }
 
-    /** #3931 step 3: async twin of closeQuietly for network backends —
-     *  awaits the mysql sidecar open (no-op for sqlite/legacy), cancels
-     *  pending saves, then drains the ingest queue and closes the pool.
-     *  Tests and short-lived processes on mysql MUST use this or the pool
-     *  keeps the event loop alive forever. */
+    /** Cancel pending saves and drain queued operations before closing. */
     async closeQuietlyAsync(): Promise<void> {
-        await this.ready();
         this.cancelAll();
         this.rehydrateDroppedResidentSessions();
         this.v2Repo?.close();
@@ -5541,7 +5494,13 @@ function boundedFoldedSnapshot(session: Session): CoreMessage[] | undefined {
 }
 
 function stripResidentMediaSidecars(messages: CoreMessage[]): CoreMessage[] {
-    return stripLargeMediaSidecars(messages);
+    const resident = stripLargeMediaSidecars(messages);
+    if (resident !== messages) {
+        for (let i = 0; i < resident.length; i++) {
+            if (resident[i] !== messages[i]) UnifiedShadow.rememberSpill(messages[i]!, resident[i]!);
+        }
+    }
+    return resident;
 }
 
 function epermAlertThreshold(): number {

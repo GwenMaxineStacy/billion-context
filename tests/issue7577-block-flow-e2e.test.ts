@@ -51,9 +51,10 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { createSession } from "../src/session.ts";
+import { exportSession } from "../src/export.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import { egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
+import { EGRESS_SYSTEM_MSGID, egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
 import { egressBlockReplay } from "../src/storage/egress-block.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
@@ -147,6 +148,8 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         const activeBlocks = ctx.session.state.blocks.filter((b) => b.active);
         assert.equal(activeBlocks.length, 1, "one block landed");
         const blk = activeBlocks[0]!;
+        assert.equal(blk.generation, "young");
+        Object.assign(blk, { generation: "old", topic: "e2e", restoredInline: true, previousSummary: "initial", rewrittenAt: 42, durationMs: 11, compressCallId: "c-test" });
 
         const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000 });
         assert.equal(row2.length, 51, "system row + 50 folded messages");
@@ -212,10 +215,23 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         const db2 = store.egressOpLogStore()!;
         const reloaded = await store.loadAsync(sid);
         assert.ok(reloaded, "session loads after restart");
+        const recovered = reloaded.state.blocks.find(b => b.blockId === blk.blockId)!;
+        for (const k of ["generation", "restoredInline", "topic", "previousSummary", "rewrittenAt", "durationMs", "compressCallId", "startRef", "endRef"] as const) {
+            assert.equal(recovered[k], blk[k], `same ${k} after restarting`);
+        }
         const view4 = egressStateView(dbv, sid);
         assert.deepEqual(VIEW_KEY(view4), VIEW_KEY(row3), "post-restart view is byte-equal (replay works over the interleaved log)");
+        const jsonl = await exportSession(sid, { dir, jsonl: true });
+        const rows = jsonl.trim().split("\n").map(line => JSON.parse(line));
+        assert.equal(rows[0].source, "egress");
+        assert.ok(rows.some(r => r.type === "message" && r.message.text === "and one more turn"));
+        assert.match(jsonl, /refactor the cache layer/);
+        assert.deepEqual(rows.find(r => r.blockId === blk.blockId)?.summary, JSON.parse(bsnap.full!));
         const tsStamps = db2.egressTsStamps(sid);
-        assert.ok(tsStamps && Object.keys(tsStamps).length >= 52, "tsStamps derive from the log after the trim");
+        const addressable = view4.filter(r => r.msgid !== EGRESS_SYSTEM_MSGID);
+        assert.equal(addressable.length, 51, "the 52nd row is the non-addressable system row");
+        assert.ok(tsStamps);
+        assert.deepEqual(tsStamps, Object.fromEntries(addressable.map(r => [r.msgid, r.ts])), "every live message has its original time");
         const replayed = egressBlockReplay(dbv, sid, (dbv.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx);
         assert.equal(replayed.blocks.size, 1, "block table replays to the live set");
         assert.equal(replayed.blocks.get(blk.blockId)?.active, true);

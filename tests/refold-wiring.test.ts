@@ -73,7 +73,7 @@ test("range restore (startId/endId) does NOT flip the flag — partial content i
 test("toFile spill (>10K chars) does NOT flip the flag — material lives in a temp file, not the conversation", () => {
     const { ctx, session, block } = compressARange();
     // Force the spill path deterministically via the decompress cache entry.
-    ctx.session.blockContents.set(block.blockId, { one: null, full: { text: "y".repeat(11000), count: 7 } });
+    ctx.session.blockContents.set(block.blockId, { one: null, full: { text: "y".repeat(11000), count: block.effectiveMessageIds.length } });
     const out = resolveDecompress({ blockId: block.blockId }, ctx as never).text;
     assert.match(out, /written to:/, "spilled to file");
     assert.doesNotMatch(out, /Re-fold:/, "no hint on the toFile path");

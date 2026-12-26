@@ -219,6 +219,30 @@ entries:
     desc_ja: "エグレス画像のダウンスケールマスタースイッチ（#3295/#3400）: 大きなアウトバウンド画像は縮小して送信され、セッションストレージ内のオリジナルは変更されない。リクエストごとにライブ読み取りされる。"
     site_en: "<code>imageRescale</code> — egress downscale switch; large outbound images sent shrunken, originals kept byte-exact in session storage."
     site_zh: "<code>imageRescale</code> —— 出站图片降采样总开关；大图以缩小形态出站，原图在会话存储中保持字节级原样。"
+  - key: imageRescaleMaxDim
+    type: integer
+    default: "1600"
+    env: BILI_IMAGE_RESCALE_MAX_DIM
+    group: upstream
+    id: tt.irmd
+    site_group: up
+    desc_en: "Target longest edge in pixels for downscaling. Values below 128 fall back to 1600. Values above 16384 are capped. Read per request."
+    desc_zh: "出站图片缩放的最长边目标像素数。小于 128 时使用 1600，最大为 16384。逐请求读取。"
+    desc_ja: "縮小後の長辺の目標ピクセル数。128 未満は 1600 に戻し、上限は 16384。リクエストごとに読み取る。"
+    site_en: "<code>imageRescaleMaxDim</code> sets the target longest edge in pixels for downscaling. The default is 1600."
+    site_zh: "<code>imageRescaleMaxDim</code> 设置出站缩图的最长边目标像素数，默认 1600。"
+  - key: imageRetentionMaxImages
+    type: integer
+    default: "16"
+    env: BILI_IMAGE_RETENTION_MAX_IMAGES
+    group: upstream
+    id: tt.irmi
+    site_group: up
+    desc_en: "Limit for previously seen inline images before rolling archival. Zero disables rolling archival. Maximum 1000. New images after the last assistant turn and restored originals are exempt."
+    desc_zh: "已查看的内联图片数量超过该值时，滚动归档较早的图片。设为 0 关闭滚动归档，最大为 1000。最近一次助手回复之后的新图和原图恢复回执不参与。"
+    desc_ja: "既読のインライン画像がこの数を超えると古い画像から順にアーカイブする。0 で自動アーカイブを無効化。上限は 1000。直近の応答以降の新しい画像と復元した原画像は対象外。"
+    site_en: "<code>imageRetentionMaxImages</code> controls rolling archival of previously seen images. The default is 16. Set 0 to disable."
+    site_zh: "<code>imageRetentionMaxImages</code> 设置已查看图片的滚动归档阈值，默认 16，设为 0 关闭。"
   - key: egressTransforms
     type: array
     default: "unset (none)"

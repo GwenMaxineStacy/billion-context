@@ -6,7 +6,8 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCore, defaultConfig, defaultPrompts, type Config, type CoreMessage } from "acp-kernel";
-import { applyConfiguredCompression, rewriteJsonResponseAsync } from "../src/external-summary-compress.ts";
+import { applyConfiguredCompression, commitExternalSummaryBatch, prepareExternalSummaryBatch, rewriteJsonResponseAsync } from "../src/external-summary-compress.ts";
+import { ExternalSummaryExecutor } from "../src/external-summary.ts";
 import { SummaryCredentialStore } from "../src/external-summary-credentials.ts";
 import { executeProxyToolAsync } from "../src/loop/core.ts";
 import { preflightCompress } from "../src/preflight.ts";
@@ -670,6 +671,99 @@ test("four JSON response rewriters execute independent compression with optional
         }
     }, (_req, res) => success(res));
 });
+
+const offlineSettings = { enabled: true, targets: [{ name: "mock", protocol: "openai", url: "https://mock.invalid", model: "mock", apiKey: "dummy" }] };
+
+test("B5 preflight only scales the summary budget for applicable usage", async () => {
+    for (const [origin, model, applies] of [
+        ["https://a.example", "current", false],
+        ["https://b.example", "previous", false],
+        ["https://b.example", "current", true],
+        [undefined, undefined, true],
+    ] as const) {
+        const ctx = context();
+        ctx.config.modelContextLimit = 10_000;
+        Object.assign(ctx.session.stats, {
+            lastInputTokens: 80_000, lastInputTokensSource: "usage", lastInputTokensOrigin: origin, lastInputTokensModel: model,
+        });
+        const lines: string[] = [];
+        const plan = configuredSummaryPlan(offlineSettings);
+        assert.ok(plan);
+        plan.summarize = async () => assert.fail("the current payload already fits");
+        const result = await preflightCompress({ core: ctx.core, config: ctx.config, session: ctx.session, externalSummary: plan,
+            prompts: defaultPrompts, protocol: "responses", url: "https://b.example/v1", upstreamOrigin: "https://b.example/v1",
+            headers: {}, model: "current", log: (_, line) => lines.push(line) }, ctx.messages);
+        assert.ok(result.fitsWindow);
+        assert.equal(result.failure, undefined);
+        assert.equal(lines.some((line) => line.includes("raising summarization budget")), applies);
+        assert.equal(lines.some((line) => line.includes("higher usage baseline")), applies);
+        assert.equal(ctx.session.stats.lastInputTokens, 80_000);
+    }
+});
+
+test("B5 short-summary refusal and repeat guard give the same minimum-length advice", async () => {
+    const ctx = context(offlineSettings);
+    ctx.config.compress.minSummaryLength = 50;
+    ctx.config.compress.maxSummaryLength = 2000;
+    const before = JSON.stringify(ctx.session.state);
+    const advice = "the summary fell below the required minimum length. Ask the summarizer for more detail within the configured limits.";
+    for (let n = 1; n <= 2; n++) {
+        const prepared = prepareExternalSummaryBatch(args(ctx), ctx);
+        assert.equal(prepared.kind, "pending");
+        const batch = await new ExternalSummaryExecutor(1).executeBatch(prepared.work, [{ summarize: async () => "x".repeat(20) }],
+            { totalTimeoutMs: 2000, targetTimeoutMs: 500, maxSummaryBytes: 4096 });
+        prepared.plan.stats.attempts = 1;
+        const result = commitExternalSummaryBatch(prepared, batch, ctx);
+        assert.equal(result.outcome, "refused");
+        assert.equal(result.text.split(advice).length - 1, n, result.text);
+        assert.match(result.text, /summary 20 chars below floor 50/);
+        assert.doesNotMatch(result.text, /request less/);
+        assert.equal(JSON.stringify(ctx.session.state), before);
+    }
+});
+
+for (const queued of [true, false]) {
+    test(`B5 single preflight range: ${queued ? "zero-attempt deadline stops" : "size rejection allows splitting"}`, async () => {
+        const ctx = context();
+        ctx.config.modelContextLimit = 10_000;
+        const messages: CoreMessage[] = [
+            { id: "a", role: "assistant", contentType: "text", text: "a".repeat(9600) },
+            { id: "b", role: "assistant", contentType: "text", text: "b".repeat(9600) },
+            { id: "current", role: "user", contentType: "text", text: "c".repeat(23_000) },
+        ];
+        ctx.session.stats.lastInputTokens = 11_000;
+        const plan = configuredSummaryPlan(offlineSettings);
+        assert.ok(plan);
+        const lines: string[] = [];
+        const sizes: number[] = [];
+        plan.summarize = async (work) => {
+            plan.stats.calls++;
+            sizes.push(work.length);
+            if (queued) return { status: "deadline", results: [{ status: "deadline", attempts: [] }] };
+            plan.stats.attempts++;
+            if (plan.stats.calls === 1) return { status: "finished", results: [{ status: "failed", reason: "exhausted",
+                attempts: [{ targetIndex: 0, outcome: "error", detail: "External summary input exceeds the target context budget" }] }] };
+            return { status: "finished", results: [{ status: "success", summary: SUMMARY, targetIndex: 0, attempts: [{ targetIndex: 0, outcome: "success" }] }] };
+        };
+        const result = await preflightCompress({ core: ctx.core, config: ctx.config, session: ctx.session, externalSummary: plan,
+            prompts: defaultPrompts, protocol: "responses", url: "https://mock.invalid", headers: {}, model: "mock",
+            log: (_, line) => lines.push(line) }, messages);
+        const trace = lines.join("\n");
+        assert.equal(sizes[0], 1, trace);
+        if (queued) {
+            assert.deepEqual(result.externalDispatch, { calls: 1, attempts: 0 }, trace);
+            assert.equal(result.compressedRanges, 0);
+            assert.equal(ctx.session.state.blocks.length, 0);
+            assert.match(result.failure?.detail ?? "", /pool.*congestion/);
+            assert.doesNotMatch(trace, /retrying with smaller chunks|completed \(preflight\) 1\/1/);
+        } else {
+            assert.match(trace, /retrying with smaller chunks/);
+            assert.match(trace, /completed \(preflight\) 1\/1/);
+            assert.ok(result.compressedRanges > 0);
+        }
+        assert.match(trace, /completed \(preflight\) 0\/1/);
+    });
+}
 
 test("saturated pool drops every batch before dispatch: preflight reports calls>0, attempts=0 (#2662)", async () => {
     let endpointCalls = 0;

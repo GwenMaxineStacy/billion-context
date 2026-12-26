@@ -24,6 +24,8 @@ export interface ProxyInstanceFile {
     modelWindows: Record<string, number>;
     modelMaxOutputs?: Record<string, number>;
     launchToken?: string;
+    /** Registry evidence that supersedes a stale proxy-origin record (#4982). */
+    portReleasedAt?: number;
     /** #1225: which client/lane the launcher that spawned this instance
      *  belongs to (BILI_LAUNCHER_LANE). Absent for manual `bili start`
      *  daemons and pre-#1225 instances — both stay shareable (wildcard). */
@@ -831,6 +833,7 @@ export function discoverLiveInstances(): ProxyInstanceFile[] {
             modelMaxOutputs: e.modelMaxOutputs,
             lane: e.lane,
             codeFingerprint: e.codeFingerprint,
+            ...(e.portReleasedAt !== undefined ? { portReleasedAt: e.portReleasedAt } : {}),
             // #7861: carry the store identity so the attach decision can
             // refuse peers serving a DIFFERENT sessions dir.
             sessionsDir: e.sessionsDir,

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { Jimp } from "jimp";
+import { buildIncomingImageIndexFromCores } from "../src/image-restore.js";
 import { type BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../src/config.js";
 
@@ -30,6 +31,7 @@ const { _setForTest: setRegistryForTest } = await import("../src/registry.js");
 const { startFakeUpstream } = await import("./wire-contract-fakes.js");
 
 const root = mkdtempSync(path.join(tmpdir(), "issue3400-rescale-"));
+process.env.XDG_STATE_HOME = root;
 const logLines: string[] = [];
 const log = (level: string, msg: string): void => { logLines.push(`${level} ${msg}`); };
 
@@ -77,6 +79,7 @@ test("big image shrunk: anthropic standalone gets copied block + adjacent note m
     const { session, ctx } = ctxFor("s-anth");
     session.state.messageRefs.byRaw["msg_img_1"] = "m12345";
     const input = [anthropicImageMsg("msg_img_1", BIG.b64)];
+    session.incomingImageIndex = buildIncomingImageIndexFromCores(input, session.state, session.id);
     const out = await applyImageRescalePass(input, ctx);
     assert.equal(out.length, 2);
     const block = out[0].rawAnthropicBlock as { source: { data: string } };
@@ -169,6 +172,7 @@ test("openai singular image_url converts to plural parts with inline note", asyn
         rawOpenaiContent: { type: "image_url", image_url: { url: `data:image/png;base64,${BIG.b64}` } },
         imageBase64: BIG.b64, imageMediaType: "image/png",
     }];
+    session.incomingImageIndex = buildIncomingImageIndexFromCores(input, session.state, session.id);
     const out = await applyImageRescalePass(input, ctx);
     assert.equal(out.length, 1);
     const m = out[0];
@@ -191,6 +195,7 @@ test("google inlineData shrunk, note appended to core text (never a raw text par
         id: "msg_g", role: "user", contentType: "text", text: "hello",
         rawGoogleParts: [{ inlineData: { mimeType: "image/png", data: BIG.b64 } }],
     }];
+    session.incomingImageIndex = buildIncomingImageIndexFromCores(input, session.state, session.id);
     const out = await applyImageRescalePass(input, ctx);
     assert.equal(out.length, 1);
     const parts = out[0].rawGoogleParts as Array<{ inlineData?: { data?: string } }>;
@@ -209,6 +214,7 @@ test("responses item: image url replaced, NO text part inside item, note rides s
             content: [{ type: "input_text", text: "see" }, { type: "input_image", image_url: `data:image/png;base64,${BIG.b64}` }],
         },
     }];
+    session.incomingImageIndex = buildIncomingImageIndexFromCores(input, session.state, session.id);
     const out = await applyImageRescalePass(input, ctx);
     assert.equal(out.length, 2);
     const content = (out[0].rawResponsesItem as { content: Array<Record<string, unknown>> }).content;

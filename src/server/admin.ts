@@ -5,7 +5,8 @@ import type { CompressionCore, Config } from "acp-kernel";
 import { APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, readPendingRefusals, unresolvedRefusals } from "../apig-resign.js";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
-import { loadConfigFile, loadNamedProviders, loadOptions, loadRoutes, resolveResignSettings } from "../config.js";
+import { loadConfigFile, resolveResignSettings } from "../config.js";
+import { prepareConfigReload } from "../web/api.js";
 import { resetEgressModuleCache } from "../egress-transforms.js";
 import { applyCompressSettings, listResolvedPacks, resolveCompressSurfaceDetailed } from "../compress-settings.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
@@ -430,8 +431,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "POST" && req.url === "/__bili/update/pin/clear") return handleUpdatePinClear(res, log);
     if (req.method === "PUT" && req.url === "/__bili/config") {
         const boundPort = req.socket?.localPort && req.socket.localPort > 0 ? req.socket.localPort : opts.port;
-        return handleConfigPut(req, res, () => {
-            reloadRuntimeOptions(opts, log, "web config", boundPort);
+        return handleConfigPut(req, res, (fresh) => {
+            reloadRuntimeOptions(opts, fresh, log, "web config");
         }, boundPort);
     }
     if (req.method === "POST" && req.url === "/__bili/config/reload") {
@@ -1026,8 +1027,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     }
 }
 
-function reloadRuntimeOptions(opts: ProxyOptions, log: (level: string, msg: string) => void, source: string, boundPort?: number): string[] {
-    const fresh = loadOptions(boundPort !== undefined && boundPort > 0 ? { ...process.env, ACP_PORT: String(boundPort) } : undefined);
+function reloadRuntimeOptions(opts: ProxyOptions, fresh: ProxyOptions, log: (level: string, msg: string) => void, source: string): string[] {
     if (fresh.passthrough !== opts.passthrough) {
         log(
             fresh.passthrough ? "warn" : "info",
@@ -1052,17 +1052,30 @@ function reloadRuntimeOptions(opts: ProxyOptions, log: (level: string, msg: stri
     opts.egressTransforms = fresh.egressTransforms;
     resetEgressModuleCache();
     resetProxyCache();
-    const freshRoutes = loadRoutes();
+    const freshRoutes = fresh.routes;
     for (const k of Object.keys(opts.routes)) delete opts.routes[k];
     Object.assign(opts.routes, freshRoutes);
     opts.namedProviders ??= {};
     for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
-    Object.assign(opts.namedProviders, loadNamedProviders());
+    Object.assign(opts.namedProviders, fresh.namedProviders);
     return Object.keys(freshRoutes);
 }
 
 function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (level: string, msg: string) => void, boundPort?: number): void {
-    const names = reloadRuntimeOptions(opts, log, "config reload", boundPort);
+    let candidate: ReturnType<typeof prepareConfigReload>;
+    try { candidate = prepareConfigReload(boundPort ?? opts.port); }
+    catch (error) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: `failed to reload config: ${String(error)}` }));
+        return;
+    }
+    let names: string[] = [];
+    try { candidate.publish(fresh => { names = reloadRuntimeOptions(opts, fresh, log, "config reload"); }); }
+    catch (error) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: `failed to apply config: ${String(error)}` }));
+        return;
+    }
     log("info", `[acp-web] routes hot-reloaded (${names.length} providers): ${names.join(", ") || "(none)"}`);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, count: names.length, routes: names }));

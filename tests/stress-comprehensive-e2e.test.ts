@@ -799,7 +799,7 @@ test("S4: pure-SQLite 1,200-message marathon, resident memory spill, rid=0 egres
           tier: 1, startMsgid: "m1", startSeq: 1, endMsgid: "m5", endSeq: 5, supersedesBlockId: null,
           active: true, reaped: false, one: null, full: "DB-A", summaryText: "DB-A", runId: "r1",
           effectiveMessageIds: ["m1"], directMessageIds: ["m1"], directBlockIds: [], compressedTokens: 100,
-          createdAt: 1, survivedCount: 0, generation: 1, expanded: false,
+          createdAt: 1, survivedCount: 0, generation: "young", expanded: false,
         };
         egressBlockAppend(dbA, "same", [{ type: "I", blockId: "b1", snapshot: snap }], null, Date.now());
         egressBlockAppend(dbB, "same", [{ type: "I", blockId: "b1", snapshot: { ...snap, full: "DB-B" } }], null, Date.now());

@@ -142,11 +142,17 @@ export class BodyTooLargeError extends Error {
 export function readBody(req: http.IncomingMessage): Promise<Buffer> {
     return new Promise((resolve, reject) => {
         const chunks: Buffer[] = [];
+        // Start small. For a large wire body reserve address space once, then
+        // commit only the bytes actually received. Content-Length is neither
+        // an allocation instruction nor evidence of a complete request.
+        let backing: ArrayBuffer | undefined;
+        let useChunks = typeof ArrayBuffer.prototype.resize !== "function";
         let size = 0;
         let settled = false;
         const cleanup = () => {
             settled = true;
             chunks.length = 0;
+            backing = undefined;
             req.off("data", onData);
             req.off("end", onEnd);
             req.off("error", onError);
@@ -166,12 +172,34 @@ export function readBody(req: http.IncomingMessage): Promise<Buffer> {
                 req.destroy();
                 return;
             }
+            if (!useChunks && size >= 1024 * 1024) {
+                try {
+                    if (!backing) {
+                        const next = new ArrayBuffer(size, { maxByteLength: limit });
+                        const dest = new Uint8Array(next);
+                        let offset = 0;
+                        for (const chunk of chunks) { dest.set(chunk, offset); offset += chunk.length; }
+                        backing = next;
+                        chunks.length = 0;
+                    } else {
+                        backing.resize(size);
+                    }
+                    new Uint8Array(backing, size - c.length, c.length).set(c);
+                    return;
+                } catch {
+                    // Hosts with a smaller address space, or a receive limit
+                    // raised mid-request, can still finish via the chunk path.
+                    if (backing) chunks.push(Buffer.from(backing, 0, size - c.length));
+                    backing = undefined;
+                    useChunks = true;
+                }
+            }
             chunks.push(c);
         };
         const onEnd = () => {
             if (settled) return;
             try {
-                const body = Buffer.concat(chunks);
+                const body = backing ? Buffer.from(backing) : Buffer.concat(chunks, size);
                 cleanup();
                 resolve(body);
             } catch (error) {

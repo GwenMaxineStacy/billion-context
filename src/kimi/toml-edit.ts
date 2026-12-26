@@ -182,6 +182,10 @@ function topLevelDefaultModel(lines: string[], headerAt: number): { index: numbe
     return undefined;
 }
 
+function replaceDefaultModel(line: string, model: string): string {
+    return line.replace(/"[^"]*"|'[^']*'/, () => JSON.stringify(model));
+}
+
 function readCarriedDefaultModel(text: string): string | undefined {
     for (const line of text.split(/\r?\n/)) {
         const m = new RegExp(`^\\s*${KIMI_PREV_MODEL_KEY}\\s*=\\s*(.+?)\\s*$`).exec(line.trim());
@@ -221,7 +225,7 @@ export function applyKimiManagedConfig(text: string, state: KimiRouteState): str
             return closeDoc(doc);
         }
     }
-    if (existing) doc.lines[existing.index] = `default_model = "${KIMI_ALIAS}"`;
+    if (existing) doc.lines[existing.index] = replaceDefaultModel(doc.lines[existing.index], KIMI_ALIAS);
     else doc.lines.splice(0, 0, `default_model = "${KIMI_ALIAS}"`);
     if (doc.lines[doc.lines.length - 1].trim() !== "") doc.lines.push("");
     for (const line of renderKimiManagedBlock(state, prevDefaultModel).split("\n")) doc.lines.push(line);
@@ -259,17 +263,17 @@ export function unrouteKimiConfig(text: string): string {
     doc.lines.splice(cutFrom, end - cutFrom + 1);
     const headerAt = firstTableHeaderIndex(doc.lines);
     const existing = topLevelDefaultModel(doc.lines, headerAt);
-    if (prev === undefined) return closeDoc(doc);
+    if (prev === undefined) return doc.lines.join(doc.eol);
     // A manual change made DURING native mode is the user's latest intent —
     // only our own alias (or no line at all) yields to the recorded value.
-    if (existing && existing.value !== KIMI_ALIAS) return closeDoc(doc);
+    if (existing && existing.value !== KIMI_ALIAS) return doc.lines.join(doc.eol);
     if (prev === "") {
         if (existing) doc.lines.splice(existing.index, 1);
-        return closeDoc(doc);
+        return doc.lines.join(doc.eol);
     }
-    if (existing) doc.lines[existing.index] = `default_model = "${prev}"`;
+    if (existing) doc.lines[existing.index] = replaceDefaultModel(doc.lines[existing.index], prev);
     else doc.lines.splice(0, 0, `default_model = "${prev}"`);
-    return closeDoc(doc);
+    return doc.lines.join(doc.eol);
 }
 
 type KimiRouteResolution =

@@ -54,9 +54,12 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         setRegistryForTest({});
         store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
         _setStoreForTest(store);
+        const forwarded: string[] = [];
         upstream = http.createServer((req, res) => {
-            req.on("data", () => undefined);
+            const chunks: Buffer[] = [];
+            req.on("data", (data: Buffer) => chunks.push(data));
             req.on("end", () => {
+                forwarded.push(Buffer.concat(chunks).toString("utf8"));
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({
                     id: "chatcmpl-test", object: "chat.completion", model: MODEL,
@@ -389,6 +392,27 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         const r9 = await post(mbody({ v: 1, cmd: "create", entries: [{ id: "s1", msg: { role: "user", text: "hi", contentType: "text" } }] }));
         assert.equal(r9.status, 400, `a core-shaped entry must 400 (got ${r9.status}: ${r9.body.slice(0, 200)})`);
         assert.equal(r9.header("x-bili-env-fault"), "envelope_malformed");
+
+        // An empty Responses input is not a pure provider continuation when
+        // the client sent an envelope. Never leak proxy-owned fields.
+        const postChain = (body: unknown) => fetch(`${base}/v1/responses`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": SID + "-chain" },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(30_000),
+        });
+        const continuation = { previous_response_id: "prior", input: [] };
+        const wrapped = { ...mbody({ v: 1, cmd: "create", entries: [entry("cr1", "user", "envelope-content")] }), ...continuation };
+        const ok = await postChain(wrapped);
+        assert.equal(ok.status, 200, await ok.text());
+        assert.match(ok.headers.get("x-bili-ack") ?? "", /^\d+,1$/);
+        assert.match(forwarded.at(-1)!, /envelope-content/);
+        assert.doesNotMatch(forwarded.at(-1)!, /"x_bili_(?:env|system)"/);
+        const n = forwarded.length;
+        const bad = await postChain({ ...mbody({ v: 1, cmd: "create", entries: [{}] }), ...continuation });
+        assert.equal(bad.status, 400, await bad.text());
+        assert.equal(bad.headers.get("x-bili-env-fault"), "envelope_malformed");
+        assert.equal(forwarded.length, n, "invalid envelope must not reach upstream");
     } finally {
         const closeQuiet = async (s: http.Server): Promise<void> => {
             s.closeAllConnections?.();

@@ -55,7 +55,7 @@ import { reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./co
 import { evaluateNudgePolicy } from "./nudge-policy.js";
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
-import { tryIncrementalPin } from "../snapshot/stage0.js";
+import { classifyMsgIdList, tryIncrementalPin } from "../snapshot/stage0.js";
 import { recordOutboundTurnMetrics, resolveTurnNudge } from "./turn-prep-engine.js";
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
@@ -322,7 +322,7 @@ export async function prepareAnthropic(
             if (featureEnabled("pluginLaneServerHistory")) {
                 // #7064 §8 phase 2: the same TWO-FORM rule as stage 0 (the
                 // openai / responses lanes) — this lane pins inline (no
-                // runStage0), so the split is local: len === view = FULL
+                // runStage0), using the same classifier: len === view = FULL
                 // list (existing path), len !== view = TAIL form (the
                 // shared drift-class helper: anchor + width + entry
                 // screen; any mismatch degrades to the full signal, never
@@ -331,10 +331,10 @@ export async function prepareAnthropic(
                 // #7439 follow-up: the full list is per-CORE or per-WIRE-
                 // ELEMENT (dual-mode, same rule as stage0 — a split group
                 // guarantees element count < core count, no ambiguity).
-                const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
-                const idsFullForm = Array.isArray(incomingMsgIds) && (incomingMsgIds.length === msgs.length || (wireG !== null && incomingMsgIds.length === wireG.size)) ? (incomingMsgIds as string[]) : undefined;
-                const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size && incomingMsgIds.length !== msgs.length;
-                const v = idsFullForm === undefined ? undefined : (wireHit ? validateWireMsgIds(idsFullForm, wireG!) : validateMsgIds(idsFullForm, msgs.length));
+                const ids = Array.isArray(incomingMsgIds) ? incomingMsgIds as string[] : null;
+                const { wireG, fullForm, bodyTail, incremental } = classifyMsgIdList(msgs, ids);
+                const wireHit = wireG !== null && ids?.length === wireG.size;
+                const v = !fullForm ? undefined : (wireHit ? validateWireMsgIds(ids, wireG!) : validateMsgIds(ids, msgs.length));
                 if (v !== undefined && v.ok) {
                     msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
                     originalMessages = msgs;
@@ -343,8 +343,8 @@ export async function prepareAnthropic(
                 } else if (v !== undefined) {
                     log("warn", `[${sessionId}] [msgid] pin rejected (${v.reason}) — falling back to content-derived ids (#4491)`);
                     msgidPinMode = "full";
-                } else if (Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0 && incomingMsgIds.length !== msgs.length) {
-                    const ip = tryIncrementalPin(sessionId, "anthropic", msgs, incomingMsgIds as string[], log);
+                } else if (bodyTail !== null) {
+                    const ip = incremental ? tryIncrementalPin(sessionId, "anthropic", msgs, bodyTail, log) : null;
                     if (ip !== null) {
                         msgs = ip;
                         originalMessages = ip;

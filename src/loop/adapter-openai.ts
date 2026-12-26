@@ -464,13 +464,13 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                 if (jsonStr === "[DONE]") {
                     yield* flushFilter();
                     if (sawRealToolCall) {
-                        yield { kind: "meta", chunk: Buffer.from(eventStr + "\n\n", "utf8") } as ParsedStreamEvent;
+                        yield { kind: "meta", terminal: true, chunk: Buffer.from(eventStr + "\n\n", "utf8") } as ParsedStreamEvent;
                         continue;
                     }
                     if (emittedDone) continue;
                     yield* settleToolCalls();
                     if (sawRealToolCall) {
-                        yield { kind: "meta", chunk: Buffer.from(eventStr + "\n\n", "utf8") } as ParsedStreamEvent;
+                        yield { kind: "meta", terminal: true, chunk: Buffer.from(eventStr + "\n\n", "utf8") } as ParsedStreamEvent;
                     }
                     maybeWarnDegenerate("stop");
                     maybeSummarizeStrips();
@@ -687,7 +687,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                                 "utf8",
                             )
                             : rawBuf;
-                        yield { kind: "meta", chunk } as ParsedStreamEvent;
+                        yield { kind: "meta", terminal: true, chunk } as ParsedStreamEvent;
                         maybeWarnDegenerate(finishReason);
                         maybeSummarizeStrips();
                         emittedDone = true;

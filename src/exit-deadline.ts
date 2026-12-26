@@ -13,7 +13,7 @@
 // is frozen at module load", auto-restart.test.ts top comment). Evaluating
 // restart.ts during the statics froze MARKER_FILE under the preload root and
 // broke the marker round-trip tests.
-import { log } from "./logger.js";
+import { closeLogger, log } from "./logger.js";
 
 export const EXIT_FLUSH_DEADLINE_MS = 5000;
 
@@ -21,9 +21,10 @@ export const EXIT_FLUSH_DEADLINE_MS = 5000;
  * Await `op` but never longer than EXIT_FLUSH_DEADLINE_MS. On deadline the
  * warning fires and we proceed anyway (the caller is about to call
  * process.exit() / spawn the replacement); an `op` rejection is logged the
- * same way. The timer is unref'd so it never holds the loop open.
+ * same way. Only the final logger drain keeps its deadline referenced so
+ * natural loop termination cannot preempt the requested exit code.
  */
-export function withExitDeadline(label: string, op: Promise<unknown>): Promise<void> {
+export function withExitDeadline(label: string, op: Promise<unknown>, keepAlive = false): Promise<void> {
     return new Promise<void>((resolve) => {
         let settled = false;
         const t = setTimeout(() => {
@@ -32,7 +33,7 @@ export function withExitDeadline(label: string, op: Promise<unknown>): Promise<v
             log("warn", `[restart] ${label} still pending after ${EXIT_FLUSH_DEADLINE_MS}ms — proceeding`);
             resolve();
         }, EXIT_FLUSH_DEADLINE_MS);
-        t.unref?.();
+        if (!keepAlive) t.unref?.();
         void Promise.resolve(op)
             .catch((err) => log("warn", `[restart] ${label} failed: ${err instanceof Error ? err.message : String(err)}`))
             .then(() => {
@@ -42,4 +43,11 @@ export function withExitDeadline(label: string, op: Promise<unknown>): Promise<v
                 resolve();
             });
     });
+}
+
+export function exitAfterLoggerClose(code: number): Promise<never>;
+export function exitAfterLoggerClose(code: number, drain: () => Promise<void>, exit: (code: number) => void): Promise<void>;
+export async function exitAfterLoggerClose(code: number, drain = closeLogger, exit: (code: number) => void = process.exit): Promise<void> {
+    await withExitDeadline("logger close", Promise.resolve().then(drain), true);
+    exit(code);
 }

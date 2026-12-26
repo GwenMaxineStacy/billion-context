@@ -1,3 +1,4 @@
+import { ExchangeIds, ToolExchanges, hasExchange } from "./tool-pairs.js";
 import type { Config, CoreMessage } from "./types.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import {
@@ -72,17 +73,21 @@ export function isFailedCompressResult(
   );
 }
 
-/** toolCallIds of failed compress exchanges (#4289). The tool-CALL half has
+/** Exchange keys of failed compress exchanges (#4289). The tool-CALL half has
  *  no outcome of its own — pass this set as isMessageProtected's optional
  *  third argument so both halves drop their protection together. Computed
  *  from the full message list, which every fold-side consumer already holds. */
 export function collectFailedCompressCallIds(
   messages: readonly CoreMessage[],
   config?: Pick<Config, "isCompressTool">,
-): Set<string> {
-  const ids = new Set<string>();
+  exchanges = new ToolExchanges(messages),
+): ExchangeIds {
+  const ids = new ExchangeIds(exchanges);
   for (const m of messages) {
-    if (isFailedCompressResult(m, config) && m.toolCallId) ids.add(m.toolCallId);
+    if (!m.toolCallId || !isFailedCompressResult(m, config)) continue;
+    const key = exchanges.key(m);
+    if (exchanges.repeatedResults.has(key)) continue;
+    if (isCompressToolName(exchanges.callFor(m)?.toolName, config)) ids.add(key);
   }
   return ids;
 }
@@ -98,32 +103,24 @@ export function collectFailedCompressCallIds(
  *  it just did (which refs are spent, which blocks exist). */
 export const COMPRESS_EXCHANGE_KEEP_RECENT = 3;
 
-/** Tool-call ids of compress exchanges OLD enough to fold (#4348): every
+/** Exchange keys of compress exchanges OLD enough to fold (#4348): every
  *  compress exchange except the newest COMPRESS_EXCHANGE_KEEP_RECENT ones.
  *  `keepRecent` exists for tests. Dialect-aware via the same union recognizer
  *  as the failed-exchange helpers (bare "compress" always counts, plus whatever
  *  config.isCompressTool claims — #2970 MCP "mcp__bili__compress"). O(n); ids
- *  are toolCallIds shared by both halves. */
+ *  are shared by both halves of one occurrence. */
 export function collectAgedCompressCallIds(
   messages: CoreMessage[],
   config: Pick<Config, "isCompressTool">,
   keepRecent: number = COMPRESS_EXCHANGE_KEEP_RECENT,
-): Set<string> {
-  const recent: string[] = [];
-  for (const m of messages) {
-    if (m.contentType === "tool-call" && m.toolCallId && isCompressToolName(m.toolName, config)) {
-      const at = recent.indexOf(m.toolCallId);
-      if (at >= 0) recent.splice(at, 1);
-      recent.push(m.toolCallId);
-      if (recent.length > Math.max(0, keepRecent)) recent.shift();
-    }
-  }
-  const aged = new Set<string>();
-  const keep = new Set(recent);
-  for (const m of messages) {
-    if (m.contentType !== "tool-call" || !m.toolCallId) continue;
-    if (!isCompressToolName(m.toolName, config)) continue;
-    if (!keep.has(m.toolCallId)) aged.add(m.toolCallId);
+  exchanges = new ToolExchanges(messages),
+): ExchangeIds {
+  const calls = messages.filter(m => m.contentType === "tool-call" &&
+    m.toolCallId && isCompressToolName(m.toolName, config));
+  const aged = new ExchangeIds(exchanges);
+  for (const m of calls.slice(0, Math.max(0, calls.length - Math.max(0, keepRecent)))) {
+    const key = exchanges.key(m);
+    if (!exchanges.ambiguous.has(key)) aged.add(key);
   }
   return aged;
 }
@@ -366,8 +363,9 @@ export function isMessageProtected(
   // union — bare always counts).
   if (
     isFailedCompressResult(msg, config) ||
-    (msg.toolCallId !== undefined &&
-      failedToolCallIds?.has(msg.toolCallId) === true)
+    (msg.contentType === "tool-call" &&
+      isCompressToolName(msg.toolName, config) &&
+      hasExchange(failedToolCallIds, msg))
   ) {
     return false;
   }
@@ -417,16 +415,18 @@ export function isMessageProtected(
 export function collectProtectedToolCallIds(
   messages: CoreMessage[],
   config: Pick<Config, "protectedTools" | "isToolProtected" | "isCompressTool">,
-): Set<string> {
-  const ids = new Set<string>();
-  const failedCompressCallIds = collectFailedCompressCallIds(messages, config);
+  failedCompressCallIds: ReadonlySet<string> = collectFailedCompressCallIds(messages, config),
+): ExchangeIds {
+  const ids = new ExchangeIds(failedCompressCallIds instanceof ExchangeIds
+    ? failedCompressCallIds.exchanges
+    : new ToolExchanges(messages));
   for (const m of messages) {
     if (
       m.contentType === "tool-call" &&
       m.toolCallId &&
       isMessageProtected(m, config, failedCompressCallIds)
     ) {
-      ids.add(m.toolCallId);
+      ids.add(ids.exchanges.key(m));
     }
   }
   return ids;
@@ -447,7 +447,7 @@ export function isMessageProtectedWithPairing(
     msg.contentType === "tool-result" &&
     msg.toolCallId &&
     !isFailedCompressResult(msg, config) && // #4289: a failed compress result is never re-protected via pairing
-    protectedCallIds.has(msg.toolCallId)
+    hasExchange(protectedCallIds, msg)
   ) {
     return true;
   }
@@ -460,7 +460,7 @@ export function isMessageProtectedWithPairing(
  *  tools (e.g. todo_list) where only the newest result is the source of truth
  *  and every older result is strictly redundant.
  *
- *  `callIds` holds the latest calls' toolCallIds (pairing covers the result
+ *  `callIds` holds the latest calls' exchange keys (pairing covers the result
  *  half, including results projected without a toolName); `msgIds` holds
  *  latest calls that lack a toolCallId (pairing impossible — protect by id). */
 export interface LatestProtected {
@@ -472,10 +472,10 @@ export function collectLatestProtected(
   messages: CoreMessage[],
   config: Pick<Config, "protectedLatestTools" | "messagePathOf">,
 ): LatestProtected {
-  const callIds = new Set<string>();
   const msgIds = new Set<string>();
   const patterns = config.protectedLatestTools ?? [];
-  if (patterns.length === 0) return { callIds, msgIds };
+  if (patterns.length === 0) return { callIds: new Set(), msgIds };
+  const callIds = new ExchangeIds(new ToolExchanges(messages));
   for (const pattern of patterns) {
     // Path patterns (containing `/`) protect the latest instance PER PATH —
     // `skill/*` keeps the newest load of every skill, not just one (#1947),
@@ -496,7 +496,7 @@ export function collectLatestProtected(
         }
       }
       for (const last of lastByPath.values()) {
-        if (last.toolCallId) callIds.add(last.toolCallId);
+        if (last.toolCallId) callIds.add(callIds.exchanges.key(last));
         else msgIds.add(last.id);
       }
       continue;
@@ -515,7 +515,7 @@ export function collectLatestProtected(
       }
     }
     if (!last) continue;
-    if (last.toolCallId) callIds.add(last.toolCallId);
+    if (last.toolCallId) callIds.add(callIds.exchanges.key(last));
     else msgIds.add(last.id);
   }
   return { callIds, msgIds };
@@ -533,7 +533,7 @@ export function isMessageLatestProtected(
   if (
     (msg.contentType === "tool-call" || msg.contentType === "tool-result") &&
     msg.toolCallId &&
-    latest.callIds.has(msg.toolCallId)
+    hasExchange(latest.callIds, msg)
   ) {
     return true;
   }

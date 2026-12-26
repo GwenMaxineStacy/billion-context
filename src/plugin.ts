@@ -29,6 +29,8 @@ import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
 import { ccrEnabled, ccrLoopConfig, contentStoreOf, effectiveCcr, retrievalExportDir, retrieveToolName } from "./store.js";
 import { stripLargeMediaSidecars } from "./image-note.js";
+import { detachResponsesCarrier } from "./responses-tool-output.js";
+import { estimateJsonBytesBounded } from "./large-json.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
 import { emitStreamError, emitUpstreamTruncation } from "./stream-error.js";
 import type { TruncationDiag } from "./stream-error.js";
@@ -76,8 +78,7 @@ import { excludeDeadRefRanges } from "./acp-status.js";
 import { describeAdvisory, getAdvisoryState } from "./advisory.js";
 import { describeUpdateReady, getUpdateVisibility } from "./update-notes.js";
 import { warnCacheCollapse } from "./cache-warn.js";
-import { currentContextObservation, recordContextObservation, settleUsageReport } from "./cache-ledger.js";
-import { billOutputUsage } from "./billing.js";
+import { currentContextObservation, recordContextObservation, settleOutputUsage, settleUsageReport } from "./cache-ledger.js";
 import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
 import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
@@ -710,9 +711,19 @@ function stripOversizeWireMedia(messages: CoreMessage[], capBytes = PLUGIN_MESSA
         total += messageMediaBytes(m);
         if (total > capBytes) break;
     }
-    if (total <= capBytes) return messages;
+    if (total <= capBytes) {
+        // A text-only survivor can otherwise retain a folded image sibling.
+        let detached: CoreMessage[] | undefined;
+        for (let i = 0; i < messages.length; i++) {
+            const copy = detachResponsesCarrier(messages[i]!);
+            if (copy !== messages[i]) (detached ??= messages.slice())[i] = copy;
+        }
+        return detached ?? messages;
+    }
     return stripLargeMediaSidecars(messages);
 }
+
+const measuredSnapshots = new WeakMap<CoreMessage[], number>();
 
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
  *  sees the exact refs the model was shown (mirrors the wire-mode loop, which
@@ -765,65 +776,39 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
             session.metadata.publicSnapshotCapped = true;
             delete session.metadata.publicSnapshotBytes;
         };
-        let changed = false;
         const prev = session.pluginSnapshot;
-        if (!prev || session.metadata.publicSnapshotCapped === true) {
-            // First write (fresh session, lazy-persist restore gap) or recovery
-            // after a cap-drop. Measure BEFORE cloning so an over-cap history
-            // pays one serialize, not clone + serialize.
-            const bytes = stableJson(original).length;
-            if (cap > 0 && bytes > cap) dropOverCap();
-            else {
-                session.pluginSnapshot = structuredClone(original);
-                session.metadata.publicSnapshotBytes = bytes;
-                delete session.metadata.publicSnapshotCapped;
-            }
-            changed = true;
-        } else {
-            const n = original.length;
-            let k = 0;
+        const n = original.length;
+        // Key order does not affect JSON byte length. Count UTF-8 directly,
+        // stopping at the limit without allocating a second copy of the history.
+        // A freshly loaded array may have a pre-UTF-8 count. Trust a cached
+        // count only for the exact array we measured in this process.
+        let k = 0;
+        if (cap > 0 && prev && session.metadata.publicSnapshotCapped !== true) {
             while (k < prev.length && k < n && sameSnapshotView(prev[k], original[k])) k++;
-            if (k === n && n === prev.length) {
-                // Identical view (e.g. an upstream retry re-forwarding the
-                // same body): snapshot, byte count and refs list stay valid,
-                // and skipping markDirty keeps the revision cache warm so
-                // status polls stay O(1). The cap is still enforced from the
-                // tracked count on every request, and legacy records predate
-                // the count — measure them once into it.
-                const trackedBytes = typeof session.metadata.publicSnapshotBytes === "number" ? session.metadata.publicSnapshotBytes : undefined;
-                const bytes = trackedBytes ?? stableJson(prev).length;
-                if (trackedBytes === undefined) session.metadata.publicSnapshotBytes = bytes;
-                if (cap > 0 && bytes > cap) dropOverCap();
-                if (trackedBytes === undefined || cap > 0 && bytes > cap) changed = true;
-            } else if (k === prev.length) {
-                // Pure extension: append the tail (per-element clones keep the
-                // snapshot independent of the request's live arrays) and extend
-                // the byte count incrementally — appending an element e to an
-                // array A grows len(sj(A)) by len(sj(e)) + 1 (its serialization
-                // plus one separating comma), so no re-serialization is needed.
-                let bytes = typeof session.metadata.publicSnapshotBytes === "number"
-                    ? session.metadata.publicSnapshotBytes
-                    : stableJson(prev).length;
-                for (let i = k; i < n; i++) bytes += stableJson(original[i]).length + 1;
-                if (cap > 0 && bytes > cap) dropOverCap();
-                else {
-                    for (let i = k; i < n; i++) prev.push(structuredClone(original[i]));
-                    session.metadata.publicSnapshotBytes = bytes;
-                    delete session.metadata.publicSnapshotCapped;
-                }
+        }
+        const extend = !!prev && k === prev.length;
+        const tracked = prev && measuredSnapshots.get(prev);
+        let bytes = cap === 0 ? 1 : extend ? tracked ?? estimateJsonBytesBounded(prev, cap) : 2;
+        const start = extend ? k : 0;
+        for (let i = start; i < n && bytes <= cap; i++) {
+            bytes += (i ? 1 : 0) + estimateJsonBytesBounded(original[i], cap - bytes);
+        }
+        let changed = false;
+        if (bytes > cap) {
+            changed = !!prev || session.metadata.publicSnapshotCapped !== true || session.metadata.publicSnapshotBytes !== undefined;
+            dropOverCap();
+        } else {
+            if (!extend) {
+                session.pluginSnapshot = structuredClone(original);
                 changed = true;
-            } else {
-                // Replacement (compression rewrote the history, restart
-                // divergence): full rebuild, measured before cloning as above.
-                const bytes = stableJson(original).length;
-                if (cap > 0 && bytes > cap) dropOverCap();
-                else {
-                    session.pluginSnapshot = structuredClone(original);
-                    session.metadata.publicSnapshotBytes = bytes;
-                    delete session.metadata.publicSnapshotCapped;
-                }
+            } else if (k < n) {
+                for (let i = k; i < n; i++) prev.push(structuredClone(original[i]));
                 changed = true;
             }
+            if (session.metadata.publicSnapshotBytes !== bytes || session.metadata.publicSnapshotCapped) changed = true;
+            measuredSnapshots.set(session.pluginSnapshot!, bytes);
+            session.metadata.publicSnapshotBytes = bytes;
+            delete session.metadata.publicSnapshotCapped;
         }
         // The refs list must re-evaluate whenever the store object changed —
         // CCR can gain entries between remembers without any history change,
@@ -1645,7 +1630,7 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
     if (out.length !== expected.length) return reconMiss(session, "length-mismatch", `rows=${out.length} expected=${expected.length}`);
     for (let i = 0; i < out.length; i += 1) if (out[i]!.id !== expected[i]) return reconMiss(session, "id-mismatch", `index=${i}`);
     const cap = publicSnapshotCapBytes();
-    if (Buffer.byteLength(stableJson(out), "utf8") > cap) return reconMiss(session, "cap-exceeded");
+    if (estimateJsonBytesBounded(out, cap) > cap) return reconMiss(session, "cap-exceeded");
     reconMissGate.delete(session.id);
     return out;
 }
@@ -3003,9 +2988,7 @@ export function applyUsageSample(session: Session, sample: UsageSample, protocol
         settleUsageReport(session, { total, reportedCached, output: sample.outputTokens, protocol, upstream: upstreamOrigin, creation: typeof sample.creationTokens === "number" ? sample.creationTokens : undefined, context: sample.contextTokens });
     }
     if (sample.outputTokens !== undefined) {
-        session.stats.outputTokens += sample.outputTokens;
-        // #4899: output USD billed at the stamped price, in lockstep with the token counter.
-        billOutputUsage(session, sample.outputTokens);
+        settleOutputUsage(session, sample.outputTokens);
     }
 }
 

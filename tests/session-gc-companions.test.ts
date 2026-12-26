@@ -56,6 +56,20 @@ async function fixture(run: (f: {
     }
 }
 
+for (const oldPrimary of [false, true]) {
+    test(`live .fb.json protects the shared content store (old primary: ${oldPrimary})`, async () => {
+        await fixture(async ({ session, companion, sweep }) => {
+            if (oldPrimary) session("a.json", true);
+            const fallback = session("a.fb.json");
+            const content = companion("a.content-store.json");
+            assert.equal((await sweep()).companionsRemoved, 0);
+            assert.ok(readFileSync(content, "utf8").includes("original"));
+            rmSync(fallback);
+            assert.equal((await sweep()).companionsRemoved, 1);
+        });
+    });
+}
+
 for (const stem of ["abc", "a_b", "雪🧭"]) {
     test(`orphan checks preserve arbitrary suffix matches across namespaces: ${stem}`, async () => {
         await fixture(async ({ session, companion, sweep }) => {

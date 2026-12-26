@@ -31,7 +31,6 @@ export const MARKER_SILENCE_CLAUSE =
 // preserved. Dogfood evidence: 440+ session corpus, zero user-role resends
 // carrying nudge text — the class is latent, the matcher is cheap insurance.
 export function isNudgeEchoText(text: string): boolean {
-    const t = text.trim();
-    if (t.length === 0) return false;
-    return t.endsWith(MARKER_INTEGRITY_NOTE) || t.endsWith(MARKER_SILENCE_CLAUSE);
+    const t = text.trimEnd();
+    return t.endsWith(MARKER_INTEGRITY_NOTE) || t.endsWith(MARKER_INTEGRITY_NOTE + MARKER_SILENCE_CLAUSE);
 }

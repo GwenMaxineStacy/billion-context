@@ -17,7 +17,10 @@ const DIST = process.env.E2E_BILI_DIST ?? path.resolve(import.meta.dirname, "../
 const MODEL = process.env.E2E_MODEL ?? "qwen3.8-27b";
 const TMO = Number(process.env.E2E_TMO ?? 420_000);
 const FORGE = process.env.E2E_FORGE === "1";
-const WORK_ROOT = path.join(process.cwd(), "tmp");
+// The isolated soak runner reserves a single loopback port and owns a separate
+// scratch directory. Keep the ephemeral-port default for the ordinary suite.
+const soak = process.env.SOAK_PORT === "18787";
+const WORK_ROOT = soak ? path.join(process.cwd(), ".soak-env", "b5-lab", "codex-e2e") : path.join(process.cwd(), "tmp");
 fs.mkdirSync(WORK_ROOT, { recursive: true });
 const WORK = fs.mkdtempSync(path.join(WORK_ROOT, "e2e-codex-"));
 // codex discovers AGENTS.md by walking UP from its spawn cwd (#815): keep the
@@ -201,7 +204,7 @@ async function setup(): Promise<Ctx> {
             state: path.join(WORK, "xdg", "state"),
             data: path.join(WORK, "xdg", "data"),
         },
-        port: await freePort(),
+        port: soak ? 18787 : await freePort(),
         resumed: false,
         turnCount: 0,
     };

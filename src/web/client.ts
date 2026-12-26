@@ -380,17 +380,22 @@ export const WEB_CLIENT = `(function () {
         }
     }
     async function putCfg(btn, payload) {
+        const savedPricing = payload.billing ? pricingRevision : null;
+        const savedProxy = "upstreamProxyMode" in payload ? proxyRevision : null;
         busy(btn, true);
         try {
             await json(API_ROOT + "/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
             toast(t("cfg.saved"), "ok");
-            loadConfig();
+            if (savedPricing === pricingRevision) pricingDirty = false;
+            if (savedProxy === proxyRevision) proxyDirty = false;
+            await loadConfig(payload.file);
             return true;
         } catch (e) {
             toast(e.message, "err");
             return false;
         } finally {
             busy(btn, false);
+            if (btn === $("save-pricing")) syncPricingButtons();
         }
     }
     function fmtW(n) {
@@ -580,11 +585,87 @@ export const WEB_CLIENT = `(function () {
         try { return JSON.stringify(sortKeysDeep(JSON.parse(s))); } catch (e) { return "\u0000" + s; }
     }
     let cfgSavedSnap = null;
+    let configRequest = 0, proxyRevision = 0, proxyDirty = false;
+    let pricingRevision = 0, pricingDirty = false, pricingReady = false, configWritable = false;
+
+    // Preserve comments and formatting outside the affected fields. The
+    // comment stripper keeps offsets, so split only at top-level commas.
+    function patchDraftFields(text, changes) {
+        const clean = stripJsoncComments(text);
+        const open = clean.indexOf("{"), close = clean.lastIndexOf("}");
+        const fields = [];
+        let depth = 0, start = open + 1, colon = -1;
+        for (let i = start; i <= close; i++) {
+            const c = clean[i];
+            if (c === '"') {
+                while (++i < close && clean[i] !== '"') if (clean[i] === "\\\\") i++;
+            } else if (c === "{" || c === "[") depth++;
+            else if (depth && (c === "}" || c === "]")) depth--;
+            else if (!depth && c === ":") colon = i;
+            else if (!depth && (c === "," || i === close)) {
+                if (colon >= start) {
+                    const key = JSON.parse(clean.slice(start, colon));
+                    if (!changes.has(key)) fields.push(text.slice(start, i));
+                    else if (changes.get(key) !== undefined) {
+                        const value = clean.slice(colon + 1, i);
+                        fields.push(text.slice(start, i - value.trimStart().length) + JSON.stringify(changes.get(key))
+                            + text.slice(colon + 1 + value.trimEnd().length, i));
+                    }
+                    changes.delete(key);
+                }
+                if (i !== close) start = i + 1;
+            }
+        }
+        for (const [key, value] of changes) if (value !== undefined) fields.push("\\n  " + JSON.stringify(key) + ": " + JSON.stringify(value));
+        const tail = colon < start ? text.slice(start, close) : "";
+        return text.slice(0, open + 1) + fields.join(",") + tail + text.slice(close);
+    }
+    const sameConfigValue = (a, b) => JSON.stringify(sortKeysDeep(a)) === JSON.stringify(sortKeysDeep(b));
+    function warnCardConflicts(disk) {
+        if (!cfgSavedSnap || !(pricingDirty || proxyDirty)) return;
+        const keys = proxyDirty ? ["upstreamProxy", "upstreamProxyMode"] : [];
+        if (pricingDirty) keys.push("billing");
+        try {
+            const before = parseConfigDraft(cfgSavedSnap), after = parseConfigDraft(disk);
+            const changed = keys.filter(k => !sameConfigValue(before[k], after[k]));
+            if (changed.length) toast(t("cfg.unsaved") + " · " + changed.join(", "), "err");
+        } catch { toast(t("cfg.unsaved"), "warn"); }
+    }
+    // Compare against the submitted text for whole-file saves. A structured
+    // save commits only its own fields, so rebase the live draft on disk.
+    function mergeConfigDraft(text, base, disk) {
+        if (base === null && text) base = "{}";
+        if (base === null || text === base) return disk;
+        if (base === disk) return text;
+        try {
+            const before = parseConfigDraft(base), draft = parseConfigDraft(text), after = parseConfigDraft(disk);
+            if (!draft || typeof draft !== "object" || Array.isArray(draft)) throw new Error();
+            const conflicts = [];
+            const changes = new Map();
+            for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+                if (sameConfigValue(before[key], after[key]) || sameConfigValue(draft[key], after[key])) continue;
+                if (!sameConfigValue(draft[key], before[key])) { conflicts.push(key); continue; }
+                changes.set(key, Object.hasOwn(after, key) ? after[key] : undefined);
+            }
+            if (conflicts.length) toast(t("cfg.unsaved") + " · " + conflicts.join(", "), "err");
+            if (!changes.size) return text;
+            const merged = patchDraftFields(text, new Map(changes));
+            const result = parseConfigDraft(merged);
+            for (const [key, value] of changes) if (!sameConfigValue(result[key], value)) throw new Error();
+            return merged;
+        } catch {
+            toast(t("cfg.invalid_json") + " · " + t("cfg.unsaved"), "warn");
+            return text;
+        }
+    }
     function refreshDirtyFlag() {
         const el = $("cfg-file-edit");
         const dirty = Boolean(el && cfgSavedSnap !== null && canonCfgText(el.value) !== canonCfgText(cfgSavedSnap));
         ["card-quick", "card-file", "summary-settings"].forEach((id) => { const c = $(id); if (c) c.style.borderColor = dirty ? "#bf8700" : ""; });
         document.querySelectorAll(".cfg-dirty-note").forEach((n) => { n.hidden = !dirty; });
+        const prices = $("pricing-fields");
+        const note = prices && prices.parentElement.querySelector(".cfg-dirty-note");
+        if (note) note.hidden = !pricingDirty;
         refreshRelayWarn();
     }
     // #3816: the admin-relay warning rides every editor change and the initial
@@ -4350,9 +4431,13 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         });
     }
 
-    async function loadConfig() {
+    async function loadConfig(submitted) {
+        const request = ++configRequest;
+        configWritable = false;
+        syncPricingButtons();
         try {
-                        const cfg = await json(API_ROOT + "/config");
+            const cfg = await json(API_ROOT + "/config");
+            if (request !== configRequest) return;
             // #5319/#5328: refresh the resolved pack inventory (+ per-name
             // source + user-pack dir) so the picker and the editor stay in
             // sync with what is actually on disk.
@@ -4382,14 +4467,17 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                     if (cfg.compress && typeof cfg.compress === "object" && Object.keys(cfg.compress).length) o.compress = cfg.compress;
                     val = JSON.stringify(o, null, 2);
                 }
-                fe.value = val;
+                val = val.replace(/^\\uFEFF/, "").replace(/\\r\\n?/g, "\\n");
+                warnCardConflicts(val);
+                fe.value = mergeConfigDraft(fe.value, submitted ?? cfgSavedSnap, val);
+                cfgSavedSnap = val;
             }
-            if (fe) cfgSavedSnap = fe.value;
             hydrateQuickConfig(cfg);
             hydrateSummaryConfig(cfg);
             refreshDirtyFlag();
             const broken = Boolean(cfg.parseError);
-            ["cfg-file-edit", "save-file", "save-upstream", "save-quick", "save-summary", "save-pricing"].forEach((id) => { const el = $(id); if (el) el.disabled = broken; });
+            configWritable = !broken;
+            ["cfg-file-edit", "save-file", "save-upstream", "save-quick", "save-summary"].forEach((id) => { const el = $(id); if (el) el.disabled = broken; });
             const ptState = $("pt-state");
             const ptSource = $("pt-source");
             const clearPt = $("clear-passthrough");
@@ -4406,10 +4494,12 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 ptSource.textContent = pt && pt.source ? (pt.source === "env" ? t("sys.pt_env") : t("sys.pt_file")) : "";
                 clearPt.hidden = true;
             }
-            loadUpstream(cfg);
+            if (!proxyDirty) void loadUpstream(cfg, request);
             void loadResign();
-            void loadPricing();
+            if (!pricingDirty) void loadPricing(request);
+            else syncPricingButtons();
         } catch (e) {
+            if (request !== configRequest) return;
             toast(t("toast.failed", { msg: e.message }), "err");
         }
     }
@@ -4430,12 +4520,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             + '<input class="field-input mono" data-f="' + f + '" value="' + ov + '" placeholder="' + (def !== "" ? def : "—")
             + '" inputmode="decimal" spellcheck="false"></label>';
     }
-    function renderPricing() {
-        const host = $("pricing-fields");
-        if (!host) return;
-        if (!pricingModels.length) { host.innerHTML = '<span class="dim small">' + t("cfg.pricing_empty") + "</span>"; return; }
-        host.innerHTML = pricingModels.map((m) =>
-            '<div class="price-row" data-model="' + escapeHtml(m.model) + '" style="display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid var(--border,#e1e4e8)">'
+    function pricingRow(m) {
+        return '<div class="price-row" data-model="' + escapeHtml(m.model) + '" style="display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid var(--border,#e1e4e8)">'
             + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="mono small">' + escapeHtml(m.model) + "</span>" + priceBadge(m)
             + '<button class="btn sm" data-del="1" title="' + escapeHtml(t("cfg.pricing_del")) + '">✕</button></div>'
             + '<div style="display:flex;gap:8px;flex-wrap:wrap">'
@@ -4443,18 +4529,58 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             + priceInput(m, "output", t("cfg.pricing_output"))
             + priceInput(m, "cacheRead", t("cfg.pricing_cacheread"))
             + priceInput(m, "cacheWrite", t("cfg.pricing_cachewrite"))
-            + "</div></div>").join("");
-        const note = host.parentElement ? host.parentElement.querySelector(".cfg-dirty-note") : null;
-        if (note) note.hidden = true;
+            + "</div></div>";
     }
-    async function loadPricing() {
+    function renderPricing() {
         const host = $("pricing-fields");
         if (!host) return;
+        if (!pricingModels.length) { host.innerHTML = '<span class="dim small">' + t("cfg.pricing_empty") + "</span>"; return; }
+        host.innerHTML = pricingModels.map(pricingRow).join("");
+    }
+    function syncPricingButtons() {
+        for (const id of ["save-pricing", "pricing-add-btn"]) {
+            const btn = $(id);
+            if (btn) btn.disabled = !configWritable || !pricingReady;
+        }
+    }
+    function markPricingDirty() {
+        pricingRevision++;
+        pricingDirty = true;
+        refreshDirtyFlag();
+    }
+    async function loadPricing(request) {
+        const host = $("pricing-fields");
+        if (!host) return;
+        pricingReady = false;
+        syncPricingButtons();
+        host.innerHTML = escapeHtml(t("common.loading"));
         try {
             const data = await json(API_ROOT + "/pricing");
-            pricingModels = Array.isArray(data.models) ? data.models : [];
+            if (request !== configRequest) return;
+            const models = new Map();
+            if (!Array.isArray(data.models)) throw new Error(t("cfg.invalid_json"));
+            for (const m of data.models) {
+                if (!m || typeof m.model !== "string" || !m.model.trim() || models.has(m.model)) throw new Error(t("cfg.invalid_json"));
+                if (m.override != null && (!(m.override.input > 0) || Object.entries(m.override).some(([key, value]) =>
+                    !["input", "output", "cacheRead", "cacheWrite"].includes(key) || !Number.isFinite(value) || value < 0))) {
+                    throw new Error(t("cfg.invalid_json"));
+                }
+                models.set(m.model, m.override);
+            }
+            const persisted = parseConfigDraft(cfgSavedSnap)?.billing?.prices;
+            for (const prices of [persisted, data.overrides]) {
+                if (prices === undefined) continue;
+                if (!prices || typeof prices !== "object" || Array.isArray(prices)) throw new Error(t("cfg.invalid_json"));
+                for (const [key, price] of Object.entries(prices)) {
+                    if (!price || !sameConfigValue(models.get(key), price)) throw new Error(t("cfg.invalid_json"));
+                }
+            }
+            pricingModels = data.models;
             renderPricing();
+            pricingReady = true;
+            syncPricingButtons();
         } catch (e) {
+            if (request !== configRequest) return;
             host.innerHTML = '<span class="dim small">' + escapeHtml(t("toast.failed", { msg: e.message })) + "</span>";
         }
     }
@@ -4611,12 +4737,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 o.textContent = name;
                 wmSel.appendChild(o);
             });
-            if (wf !== undefined && !WM_VALUES.includes(wmv)) {
+            if (wf !== undefined && typeof wf !== "boolean") {
                 const o = document.createElement("option");
-                o.value = String(wf);
-                o.textContent = String(wf) + " *";
+                wmv = "custom";
+                o.value = wmv;
+                const percent = typeof wf === "number" ? wf : wf?.percent;
+                const pin = typeof wf?.enabled === "boolean" ? (wf.enabled ? "on" : "off") : "";
+                o.textContent = [pin, typeof percent === "number" ? percent + "%" : "custom"].filter(Boolean).join(" · ") + " *";
                 wmSel.appendChild(o);
-                wmv = String(wf);
             }
             wmSel.value = wmv;
             updateWmNote();
@@ -5291,7 +5419,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         wmSel.addEventListener("change", () => commit((d) => {
             let roll = (d.rollout && typeof d.rollout === "object" && !Array.isArray(d.rollout)) ? d.rollout : {};
             const feats = (roll.features && typeof roll.features === "object" && !Array.isArray(roll.features)) ? roll.features : {};
-            if (wmSel.value === "on") feats.pluginFullResendWatermark = true;
+            const current = feats.pluginFullResendWatermark;
+            if (wmSel.value === "custom") return;
+            if (typeof current === "number" || (current && typeof current === "object" && !Array.isArray(current))) {
+                const feature = typeof current === "number" ? { percent: current } : current;
+                if (wmSel.value === "default") delete feature.enabled;
+                else feature.enabled = wmSel.value === "on";
+                feats.pluginFullResendWatermark = feature;
+            } else if (wmSel.value === "on") feats.pluginFullResendWatermark = true;
             else if (wmSel.value === "off") feats.pluginFullResendWatermark = false;
             else delete feats.pluginFullResendWatermark;
             if (Object.keys(feats).length === 0) delete roll.features; else roll.features = feats;
@@ -5649,9 +5784,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         render();
         fe.onchange = render;
     }
-    async function loadUpstream(cfg) {
+    async function loadUpstream(cfg, request) {
         let up = null;
         try { up = await json(API_ROOT + "/upstream"); } catch (e) {}
+        if (request !== configRequest || proxyDirty) return;
         // #1426: mode/proxy are editable form fields again, not read-only labels
         const mode = (up && up.mode) || cfg.upstreamProxyMode || "auto";
         document.querySelectorAll('input[name="proxy-mode"]').forEach((el) => { el.checked = el.value === mode; });
@@ -5860,6 +5996,9 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         });
         // #1426: restore the config editors lost in the web UI rewrite (PUT endpoints were already in place)
         const su = $("save-upstream");
+        function markProxyDirty() { proxyRevision++; proxyDirty = true; }
+        $("proxy-url")?.addEventListener("input", markProxyDirty);
+        document.querySelectorAll('input[name="proxy-mode"]').forEach((el) => el.addEventListener("change", markProxyDirty));
         if (su) su.addEventListener("click", async () => {
             const modeEl = document.querySelector('input[name="proxy-mode"]:checked');
             const mode = modeEl ? modeEl.value : "auto";
@@ -5886,15 +6025,17 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         // Save (validates every filled field, PUTs {billing:{prices}}).
         const addBtn = $("pricing-add-btn");
         if (addBtn) addBtn.addEventListener("click", () => {
+            if (!configWritable || !pricingReady) return;
             const inp = $("pricing-add-model");
             const model = inp ? inp.value.trim() : "";
             if (!model) { toast(t("cfg.pricing_add_ph"), "err"); return; }
             if (pricingModels.some((m) => m.model === model)) { toast(t("cfg.pricing_dup"), "err"); return; }
-            pricingModels.push({ model, price: null, override: null });
+            const entry = { model, price: null, override: null };
+            if (!pricingModels.length) pf.innerHTML = "";
+            pricingModels.push(entry);
+            pf.insertAdjacentHTML("beforeend", pricingRow(entry));
             inp.value = "";
-            renderPricing();
-            const note = $("pricing-fields").parentElement.querySelector(".cfg-dirty-note");
-            if (note) note.hidden = false;
+            markPricingDirty();
         });
         const pf = $("pricing-fields");
         if (pf) pf.addEventListener("click", (ev) => {
@@ -5904,22 +6045,26 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (!row) return;
             const model = row.getAttribute("data-model") || "";
             pricingModels = pricingModels.filter((m) => m.model !== model);
-            renderPricing();
+            row.remove();
+            if (!pricingModels.length) renderPricing();
+            markPricingDirty();
         });
-        if (pf) pf.addEventListener("input", () => {
-            const note = pf.parentElement.querySelector(".cfg-dirty-note");
-            if (note) note.hidden = false;
-        });
+        if (pf) pf.addEventListener("input", markPricingDirty);
         const spr = $("save-pricing");
+        syncPricingButtons();
         if (spr) spr.addEventListener("click", async () => {
-            const prices = {};
+            if (!configWritable || !pricingReady || !pf || spr.disabled) return;
+            const prices = Object.create(null);
             try {
-                pf.querySelectorAll(".price-row").forEach((row) => {
+                const rows = pf.querySelectorAll(".price-row");
+                if (rows.length !== pricingModels.length) throw new Error(t("cfg.invalid_json"));
+                rows.forEach((row, index) => {
                     const model = row.getAttribute("data-model") || "";
-                    if (!model) return;
+                    if (model !== pricingModels[index].model) throw new Error(t("cfg.invalid_json"));
                     const read = (f) => {
                         const el = row.querySelector('[data-f="' + f + '"]');
-                        const v = el ? String(el.value || "").trim() : "";
+                        if (!el) throw new Error(model + ": " + f);
+                        const v = String(el.value || "").trim();
                         if (v === "") return undefined;
                         const n = Number(v);
                         if (!isFinite(n) || n < 0) throw new Error(model + ": " + f);
@@ -5940,7 +6085,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 toast(t("cfg.pricing_invalid", { msg: e.message }), "err");
                 return;
             }
-            if (await putCfg(spr, { billing: { prices } })) loadPricing();
+            await putCfg(spr, { billing: { prices } });
         });
         if (sf) sf.addEventListener("click", async () => {
             const el = $("cfg-file-edit");

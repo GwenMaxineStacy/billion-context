@@ -1,6 +1,8 @@
 import {
     blockDocs,
     collectBlockContent,
+    parseStoredPlaceholder,
+    matchesBlockContent,
     markBlockRestoredInline,
     matchToolMessagePattern,
     parseBoundary,
@@ -18,7 +20,7 @@ import {
     type SearchResult,
 } from "acp-kernel";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -28,7 +30,7 @@ import { ccrEnabled, contentStoreOf } from "./store.js";
 import { safePrefix } from "./text-safe.js";
 import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
-import { describeRestorable } from "./image-restore.js";
+import { describeRestorable, spillAvailable } from "./image-restore.js";
 
 /** Bounded retention for large-decompress temp files. Each decompress with
  *  body > 10000 writes one file under tmpdir(); the reaper unlinks oldest past
@@ -160,13 +162,20 @@ function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header:
  *    path: ctx.messages only holds the folded view by the time decompress runs.
  *  - Otherwise fall back to collectBlockContent against the unfolded view
  *    (ctx.compressMessages ?? ctx.messages); if that yields nothing, return
- *    the block summary. */
+ *    an explicit failure without granting refold eligibility. */
 /** A decompress call asks for a range restore only when at least one range
  *  field carries a non-blank value (#1712). */
 function hasRangeArgs(args: Record<string, unknown>): boolean {
     const start = typeof args.startId === "string" ? args.startId.trim() : "";
     const end = typeof args.endId === "string" ? args.endId.trim() : "";
     return start !== "" || end !== "";
+}
+
+function restoreView(session: Session, block: CompressionBlock, full: boolean, messages: CoreMessage[]) {
+    const cached = blockContentSnapshot(session.blockContents, block);
+    const view = full ? cached?.full : (cached?.one ?? cached?.full);
+    if (view && matchesBlockContent(session.state, block, view, full)) return view;
+    return collectBlockContent(session.state, block, messages, { full });
 }
 
 export function resolveDecompress(
@@ -194,6 +203,8 @@ export function resolveDecompress(
         return toolFail("[decompress FAILED: blockId is required]");
     }
     const blockId = rawBlockId.trim();
+    const qualified = /^(b\d+)@([A-Za-z0-9_-]+)$/.exec(blockId);
+    if (qualified) return resolveDerivedDecompress(args, ctx, qualified[1]!, qualified[2]);
     const block = ctx.core.decompress(blockId, ctx.session.state);
     if (!block) {
         // Removed-from-state blocks (the #2695 reap path, or a future archive
@@ -218,35 +229,28 @@ export function resolveDecompress(
     }
 
     const full = args.full === true || args.full === "true";
-    const cached = blockContentSnapshot(ctx.session.blockContents, block);
-    let body: string;
-    let count: number;
-    if (cached) {
-        // Honor the full flag: `one` = direct msgs + nested child summaries,
-        // `full` = all original messages. Returning the cached full text
-        // unconditionally would break the default one-level semantics.
-        // `one === null` means the two views were byte-identical at cache
-        // time and deduped to one copy (#401).
-        const view = full ? cached.full : (cached.one ?? cached.full);
-        body = view.text;
-        count = view.count;
-    } else {
-        const collected = collectBlockContent(ctx.session.state, block, ctx.compressMessages ?? ctx.messages, { full });
-        body = collected.text || block.summary;
-        count = collected.count;
+    const { text: body, count } = restoreView(ctx.session, block, full, ctx.compressMessages ?? ctx.messages);
+    if (!count) {
+        const preview = full ? "" : `\nSummary only:\n${block.summary}`;
+        return toolFail(`[decompress FAILED: Block ${blockId} content unavailable or incomplete for ${full ? "full" : "one-level"} restore.]${preview}`);
     }
-    // #1336: retrieve-quality proxy — a whole-block restore where a precise
-    // path existed (per-message coverage recorded AND CCR armed ⇒ range-restore
-    // or targeted acp_retrieve would have sufficed) is the failure shape plan-
-    // aware search steering exists to prevent.
-    ctx.session.stats.wholeBlockRestores = (ctx.session.stats.wholeBlockRestores ?? 0) + 1;
-    if (coveredRefSpan(ctx.session.state, block) !== null && ccrEnabled(ctx.session)) {
-        ctx.session.stats.wholeBlockRestoresPreciseAvailable = (ctx.session.stats.wholeBlockRestoresPreciseAvailable ?? 0) + 1;
-    }
+    const countRestore = () => {
+        // #1336: retrieve-quality proxy — a whole-block restore where a precise
+        // path existed (per-message coverage recorded AND CCR armed ⇒ range-restore
+        // or targeted acp_retrieve would have sufficed) is the failure shape plan-
+        // aware search steering exists to prevent.
+        ctx.session.stats.wholeBlockRestores = (ctx.session.stats.wholeBlockRestores ?? 0) + 1;
+        if (coveredRefSpan(ctx.session.state, block) !== null && ccrEnabled(ctx.session)) {
+            ctx.session.stats.wholeBlockRestoresPreciseAvailable = (ctx.session.stats.wholeBlockRestoresPreciseAvailable ?? 0) + 1;
+        }
+    };
 
     const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}]`;
     const toFileOut = toFilePointer(args, ctx, header, body);
-    if (toFileOut !== null) return toFileOut;
+    if (toFileOut !== null) {
+        if (toFileOut.outcome === "success") countRestore();
+        return toFileOut;
+    }
     const safeBlockId = blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
     const outPath = body.length > 10000 ? join(tmpdir(), `acp-decompress-${safeBlockId}-${randomUUID()}.txt`) : null;
     if (outPath) {
@@ -255,6 +259,7 @@ export function resolveDecompress(
             writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
             trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
             reapTempFiles();
+            countRestore();
             return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
         } catch (e) {
             return exportFailureReceipt(outPath, e, body);
@@ -270,6 +275,7 @@ export function resolveDecompress(
     // lives in a temp file, not the conversation). Range restores
     // (startId/endId) return partial content and never reach here; inactive
     // blocks can never refold.
+    countRestore();
     if (!block.active) return toolOk(`${header}\n${body}`);
     // The kernel result is idempotent — a repeat restore recomputes the same
     // span, so the hint stays byte-identical across repeats (old contract:
@@ -307,15 +313,15 @@ function resolveImageRestore(args: Record<string, unknown>, ctx: ProxyToolCtx): 
         return toolFail(`[decompress FAILED: no restorable image for ref "${raw}" (it carries no image, is URL-sourced with no stored bytes, or is not in this request's history). Call decompress({ imageRef: "list" }) to see what is available.]`);
     }
     // Files were spilled at index-time, so restoring is a pure lookup: return the
-    // stored paths (verifying presence), never re-decoding or re-writing bytes.
+    // stored paths after the same size and digest check used by the list.
     const paths: string[] = [];
     let missing = 0;
     for (const im of imgs) {
-        if (existsSync(im.path)) paths.push(im.path);
+        if (spillAvailable(im)) paths.push(im.path);
         else missing++;
     }
     if (paths.length === 0) {
-        return toolFail(`[decompress FAILED: the restored image(s) for "${raw}" are no longer on disk (evicted/cleaned since indexing). They will be re-spilled automatically on the next request.]`);
+        return toolFail(`[decompress FAILED: the restored image(s) for "${raw}" are no longer on disk or failed verification. They will be re-spilled automatically on the next request.]`);
     }
     ctx.log(`[acp-image-restore] ${raw}: located ${paths.length} image(s) at ${paths.join(", ")}${missing ? ` (${missing} missing)` : ""}`);
     return toolOk(`[Restored ${paths.length} image(s) for ${raw}:\n${paths.map((p) => `  ${p}`).join("\n")}\nOpen them with the read tool to view the pixels.${missing ? `\n(${missing} image(s) could not be located on disk.)` : ""}]`);
@@ -434,11 +440,11 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
             continue;
         }
         const m = viewById.get(raw);
-        if (!m) continue;
+        if (!m || (m.contentType === "tool-result" && parseStoredPlaceholder(m.text ?? "")?.ref === state.messageRefs.byRaw[raw])) continue;
         parts.push(m.toolName && m.contentType !== "text" ? `[${m.role} • ${m.toolName}]\n${m.text ?? ""}` : `[${m.role}]\n${m.text ?? ""}`);
     }
-    if (parts.length === 0) {
-        return toolFail(`[decompress FAILED: originals for ${startRaw}–${endRaw} are neither in this request's view nor in the content store (pre-CCR fold) — whole-block decompress may still work from cache]`);
+    if (parts.length !== pickedSet.size) {
+        return toolFail(`[decompress FAILED: some originals for ${startRaw}–${endRaw} are neither in this request's view nor in the content store (pre-CCR fold) — whole-block decompress may still work from cache]`);
     }
     const header = `[Block ${block.blockId} content — ${startRaw}–${endRaw} — ${parts.length} item(s)]`;
     let injText: string;
@@ -570,35 +576,45 @@ function planTokenize(text: string): string[] {
     return out;
 }
 
+// Compare against the recorded chain only. Never use a supplied qualifier as
+// a session lookup key, even when a previously valid link has gone stale.
+function derivedSourceKey(id: string): string {
+    return Buffer.from(JSON.stringify(id)).toString("base64url");
+}
+
 function resolveDerivedDecompress(
     args: Record<string, unknown>,
     ctx: ProxyToolCtx,
     blockId: string,
+    sourceKey?: string,
 ): ProxyToolResult {
-    for (const anc of derivedAncestorSessions(ctx.session)) {
+    const sources = derivedAncestorSessions(ctx.session).flatMap((anc) => {
+        if (sourceKey && derivedSourceKey(anc.id) !== sourceKey) return [];
         const block = ctx.core.decompress(blockId, anc.state);
-        if (!block) {
-            const ancArchived = preCompactionArchiveOf(anc)[blockId];
-            if (ancArchived !== undefined) {
-                return toolFail(`[decompress FAILED: block ${blockId} is an archived block in derived session ${anc.id} (${ancArchived.reason}) — it was removed from live state along with its covered substrate and cannot be restored.]`);
-            }
-            continue;
-        }
-        if (preCompactionArchiveOf(anc)[blockId] !== undefined) {
-            return toolFail(`[decompress FAILED: block ${blockId} is a pre-compaction archive in derived session ${anc.id} — its content was replaced by the client's compaction summary and is no longer reachable.]`);
-        }
-        if (hasRangeArgs(args)) {
-            return toolFail(`[decompress FAILED: range restore (startId/endId) of derived-parent blocks is not supported — decompress "${blockId}" without range args (#1333)]`);
-        }
-        const full = args.full === true || args.full === "true";
-        const cached = blockContentSnapshot(anc.blockContents, block);
-        const view = cached ? (full ? cached.full : (cached.one ?? cached.full)) : undefined;
-        const body = view?.text || block.summary;
-        const count = view?.count ?? 0;
-        const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""} · read-only from derived session ${anc.id} (#1333)]`;
-        return toolOk(`${header}\n${body}`);
+        const archived = preCompactionArchiveOf(anc)[blockId];
+        return block || archived !== undefined ? [{ anc, block, archived }] : [];
+    });
+    if (sources.length > 1) {
+        return toolFail(`[decompress FAILED: block ${blockId} is ambiguous across derived sessions — use the qualified blockId from search_context.]`);
     }
-    return toolFail(`[Block ${blockId} not found]`);
+    const ref = sourceKey ? `${blockId}@${sourceKey}` : blockId;
+    const source = sources[0];
+    if (!source) return toolFail(`[Block ${ref} not found]`);
+    const { anc, block, archived } = source;
+    if (!block) {
+        return toolFail(`[decompress FAILED: block ${blockId} is an archived block in derived session ${anc.id} (${archived.reason}) — it was removed from live state along with its covered substrate and cannot be restored.]`);
+    }
+    if (archived !== undefined) {
+        return toolFail(`[decompress FAILED: block ${blockId} is a pre-compaction archive in derived session ${anc.id} — its content was replaced by the client's compaction summary and is no longer reachable.]`);
+    }
+    if (hasRangeArgs(args)) {
+        return toolFail(`[decompress FAILED: range restore (startId/endId) of derived-parent blocks is not supported — decompress "${ref}" without range args (#1333)]`);
+    }
+    const full = args.full === true || args.full === "true";
+    const view = restoreView(anc, block, full, []);
+    if (!view.count) return toolFail(`[decompress FAILED: block ${ref} in derived session ${anc.id} — snapshot unavailable.]`);
+    const header = `[Block ${blockId} content — ${view.count} item(s)${full ? ", full" : ""} · read-only from derived session ${anc.id} (#1333)]`;
+    return toolOk(`${header}\n${view.text}`);
 }
 
 /** Extract the current plan state from the in-context message view: the LAST
@@ -832,9 +848,9 @@ function stripAcpTags(text: string): string {
 function originalTextsOf(session: Session): OriginalTextProvider {
     return () => {
         const out: Array<{ blockId: string; text: string }> = [];
-        for (const [blockId, content] of session.blockContents) {
-            const text = content?.full?.text;
-            if (typeof text === "string" && text.length > 0) out.push({ blockId, text: stripAcpTags(text) });
+        for (const block of session.state.blocks) {
+            const text = blockContentSnapshot(session.blockContents, block)?.full.text;
+            if (typeof text === "string") out.push({ blockId: block.blockId, text: stripAcpTags(text) });
         }
         return out;
     };
@@ -847,10 +863,14 @@ export function executeSearchContext(
     foreignSessionId?: string,
     plan?: SearchPlanOpts,
     originals?: OriginalTextProvider,
+    source?: { session: Session; derived?: boolean },
 ): ProxyToolResult {
     const query = typeof args.query === "string" ? args.query : "";
     if (query.length === 0) return toolFail("[search_context FAILED: query is required]");
     const scope = foreignSessionId ? ` in session ${foreignSessionId}` : "";
+    const session = source?.session ?? plan?.session;
+    const archive = session ? preCompactionArchiveOf(session) : {};
+    const qualifier = source?.derived ? `@${derivedSourceKey(source.session.id)}` : "";
     const rawLimit = typeof args.limit === "number" ? args.limit : typeof args.limit === "string" && /^\d+$/.test(args.limit.trim()) ? Number(args.limit.trim()) : NaN;
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 5;
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -887,10 +907,15 @@ export function executeSearchContext(
     // host still holds. Capped at `limit` extra lines; blocks already ranked
     // via their summary are not repeated. Exceptions degrade to nothing:
     // original-text hits are strictly additive.
-    const origHits: Array<{ r: SearchResult; spanText: string | null; count: number }> = [];
-    if (originals) {
+    const origHits: Array<{ r: SearchResult; block: CompressionBlock }> = [];
+    const provider = originals ?? (source && originalTextsOf(source.session));
+    let searchedOriginals = false;
+    const snapshots = new Set<string>();
+    if (provider) {
         try {
-            const entries = originals().filter((e) => blockById.has(e.blockId) && e.text.length > 0);
+            const available = provider();
+            if (qualifier) for (const entry of available) snapshots.add(entry.blockId);
+            const entries = available.filter((e) => blockById.has(e.blockId) && e.text.length > 0);
             if (entries.length > 0) {
                 const docs = entries.map((e): SearchDoc => ({
                     kind: "block",
@@ -900,17 +925,16 @@ export function executeSearchContext(
                     blockId: e.blockId,
                     tier: blockById.get(e.blockId)?.tier ?? 1,
                 }));
-                // #4154: skip blocks whose summary already earned a line above —
-                // the original-text corpus only ADDS hits, never repeats them.
-                const already = new Set(blocks.map((b) => b.blockId));
+                const already = new Set(pool.map((b) => b.blockId));
                 for (const r of searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 })) {
                     if (!r.blockId || already.has(r.blockId)) continue;
                     const block = blockById.get(r.blockId);
                     if (!block) continue;
-                    const span = coveredRefSpan(state, block);
-                    origHits.push({ r, spanText: span?.text ?? null, count: span?.count ?? 0 });
+                    already.add(r.blockId);
+                    origHits.push({ r, block });
                     if (origHits.length >= limit) break;
                 }
+                searchedOriginals = true;
             }
         } catch {
             // originals are best-effort; never fail the search
@@ -919,29 +943,29 @@ export function executeSearchContext(
     if (blocks.length === 0 && origHits.length === 0) {
         // #1875: an empty result is a valid answer to a query, not a failure.
         if (state.blocks.length === 0) return toolOk(`[No compressed blocks exist yet${scope} — nothing to search.]`);
-        const origNote = originals ? " + the folded original text" : "";
+        const origNote = searchedOriginals ? " + the folded original text" : "";
         return toolOk(`[No blocks matched "${query}" among ${state.blocks.length} block(s)${scope}. Scope = compressed topics/summaries (active + folded-away)${origNote} — NOT visible messages or other sessions; absence here ≠ never-discussed.]`);
     }
-    const lines = blocks.map((b) => {
-        const topic = b.topic ?? "(no topic)";
-        const preview = evidenceSnippet(b.summary, terms, freq);
-        // #1179 CCR v2: covered message-ref span(s) — connect block space to
-        // store space so the model can target acp_retrieve / range decompress
-        // at individual messages instead of whole blocks.
+    function hitLine(b: CompressionBlock, label: string, preview: string, original = false): string {
+        const id = b.blockId + qualifier;
         const span = coveredRefSpan(state, b);
         const spanNote = span ? ` [${span.text} · ${span.count} msgs]` : "";
-        // #4154: inactive = folded away by a later fold; still findable, and
-        // decompress is the documented way back to its full summary.
-        const inactiveNote = b.active ? "" : ` [inactive — folded away; decompress ${b.blockId} restores it]`;
-        return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${inactiveNote}\n  ${preview}`;
-    });
-    const origLines = origHits.map(({ r, spanText, count }) =>
-        `${r.blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`
-    );
+        const archived = archive[b.blockId];
+        let note = "";
+        if (archived !== undefined) note = ` [archived — ${archived.reason}; decompress unavailable]`;
+        else if (qualifier && !snapshots.has(b.blockId)) note = " [snapshot unavailable; decompress unavailable]";
+        else if (foreignSessionId && !qualifier) note = b.active ? "" : " [inactive]";
+        else if (original) note = ` [decompress({blockId:"${id}",full:true})]`;
+        else if (!b.active) note = ` [inactive — folded away; decompress ${id} restores it]`;
+        return `${id} ${label}${spanNote}${note}\n  ${preview}`;
+    }
+    const lines = blocks.map((b) => hitLine(b, `(T${b.tier}) "${b.topic ?? "(no topic)"}"`, evidenceSnippet(b.summary, terms, freq)));
+    const origLabel = pool.length === 0 ? "(original text, not in any summary)" : "(original text, not in this block's summary)";
+    const origLines = origHits.map(({ r, block }) => hitLine(block, origLabel, r.preview, true));
     let steering = "";
     if (scored && plan && !foreignSessionId && blocks.length > 0) {
         const returned = new Set(blocks);
-        steering = buildSteering(scored.filter((s) => returned.has(s.block)), state, plan.session);
+        steering = buildSteering(scored.filter((s) => returned.has(s.block) && archive[s.block.blockId] === undefined), state, plan.session);
     }
     const truncNote = ranked.length > blocks.length
         ? `\n\n[truncated: showing ${blocks.length} of ${ranked.length} candidates by relevance — pass limit:${ranked.length} to see the rest]`
@@ -949,24 +973,17 @@ export function executeSearchContext(
     const tip = narrowingHint(terms, blocks, ranked);
     const tipNote = tip ? `\n\n${tip}` : "";
     const origSection = origLines.length > 0
-        ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for the full record:\n${origLines.join("\n")}`
+        ? `\n\nOriginal-text hit(s) — verbatim folded content:\n${origLines.join("\n")}`
         : "";
-    const note = foreignSessionId
+    const note = qualifier
+        ? `\n\n[Read-only search of derived session ${foreignSessionId}. Use the entire qualified blockId for available snapshots. Range restore is unavailable.]`
+        : foreignSessionId
         ? `\n\n[Read-only search of historical session ${foreignSessionId}. Block ids are per-session namespaces — decompress acts on the current session only. For bulk content use bili export ${foreignSessionId} [--full].]`
         : "";
     const header = blocks.length === 0
         ? `Found 0 summary block(s) for "${query}"${scope} — but ${origHits.length} folded original(s) match:`
         : `Found ${blocks.length} block(s) for "${query}"${scope}:`;
     return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${note}`);
-}
-
-// #841: resolve a requested session id to its compression state without
-// touching it — resident memory first (verbatim id or canonical alias), then
-// the persisted store. Never creates, reloads or marks anything dirty.
-function resolveForeignSessionState(id: string): CompressionState | null {
-    const resident = peekSession(id) ?? findSessionByCanonicalId(id);
-    if (resident) return resident.state;
-    return getStore().loadStateForSearch(id);
 }
 
 export function executeSearchContextTarget(
@@ -977,41 +994,26 @@ export function executeSearchContextTarget(
     ctx?: { messages: CoreMessage[]; config: Config; session: Session; log: (msg: string) => void },
 ): ProxyToolResult {
     const requested = typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
+    if (requested && requested !== sessionId && requested.toLowerCase() !== "current") {
+        const resident = peekSession(requested) ?? findSessionByCanonicalId(requested);
+        if (resident?.id !== sessionId) {
+            const foreign = resident?.state ?? getStore().loadStateForSearch(requested);
+            if (!foreign) return toolFail(`[search_context FAILED: unknown session "${requested}"]`);
+            return executeSearchContext(args, core, foreign, requested, undefined, undefined, resident && { session: resident });
+        }
+    }
     // #1336: plan-aware re-ranking applies to OWN-session searches only —
     // foreign lookups stay read-only lexical (no other session's plan state).
     const plan: SearchPlanOpts | undefined = ctx && effectiveSearchPlanAware(ctx.session)
         ? { messages: ctx.messages, session: ctx.session, log: ctx.log, protectedPatterns: ctx.config.protectedLatestTools }
         : undefined;
-    // #4154: wherever a Session object backs the state being searched, its
-    // blockContents (resident or lazy-reloaded from the store) feeds the
-    // folded-original-text corpus.
-    const ownOriginals = ctx ? originalTextsOf(ctx.session) : undefined;
-    // #1125: honor the param description's "Defaults to the current conversation" —
-    // the literal "current" (any case) resolves to this session, not the foreign lookup.
-    if (!requested || requested === sessionId || requested.toLowerCase() === "current") {
-        const local = executeSearchContext(args, core, state, undefined, plan, ownOriginals);
-        // #1333: a derived session (pi RLM child) has no blocks of its own —
-        // fall back to the recorded parent chain (read-only) instead of a
-        // bare "nothing to search".
-        if (local.text.startsWith("[No compressed blocks exist yet") || local.text.startsWith('[No blocks matched "')) {
-            const self2 = peekSession(sessionId);
-            if (self2) {
-                for (const anc of derivedAncestorSessions(self2)) {
-                    const inherited = executeSearchContext(args, core, anc.state, anc.id, undefined, originalTextsOf(anc));
-                    if (inherited.text.startsWith("Found ")) return inherited;
-                }
-            }
+    const session = ctx?.session ?? peekSession(sessionId);
+    const local = executeSearchContext(args, core, state, undefined, plan, undefined, session && { session });
+    if (session && (local.text.startsWith("[No compressed blocks exist yet") || local.text.startsWith('[No blocks matched "'))) {
+        for (const anc of derivedAncestorSessions(session)) {
+            const inherited = executeSearchContext(args, core, anc.state, anc.id, undefined, undefined, { session: anc, derived: true });
+            if (inherited.text.startsWith("Found ")) return inherited;
         }
-        return local;
     }
-    // A self-reference under an alias form (canonical pfa-* id) keeps plain
-    // current-session semantics — no "historical session" framing.
-    const self = peekSession(requested) ?? findSessionByCanonicalId(requested);
-    if (self?.id === sessionId) return executeSearchContext(args, core, state, undefined, plan, ownOriginals);
-    const resident = self ?? undefined;
-    const foreign = resolveForeignSessionState(requested);
-    if (!foreign) return toolFail(`[search_context FAILED: unknown session "${requested}"]`);
-    // Store-only sessions have no Session object in memory — their folded
-    // originals are not reachable here; the search degrades to summaries.
-    return executeSearchContext(args, core, foreign, requested, undefined, resident ? originalTextsOf(resident) : undefined);
+    return local;
 }

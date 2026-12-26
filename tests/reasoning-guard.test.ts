@@ -131,6 +131,20 @@ test("buildTerminalEvent stamps proxy metadata and honors incomplete", () => {
     assert.strictEqual((bad.response as Record<string, unknown>).status, "incomplete");
 });
 
+test("terminal event type determines missing status, explicit final error wins", () => {
+    for (const status of ["completed", "failed", "incomplete"]) {
+        const error = status === "failed" ? { code: "x", message: "reason" } : null;
+        const event = buildTerminalEvent({
+            upstreamTerminal: { type: "response." + status, response: { error } },
+            baseResponse: { id: "original", status: "in_progress", error: { message: "stale" } },
+            output: [], usage: {}, rounds: [], billed: {}, stoppedReason: "", incompleteReason: "",
+        });
+        const response = event.response as Record<string, unknown>;
+        assert.strictEqual(response.status, status);
+        assert.deepStrictEqual(response.error, error);
+    }
+});
+
 function sseRound(o: { reasoningTokens: number; encrypted?: string; messageText?: string; inputTokens?: number }): string {
     const inputTokens = o.inputTokens ?? 100;
     const nonReasoning = o.messageText ? 10 : 0;
@@ -269,6 +283,30 @@ test("runReasoningGuard folds truncated gpt-5.5 rounds into one completed respon
         assert.ok(bodies[0].includes("reasoning.encrypted_content"), "include carries encrypted_content");
     } finally {
         server.close();
+    }
+});
+
+test("runReasoningGuard retains the final error with and without response.created", async () => {
+    for (const created of [false, true]) {
+        const { sink, frames } = makeSink();
+        const error = { code: "x", message: "reason", param: "input" };
+        const events = [
+            ...(created ? [{ type: "response.created", response: { id: "first", status: "in_progress", error: null } }] : []),
+            { type: "response.failed", response: { id: "last", status: "failed", error, usage: { input_tokens: 9 } } },
+        ];
+        const sse = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("");
+        await runReasoningGuard({
+            firstResponse: new Response(streamFrom(sse)), clearFirstTimer: () => {},
+            upstreamUrl: "about:blank", reqHeaders: {}, originalBody: JSON.stringify({ model: "m", stream: true, input: [] }),
+            signal: new AbortController().signal, res: sink, config: { enabled: true }, log: () => {},
+        });
+        const final = parseFrames(frames).at(-1)!;
+        assert.strictEqual(final.type, "response.failed");
+        const resp = final.response as Record<string, unknown>;
+        assert.strictEqual(resp.id, created ? "first" : "last");
+        assert.strictEqual(resp.status, "failed");
+        assert.strictEqual((resp.usage as Record<string, unknown>).input_tokens, 9);
+        assert.deepStrictEqual(resp.error, error);
     }
 });
 

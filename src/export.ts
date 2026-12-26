@@ -3,9 +3,10 @@ import path from "node:path";
 import { indexToRef, matchSession as matchSessionKernel, parseStoredPlaceholder, refForRaw, renderHandoff as renderHandoffKernel, renderMessage, type CompressionBlock, type MessageContentStore, type CoreMessage } from "acp-kernel";
 import { blockContentSnapshot, type Session } from "./session.js";
 import { SessionStore } from "./persist.js";
-import { SqliteBackend, backendSelectionNotice, listBackendNames, openBackend, selectedBackendRaw, type StorageBackend } from "./storage/backend.js";
+import { SqliteBackend, openBackend, selectedBackendRaw, type StorageBackend } from "./storage/backend.js";
 import { fileStorageBackend } from "./knobs.js";
-import { UnifiedStore } from "./storage/store.js";
+import { renderCoreId } from "./msgid-pin.js";
+import type { SessionRepository } from "./storage/session-repository.js";
 import { displaySessionTitle, firstBlockTopicLead, topicLeadFrom } from "./session-title.js";
 
 interface ExportOptions {
@@ -284,24 +285,84 @@ function ccrOriginals(store: MessageContentStore | null): Map<string, string> {
     return originals;
 }
 
+function originalMessage(message: unknown, ccr: ReadonlyMap<string, string>): unknown {
+    if (message && typeof message === "object" && "text" in message && typeof message.text === "string") {
+        const ph = parseStoredPlaceholder(message.text);
+        const payload = ph ? ccr.get(ph.ref) : undefined;
+        if (payload !== undefined) return { ...message, text: payload, dereferencedFrom: ph!.ref };
+    }
+    return message;
+}
+
+function renderV2Jsonl(repo: SessionRepository, sessionId: string, full: boolean): string {
+    const data = repo.engine.loadSession(sessionId, { includeRetired: true });
+    if (!data) throw new Error(`session ${sessionId} is missing in bili.db`);
+    const { header, stateDomains } = data;
+    const lines = [JSON.stringify({
+        type: "session", v: 1, source: "v2", sessionId, protocol: header.protocol,
+        label: header.label, title: header.title, hostTitle: header.hostTitle,
+        status: header.archivedAt === null ? "active" : "archived",
+        createdAt: header.createdAt, lastSeen: header.updatedAt, stats: stateDomains.stats,
+        tail: stateDomains.tail, lineage: stateDomains.lineage,
+    })];
+    const stamps = stateDomains.messageTimestamps as Record<number, number> | undefined;
+    const refs = new Map(data.refs.map(r => [r.rawId, r]));
+    const ccr = new Map(full ? data.ccr.map(c => [c.ref, c.content] as const) : []);
+    for (const m of data.messages) {
+        const r = refs.get(m.msgid);
+        const message = JSON.parse(m.body.toString("utf8"));
+        if (stamps?.[m.rid] !== undefined) message.ts = stamps[m.rid];
+        lines.push(JSON.stringify({
+            type: "message", seq: m.rid, rawId: m.msgid, ref: r?.ref ?? null, refNum: r?.refNum ?? undefined,
+            role: m.role, kind: m.contentType, retiredAt: m.retiredAt ?? undefined,
+            message: originalMessage(message, ccr),
+        }));
+    }
+    const blocks = data.blocks.map((b, index) => {
+        const detail = b.detail ? JSON.parse(b.detail) : {};
+        const block = detail.block ?? detail.payload;
+        return {
+            type: "block", ord: detail.ord ?? index, blockId: b.blockId, tier: b.tier,
+            startSeq: b.startSeq, endSeq: b.endSeq, startRef: detail.startRef ?? block?.startRef,
+            endRef: detail.endRef ?? block?.endRef, active: block?.active ?? b.status === "active",
+            createdAt: b.createdAt, retired: block?.retired, rewrittenAt: block?.rewrittenAt,
+            supersedesBlockId: detail.supersedesBlockId, summaryText: b.summary,
+            summary: detail.content?.full ?? safeJson(b.summary), one: detail.content?.one ?? safeJson(detail.one),
+        };
+    });
+    for (const block of blocks.sort((a, b) => a.ord - b.ord)) lines.push(JSON.stringify(block));
+    const dead = (stateDomains.kstate as { deadRefs?: string[] } | undefined)?.deadRefs ??
+        data.refs.filter(r => r.deadAt !== null).map(r => r.ref);
+    if (dead.length) lines.push(JSON.stringify({ type: "deadRefs", refs: dead }));
+    return lines.join("\n") + "\n";
+}
+
 /** JSONL dump rendered from the unified tables (#2671 Phase 2c). One JSON
  * record per line: a session header, then messages ordered by seq (CCR
  * placeholders dereferenced to their stored originals when `full`; retired
  * rows included carrying `retiredAt`, live rows omit it — #4390/#4664), then
  * blocks ordered by ord, then dead refs. Deterministic for a given store
  * state; a generated artifact, never a source of truth. */
-// #3931: consumes the StorageBackend contract (not UnifiedStore) — the
-// jsonl renderer is the step-1 seam proof: it runs unchanged against the
-// mysql backend once that lands.
+// Use the egress log when it owns the session. Other sessions read the tables.
 export async function renderSessionJsonlFromTables(backend: StorageBackend, sessionId: string, full: boolean, extraCcr?: ReadonlyMap<string, string>): Promise<string> {
     const row = await backend.getSessionRow(sessionId);
     if (!row) throw new Error(`session ${sessionId} is not in the unified index`);
+    const flow = backend instanceof SqliteBackend ? backend.store.readSnapshot(() => {
+        const st = backend.store;
+        const max = st.egressStateMaxSeq(sessionId);
+        const blockMax = st.egressBlockMaxSeq(sessionId);
+        if (!max && !blockMax && !st.isEgressOnSession(sessionId)) return null;
+        return {
+            messages: st.egressStateViewAt(sessionId, max),
+            blocks: st.egressBlockReplay(sessionId, blockMax).blocks,
+        };
+    }) : null;
     const lines: string[] = [];
     lines.push(
         JSON.stringify({
             type: "session",
             v: 1,
-            source: "unified",
+            source: flow ? "egress" : "unified",
             sessionId: row.sessionId,
             ...(row.parentSessionId ? { parentSessionId: row.parentSessionId } : {}),
             ...(row.forkPointSeq != null ? { forkPointSeq: row.forkPointSeq } : {}),
@@ -313,13 +374,30 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
             createdAt: row.createdAt,
             lastSeen: row.updatedAt,
             stats: safeJson(row.statsJson),
-            tail: safeJson(row.tailJson),
+            tail: flow ? undefined : safeJson(row.tailJson),
         }),
     );
     // CCR entries contain reference metadata; originals live in byHash.
     // The on-disk store fills gaps in the indexed mirror.
+    if (flow) {
+        const ccr = full && extraCcr ? extraCcr : new Map<string, string>();
+        for (const [seq, m] of flow.messages.entries()) {
+            const message = m.rid === 0 ? { role: "system", text: m.bytes } : JSON.parse(m.bytes);
+            lines.push(JSON.stringify({
+                type: "message", seq, rawId: renderCoreId(m.msgid, m.partNum ?? 0),
+                ref: m.rid ? indexToRef(m.rid) : null, refNum: m.rid || undefined,
+                role: m.role, kind: m.type, message: originalMessage(message, ccr),
+            }));
+        }
+        let ord = 0;
+        for (const [blockId, block] of flow.blocks) {
+            const { one, full: body, ...fields } = block;
+            lines.push(JSON.stringify({ type: "block", ord: ord++, blockId, ...fields, summary: safeJson(body), one: safeJson(one) }));
+        }
+        return lines.join("\n") + "\n";
+    }
     const ccr = ccrOriginals(full ? await backend.getCcr(sessionId) : null);
-    if (extraCcr) for (const [k, v] of extraCcr) if (!ccr.has(k)) ccr.set(k, v);
+    if (full && extraCcr) for (const [k, v] of extraCcr) if (!ccr.has(k)) ccr.set(k, v);
     // #4664: historian read — include retired (tombstoned) rows so a rewound
     // session exports its full history; live rows omit `retiredAt`.
     for (const m of await backend.getMessages(sessionId, { includeRetired: true })) {
@@ -329,11 +407,7 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
         } catch {
             message = { raw: m.content };
         }
-        if (full && message !== null && typeof message === "object" && "text" in message && typeof message.text === "string") {
-            const ph = parseStoredPlaceholder(message.text);
-            const payload = ph ? ccr.get(ph.ref) : undefined;
-            if (payload !== undefined) message = { ...message, text: payload, dereferencedFrom: ph!.ref };
-        }
+        if (full) message = originalMessage(message, ccr);
         lines.push(JSON.stringify({ type: "message", seq: m.seq, rawId: m.msgId, ref: m.ref, refNum: m.refNum ?? undefined, role: m.role, kind: m.kind ?? undefined, ...(m.retiredAt != null ? { retiredAt: m.retiredAt } : {}), message }));
     }
     for (const b of await backend.getBlocks(sessionId)) {
@@ -426,32 +500,27 @@ export function renderSessionJsonlFromSession(s: Session, full: boolean, content
 }
 
 async function renderSelectedSessionJsonl(store: SessionStore, session: Session, full: boolean): Promise<string> {
+    const repo = store.v2Repository();
+    if (repo) return renderV2Jsonl(repo, session.id, full);
     const index = path.join(store.dir, "index.db");
+    const live = store.egressOpLogStore();
+    if (live?.isEgressOnSession(session.id) || (live && live.egressBlockMaxSeq(session.id) > 0)) {
+        return renderSessionJsonlFromTables(new SqliteBackend(live), session.id, full, ccrOriginals(session.contentStore ?? null));
+    }
     const encrypted = process.env.BILI_ENCRYPTION_KEY !== undefined && process.env.BILI_ENCRYPTION_KEY !== "";
     if (existsSync(index) && !encrypted) {
-        const selected = selectedBackendRaw(process.env, fileStorageBackend());
-        if (selected && selected !== "sqlite") {
-            if (listBackendNames().includes(selected)) {
-                const probe = await openBackend(selected, index);
-                await probe.close();
-            } else {
-                const notice = backendSelectionNotice(selected);
-                if (notice) process.stderr.write(`[export] ${notice}\n`);
-            }
-        }
         // Guarded open: a corrupt/foreign index.db must degrade to the
         // legacy-tail renderer, not fail the export (#2690 review notes).
         // Encryption gates the read for the same reason the ingest side
         // does — index.db holds cleartext payloads, so an encrypted lane
         // must never read from it.
+        let authoritative = session.metadata.egressAuthority === true;
         try {
-            // #3931 step 2: openBackend is async (network backends
-            // open a pool + DDL init); the sqlite path resolves
-            // immediately.
             const backend = await openBackend("sqlite", index);
             try {
                 if (await backend.getSessionRow(session.id)) {
-                    const disk = store.loadContentStore(session);
+                    if (backend instanceof SqliteBackend && backend.store.isEgressOnSession(session.id)) authoritative = true;
+                    const disk = authoritative ? session.contentStore : store.loadContentStore(session);
                     const extra = disk ? ccrOriginals(disk) : undefined;
                     return await renderSessionJsonlFromTables(backend, session.id, full, extra);
                 }
@@ -459,13 +528,21 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session,
                 await backend.close();
             }
         } catch (err) {
+            if (authoritative) throw err;
             process.stderr.write(`[export] unified index unreadable (${String(err)}) — falling back to the legacy-tail renderer\n`);
         }
     }
+    if (session.metadata.egressAuthority === true) throw new Error("egress history unavailable");
     return renderSessionJsonlFromSession(session, full, store.loadContentStore(session));
 }
 
 export async function exportSession(selector: string | undefined, opts: ExportOptions = {}): Promise<string> {
+    // Export must reject a foreign selection before opening any local store,
+    // including v2 and the egress path which never open a second connection.
+    if (opts.jsonl) {
+        const selected = selectedBackendRaw(process.env, fileStorageBackend());
+        if (selected && selected !== "sqlite") throw new Error(`[export] cannot export storage.backend="${selected}" from local SQLite`);
+    }
     const store = new SessionStore({ dir: opts.dir, enabled: true });
     try {
     const all = [...(await store.loadAll()).values()];

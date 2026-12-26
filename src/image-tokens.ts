@@ -137,35 +137,65 @@ export function* googleMediaParts(parts: unknown[]): Generator<Record<string, un
     }
 }
 
-export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "responses" | "google", body: unknown, billing: ResolvedImageBilling = "bytes", configuredCap?: number): number {
-    if (!isObj(body)) return 0;
-    let total = 0;
+type ImageProtocol = "anthropic" | "openai" | "responses" | "google";
+
+function isVisualMime(mime: unknown): boolean {
+    return typeof mime !== "string" || mime === "" || mime.startsWith("image/");
+}
+
+function emptyTotals() {
+    return { count: 0, visualCount: 0, visualTokens: 0, nonVisualTokens: 0 };
+}
+
+// The learning and ingest counters share the reserve walk. Without billing,
+// count only, avoiding header decoding and opaque-part serialization.
+function measureParsedMedia(protocol: ImageProtocol, body: unknown, billing?: ResolvedImageBilling, configuredCap?: number) {
+    const totals = emptyTotals();
+    if (!isObj(body)) return totals;
+    function add(visual: boolean, tokens: number) {
+        totals.count++;
+        if (visual) {
+            totals.visualCount++;
+            totals.visualTokens += tokens;
+        } else {
+            totals.nonVisualTokens += tokens;
+        }
+    }
+    function addBase64(data: string, visual: boolean) {
+        add(visual, billing ? base64ImageCost(data, billing, configuredCap) : 0);
+    }
+    function addUrl(url: string, visual: boolean) {
+        add(visual, billing ? costForUrl(url, billing, configuredCap) : 0);
+    }
+    function addOpaque(part: Record<string, unknown>) {
+        add(false, billing ? opaquePartCost(part, configuredCap) : 0);
+    }
     if (protocol === "google") {
         // Gemini carries images as `inlineData` (raw base64 in `data`) or
         // `fileData` (a remote `fileUri`) PARTS of `contents[].parts` — there is
         // no separate content-array layer and no `type` discriminator.
         const contents = body.contents;
-        if (!Array.isArray(contents)) return 0;
+        if (!Array.isArray(contents)) return totals;
         for (const c of contents) {
             if (!isObj(c) || !Array.isArray(c.parts)) continue;
             for (const part of googleMediaParts(c.parts)) {
                 const inline = part.inlineData;
-                if (isObj(inline) && typeof inline.data === "string") { total += base64ImageCost(inline.data, billing, configuredCap); continue; }
+                if (isObj(inline) && typeof inline.data === "string") { addBase64(inline.data, isVisualMime(inline.mimeType)); continue; }
                 const file = part.fileData;
-                if (isObj(file) && typeof file.fileUri === "string") { total += costForUrl(file.fileUri, billing, configuredCap); continue; }
+                if (isObj(file) && typeof file.fileUri === "string") { addUrl(file.fileUri, isVisualMime(file.mimeType)); continue; }
                 // #3398: unknown-shape content parts ride rawGoogleParts verbatim
                 // (kernel google.ts: "Raw parts are preferred verbatim"). Text
                 // and function carriers are already priced on their own
                 // channels — skip them; everything else carrying bytes is charged.
                 if (typeof part.text === "string" || isObj(part.functionCall) || isObj(part.functionResponse) || isObj(part.videoMetadata)) continue;
-                total += opaquePartCost(part, configuredCap);
+                addOpaque(part);
             }
         }
-        return total;
+        return totals;
     }
     if (protocol === "responses") {
         const input = body.input;
-        if (!Array.isArray(input)) return 0;
+        if (!Array.isArray(input)) return totals;
         for (const item of input) {
             if (!isObj(item)) continue;
             const parts = Array.isArray(item.content) ? item.content : responsesToolImageParts(item);
@@ -182,8 +212,8 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
                 if (!isObj(part)) continue;
                 if (part.type === "input_image") {
                     const url = urlOf(part.image_url);
-                    if (url) total += costForUrl(url, billing, configuredCap);
-                    else if (typeof part.file_id === "string" && part.file_id.length > 0) total += applyCap(REMOTE_IMAGE_TOKENS, configuredCap);
+                    if (url) addUrl(url, true);
+                    else if (typeof part.file_id === "string" && part.file_id.length > 0) add(true, billing ? applyCap(REMOTE_IMAGE_TOKENS, configuredCap) : 0);
                     continue;
                 }
                 // #3398: custom content parts on USER items ride the verbatim
@@ -191,14 +221,14 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
                 // item while display text matches); assistant/system items
                 // degrade to text-only, so gate on role.
                 if (item.type === "message" && item.role === "user" && part.type !== "input_text" && part.type !== "output_text") {
-                    total += opaquePartCost(part, configuredCap);
+                    addOpaque(part);
                 }
             }
         }
-        return total;
+        return totals;
     }
     const messages = body.messages;
-    if (!Array.isArray(messages)) return 0;
+    if (!Array.isArray(messages)) return totals;
     for (const m of messages) {
         if (!isObj(m) || !Array.isArray(m.content)) continue;
         for (const part of m.content) {
@@ -206,7 +236,7 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
             if (protocol === "openai") {
                 if (part.type === "image_url") {
                     const url = urlOf(part.image_url);
-                    if (url) total += costForUrl(url, billing, configuredCap);
+                    if (url) addUrl(url, true);
                     continue;
                 }
                 // #1205: OpenAI-family file references — DeepSeek Files API
@@ -217,7 +247,7 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
                 if (part.type === "file") {
                     const f = isObj(part.file) ? part.file : {};
                     const ref = typeof f.file_data === "string" ? f.file_data : typeof f.url === "string" ? f.url : undefined;
-                    total += ref ? costForUrl(ref, billing, configuredCap) : applyCap(REMOTE_IMAGE_TOKENS, configuredCap);
+                    addUrl(ref ?? "", false);
                     continue;
                 }
                 // #3398: unrecognized part shapes ride rawOpenaiContentParts
@@ -226,20 +256,20 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
                 // Other roles reduce to text-only in the codec, so gate on
                 // role==="user": charge exactly what is forwarded.
                 if (part.type === "text") continue;
-                if (m.role === "user") total += opaquePartCost(part, configuredCap);
+                if (m.role === "user") addOpaque(part);
                 continue;
             } else {
                 if (part.type === "image") {
                     const src = part.source;
-                    if (isObj(src) && src.type === "base64" && typeof src.data === "string") total += base64ImageCost(src.data, billing, configuredCap);
-                    else if (isObj(src) && src.type === "url" && typeof src.url === "string") total += costForUrl(src.url, billing, configuredCap);
+                    if (isObj(src) && src.type === "base64" && typeof src.data === "string") addBase64(src.data, true);
+                    else if (isObj(src) && src.type === "url" && typeof src.url === "string") addUrl(src.url, true);
                     continue;
                 }
                 // #3398: redacted_thinking carries an opaque base64 payload that
                 // rides rawAnthropicBlock verbatim (kernel anthropic.ts) and is
                 // invisible to msg.text.
                 if (part.type === "redacted_thinking" && typeof part.data === "string") {
-                    total += applyCap(Math.ceil((part.data as string).length / 4), configuredCap);
+                    add(false, billing ? applyCap(Math.ceil(part.data.length / 4), configuredCap) : 0);
                     continue;
                 }
                 // #3398: tool_result blocks with non-text nested blocks ride the
@@ -249,49 +279,62 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
                     for (const c of part.content) {
                         if (!isObj(c) || c.type === "text") continue;
                         const src = c.source;
-                        if (isObj(src) && src.type === "base64" && typeof src.data === "string") total += base64ImageCost(src.data, billing, configuredCap);
-                        else if (isObj(src) && src.type === "url" && typeof src.url === "string") total += costForUrl(src.url, billing, configuredCap);
-                        else total += opaquePartCost(c, configuredCap);
+                        if (isObj(src) && src.type === "base64" && typeof src.data === "string") addBase64(src.data, c.type === "image");
+                        else if (isObj(src) && src.type === "url" && typeof src.url === "string") addUrl(src.url, c.type === "image");
+                        else addOpaque(c);
                     }
                     continue;
                 }
             }
         }
     }
-    return total;
+    return totals;
 }
 
 // Cheap gate: most bodies carry no images — skip the JSON parse entirely then.
 // prepared.body is compact JSON.stringify; client buffers may use any JSON
 // whitespace or escape field names and discriminators with Unicode escapes.
-function bodyHasImagesProbe(protocol: "anthropic" | "openai" | "responses" | "google", s: string): boolean {
+function bodyHasImagesProbe(protocol: ImageProtocol, s: string): boolean {
     if (s.includes("\\u")) return true;
+    // Google unknown parts have no media discriminator, so probe the parts array.
     // #3398: custom-shape media carries no recognizable literal — on the
     // wires where content arrays are the multi-part marker (openai/responses)
     // the array form itself is the gate; anthropic adds its two opaque block
     // types. Array-content bodies are the minority case on these wires, so the
     // extra parses stay rare (#2824's 170ms/32MiB worst case is unchanged).
-    return protocol === "google" ? s.includes("inlineData") || s.includes("fileData")
+    return protocol === "google" ? /"parts"[ \t\r\n]*:[ \t\r\n]*\[/.test(s)
         : protocol === "responses" ? s.includes("input_image") || /"content"[ \t\r\n]*:[ \t\r\n]*\[/.test(s)
         : protocol === "openai" ? s.includes("image_url") || /"type"[ \t\r\n]*:[ \t\r\n]*"file"/.test(s) || /"content"[ \t\r\n]*:[ \t\r\n]*\[/.test(s)
         : /"type"[ \t\r\n]*:[ \t\r\n]*"(?:image|redacted_thinking|document)"/.test(s);
 }
 
-export function imageTokensInRawBody(protocol: "anthropic" | "openai" | "responses" | "google", raw: string | Buffer, billing: ResolvedImageBilling = "bytes", configuredCap?: number): number {
-    if (Buffer.isBuffer(raw) && raw.length > SAFE_WHOLE_STRING_BYTES) {
-        try {
-            return imageTokensInParsedBody(protocol, parseJsonBuffer(raw), billing, configuredCap);
-        } catch {
-            return 0;
-        }
-    }
-    const s = typeof raw === "string" ? raw : raw.toString("utf8");
-    if (!bodyHasImagesProbe(protocol, s)) return 0;
+function measureRawMedia(protocol: ImageProtocol, raw: string | Buffer, billing?: ResolvedImageBilling, configuredCap?: number) {
     try {
-        return imageTokensInParsedBody(protocol, JSON.parse(s), billing, configuredCap);
+        if (Buffer.isBuffer(raw) && raw.length > SAFE_WHOLE_STRING_BYTES) {
+            return measureParsedMedia(protocol, parseJsonBuffer(raw), billing, configuredCap);
+        }
+        const s = typeof raw === "string" ? raw : raw.toString("utf8");
+        if (!bodyHasImagesProbe(protocol, s)) return emptyTotals();
+        return measureParsedMedia(protocol, JSON.parse(s), billing, configuredCap);
     } catch {
-        return 0;
+        return emptyTotals();
     }
+}
+
+export function imageTokenBreakdown(protocol: ImageProtocol, body: unknown, billing: ResolvedImageBilling, configuredCap?: number) {
+    return typeof body === "string" || Buffer.isBuffer(body)
+        ? measureRawMedia(protocol, body, billing, configuredCap)
+        : measureParsedMedia(protocol, body, billing, configuredCap);
+}
+
+export function imageTokensInParsedBody(protocol: ImageProtocol, body: unknown, billing: ResolvedImageBilling = "bytes", configuredCap?: number): number {
+    const { visualTokens, nonVisualTokens } = measureParsedMedia(protocol, body, billing, configuredCap);
+    return visualTokens + nonVisualTokens;
+}
+
+export function imageTokensInRawBody(protocol: ImageProtocol, raw: string | Buffer, billing: ResolvedImageBilling = "bytes", configuredCap?: number): number {
+    const { visualTokens, nonVisualTokens } = measureRawMedia(protocol, raw, billing, configuredCap);
+    return visualTokens + nonVisualTokens;
 }
 
 /** #1843 L1: hostname key for per-route image-cost learning — the route's
@@ -305,187 +348,19 @@ export function upstreamHost(url?: string): string {
     }
 }
 
-// #1843 L1: image COUNT walkers — same branch shapes as the cost walkers above
-// (they must stay in lockstep or learned per-image costs misattribute), used by
-// the learning layer to turn a usage report into an observed per-image bill.
-export function countImagesInParsedBody(protocol: "anthropic" | "openai" | "responses" | "google", body: unknown): number {
-    if (!isObj(body)) return 0;
-    let n = 0;
-    if (protocol === "google") {
-        const contents = body.contents;
-        if (!Array.isArray(contents)) return 0;
-        for (const c of contents) {
-            if (!isObj(c) || !Array.isArray(c.parts)) continue;
-            for (const part of googleMediaParts(c.parts)) {
-                const inline = part.inlineData;
-                if (isObj(inline) && typeof inline.data === "string") { n += 1; continue; }
-                const file = part.fileData;
-                if (isObj(file) && typeof file.fileUri === "string") { n += 1; continue; }
-                // #3398 lockstep: same opaque-part gate as the cost walker.
-                if (typeof part.text === "string" || isObj(part.functionCall) || isObj(part.functionResponse) || isObj(part.videoMetadata)) continue;
-                n += 1;
-            }
-        }
-        return n;
-    }
-    if (protocol === "responses") {
-        const input = body.input;
-        if (!Array.isArray(input)) return 0;
-        for (const item of input) {
-            if (!isObj(item)) continue;
-            const parts = Array.isArray(item.content) ? item.content : responsesToolImageParts(item);
-            if (!parts) continue; // #3398 lockstep: no opaque top-level-item charge (see cost walker).
-            for (const part of parts) {
-                if (!isObj(part)) continue;
-                if (part.type === "input_image") {
-                    if (urlOf(part.image_url) || (typeof part.file_id === "string" && part.file_id.length > 0)) n += 1;
-                    continue;
-                }
-                // #3398 lockstep: custom parts on USER items only (codec drops them elsewhere).
-                if (item.type === "message" && item.role === "user" && part.type !== "input_text" && part.type !== "output_text") n += 1;
-            }
-        }
-        return n;
-    }
-    const messages = body.messages;
-    if (!Array.isArray(messages)) return 0;
-    for (const m of messages) {
-        if (!isObj(m) || !Array.isArray(m.content)) continue;
-        for (const part of m.content) {
-            if (!isObj(part)) continue;
-            if (protocol === "openai") {
-                if (part.type === "image_url") {
-                    if (urlOf(part.image_url)) n += 1;
-                    continue;
-                }
-                if (part.type === "file") { n += 1; continue; }
-                if (part.type === "text") continue;
-                // #3398 lockstep: user-role opaque parts only (codec drops them on other roles).
-                if (m.role === "user") n += 1;
-                continue;
-            } else {
-                if (part.type === "image") {
-                    const src = part.source;
-                    if (isObj(src) && src.type === "base64" && typeof src.data === "string") n += 1;
-                    else if (isObj(src) && src.type === "url" && typeof src.url === "string") n += 1;
-                    continue;
-                }
-                // #3398 lockstep: redacted_thinking base64 + nested tool_result media.
-                if (part.type === "redacted_thinking" && typeof part.data === "string") { n += 1; continue; }
-                if (part.type === "tool_result" && Array.isArray(part.content)) {
-                    for (const c of part.content) {
-                        if (!isObj(c) || c.type === "text") continue;
-                        n += 1;
-                    }
-                    continue;
-                }
-            }
-        }
-    }
-    return n;
+export function countImagesInParsedBody(protocol: ImageProtocol, body: unknown): number {
+    return measureParsedMedia(protocol, body).count;
 }
 
-export function countImagesInRawBody(protocol: "anthropic" | "openai" | "responses" | "google", raw: string | Buffer): number {
-    if (Buffer.isBuffer(raw) && raw.length > SAFE_WHOLE_STRING_BYTES) {
-        try {
-            return countImagesInParsedBody(protocol, parseJsonBuffer(raw));
-        } catch {
-            return 0;
-        }
-    }
-    const s = typeof raw === "string" ? raw : raw.toString("utf8");
-    if (!bodyHasImagesProbe(protocol, s)) return 0;
-    try {
-        return countImagesInParsedBody(protocol, JSON.parse(s));
-    } catch {
-        return 0;
-    }
+export function countImagesInRawBody(protocol: ImageProtocol, raw: string | Buffer): number {
+    return measureRawMedia(protocol, raw).count;
 }
 
-/** Count ONLY genuine visual image parts (excluding `redacted_thinking` and
- *  non-image opaque JSON parts) so vision per-image EMA learning is never
- *  contaminated by opaque thinking blocks or custom metadata attachments. */
-export function countVisualImagesInParsedBody(protocol: "anthropic" | "openai" | "responses" | "google", body: unknown): number {
-    if (!isObj(body)) return 0;
-    let n = 0;
-    if (protocol === "google") {
-        const contents = body.contents;
-        if (!Array.isArray(contents)) return 0;
-        for (const c of contents) {
-            if (!isObj(c) || !Array.isArray(c.parts)) continue;
-            for (const part of googleMediaParts(c.parts)) {
-                const inline = part.inlineData;
-                if (isObj(inline) && typeof inline.data === "string") {
-                    const mime = typeof inline.mimeType === "string" ? inline.mimeType : "";
-                    if (mime === "" || mime.startsWith("image/")) n += 1;
-                    continue;
-                }
-                const file = part.fileData;
-                if (isObj(file) && typeof file.fileUri === "string") {
-                    const mime = typeof file.mimeType === "string" ? file.mimeType : "";
-                    if (mime === "" || mime.startsWith("image/")) n += 1;
-                    continue;
-                }
-            }
-        }
-        return n;
-    }
-    if (protocol === "responses") {
-        const input = body.input;
-        if (!Array.isArray(input)) return 0;
-        for (const item of input) {
-            if (!isObj(item)) continue;
-            const parts = Array.isArray(item.content) ? item.content : responsesToolImageParts(item);
-            if (!parts) continue;
-            for (const part of parts) {
-                if (!isObj(part)) continue;
-                if (part.type === "input_image") {
-                    if (urlOf(part.image_url) || (typeof part.file_id === "string" && part.file_id.length > 0)) n += 1;
-                }
-            }
-        }
-        return n;
-    }
-    const messages = body.messages;
-    if (!Array.isArray(messages)) return 0;
-    for (const m of messages) {
-        if (!isObj(m) || !Array.isArray(m.content)) continue;
-        for (const part of m.content) {
-            if (!isObj(part)) continue;
-            if (protocol === "openai") {
-                if (part.type === "image_url" && urlOf(part.image_url)) n += 1;
-                continue;
-            }
-            if (part.type === "image") {
-                const src = part.source;
-                if (isObj(src) && ((src.type === "base64" && typeof src.data === "string") || (src.type === "url" && typeof src.url === "string"))) n += 1;
-                continue;
-            }
-            if (part.type === "tool_result" && Array.isArray(part.content)) {
-                for (const c of part.content) {
-                    if (!isObj(c) || c.type !== "image") continue;
-                    const src = c.source;
-                    if (isObj(src) && ((src.type === "base64" && typeof src.data === "string") || (src.type === "url" && typeof src.url === "string"))) n += 1;
-                }
-            }
-        }
-    }
-    return n;
+/** Only genuine visual image parts participate in per-image EMA learning. */
+export function countVisualImagesInParsedBody(protocol: ImageProtocol, body: unknown): number {
+    return measureParsedMedia(protocol, body).visualCount;
 }
 
-export function countVisualImagesInRawBody(protocol: "anthropic" | "openai" | "responses" | "google", raw: string | Buffer): number {
-    if (Buffer.isBuffer(raw) && raw.length > SAFE_WHOLE_STRING_BYTES) {
-        try {
-            return countVisualImagesInParsedBody(protocol, parseJsonBuffer(raw));
-        } catch {
-            return 0;
-        }
-    }
-    const s = typeof raw === "string" ? raw : raw.toString("utf8");
-    if (!bodyHasImagesProbe(protocol, s)) return 0;
-    try {
-        return countVisualImagesInParsedBody(protocol, JSON.parse(s));
-    } catch {
-        return 0;
-    }
+export function countVisualImagesInRawBody(protocol: ImageProtocol, raw: string | Buffer): number {
+    return measureRawMedia(protocol, raw).visualCount;
 }

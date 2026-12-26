@@ -75,8 +75,22 @@ export function identitySig(m: BiliMessage): string {
     // used to collide and chain a false seam (silent truncation). The walk
     // only touches the tail region, so per-request hashing is bounded; a
     // 24-hex prefix is far beyond collision reach for seam evidence.
-    const img = m.imagePart === true ? `|img:${imageSigPart(m.imageBase64)}` : "";
+    const img = m.imagePart === true ? `|img:${imageSigPart(imageIdentity(m))}` : "";
     return `${m.role}|${m.contentType}|${m.toolName ?? ""}|${text}${img}`;
+}
+
+// Split Responses images carry only their own part. Use the same payload
+// before and after storage/identity replaces a data URL body with its CAS key.
+function imageIdentity(m: BiliMessage): unknown {
+    if (m.imageBase64) return m.imageBase64;
+    const part = m.rawResponseImagePart;
+    const url = part?.image_url;
+    if (typeof url !== "string") return part?.file_id;
+    const sep = url.startsWith("data:") ? url.indexOf(";base64,") : -1;
+    if (sep < 0) return url;
+    const body = url.slice(sep + ";base64,".length);
+    const stored = /^\{\$media:([a-f0-9]{64})\}$/.exec(body);
+    return stored ? { $media: stored[1] } : body;
 }
 
 /** The 24-hex image identity, robust to the media-OFFLOADED storage form:

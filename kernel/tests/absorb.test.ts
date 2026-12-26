@@ -555,3 +555,35 @@ test("kernel ships mediaOnly neutral; the media-scoped default is host policy", 
   assert.equal(defaultConfig(100000).absorb?.mediaOnly, undefined);
   assert.equal(DEFAULT_ABSORB_CONFIG.mediaOnly, undefined);
 });
+
+test("absorb rechecks exclusions and pairs only the intended occurrence", () => {
+  const messages = [toolCall("c1", "x"), bigResult("r1", "x"), toolCall("c2", "x", "grep"), smallResult("r2", "x", "grep")];
+  const state = stateWithRefs(messages);
+  const input = { messages, state, ref: state.messageRefs.byRaw.r2!, summary: "ok" };
+  const denied = applyAbsorb({ ...input, config: defaultConfig(200000, { absorb: absorbConfig({ excludeTools: ["gr*"] }) }) });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.state, state);
+  const accepted = applyAbsorb({ ...input, config: defaultConfig(200000, { absorb: absorbConfig() }) });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.state.absorbed![0]!.callMessageId, "c2");
+  assert.deepEqual(hideAbsorbedMessages(messages, accepted.state).map(m => m.id), ["c1", "r1"]);
+});
+
+test("missing result name still respects the paired call's exclusions", () => {
+  const messages = [toolCall("c", "a", "grep"), { ...bigResult("r", "a"), toolName: undefined }];
+  const state = stateWithRefs(messages);
+  const config = defaultConfig(200000, { absorb: absorbConfig({ excludeTools: ["gr*"] }) });
+  assert.equal(appendAbsorbPrompts(messages, state, config, 200000, countTokens).promptedCount, 0);
+  const denied = applyAbsorb({ messages, state, config, ref: state.messageRefs.byRaw.r!, summary: "ok" });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.state, state);
+});
+
+test("ambiguous call overlap cannot hide either call", () => {
+  const messages = [toolCall("c1", "x"), toolCall("c2", "x"), bigResult("r", "x")];
+  const state = stateWithRefs(messages);
+  const config = defaultConfig(200000, { absorb: absorbConfig() });
+  const denied = applyAbsorb({ messages, state, config, ref: state.messageRefs.byRaw.r!, summary: "ok" });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.state, state);
+});

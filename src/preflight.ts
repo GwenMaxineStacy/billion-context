@@ -67,7 +67,7 @@ import { configuredSummaryPlan, type ConfiguredSummaryPlan } from "./external-su
 import { preflightEmergencyDigestEnabled } from "./knobs.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
 import { isCodexClient } from "./codex-compact.js";
-import { describeExternalSummaryFailure, summaryLengthBudgetClause } from "./external-summary.js";
+import { describeExternalSummaryFailure, summaryLengthBudgetClause, type ExternalSummaryBatchResult } from "./external-summary.js";
 // #3635: the failure description moved to the leaf module next to its data
 // type; re-exported here for importers that historically reached it via preflight.
 export { describeExternalSummaryFailure };
@@ -75,6 +75,7 @@ import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { newExternalCallId } from "./external-summary-marker.js";
 import { wrapV1Internal } from "./v1internal.js";
 import { addSummaryReentryTokens } from "./server/session-meter.js";
+import { applicableInputTokens } from "./server/budget.js";
 
 // #247: proactive pre-forward compression. When the session's real context
 // (previous turn's upstream input_tokens) exceeds the current model's window
@@ -370,7 +371,11 @@ interface PreflightFailure {
 // unusable branch carries a diagnosis of what the body actually contained so
 // it is logged and surfaced in the fail-fast message instead of the generic
 // "summary too short".
-type SummaryOutcome = { summary: string; external?: boolean } | { unusable: string; transient?: boolean; deterministic?: boolean; external?: never };
+type SummaryOutcome = { summary: string; external?: boolean } | { unusable: string; transient?: boolean; deterministic?: boolean; poolQueueDrop?: boolean; external?: never };
+
+function droppedInSummaryQueue(batch: ExternalSummaryBatchResult): boolean {
+    return batch.status === "deadline" && batch.results.every((entry) => entry.attempts.length === 0);
+}
 
 // Persistence can replace the session state while a summary request is in flight.
 function foldTargetKey(block: Session["state"]["blocks"][number], state: Session["state"]): string {
@@ -1064,9 +1069,10 @@ async function summarizeRange(deps: PreflightDeps, content: string, startRef: st
         // Observability parity with the model-tool path (external-summary-compress
         // logs "[external-summary] completed" there): this path used to be fully
         // silent on success, which made executor attribution impossible from logs.
-        deps.log("info", `[external-summary] completed (preflight) 1/1 range(s); ${describeExternalSummaryFailure(batch)}`);
+        const detail = describeExternalSummaryFailure(batch);
+        deps.log("info", `[external-summary] completed (preflight) ${result?.status === "success" ? 1 : 0}/1 range(s); ${detail}`);
         return result?.status === "success" ? { summary: result.summary, external: true }
-            : { unusable: describeExternalSummaryFailure(batch), transient: false };
+            : { unusable: detail, transient: false, poolQueueDrop: droppedInSummaryQueue(batch) };
     }
     // #626: the session remembers upstreams that require stream:true, so the
     // extra 400 round-trip is paid at most once per session (persisted with
@@ -1679,7 +1685,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // for the whole loop — lastInputTokens mutates mid-loop and must not flip it.
     const baselineKnown = deps.unknownBaseline !== true;
     const countText = baselineKnown ? defaultCountTokens : (text: string): number => text.length;
-    let currentTokens = baselineKnown ? deps.session.stats.lastInputTokens : estimateCoreMessagesUpper(messages);
+    const inputBaseline = (): number => applicableInputTokens(deps.session.stats, deps.upstreamOrigin, deps.model);
+    let currentTokens = baselineKnown ? inputBaseline() : estimateCoreMessagesUpper(messages);
     let decisionTokens = 0;
     let finalUpper = baselineKnown ? 0 : estimateCoreMessagesUpper(messages);
     let startTokens = -1;
@@ -1783,7 +1790,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         ? (baselineKnown ? calibrateFoldMass(deps.entryTextEstimate) : estimateCoreMessagesUpper(messages) + wireOverhead) + imageReserve
         : (baselineKnown ? calibrateFoldMass(estimateCoreMessages(messages) + wireOverhead) : estimateCoreMessagesUpper(messages) + wireOverhead) + imageReserve;
     const entryLocal = Math.round(entryLocalRaw);
-    const entryTokens = Math.round(Math.max(baselineKnown ? deps.session.stats.lastInputTokens : 0, entryLocal));
+    const entryTokens = Math.round(Math.max(baselineKnown ? inputBaseline() : 0, entryLocal));
     const overshootRatio = limit > 0 && entryTokens > 0 ? entryTokens / limit : 1;
     const summaryBudget = Math.min(MAX_SUMMARY_CALLS_PER_PREFLIGHT * 2, Math.max(MAX_SUMMARY_CALLS_PER_PREFLIGHT, Math.ceil(MAX_SUMMARY_CALLS_PER_PREFLIGHT * overshootRatio)));
     const roundBudget = Math.min(MAX_PREFLIGHT_ROUNDS * 2, Math.max(MAX_PREFLIGHT_ROUNDS, Math.ceil(MAX_PREFLIGHT_ROUNDS * overshootRatio)));
@@ -2154,9 +2161,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // raw); a stale one from an earlier unfolded turn would pin
         // currentTokens at millions and burn rounds folding ranges the window
         // never needed.
-        const baselineFloor = messages.length > 0
-            ? ((deps.session.stats.lastInputTokensSource === "usage" || deps.session.stats.lastInputTokensSource === "overflow-arm") ? deps.session.stats.lastInputTokens : 0)
-            : deps.session.stats.lastInputTokens;
+        const source = deps.session.stats.lastInputTokensSource;
+        const baselineFloor = messages.length === 0 || source === "usage" || source === "overflow-arm" ? inputBaseline() : 0;
         refreshImages(turn.messages);
         const rawRoundText = estimateCoreMessages(turn.messages) + wireOverhead;
         // #1933 F1: same calibrated caliber as the gate's trigger/fit checks —
@@ -2725,10 +2731,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     });
                     const successful = assembled.filter((candidate) => candidate !== undefined).length;
                     deps.log("info", `[external-summary] completed (preflight) ${successful}/${nominations.length} range(s); calls=${workItems.length}; ${describeExternalSummaryFailure(batch)}`);
-                    if (batch.status === "deadline" && batch.results.every((entry) => entry.attempts.length === 0)) {
-                        poolQueueDrop = true;
-                        deps.log("warn", `[external-summary] the whole batch died in the shared pool queue before a single candidate dispatched (deadline, 0 attempts) — pool congestion; stopping this fold instead of queueing further rounds, the next turn retries (#2657 × #2678 fusion)`);
-                    }
+                    poolQueueDrop = droppedInSummaryQueue(batch);
                     for (let ni = 0; ni < nominations.length; ni++) {
                         const candidate = assembled[ni];
                         if (candidate === undefined) continue;
@@ -3470,6 +3473,10 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     }
                 }
                 if (summary === null) {
+                    if (outcome && "unusable" in outcome && outcome.poolQueueDrop) {
+                        poolQueueDrop = true;
+                        break;
+                    }
                     const unusableDetail = outcome && "unusable" in outcome ? outcome.unusable : "unknown";
                     if (outcome) lastUnusableDetail = unusableDetail;
                     // #2832: a deterministic empty (normal stop, zero text) is not
@@ -3508,6 +3515,12 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             }
             if (appliedThisRound >= maxFoldsPerRound) break;
             if (failure || budgetHit || coalescedRetryUncoalesced) break;
+        }
+        if (poolQueueDrop) {
+            const detail = "shared summary pool congestion: the last batch reached its deadline before any candidate dispatched (0 attempts). Stopping this fold until the next turn.";
+            deps.log("warn", `[external-summary] ${detail}`);
+            failure = { kind: "exhausted", deterministic: false, detail };
+            break;
         }
         if (appliedThisRound === 0) {
             if (summaryCalls >= summaryBudget) budgetHit = true;
@@ -3586,11 +3599,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 // verdict when nothing was lost to unusable draws or pool drops.
                 failure = { kind: "exhausted", deterministic: lastUnusableDetail === undefined && !poolQueueDrop, detail: `${relaxedExhaustedDetail}${skipNote}` };
             } else if (result.compressedRanges === 0) {
-                const cause = poolQueueDrop
-                    ? "the shared summary pool was saturated and no summary call was ever dispatched (scheduler congestion, not a chain failure; auto-fold retries next turn)"
-                    : skipReasons.length > 0
-                        ? skipReasons.slice(0, 3).join(" | ")
-                        : "each was below minCompressRange, had an unusable summary, or failed to apply";
+                const cause = skipReasons.length > 0
+                    ? skipReasons.slice(0, 3).join(" | ")
+                    : "each was below minCompressRange, had an unusable summary, or failed to apply";
                 // #3461: zero dispatches means the walk never touched the relay —
                 // the shortfall is structural unless the pool itself dropped work.
                 failure = { kind: "exhausted", deterministic: rangesTried === 0 && !poolQueueDrop && lastUnusableDetail === undefined, detail: rangesTried === 0

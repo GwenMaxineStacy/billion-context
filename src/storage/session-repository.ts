@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import {
-    createInitialState,
     refToIndex,
     type BlockStatus,
     type CompressionBlock,
@@ -15,6 +14,7 @@ import { log as loggerLog } from "../logger.js";
 import type { SqliteEngineName } from "./driver.js";
 import { StorageEngine } from "./engine.js";
 import { migrateV1ToV2 } from "./migrate-v2.js";
+import { isEmptyStateValue } from "./slim.js";
 
 type LogFn = (level: "info" | "warn" | "error", msg: string) => void;
 
@@ -188,18 +188,21 @@ export class SessionRepository {
             const ccrEntries = Object.entries(session.contentStore.byRef);
             for (const [ref, entry] of ccrEntries) {
                 const orig = session.contentStore.byHash?.[entry.hash];
+                if (typeof orig !== "string") throw new Error(`[storage-v2] missing CCR original for ${ref}`);
                 upsertCcr.push({
                     ref,
                     kind: entry.kind,
                     tokens: entry.tokens,
                     chars: entry.chars,
                     head: entry.head,
-                    content: typeof orig === "string" ? orig : entry.head,
+                    content: orig,
                     createdAt: now,
                 });
             }
+            const referenced = new Set(ccrEntries.map(([, entry]) => entry.hash));
             contentStoreMeta = {
                 byRef: session.contentStore.byRef,
+                orphanByHash: Object.fromEntries(Object.entries(session.contentStore.byHash).filter(([hash]) => !referenced.has(hash))),
             };
         }
 
@@ -215,6 +218,9 @@ export class SessionRepository {
             stats: session.stats,
             metadata: session.metadata,
             kstate: session.state,
+            ...(session.pluginSnapshot ? { pluginSnapshot: session.pluginSnapshot } : {}),
+            ...(session.lastMessagesFolded && !session.lastMessagesMediaSpilled && session.lastMessages?.length
+                ? { foldedTail: session.lastMessages } : {}),
             ...(Object.keys(orphanBlockContents).length > 0 ? { orphanBlocks: orphanBlockContents } : {}),
             ...(contentStoreMeta ? { contentStoreMeta } : {}),
             ...(session.lastMessagesFolded ? { lastMessagesFolded: true } : {}),
@@ -236,7 +242,12 @@ export class SessionRepository {
             },
             now,
             opKind: "save",
-            ...(upsertMessages !== undefined ? { upsertMessages, retireAfterRid: msgs.length } : {}),
+            ...(upsertMessages !== undefined ? { upsertMessages, snapshotMessages: true } : {}),
+            // Only replace domains owned by this snapshot. Keep lineage, extensions and unrelated domains.
+            clearStateDomains: [
+                "orphanBlocks", "legacyOrphans", "contentStoreMeta", "ccrEnvelope", "stateFields",
+                "lastMessagesFolded", "foldedTail", "pluginSnapshot", "tail",
+            ],
             upsertBlocks,
             replaceBlocks: true,
             upsertCcr,
@@ -257,29 +268,37 @@ export class SessionRepository {
         const domains = loaded.stateDomains;
         const rawKstate = (domains.kstate && typeof domains.kstate === "object"
             ? domains.kstate
-            : createInitialState()) as CompressionState;
+            : {}) as CompressionState;
 
         // Reconstruct any split v1 state_fields migrated into stateDomains.stateFields
         const stateFields =
             domains.stateFields && typeof domains.stateFields === "object"
                 ? (domains.stateFields as Record<string, unknown>)
                 : null;
-        const mergedInput: CompressionState = stateFields
-            ? ({ ...rawKstate, ...stateFields } as CompressionState)
-            : ({ ...rawKstate } as CompressionState);
+        const mergedInput = { ...rawKstate };
+        for (const [key, value] of Object.entries(stateFields ?? {})) {
+            const column = rawKstate[key as keyof CompressionState];
+            if (column === undefined || isEmptyStateValue(column)) Object.assign(mergedInput, { [key]: value });
+        }
+        mergedInput.nextBlockId = loaded.header.nextBlockId;
+        mergedInput.nextRunId = loaded.header.nextRunId;
+        mergedInput.nextRuleId = loaded.header.nextRuleId;
 
         // Rebuild blocks from relational session_blocks when kstate.blocks is absent/empty
         const blockContents = new Map<string, BlockContent>();
         const hydratedBlocks: CompressionBlock[] = [];
+        const order = new Map<string, number>();
         for (const blk of loaded.blocks) {
             if (blk.detail) {
                 try {
                     const det = JSON.parse(blk.detail) as {
+                        ord?: number;
                         block?: CompressionBlock;
                         payload?: CompressionBlock;
                         content?: BlockContent;
                         one?: string;
                     };
+                    if (typeof det.ord === "number") order.set(blk.blockId, det.ord);
                     if (det.block) hydratedBlocks.push(det.block);
                     else if (det.payload) hydratedBlocks.push(det.payload);
                     if (det.content) {
@@ -299,7 +318,7 @@ export class SessionRepository {
         // persist a `blocks` array (e.g. legacy migrated rows); an explicit empty
         // `kstate.blocks: []` (post-compaction reset) must never be resurrected.
         if (!Array.isArray(mergedInput.blocks) && hydratedBlocks.length > 0) {
-            mergedInput.blocks = hydratedBlocks;
+            mergedInput.blocks = hydratedBlocks.sort((a, b) => (order.get(a.blockId) ?? 0) - (order.get(b.blockId) ?? 0));
         }
 
         // Rebuild messageRefs + deadRefs from session_refs if present
@@ -309,7 +328,7 @@ export class SessionRepository {
             const deadRefs: string[] = [];
             for (const r of loaded.refs) {
                 byRaw[r.rawId] = r.ref;
-                byRef[r.ref] = r.rawId;
+                if (r.ref !== "BLOCKED" && r.rawId !== "bili:ref-floor" && byRef[r.ref] === undefined) byRef[r.ref] = r.rawId;
                 if (r.deadAt !== null) deadRefs.push(r.ref);
             }
             if (!mergedInput.messageRefs || Object.keys(mergedInput.messageRefs.byRaw ?? {}).length === 0) {
@@ -332,28 +351,36 @@ export class SessionRepository {
 
         const state = mergeState(mergedInput);
 
-        // Hydrate lastMessages from session_messages CAS blobs
-        const lastMessages: CoreMessage[] = [];
+        // The v1 message table is an intern pool, not a serialized tail.
+        const tail = domains.tail as { tailSeqs?: number[] | null; pluginSnapshotSeqs?: number[] | null } | undefined;
+        const stamps = domains.messageTimestamps as Record<number, number> | undefined;
+        const messages = new Map<number, CoreMessage>();
         for (const m of loaded.messages) {
-            if (m.body.length === 0) continue;
-            try {
-                const parsed = JSON.parse(m.body.toString("utf8")) as CoreMessage;
-                if (parsed && typeof parsed === "object" && typeof parsed.id === "string") {
-                    lastMessages.push(parsed);
-                }
-            } catch {
-                /* skip non-CoreMessage row */
-            }
+            const parsed = JSON.parse(m.body.toString("utf8")) as CoreMessage;
+            if (typeof parsed.id !== "string") parsed.id = m.msgid;
+            if (stamps?.[m.rid] !== undefined) parsed.ts = stamps[m.rid];
+            messages.set(m.rid, parsed);
         }
+        const resolve = (ids: number[]) => ids.map(rid => {
+            const message = messages.get(rid);
+            if (!message) throw new Error(`[storage-v2] missing message ${sessionId}/${rid}`);
+            return message;
+        });
+        const lastMessages = tail && "tailSeqs" in tail
+            ? (tail.tailSeqs ? resolve(tail.tailSeqs) : undefined)
+            : (domains.foldedTail as CoreMessage[] | undefined) ?? (messages.size ? [...messages.values()] : undefined);
+        const pluginSnapshot = tail?.pluginSnapshotSeqs
+            ? resolve(tail.pluginSnapshotSeqs)
+            : domains.pluginSnapshot as CoreMessage[] | undefined;
 
         // Hydrate contentStore (CCR)
         let contentStore: MessageContentStore | undefined;
-        if (loaded.ccr.length > 0) {
+        if (loaded.ccr.length > 0 || domains.contentStoreMeta) {
             const metaCcr = domains.contentStoreMeta as
-                | { byRef?: MessageContentStore["byRef"] }
+                | { byRef?: MessageContentStore["byRef"]; orphanByHash?: Record<string, string> }
                 | undefined;
             const byRef: MessageContentStore["byRef"] = metaCcr?.byRef ? { ...metaCcr.byRef } : {};
-            const byHash: Record<string, string> = {};
+            const byHash: Record<string, string> = { ...metaCcr?.orphanByHash };
             for (const c of loaded.ccr) {
                 const existingEntry = byRef[c.ref];
                 const hash = existingEntry?.hash ?? c.contentHash.toString("hex");
@@ -407,7 +434,10 @@ export class SessionRepository {
             createdAt: loaded.header.createdAt,
             lastSeen: loaded.header.updatedAt,
             blockContents,
-            ...(lastMessages.length > 0 ? { lastMessages } : {}),
+            restored: true,
+            ccrReconcilePending: true,
+            ...(lastMessages ? { lastMessages } : {}),
+            ...(pluginSnapshot ? { pluginSnapshot } : {}),
             ...(domains.lastMessagesFolded === true ? { lastMessagesFolded: true } : {}),
             ...(contentStore ? { contentStore } : {}),
             inFlight: 0,

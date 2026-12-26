@@ -124,6 +124,7 @@ export {
   deactivateBlock,
   buildRestoredContentPreview,
   collectBlockContent,
+  matchesBlockContent,
   markBlockRestoredInline,
 } from "./decompress.js";
 export type {

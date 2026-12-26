@@ -1,3 +1,4 @@
+import { appendMediaRefsSection, parseMediaRefsSection } from "../src/media-refs.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
@@ -279,4 +280,17 @@ test("a compress range consuming a retired block is rejected; restoring unblocks
   });
   assert.equal(unblocked.result.errors.length, 0, `restored block is consumable again: ${unblocked.result.errors.join("; ")}`);
   assert.equal(unblocked.result.blocksCreated, 2, "both ranges fold once the block is restored");
+});
+
+test("rewrite carries durable media handles and counts the final bytes", () => {
+  const [state] = foldHead();
+  const b = state.blocks[0]!;
+  const old = b.summary = appendMediaRefsSection("old", ["file-api-abc123"]);
+  const next = appendMediaRefsSection("new", ["file-api-abc123"]);
+  assert.deepEqual(rewriteBlockSummary(state, "b1", "new"), { ok: true, blockId: "b1", prevChars: old.length, newChars: next.length });
+  assert.equal(b.previousSummary, old);
+  assert.equal(b.summary, next);
+  assert.deepEqual(parseMediaRefsSection(b.summary), ["file-api-abc123"]);
+  assert.equal(rewriteBlockSummary(state, "b1", "new").ok, false);
+  assert.equal(b.previousSummary, old);
 });

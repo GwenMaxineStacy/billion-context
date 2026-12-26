@@ -30,6 +30,7 @@ import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
 import {
   adjustBoundariesForToolPairs,
   buildToolPairExtremes,
+  ToolExchanges,
 } from "./tool-pairs.js";
 import type {
   CompressionState,
@@ -395,14 +396,15 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       // #5337 option A: pair map shared across units; the DROP side becomes a
       // Set so membership stays O(1) — the previous .includes() inside .some()
       // made this branch quadratic in unit width.
-      const pairByCallId = shared?.pairByCallId ?? buildPairMap(input.messages);
+      const exchanges = shared?.exchanges ?? new ToolExchanges(input.messages);
+      const pairByCallId = shared?.pairByCallId ?? buildPairMap(input.messages, exchanges);
       const keptIds = filteredIds.slice(0, firstProtectedIdx);
       const droppedIds = filteredIds.slice(firstProtectedIdx);
       const droppedSet = new Set(droppedIds);
       const strandsPair = keptIds.some((id) => {
         const m = msgById(id);
         if (!m || (m.contentType !== "tool-call" && m.contentType !== "tool-result")) return false;
-        const pair = pairByCallId.get(m.toolCallId ?? m.id);
+        const pair = pairByCallId.get(exchanges.key(m));
         return (
           !!pair &&
           pair.some(
@@ -916,19 +918,20 @@ export interface ProjectionShared {
   byId: Map<string, number>;
   /** Host checkpoint carriers (#335/#2663) — the plain-range scan result. */
   liveCarrierIds: Set<string>;
-  /** Failed-compress exchange toolCallIds (#4289). */
+  /** Failed-compress exchange keys (#4289). */
   failedCompressCallIds: Set<string>;
+  exchanges: ToolExchanges;
   /** Latest-only protection sets (protectedLatestTools). */
   latestProtected: LatestProtected;
-  /** Aged compress-exchange toolCallIds (#4348 fold exemption lift). */
+  /** Aged compress-exchange keys (#4348 fold exemption lift). */
   agedCompressCallIds: Set<string>;
   /** latest.callIds plus the full-history protected-tool scan — the exact
    *  base set filterProtectedToolMessages builds without sharing. Callers
    *  must COPY it (per-unit passes add removed ids' toolCallIds). Immutable. */
   baseProtectedCallIds: Set<string>;
-  /** tool-call/tool-result pairing keyed by toolCallId ?? id. */
+  /** tool-call/tool-result pairing keyed by exchange. */
   pairByCallId: Map<string, [string, string]>;
-  /** Per-toolCallId [lowest, highest] positions over the whole array —
+  /** Per-exchange [lowest, highest] positions over the whole array —
    *  #5751 id-exact boundary widening. Rebuilding it per unit is the #5337
    *  quadratic class (U units x O(n)) — hence shared. Immutable. */
   toolPairExtremes: Map<string, [number, number]>;
@@ -955,18 +958,19 @@ export function buildProjectionShared(
     if (isLiveCheckpointCarrier(message, state)) liveCarrierIds.add(message.id);
   }
   const failedCompressCallIds = collectFailedCompressCallIds(messages, config);
+  const exchanges = failedCompressCallIds.exchanges;
   const latestProtected = collectLatestProtected(messages, config);
-  const agedCompressCallIds = collectAgedCompressCallIds(messages, config);
+  const agedCompressCallIds = collectAgedCompressCallIds(messages, config, undefined, exchanges);
   const baseProtectedCallIds = new Set<string>(latestProtected.callIds);
   const isExemptFold = (msg: CoreMessage): boolean =>
-    !!msg.toolCallId && agedCompressCallIds.has(msg.toolCallId);
+    !!msg.toolCallId && agedCompressCallIds.has(exchanges.key(msg)) && !config.isMessageProtected?.(msg);
   for (const msg of messages) {
     if (
       isMessageProtected(msg, config, failedCompressCallIds) &&
       msg.toolCallId &&
       !isExemptFold(msg)
     ) {
-      baseProtectedCallIds.add(msg.toolCallId);
+      baseProtectedCallIds.add(exchanges.key(msg));
     }
   }
   const byId = buildIndexByMessageId(messages);
@@ -974,13 +978,14 @@ export function buildProjectionShared(
     byId,
     liveCarrierIds,
     failedCompressCallIds,
+    exchanges,
     latestProtected,
     agedCompressCallIds,
     baseProtectedCallIds,
-    pairByCallId: buildPairMap(messages),
-    toolPairExtremes: buildToolPairExtremes(messages),
+    pairByCallId: buildPairMap(messages, exchanges),
+    toolPairExtremes: buildToolPairExtremes(messages, exchanges),
     anchorMessage: lastUserAnchor(messages, coveredMessageIds(state), config),
-    integrityPre: buildIntegrityPre(messages),
+    integrityPre: buildIntegrityPre(messages, exchanges),
     blockSpans: buildBlockIndexSpans(state, byId),
   };
 }
@@ -1019,11 +1024,11 @@ function buildBlockIndexSpans(
 /** tool-call/tool-result pairing map over a whole message array (a side may
  *  be empty until its half shows up). Mirrors the inline map the #3953
  *  truncation check used to rebuild per unit. */
-function buildPairMap(messages: CoreMessage[]): Map<string, [string, string]> {
+function buildPairMap(messages: CoreMessage[], exchanges: ToolExchanges): Map<string, [string, string]> {
   const pairByCallId = new Map<string, [string, string]>();
   for (const m of messages) {
     if (m.contentType === "tool-call" || m.contentType === "tool-result") {
-      const key = m.toolCallId ?? m.id;
+      const key = exchanges.key(m);
       const pair = pairByCallId.get(key) ?? ["", ""];
       if (m.contentType === "tool-call") pair[0] = m.id;
       else pair[1] = m.id;
@@ -1057,14 +1062,15 @@ function applyPairBoundaryAdjustments(
   if (resolved.boundaryKind === "block") {
     return resolved.messageIds;
   }
+  const exchanges = shared?.exchanges ?? new ToolExchanges(messages);
   const foldableCompressCallIds = new Set<string>();
   if (config) {
     const failed =
       shared?.failedCompressCallIds ??
-      collectFailedCompressCallIds(messages, config);
+      collectFailedCompressCallIds(messages, config, exchanges);
     const aged =
       shared?.agedCompressCallIds ??
-      collectAgedCompressCallIds(messages, config);
+      collectAgedCompressCallIds(messages, config, undefined, exchanges);
     for (const id of failed) foldableCompressCallIds.add(id);
     for (const id of aged) foldableCompressCallIds.add(id);
   }
@@ -1072,6 +1078,7 @@ function applyPairBoundaryAdjustments(
     ? {
         isCompressTool: config.isCompressTool,
         foldableCompressCallIds,
+        exchanges,
       }
     : undefined;
   // Compose tool-pair and reasoning-pair boundary adjustments to a fixpoint
@@ -1272,9 +1279,10 @@ function filterProtectedToolMessages(
   // pre-sharing implementation). `baseProtectedCallIds` already unions
   // latest.callIds with the full-history protection scan; callers copy it
   // because the per-unit passes below may add to it.
+  const exchanges = shared?.exchanges ?? new ToolExchanges(messages);
   const failedCompressCallIds =
     shared?.failedCompressCallIds ??
-    collectFailedCompressCallIds(messages, config);
+    collectFailedCompressCallIds(messages, config, exchanges);
   const protectedCallIds = new Set<string>(shared?.baseProtectedCallIds ?? []);
   const removedIds = new Set<string>();
   const latest =
@@ -1287,9 +1295,9 @@ function filterProtectedToolMessages(
   // hard-protection hook would otherwise pin mcp__bili__compress forever;
   // host patterns for all other tools are unaffected.
   const agedCompressCallIds =
-    shared?.agedCompressCallIds ?? collectAgedCompressCallIds(messages, config);
+    shared?.agedCompressCallIds ?? collectAgedCompressCallIds(messages, config, undefined, exchanges);
   const isExemptFold = (msg: CoreMessage): boolean =>
-    !!msg.toolCallId && agedCompressCallIds.has(msg.toolCallId);
+    !!msg.toolCallId && agedCompressCallIds.has(exchanges.key(msg)) && !config.isMessageProtected?.(msg);
   if (!shared) {
     for (const id of latest.callIds) protectedCallIds.add(id);
     for (const msg of messages) {
@@ -1298,7 +1306,7 @@ function filterProtectedToolMessages(
         msg.toolCallId &&
         !isExemptFold(msg)
       ) {
-        protectedCallIds.add(msg.toolCallId);
+        protectedCallIds.add(exchanges.key(msg));
       }
     }
   }
@@ -1322,7 +1330,7 @@ function filterProtectedToolMessages(
       isMessageLatestProtected(msg, latest)
     ) {
       removedIds.add(id);
-      if (msg.toolCallId) protectedCallIds.add(msg.toolCallId);
+      if (msg.toolCallId) protectedCallIds.add(exchanges.key(msg));
     }
   }
 
@@ -1333,7 +1341,7 @@ function filterProtectedToolMessages(
     if (
       msg.contentType === "tool-result" &&
       msg.toolCallId &&
-      protectedCallIds.has(msg.toolCallId)
+      protectedCallIds.has(exchanges.key(msg))
     ) {
       removedIds.add(id);
     }

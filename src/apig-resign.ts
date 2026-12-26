@@ -363,6 +363,20 @@ const PENDING_NS = "resign-pending";
 const PENDING_KEY = "pending";
 
 let pendingCache: Record<string, ResignPendingEntry> | null = null;
+// A removed import leaves its legacy version in the same atomic KV write.
+// Array values are ignored by legacy pending-map readers. Retain versions
+// only for the legacy file's schemes, never for ordinary KV-only records.
+type LegacyVersion = [lastSeen: string, count: number];
+const legacyVersions = new Map<string, LegacyVersion>();
+
+function pendingDocument(live: Record<string, ResignPendingEntry>): Record<string, ResignPendingEntry | LegacyVersion> {
+    const doc: Record<string, ResignPendingEntry | LegacyVersion> = { ...live };
+    for (const [key, version] of legacyVersions) {
+        if (!Object.hasOwn(live, key)) doc[key] = version;
+    }
+    return doc;
+}
+
 let pendingWarned = false;
 // RMW serialization: refusals are rare, but two back-to-back ones must not
 // lose an increment against each other (the sync file discipline serialized
@@ -385,7 +399,8 @@ function persistPendingNow(map: Record<string, ResignPendingEntry>): void {
         writePendingRefusals(map);
         return;
     }
-    pendingChain = pendingChain.then(() => store.setKvAsync(PENDING_NS, PENDING_KEY, map)).catch((err) => {
+    const doc = pendingDocument(map);
+    pendingChain = pendingChain.then(() => store.setKvAsync(PENDING_NS, PENDING_KEY, doc)).catch((err) => {
         pendingWarnOnce("persist", err);
         // demote: everything after this ride's the legacy file again
         pendingHydrated = false;
@@ -424,11 +439,12 @@ function parsePendingDoc(value: unknown): Record<string, ResignPendingEntry> | n
     return out;
 }
 
-async function fetchPendingFromStore(): Promise<Record<string, ResignPendingEntry> | null> {
+async function fetchPendingFromStore(): Promise<Record<string, unknown> | null> {
     const store = kvStore();
     if (!store) return null;
     try {
-        return parsePendingDoc(await store.getKvAsync(PENDING_NS, PENDING_KEY));
+        const doc = await store.getKvAsync(PENDING_NS, PENDING_KEY);
+        return doc && typeof doc === "object" && !Array.isArray(doc) ? doc as Record<string, unknown> : null;
     } catch {
         return null;
     }
@@ -544,23 +560,43 @@ export async function hydrateResignPending(): Promise<void> {
     if (pendingHydrated || !store) return;
     let merged: Record<string, ResignPendingEntry> | null = null;
     try {
-        const kvRows = await fetchPendingFromStore();
+        const doc = await fetchPendingFromStore();
+        const kvRows = parsePendingDoc(doc);
         const fileMap = readPendingRefusalsRaw();
         merged = {};
+        legacyVersions.clear();
+        // A sibling can temporarily remove or replace the file. Keep earlier
+        // deletions across unrelated KV writes even during that interval.
+        for (const [key, value] of Object.entries(doc ?? {})) {
+            if (Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && Number.isFinite(value[1])) {
+                legacyVersions.set(key, [value[0], value[1]]);
+            }
+        }
+        let imported = 0;
         for (const [k, v] of Object.entries(kvRows ?? {})) merged[k] = v;
         for (const [k, f] of Object.entries(fileMap)) {
+            const cleared = legacyVersions.get(k);
+            if (cleared && (f.lastSeen < cleared[0] || (f.lastSeen === cleared[0] && f.count <= cleared[1]))) continue;
+            legacyVersions.set(k, [f.lastSeen, f.count]);
             const c = merged[k];
             // fresher lastSeen wins per scheme (tie → higher count); mirrors
             // the whole-map merge discipline the file write used to enforce.
-            if (!c || f.lastSeen > c.lastSeen || (f.lastSeen === c.lastSeen && f.count >= c.count)) merged[k] = f;
+            if (!c || f.lastSeen > c.lastSeen || (f.lastSeen === c.lastSeen && f.count > c.count)) {
+                merged[k] = f;
+                imported++;
+            }
+        }
+        // Prefer schemes still in the file when bounding stale delete records.
+        for (const key of legacyVersions.keys()) {
+            if (legacyVersions.size <= RESIGN_PENDING_MAX_ENTRIES) break;
+            if (!Object.hasOwn(fileMap, key)) legacyVersions.delete(key);
         }
         // one-time migration, per-entry like the sibling modules: any file scheme
         // missing from the kv row travels up — a late file row must not be
         // stranded just because the row already holds other schemes (#5757 review).
-        const missingFile = Object.keys(fileMap).filter((k) => !(k in (kvRows ?? {})));
-        if (missingFile.length > 0) {
-            await store.setKvAsync(PENDING_NS, PENDING_KEY, merged);
-            loggerLog("info", `[resign] imported ${missingFile.length} pending-refusal entr(y/ies) from the legacy JSON file into unified storage (kv_store namespace "${PENDING_NS}")`);
+        if (imported > 0) {
+            await store.setKvAsync(PENDING_NS, PENDING_KEY, pendingDocument(merged));
+            loggerLog("info", `[resign] imported ${imported} pending-refusal entr(y/ies) from the legacy JSON file into unified storage (kv_store namespace "${PENDING_NS}")`);
         }
     } catch (err) {
         pendingWarnOnce("hydrate", err);
@@ -572,6 +608,7 @@ export async function hydrateResignPending(): Promise<void> {
 /** Test seam: drop caches so the next hydrate re-reads the volume. */
 export function _resetResignPendingForTest(): void {
     pendingCache = null;
+    legacyVersions.clear();
     pendingHydrated = false;
     pendingWarned = false;
     pendingChain = Promise.resolve();

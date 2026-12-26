@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { unwrapCommandcodeBody, rewrapCommandcodeBody } from "../src/commandcode-wire.ts";
+import { dropCompatFieldsJson } from "../src/compat-drop.ts";
+import { applyOutputSteeringJson } from "../src/output-steering.ts";
 
 function envelope(overrides: Record<string, unknown> = {}): Record<string, unknown> {
     return {
@@ -169,6 +171,38 @@ test("rewrap: present-but-empty system slot is preserved as empty string", () =>
     assert.ok(unwrapped);
     const back = rewrapCommandcodeBody(unwrapped.body, unwrapped.meta) as any;
     assert.equal(back.params.system, "");
+});
+
+test("rewrap: explicit flat drops survive rebuild without poisoning retry fallbacks", () => {
+    const unwrapped = unwrapCommandcodeBody(envelope({
+        max_tokens: 77, temperature: 0.25, top_p: 0.9, reasoning: { effort: "high", summary: "auto" },
+    }));
+    assert.ok(unwrapped);
+    const { meta, body } = unwrapped;
+    const paths = ["temperature", "max_tokens", "top_p", "reasoning.summary"];
+    const flat = structuredClone(body);
+    assert.equal(dropCompatFieldsJson(flat, paths), 4);
+    for (const request of [flat, { model: flat.model, messages: flat.messages }]) {
+        const params = rewrapCommandcodeBody(request, meta, paths).params as Record<string, unknown>;
+        for (const k of ["temperature", "max_tokens", "top_p"]) assert.ok(!Object.hasOwn(params, k), k);
+        assert.deepEqual(params.reasoning, { effort: "high" });
+    }
+    assert.deepEqual(meta.extraParams.reasoning, { effort: "high", summary: "auto" });
+    assert.equal((rewrapCommandcodeBody(body, meta).params as Record<string, unknown>).top_p, 0.9);
+});
+
+test("rewrap: mechanical continuations retain the flat effort downgrade", () => {
+    const unwrapped = unwrapCommandcodeBody(envelope({ reasoning_effort: "high" }));
+    assert.ok(unwrapped);
+    const { body, meta } = unwrapped;
+    body.messages = [
+        { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "f", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c", content: "ok" },
+    ];
+    assert.deepEqual(applyOutputSteeringJson(body, "openai", { enabled: true, verbosityLevel: 0, effortRouting: true }), ["effort:low"]);
+    assert.equal(body.reasoning_effort, "low");
+    assert.equal((rewrapCommandcodeBody(body, meta).params as Record<string, unknown>).reasoning_effort, "low");
+    assert.equal(meta.extraParams.reasoning_effort, "high");
 });
 
 test("rewrap: max_tokens/temperature fall back to meta when stripped from flat body", () => {

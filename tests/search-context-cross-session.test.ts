@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.js";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
@@ -184,16 +185,20 @@ test("#841 resident historical session served from memory without disk", () => {
     assert.ok(out.includes("bili export pfa-resident [--full]"));
 });
 
-test("#841 cold-loaded historical session: read-only, file untouched, no save scheduled", async () => {
+for (const mode of ["sqlite", "full"]) test(`#841 cold-loaded historical session (${mode}): read-only, no save scheduled`, async () => {
     _resetSessionsForTest();
     const dir = mkdtempSync(path.join(tmpdir(), "bili-xsearch-"));
+    const original = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = mode;
+    let db: SqliteDatabase | undefined;
+    let writer: SessionStore | undefined, reader: SessionStore | undefined;
     try {
-        const writer = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+        writer = new SessionStore({ dir, enabled: true, debounceMs: 0 });
         const old = makeSession("pfa-old");
         compressInto(old);
         await writer.writeNow(old);
 
-        const reader = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+        reader = new SessionStore({ dir, enabled: true, debounceMs: 0 });
         await reader.boot();
         _setStoreForTest(reader);
 
@@ -203,7 +208,11 @@ test("#841 cold-loaded historical session: read-only, file untouched, no save sc
             // level next to the protocol dirs — only descend into directories.
             if (!d.startsWith(".") && statSync(path.join(dir, d)).isDirectory()) for (const f of readdirSync(path.join(dir, d))) allFiles.push(path.join(dir, d, f));
         }
-        assert.ok(allFiles.length > 0, "session file must exist");
+        if (mode === "full") assert.ok(allFiles.length > 0, "dual write must include a session file");
+        db = openSqliteDatabase(path.join(dir, "index.db"), undefined, { readOnly: true }).db;
+        assert.ok(db.prepare("SELECT 1 FROM sessions WHERE session_id=?").get(old.id), "session must be on disk");
+        const version = db.prepare("PRAGMA data_version");
+        const previous = version.get();
         const before = allFiles.map((f) => readFileSync(f, "utf8"));
 
         const cur = makeSession("pfa-new");
@@ -215,10 +224,16 @@ test("#841 cold-loaded historical session: read-only, file untouched, no save sc
         assert.ok(out.includes("decompress acts on the current session only"));
 
         assert.deepEqual(allFiles.map((f) => readFileSync(f, "utf8")), before, "target session file must be byte-identical after search");
+        assert.deepEqual(version.get(), previous, "search must not commit a write to the historical database");
         assert.equal(reader.hasPending("pfa-old"), false, "read-only search must not schedule a save");
     } finally {
+        db?.close();
+        if (original === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = original;
         _setStoreForTest(new SessionStore({ enabled: false }));
         _resetSessionsForTest();
+        await reader?.closeQuietlyAsync();
+        await writer?.closeQuietlyAsync();
         rmrf(dir);
     }
 });

@@ -25,6 +25,8 @@ import {
     egressBlockAppend,
     egressBlockView,
     egressBlockReplay,
+    buildEgressBlockSnapshots,
+    rebuildEgressKstateOverlay,
     egressPointFork,
     diffBlockSet,
     EgressBlockCorruptError,
@@ -32,6 +34,7 @@ import {
     type EgressBlockSnapshot,
 } from "../src/storage/egress-block.ts";
 import { egressAppendTurn, egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
+import { createInitialState, type CompressionBlock } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-block-hermetic-"));
@@ -69,6 +72,43 @@ const snap = (over: Partial<EgressBlockSnapshot> = {}): EgressBlockSnapshot => (
     one: JSON.stringify({ text: "one-line summary", count: 3 }),
     full: JSON.stringify({ text: "full block content", count: 5 }),
     ...over,
+});
+
+test("egress preserves retired and rewritten blocks, then records the actual removal of optional fields", () => {
+    const H = open();
+    try {
+        const state = createInitialState();
+        const block: CompressionBlock = {
+            blockId: "b5", runId: "r3", tier: 1, summary: "revised", directMessageIds: ["m"], effectiveMessageIds: ["m"],
+            directBlockIds: [], compressedTokens: 90, survivedCount: 6, createdAt: 1, active: true,
+            generation: "old", retired: true, previousSummary: "original", rewrittenAt: 2,
+            startSeq: 23, endSeq: 23, startRef: "m00023", endRef: "m00023",
+        };
+        state.blocks.push(block);
+        const ledger = { state, blockContents: new Map([["b5", { one: null, full: { text: "raw", count: 1 } }]]) };
+        const first = buildEgressBlockSnapshots(ledger, []);
+        egressBlockAppend(H.db, "sess", diffBlockSet(new Map(), first), null, 10);
+        const read = () => (rebuildEgressKstateOverlay(egressBlockReplay(H.db, "sess", 10), []).blocks as CompressionBlock[])[0]!;
+        assert.deepEqual({ ...read(), topic: undefined }, { ...block, topic: undefined });
+        assert.deepEqual(diffBlockSet(egressBlockView(H.db, "sess"), first), []);
+        delete block.retired;
+        delete block.previousSummary;
+        delete block.rewrittenAt;
+        const changes = diffBlockSet(first, buildEgressBlockSnapshots(ledger, []));
+        assert.deepEqual(changes.map(c => c.type), ["U"]);
+        egressBlockAppend(H.db, "sess", changes, null, 11);
+        assert.deepEqual({ ...read(), topic: undefined }, { ...block, topic: undefined });
+    } finally {
+        close(H);
+    }
+});
+
+test("empty legacy generations rebuild as young and do not create a spurious fork update", () => {
+    const old = new Map([["b1", snap({ generation: null })]]);
+    const rebuilt = rebuildEgressKstateOverlay({ blocks: old, kstate: null }, []);
+    assert.equal((rebuilt.blocks as CompressionBlock[])[0]!.generation, "young");
+    assert.deepEqual(diffBlockSet(old, new Map([["b1", snap({ generation: "young" })]])), []);
+    assert.equal(diffBlockSet(old, new Map([["b1", snap({ generation: "old" })]]))[0]?.type, "U");
 });
 
 test("replay determinism: I/U op sequence → same block set", () => {

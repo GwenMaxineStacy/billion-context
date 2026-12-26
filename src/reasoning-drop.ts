@@ -87,51 +87,35 @@ export function dropCompressReasoningIds(messages: BiliMessage[], cfg?: Compress
                 resultAt.set(m.toolCallId, i);
             }
         }
-        // Contiguous reasoning run ending at k-1: the assistant text cores a
-        // turn emits between its reasoning and its closing core (openai wire
-        // order reasoning → text → tool_calls) are stepped over first; any
-        // other core (tool result, user text, another tool call) ends the turn.
-        // null when there is no such run.
-        const runBefore = (i: number): number[] | null => {
-            let k = i;
-            while (k > 0 && messages[k - 1]!.contentType === "text" && messages[k - 1]!.role === "assistant") k--;
-            if (k === 0 || messages[k - 1]!.contentType !== "reasoning") return null;
-            const idx: number[] = [];
-            let j = k - 1;
-            while (j >= 0 && messages[j]!.contentType === "reasoning") { idx.push(j); j--; }
-            return idx;
-        };
-        const harvest = (i: number): void => {
-            const idx = runBefore(i);
-            if (idx === null) return;
+        // Decide once per reasoning run. Text can precede a tool call in the
+        // same assistant turn, and parallel calls must all have closed.
+        for (let i = 0; i <= last;) {
+            if (messages[i]!.contentType !== "reasoning") { i++; continue; }
+            const start = i;
             let total = 0;
-            for (const k of idx) total += (messages[k]!.text ?? "").length;
-            if (total > threshold) for (const k of idx) ids.add(messages[k]!.id);
-        };
-        for (let i = 0; i <= last; i++) {
-            const m = messages[i]!;
-            if (m.contentType !== "tool-call" || typeof m.toolName !== "string" || !isMcpBiliCompress(m.toolName)) continue;
-            const ri = typeof m.toolCallId === "string" ? resultAt.get(m.toolCallId) : undefined;
-            if (ri === undefined || ri <= i || ri >= last) continue;
-            harvest(i);
-        }
-        // (#7144 follow-up) tail scope: any closed round, not only compress turns.
-        // A tool call closes when its result arrived with at least one
-        // message after it; an assistant text turn (a run's successor is
-        // always model output) closes when it is no longer the last message.
-        if (tail) {
-            for (let i = 0; i <= last; i++) {
-                const m = messages[i]!;
-                if (m.contentType === "tool-call") {
-                    const ri = typeof m.toolCallId === "string" ? resultAt.get(m.toolCallId) : undefined;
-                    if (ri === undefined || ri <= i || ri >= last) continue;
-                } else if (m.contentType === "text") {
-                    if (i >= last) continue;
-                } else {
-                    continue;
-                }
-                harvest(i);
+            while (messages[i]?.contentType === "reasoning") {
+                total += (messages[i]!.text ?? "").length;
+                i++;
             }
+            const end = i;
+            let selected = tail;
+            let closed = true;
+            let sawCall = false;
+            while (i <= last) {
+                const m = messages[i]!;
+                if (m.role !== "assistant") break;
+                if (m.contentType === "tool-call") {
+                    if (!sawCall && typeof m.toolName === "string" && isMcpBiliCompress(m.toolName)) selected = true;
+                    sawCall = true;
+                    const ri = typeof m.toolCallId === "string" ? resultAt.get(m.toolCallId) : undefined;
+                    if (ri === undefined || ri <= i || ri >= last) closed = false;
+                } else if (m.contentType !== "text") {
+                    break;
+                }
+                i++;
+            }
+            if (!selected || !closed || i === end || i > last || total <= threshold) continue;
+            for (let k = start; k < end; k++) ids.add(messages[k]!.id);
         }
     } catch {
         // fail-safe: report nothing to drop rather than corrupt the view

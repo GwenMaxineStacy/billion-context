@@ -10,6 +10,7 @@
 import { performance } from "node:perf_hooks";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import {
@@ -32,7 +33,6 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema, STORAGE_PRAGMAS } from "../src/storage/schema.ts";
 import { egressReplay, egressStateAppend, egressStateRead } from "../src/storage/egress-state.ts";
 import { loadNativeCore, nativeCoreStatus } from "../src/native/loader.ts";
-import { NativeSessionEngine, fastCountTokensCjk } from "../src/native/session-arena.ts";
 
 const args = new Set(process.argv.slice(2));
 const saveIdx = process.argv.indexOf("--save");
@@ -169,6 +169,24 @@ function seedLongSessionState(histCount, blockCount) {
     return state;
 }
 
+// Keep the optional measurements limited to operations exposed by ABI v2.
+export function measureTokenAndNativeStages(cjk, body) {
+    const tokenizeCjkMs = benchSync(15, () => defaultCountTokens(cjk));
+    const native = loadNativeCore();
+    if (!native) return { tokenizeCjkMs, rustMetrics: null };
+
+    const bytes = Buffer.from(body);
+    const next = Buffer.concat([bytes, Buffer.from("\n")]);
+    return {
+        tokenizeCjkMs,
+        rustMetrics: {
+            nativeLoaded: true,
+            w2_sha256_hex_ms: benchSync(11, () => native.sha256Hex(bytes)),
+            w2_byte_lcp_ms: benchSync(11, () => native.byteLcpLen(bytes, next)),
+        },
+    };
+}
+
 async function run() {
     // Isolate from host config files so sandbox runs stay hermetic.
     const cfgDir = mkdtempSync(join(tmpdir(), "bili-bench-cfg-"));
@@ -208,7 +226,7 @@ async function run() {
     const w2ParseMs = benchSync(7, () => JSON.parse(w2Str));
     const w2WireInMs = benchSync(7, () => openaiToCore(w2Obj));
     const w2KernelMs = benchSync(7, () => core.processTurn({ messages: w2Core, state: w2State, config, tokenCount: 110_000 }));
-    const w2TokenizeCjkMs = benchSync(15, () => fastCountTokensCjk(w2CjkBlob));
+    const { tokenizeCjkMs: w2TokenizeCjkMs, rustMetrics } = measureTokenAndNativeStages(w2CjkBlob, w2Str);
     const w2Out = core.processTurn({ messages: w2Core, state: w2State, config, tokenCount: 110_000 });
     const w2WireOutMs = benchSync(7, () => coreToOpenai(w2Out.messages));
     const w2SerializeMs = benchSync(7, () => serializeBodySafe(w2Obj));
@@ -221,33 +239,6 @@ async function run() {
             sessionId: "bench-w2",
         }),
     );
-
-    // Rust single-crossing Buffer -> Buffer W1 & W2 + W3 benchmarks (when native addon loaded)
-    const native = loadNativeCore();
-    let rustMetrics = null;
-    if (native) {
-        const w1Buf = Buffer.from(w1Str, "utf8");
-        const w1Arena = NativeSessionEngine.create();
-        w1Arena.processOpenaiTurnBuffer(w1Buf); // warm ref table
-        const rustW1FullTurnMs = benchSync(15, () => w1Arena.processOpenaiTurnBuffer(w1Buf));
-
-        const w2Buf = Buffer.from(w2Str, "utf8");
-        const w2Arena = NativeSessionEngine.create();
-        const seedByRaw = {};
-        for (let i = 1; i <= 30_000; i++) seedByRaw[`hist_${i}`] = indexToRef(i);
-        w2Arena.seedFromJson(JSON.stringify({ byRaw: seedByRaw, blocks: w2State.blocks }));
-        w2Arena.processOpenaiTurnBuffer(w2Buf); // warm refs for steady-state turn
-        const rustW2FullTurnMs = benchSync(11, () => w2Arena.processOpenaiTurnBuffer(w2Buf));
-        const w2CjkBuf = Buffer.from(w2CjkBlob, "utf8");
-        const rustTokenizeCjkMs = benchSync(25, () => native.countTokensCjkBuffer(w2CjkBuf));
-
-        rustMetrics = {
-            nativeLoaded: nativeCoreStatus().loaded,
-            w1_full_turn_buf_ms: rustW1FullTurnMs,
-            w2_full_turn_buf_ms: rustW2FullTurnMs,
-            w2_tokenize_cjk_buf_ms: rustTokenizeCjkMs,
-        };
-    }
 
     // W2 Egress replay + SQLite turn
     const baseView = [];
@@ -327,15 +318,10 @@ async function run() {
     const bigObj = { model: "gpt-5.4", input: bigInput };
     const bigBuf = Buffer.from(JSON.stringify(bigObj), "utf8");
     const w3LargeParseMs = benchSync(3, () => parseJsonBuffer(bigBuf, 32 * 1024 * 1024));
-    const w3LargeSerializeMs = benchSync(3, () => serializeBodySafe(bigObj, 32 * 1024 * 1024));
+    const w3LargeSerializeMs = benchSync(3, () => serializeBodySafe(bigObj));
     const w3ResponsesInMs = benchSync(3, () => responsesToCore(bigObj));
     const w3RespCores = responsesToCore(bigObj).msgs;
     const w3ResponsesOutMs = benchSync(3, () => coreToResponses(w3RespCores));
-
-    if (native && rustMetrics) {
-        rustMetrics.w3_responses_project_buf_ms = benchSync(5, () => native.projectResponsesBuffer(bigBuf));
-        rustMetrics.w3_compact_json_buf_ms = benchSync(3, () => native.compactJsonBuffer(bigBuf));
-    }
 
     const report = {
         timestamp: new Date().toISOString(),
@@ -387,7 +373,9 @@ async function run() {
     }
 }
 
-run().catch((err) => {
-    console.error(err);
-    process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    run().catch((err) => {
+        console.error(err);
+        process.exit(1);
+    });
+}

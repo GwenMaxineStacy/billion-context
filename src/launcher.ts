@@ -61,7 +61,7 @@ import {
 import { dataDirName, sessionsDir, stateDir } from "./paths.js";
 import { TWIN_ADOPT_EXIT_CODE } from "./listen-policy.js";
 import { tcpConnectable } from "./liveness.js";
-import { selfPackageRoot, isBiliPiEntry, ompPluginLoadedFrom, dshNativeInstalled, claudeNativeInstalled, piPackageStrings } from "./plugin-install.js";
+import { selfPackageRoot, isBiliPiEntry, ompPluginLoadedFrom, dshNativeInstalled, claudeNativeInstalled, piPackageStrings, codexBiliTable } from "./plugin-install.js";
 import { dshProfileFromArgs } from "./dsh-channel.js";
 import { applyOmpFirstEventTimeout, applyOmpMessageThreadsOff, envMillis } from "./agent/native-bootstrap.js";
 import { logHostEvent } from "./agent/host-log.js";
@@ -3116,21 +3116,6 @@ export function finalizeGooseHome(overlay: GooseOverlay): void {
     walk(cfg);
 }
 
-/** Strip any existing [mcp_servers.bili] block from codex config text so the
- *  launcher can append a fresh one without duplicating the table. Table
- *  boundaries follow plugin-install.ts `codexRemove`. */
-function stripCodexBiliBlock(text: string): string {
-    const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
-    if (m === null) return text;
-    const start = m.index;
-    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
-    const after = text.slice(start);
-    const firstNewline = after.indexOf("\n");
-    const nextTable = firstNewline < 0 ? -1 : after.slice(firstNewline + 1).search(/^[ \t]*\[/m);
-    const end = nextTable >= 0 ? start + firstNewline + 1 + nextTable : text.length;
-    return (text.slice(0, lineStart).replace(/\n+$/, "\n") + text.slice(end)).replace(/^\n+/, "");
-}
-
 /** Real config.toml text with the launcher's [mcp_servers.bili] merged in: a
  *  pre-existing block (e.g. from `bili plugin install codex`) is replaced by
  *  the current launch's command/args/env — adding the per-spawn
@@ -3144,7 +3129,8 @@ function mergeCodexBiliBlock(text: string, origin: string, conversationId: strin
         `command = ${JSON.stringify(process.execPath)}\n` +
         `args = [${JSON.stringify(script)}]\n` +
         `env = { BILI_MCP_PROXY = ${JSON.stringify(origin)}, BILI_CONVERSATION_ID = ${JSON.stringify(conversationId)} }\n`;
-    const base = stripCodexBiliBlock(text);
+    const table = codexBiliTable(text);
+    const base = table ? text.slice(0, table.start) + text.slice(table.end) : text;
     return base + (base.endsWith("\n") || base.length === 0 ? "" : "\n") + block;
 }
 
@@ -4199,18 +4185,18 @@ function isStartingMarkerActive(marker: ProxyStartingMarker, nowMs: number): boo
     return isPidAlive(marker.pid) && nowMs - marker.startedAt < STARTING_MARKER_TTL_MS;
 }
 
-/** #3436: project a caller's model-map opts onto what a spawned child will
- *  RECORD for them: CLI lanes inject JSON.stringify(opts) into the named env
- *  var at spawn time, native lanes inherit the ambient value; the child
- *  records the parser applied to exactly that string (context-window.ts).
- *  Running the want-side through the same parse keeps the comparison
- *  byte-stable regardless of how the map was produced. */
+function modelMapChannel(passed: Record<string, number> | undefined): string | undefined {
+    return passed && Object.keys(passed).length > 0 ? JSON.stringify(passed) : undefined;
+}
+
+/** Only omitted native options retain #3436 ambient matching. An explicit
+ *  empty map records the absence of the channel after #3521 cleanup. */
 function recordedModelMap(
     passed: Record<string, number> | undefined,
     ambientRaw: string | undefined,
     parse: (raw: string | undefined) => Record<string, number>,
 ): Record<string, number> {
-    return parse(passed && Object.keys(passed).length > 0 ? JSON.stringify(passed) : ambientRaw);
+    return parse(passed === undefined ? ambientRaw : modelMapChannel(passed));
 }
 
 /** #1225: reuse requires identical CODE, not just identical config shape —
@@ -4282,6 +4268,12 @@ function instanceCompatible(inst: ProxyInstanceFile, opts: LaunchOptions, codeFi
     return instanceShapeMismatch(inst, opts, foreignLanes);
 }
 
+function healthIdentityMismatch(inst: ProxyInstanceFile, health: HealthInfo): string | undefined {
+    if (health.instanceId !== undefined && health.instanceId !== inst.instanceId) return `instance id mismatch (${inst.instanceId} vs ${health.instanceId})`;
+    if (health.pid !== undefined && health.pid !== inst.pid) return `pid mismatch (${inst.pid} vs ${health.pid})`;
+    return undefined;
+}
+
 /** #1232: every healthy live instance — not just the last writer of the
  *  single proxy-origin file. With per-lane proxies (#1225/#1231) that file
  *  points at whichever instance registered LAST, which may be another
@@ -4293,6 +4285,7 @@ async function probeLiveInstances(
     fetchHealthInfo: (origin: string) => Promise<HealthInfo | undefined>,
     diag?: (msg: string) => void,
     isConnectable: (origin: string) => Promise<boolean> = tcpConnectable,
+    draining?: ProxyInstanceFile[],
 ): Promise<Array<{ inst: ProxyInstanceFile; health: HealthInfo | undefined }>> {
     const seen = new Map<string, ProxyInstanceFile>();
     const inst = readInstance();
@@ -4301,6 +4294,12 @@ async function probeLiveInstances(
     const checked = await Promise.all(
         [...seen.values()].map(async (c): Promise<{ inst: ProxyInstanceFile; health: HealthInfo | undefined } | undefined> => {
             if (!isPidAlive(c.pid)) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): owner process gone`); return undefined; }
+            // #4982: let the registry override proxy-origin before excluding
+            // released sockets. #7156 still needs their draining writer pids.
+            if (c.portReleasedAt !== undefined) {
+                draining?.push(c);
+                return undefined;
+            }
             const health = await fetchHealthInfo(c.origin);
             if (!health || !health.ok) {
                 // #3654: a refused connection and a saturated event loop both
@@ -4323,7 +4322,8 @@ async function probeLiveInstances(
                     : `native-attach: drop ${c.origin} (pid ${c.pid}): health probe answered but reports not-ok`);
                 return undefined;
             }
-            if (health.instanceId !== undefined && health.instanceId !== c.instanceId) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): instance id mismatch (${c.instanceId} vs ${health.instanceId})`); return undefined; }
+            const mismatch = healthIdentityMismatch(c, health);
+            if (mismatch) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): ${mismatch}`); return undefined; }
             return { inst: c, health };
         }),
     );
@@ -4398,6 +4398,7 @@ function pickAttachable(
     refusedLog: Set<string>,
     diag?: (msg: string) => void,
     foreignLanes: readonly string[] = [],
+    onRejected?: (inst: ProxyInstanceFile, reason: string) => void,
 ): ProxyInstanceFile | undefined {
     let best: ProxyInstanceFile | undefined;
     let bestClass = Number.MAX_SAFE_INTEGER;
@@ -4407,6 +4408,7 @@ function pickAttachable(
         // is skipped before compat/gate even run (cross-lane state-sharing still
         // stays blocked by instanceCompatible's lane-mismatch rule below).
         if (attachUrl && normalizeOrigin(c.inst.origin) !== normalizeOrigin(attachUrl)) {
+            onRejected?.(c.inst, "attach-url-mismatch");
             diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): not the explicit attachUrl target`);
             continue;
         }
@@ -4420,8 +4422,7 @@ function pickAttachable(
             // #4125: upward adoption lifts the fingerprint veto ONLY — the
             // config-shape guard still applies. instanceCompatible reports the
             // fp reason first, so a shape drift on a foreign-bytes holder would
-            // otherwise ride along invisibly once the veto is cleared (the
-            // adoptServingTwin path re-checks shape explicitly; mirror it here).
+            // otherwise ride along invisibly once the veto is cleared.
             const adoptedShape = instanceShapeMismatch(c.inst, opts, foreignLanes);
             if (adoptedShape === undefined) {
                 diag?.(`native-attach: adopt ${c.inst.origin} (pid ${c.inst.pid}): foreign bytes but self-reported v${c.health.version} is strictly NEWER than this lane's v${VERSION} — riding the newer build instead of deadlocking behind it (#4125)`);
@@ -4431,8 +4432,16 @@ function pickAttachable(
                 incompatible = adoptedShape;
             }
         }
-        if (incompatible !== undefined) { diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): incompatible (${incompatible})`); continue; }
-        if (opts.strictPort && c.inst.port !== opts.port) { diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): port mismatch`); continue; }
+        if (incompatible !== undefined) {
+            onRejected?.(c.inst, incompatible);
+            diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): incompatible (${incompatible})`);
+            continue;
+        }
+        if (opts.strictPort && c.inst.port !== opts.port) {
+            onRejected?.(c.inst, "port-mismatch");
+            diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): port mismatch`);
+            continue;
+        }
         const sameLane = opts.lane !== undefined && c.inst.lane === opts.lane;
         // #2877: default "own-lane" — a LANEd hook rides only its own lane's
         // daemon. Falling back to a lane-less (user-zone) daemon is what made
@@ -4468,6 +4477,7 @@ function pickAttachable(
                 continue;
             }
         } else if (!attachGateAllows(c.health, attachExternal) && !isUserZoneInstance(c.inst)) {
+            onRejected?.(c.inst, "lifecycle gate");
             if (!refusedLog.has(c.inst.origin)) {
                 refusedLog.add(c.inst.origin);
                 console.error(gateRefusalMessage(c.inst, c.health));
@@ -5379,7 +5389,7 @@ async function quiesceSameLanePredecessor(
     if (survivors.length === 0) return;
     for (const s of survivors) {
         if (!isPidAlive(s.inst.pid)) continue; // raced to death between the filter and now
-        const listening = await isConnectable(s.inst.origin);
+        const listening = s.inst.portReleasedAt === undefined && await isConnectable(s.inst.origin);
         if (listening) {
             // #7675: a manual `bili start` daemon (no lane) on this launch's
             // target port was previously invisible to the gate — the lane
@@ -5747,7 +5757,8 @@ export async function ensureProxyRunning(
     // candidates come from every live registry entry, not only the last
     // writer of the single proxy-origin file (that pointer can belong to
     // another client's per-lane proxy).
-    const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps?.isConnectable ?? tcpConnectable);
+    const draining: ProxyInstanceFile[] = [];
+    const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps?.isConnectable ?? tcpConnectable, draining);
     const existing = pickAttachable(probed, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes);
     if (existing) {
         // strictPort (#964) is enforced inside pickAttachable: the client
@@ -5883,7 +5894,7 @@ export async function ensureProxyRunning(
     // same-lane peers are unaffected — normal dual-writer topology (#5082)
     // keeps working; the gate only stops the two corruption shapes.
     await quiesceSameLanePredecessor(
-        probed,
+        [...probed, ...draining.map((inst) => ({ inst, health: undefined }))],
         resolveTargetPort,
         opts.lane,
         deps?.fetchHealthInfoNoReuse ?? fetchHealthInfo,
@@ -6007,6 +6018,8 @@ export async function ensureProxyRunning(
         // every byte present is ours and the whole file is sampled.
         try { spawnLogOffset = fs.fstatSync(logFd).size; } catch { /* keep 0 */ }
         try {
+            const modelWindows = modelMapChannel(opts.modelWindows);
+            const modelMaxOutputs = modelMapChannel(opts.modelMaxOutputs);
             child = spawnImpl(
                 runtime,
                 [script, ...proxyStartArgs({ ...opts, port })],
@@ -6027,12 +6040,8 @@ export async function ensureProxyRunning(
                         ...(opts.mitmDomains && opts.mitmDomains.length
                             ? { BILI_MITM_DOMAINS: opts.mitmDomains.join(",") }
                             : {}),
-                        ...(opts.modelWindows && Object.keys(opts.modelWindows).length > 0
-                            ? { BILI_LAUNCHER_MODEL_WINDOWS: JSON.stringify(opts.modelWindows) }
-                            : {}),
-                        ...(opts.modelMaxOutputs && Object.keys(opts.modelMaxOutputs).length > 0
-                            ? { BILI_LAUNCHER_MODEL_MAX_OUTPUTS: JSON.stringify(opts.modelMaxOutputs) }
-                            : {}),
+                        ...(modelWindows !== undefined ? { BILI_LAUNCHER_MODEL_WINDOWS: modelWindows } : {}),
+                        ...(modelMaxOutputs !== undefined ? { BILI_LAUNCHER_MODEL_MAX_OUTPUTS: modelMaxOutputs } : {}),
                         ...(opts.strictPort ? { BILI_STRICT_PORT: "1" } : {}),
                         // #4125: hand the child the digest of the very script we exec'd,
                         // so it records the identity WE saw — an auto-update swapping
@@ -6195,6 +6204,11 @@ export async function ensureProxyRunning(
                 return "";
             }
         };
+        let rejectedTwin: { inst: ProxyInstanceFile; reason: string } | undefined;
+        const rememberRejection = (inst: ProxyInstanceFile, reason: string): void => {
+            if (childExit?.code !== TWIN_ADOPT_EXIT_CODE || opts.lane === undefined || inst.lane !== opts.lane) return;
+            if (inst.port === port || rejectedTwin?.inst.port !== port) rejectedTwin = { inst, reason };
+        };
         // #4994: returns the structured verdict beside the prose — at budget
         // exhaustion "our child serves the preferred port" (health pid === the
         // pid we spawned) is an adoption DECISION, not just a diagnosis. The
@@ -6212,6 +6226,15 @@ export async function ensureProxyRunning(
                 /* observability only — keep the generic clause */
             }
             const selfHealthy = Boolean(info?.ok && child.pid !== undefined && info.pid === child.pid);
+            if (rejectedTwin && !selfHealthy) {
+                const { inst, reason } = rejectedTwin;
+                const rejection = `same-lane candidate on port ${inst.port} (pid ${inst.pid}) rejected: ${reason}`;
+                if (info?.ok && inst.port === port && (info.pid !== undefined || info.instanceId !== undefined)
+                        && !healthIdentityMismatch(inst, info)) {
+                    return { text: rejection, selfHealthy: false };
+                }
+                if (!info?.ok && !det.ok) return { text: `${rejection}; port ${port} probe: ${det.detail ?? "no health answer"}`, selfHealthy: false };
+            }
             if (info?.ok) {
                 return selfHealthy
                     ? { text: `port ${port} finally answers healthy from our child (pid ${info.pid}) but its instance handshake never matched — check the instance-file/registry state dir`, selfHealthy }
@@ -6277,7 +6300,7 @@ export async function ensureProxyRunning(
             // there and trust the origin IT recorded — the same identity proof as
             // the preferred-port fallback below, minus the port assumption.
             if (child.pid !== undefined) {
-                const mine = listRegistry().find((e) => e.pid === child.pid);
+                const mine = listRegistry().find((e) => e.pid === child.pid && e.portReleasedAt === undefined);
                 if (mine && mine.origin !== "" && (await probeHealth(mine.origin, fetchImpl))) {
                     settleZonePort(mine.port);
                     startOwnerHeartbeat(mine.origin, watchPid);
@@ -6330,25 +6353,31 @@ export async function ensureProxyRunning(
         // path (watcher + heartbeat included).
         const adoptServingTwin = async (): Promise<ProxyHandle | undefined> => {
             const candidates = (deps.listAdoptCandidates ?? discoverLiveInstances)()
-                .filter((inst) => isPidAlive(inst.pid))
+                .filter((inst) => opts.lane !== undefined && inst.lane === opts.lane && isPidAlive(inst.pid))
                 .sort((a, b) => Number(b.port === port) - Number(a.port === port) || b.startedAt - a.startedAt);
             for (const inst of candidates) {
-                let compatible = instanceCompatible(inst, opts, codeFingerprint, foreignLanes) === undefined;
-                // #4125: the adoption signal also covers a STRICTLY NEWER holder
-                // whose registry marker discovery couldn't judge (its bytes differ
-                // by definition across trees) — verify the version it REPORTS from
-                // a live health answer before riding it.
-                let adoptedNewerVersion: string | undefined;
-                if (!compatible) {
-                    const reported = await fetchHealthInfo(inst.origin);
-                    if (reported !== undefined && isNewerSameLaneHolder(inst, opts.lane, reported.version, VERSION, isUserZoneInstance(inst))
-                            && instanceShapeMismatch(inst, opts, foreignLanes) === undefined) {
-                        compatible = true;
-                        adoptedNewerVersion = reported.version;
+                if (inst.portReleasedAt !== undefined) {
+                    rememberRejection(inst, "port-released");
+                    continue;
+                }
+                if (opts.strictPort && inst.port !== opts.port) {
+                    rememberRejection(inst, "port-mismatch");
+                    continue;
+                }
+                const health = await fetchHealthInfo(inst.origin);
+                if (health !== undefined) {
+                    const reason = health.ok ? healthIdentityMismatch(inst, health) : "health-not-ok";
+                    if (reason) {
+                        rememberRejection(inst, reason);
+                        continue;
                     }
                 }
-                if (!compatible) continue;
-                if (!(await (deps.isConnectable ?? tcpConnectable)(inst.origin))) continue;
+                if (!(await (deps.isConnectable ?? tcpConnectable)(inst.origin))) {
+                    rememberRejection(inst, "tcp-unreachable");
+                    continue;
+                }
+                if (!pickAttachable([{ inst, health }], opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes, rememberRejection)) continue;
+                const adoptedNewerVersion = inst.codeFingerprint !== codeFingerprint ? health?.version : undefined;
                 attachDiag(adoptedNewerVersion !== undefined
                     ? `bili: adopting serving twin ${inst.origin} (pid ${inst.pid}) — reports v${adoptedNewerVersion}, strictly NEWER than this lane's v${VERSION}: the older generation yields so this spawn rides the newer build instead of deadlocking behind it (#4125)`
                     : `bili: adopting serving twin ${inst.origin} (pid ${inst.pid}) — the spawned child lost the #3044 duplicate race to it; requests ride the existing instance (#3654)`);
@@ -6364,7 +6393,7 @@ export async function ensureProxyRunning(
             while (now() < rediscoveryDeadline) {
                 await sleepImpl(HEALTH_POLL_INTERVAL_MS);
                 const probedAgain = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps.isConnectable ?? tcpConnectable);
-                const late = pickAttachable(probedAgain, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes);
+                const late = pickAttachable(probedAgain, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes, rememberRejection);
                 if (late) {
                     // #3404: successful-attach announcement on the recovery
                     // path — same class as attachTo, host-safe channel.

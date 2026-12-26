@@ -32,10 +32,11 @@ export type CostsShape = Record<string, CostRow>;
 type LoadedRegistry = { reg: RegistryShape; costs: CostsShape | null };
 
 let cache: RegistryShape | null = null;
+let freshness: { source: "disk" | "network" | "test"; expiresAt: number } | undefined;
 let costCache: CostsShape | null = null;
 let loading: Promise<RegistryShape | null> | null = null;
 const FAILED_FETCH_BACKOFF_MS = 10 * 60 * 1000;
-let lastFailedFetchMs = 0;
+let lastFailedFetchMs: number | undefined;
 let requestPathBudgetMs = 3_000;
 export function _setRequestPathBudgetForTest(ms: number | undefined): void {
     requestPathBudgetMs = ms ?? 3_000;
@@ -118,8 +119,7 @@ function bundledSnapshotRegistry(): RegistryShape | null {
 }
 // Pre-warm the sync peek path with the bundled snapshot. loadRegistry still
 // upgrades `cache` past it (fresh disk cache / live fetch both outrank the
-// build-time data); the identity check `cache !== snapshotReg` marks "still
-// the seed, keep upgrading".
+// build-time data). Seeds and fallbacks carry no freshness deadline.
 {
     const seed = bundledSnapshotRegistry();
     if (seed && !cache) {
@@ -177,14 +177,12 @@ async function writeDiskCache(data: LoadedRegistry): Promise<void> {
     }
 }
 
-function diskCacheFresh(): boolean {
+function diskExpiresAt(): number {
     const file = cacheFilePath();
-    if (!existsSync(file)) return false;
     try {
-        const { mtimeMs } = statSync(file);
-        return Date.now() - mtimeMs < TTL_MS;
+        return Math.floor(statSync(file).mtimeMs) + TTL_MS;
     } catch {
-        return false;
+        return 0;
     }
 }
 
@@ -251,8 +249,12 @@ async function fetchFresh(): Promise<LoadedRegistry | null> {
                 headers: { Accept: "application/json" },
                 redirect: "follow",
             }, 15_000);
-            const text = await response.text();
-            clearTimer();
+            let text: string;
+            try {
+                text = await response.text();
+            } finally {
+                clearTimer();
+            }
             if (!response.ok) continue;
             const loaded = parseCatalog(text);
             if (loaded) {
@@ -269,27 +271,28 @@ async function fetchFresh(): Promise<LoadedRegistry | null> {
 }
 
 export async function loadRegistry(): Promise<RegistryShape | null> {
-    if (cache && cache !== snapshotReg) return cache;
-    if (diskCacheFresh()) {
-        const disk = await readDiskCache();
-        if (disk) {
-            cache = disk.reg;
-            costCache = disk.costs;
-            // A legacy flat disk cache (pre-costs release) carries no price
-            // rows: serving it wholesale would silently blank stamps for the
-            // whole 24h TTL even though the bundled snapshot has prices. Fall
-            // through to a fresh fetch instead (offline keeps it as net via
-            // pickFallback, matching the pre-costs status quo).
-            if (disk.costs !== null) return cache;
-        }
-    }
+    if (freshness && Date.now() < freshness.expiresAt) return cache;
     if (loading) return loading;
     const pending = (async () => {
+        const expiresAt = diskExpiresAt();
+        if (expiresAt > Date.now()) {
+            const disk = await readDiskCache();
+            // Legacy flat files lack pricing. Keep them eligible as fallback
+            // but still attempt the upgrade to a full catalog.
+            if (disk && disk.costs !== null) {
+                cache = disk.reg;
+                costCache = disk.costs;
+                freshness = { source: "disk", expiresAt };
+                lastFailedFetchMs = undefined;
+                return cache;
+            }
+        }
         const fresh = await fetchFresh();
-        lastFailedFetchMs = fresh ? 0 : Date.now();
+        lastFailedFetchMs = fresh ? undefined : Date.now();
         if (fresh) {
             cache = fresh.reg;
             costCache = fresh.costs;
+            freshness = { source: "network", expiresAt: Date.now() + TTL_MS };
             loggerLog("info", `[acp-registry] loaded models.dev (${Object.keys(fresh.reg).length} models, ${fresh.costs ? Object.keys(fresh.costs).length : 0} price rows)`);
             return fresh.reg;
         }
@@ -297,6 +300,7 @@ export async function loadRegistry(): Promise<RegistryShape | null> {
         // whichever is newer wins (a release's snapshot can postdate a disk
         // cache that has been offline for months, and vice versa).
         const fallback = await pickFallback();
+        freshness = undefined;
         if (fallback) {
             cache = fallback.reg;
             costCache = fallback.costs;
@@ -402,6 +406,17 @@ export function providerFromHost(host: string): string | undefined {
     return undefined;
 }
 
+function inBackoff(): boolean {
+    return lastFailedFetchMs !== undefined && Date.now() - lastFailedFetchMs < FAILED_FETCH_BACKOFF_MS;
+}
+
+// A warm hit in server/handle skips contextFromRegistry entirely. Keep the
+// synchronous peek API free of I/O and refresh on server traffic instead.
+export function refreshRegistryIfNeeded(): void {
+    if (loading || inBackoff() || (freshness && Date.now() < freshness.expiresAt)) return;
+    void loadRegistry().catch(() => { lastFailedFetchMs = Date.now(); });
+}
+
 export async function contextFromRegistry(model: string, host?: string): Promise<number | undefined> {
     // Request path (server/handle.ts awaits this for a model the warm cache
     // misses). The fetch watchdog is an idle timer, so a models.dev that
@@ -410,7 +425,7 @@ export async function contextFromRegistry(model: string, host?: string): Promise
     // again on every call. Wait at most requestPathBudgetMs (the load keeps
     // warming the cache in the background) and skip the wait entirely during
     // the backoff after a failure; loadRegistry() itself still retries per call.
-    if (cache && Date.now() - lastFailedFetchMs < FAILED_FETCH_BACKOFF_MS) return registryLookup(cache, model, host);
+    if (inBackoff()) return registryLookup(cache, model, host);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const budget = new Promise<RegistryShape | null>((resolve) => {
         timer = setTimeout(() => resolve(cache), requestPathBudgetMs);
@@ -736,7 +751,8 @@ export function _resetForTest(): void {
     cache = null;
     costCache = null;
     loading = null;
-    lastFailedFetchMs = 0;
+    freshness = undefined;
+    lastFailedFetchMs = undefined;
     regLowerIdx = null;
     costLowerIdx = null;
     warnedConflicts.clear();
@@ -745,6 +761,8 @@ export function _resetForTest(): void {
 
 export function _setForTest(data: RegistryShape, costs?: CostsShape | null): void {
     cache = data;
+    freshness = { source: "test", expiresAt: Infinity };
+    lastFailedFetchMs = undefined;
     costCache = costs ?? null;
     loading = null;
 }

@@ -17,8 +17,8 @@
 // sends no such bytes to the proxy, so those belong to the agent's in-process
 // recovery (cf. billion-context-pi#594), not here.
 
-import { mkdirSync, readdirSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
     anthropicToCore,
@@ -59,6 +59,84 @@ export interface IndexedImage {
      *  spill/index time so refForItemBytes resolves refs in O(1) memory
      *  without re-reading multi-MB spill files from disk on every request. */
     sha256?: string;
+    toolCallId?: string;
+}
+
+// A stable file identity avoids re-reading every original on a warm replay.
+// Keep the first observed digest for legacy entries without mutating the index.
+const verifiedSpills = new WeakMap<IndexedImage, { stamp: string; digest: string }>();
+
+export function indexedDigest(entry: IndexedImage): string | undefined {
+    return entry.sha256 ?? verifiedSpills.get(entry)?.digest;
+}
+
+function spillStamp(entry: IndexedImage): string | undefined {
+    const st = statSync(entry.path, { bigint: true, throwIfNoEntry: false });
+    if (!st?.isFile() || st.size !== BigInt(entry.bytes) || !entry.bytes) return undefined;
+    return [entry.path, st.dev, st.ino, st.mtimeNs, st.ctimeNs, entry.sha256].join("|");
+}
+
+export function spillAvailable(entry: IndexedImage): boolean {
+    try {
+        const stamp = spillStamp(entry);
+        if (!stamp) return false;
+        if (verifiedSpills.get(entry)?.stamp === stamp) return true;
+        const expected = indexedDigest(entry);
+        const digest = createHash("sha256").update(readFileSync(entry.path)).digest("hex");
+        if (expected && digest !== expected) return false;
+        verifiedSpills.set(entry, { stamp, digest });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export function matchesIndexedImage(entry: IndexedImage | undefined, mediaType: string, b64: string): entry is IndexedImage {
+    if (!entry || entry.mediaType !== mediaType || !b64 || !spillAvailable(entry)) return false;
+    return createHash("sha256").update(b64, "base64").digest("hex") === indexedDigest(entry);
+}
+
+interface ImageSlot {
+    ref: string;
+    imgIndex: number;
+    entry: IndexedImage;
+}
+
+/** User input_image parts split into independent refs. Tool outputs instead
+ *  keep their images together under the call's ref, in inline-image order. */
+export function responsesImageLookup(index: Map<string, IndexedImage[]> | undefined, calls = new Map<string, string>()) {
+    const byDigest = new Map<string, ImageSlot[]>();
+    const used = new Map<string, number>();
+    for (const [ref, entries] of index ?? []) {
+        if (!/^m\d{5,}$/.test(ref)) continue;
+        entries.forEach((entry, i) => {
+            if (entry.toolCallId) {
+                if (!calls.has(entry.toolCallId)) calls.set(entry.toolCallId, ref);
+                return;
+            }
+            const digest = indexedDigest(entry) ?? (spillAvailable(entry) ? indexedDigest(entry) : undefined);
+            if (!digest) return;
+            const key = entry.mediaType + ":" + digest;
+            const slots = byDigest.get(key) ?? [];
+            slots.push({ ref, imgIndex: i + 1, entry });
+            byDigest.set(key, slots);
+        });
+    }
+    for (const slots of byDigest.values()) slots.sort((a, b) => refNum(a.ref) - refNum(b.ref));
+    return (mediaType: string, b64: string, ordinal: number, callId?: string): ImageSlot | undefined => {
+        const ref = callId && calls.get(callId);
+        if (ref) {
+            const entry = index?.get(ref)?.[ordinal - 1];
+            return matchesIndexedImage(entry, mediaType, b64) ? { ref, imgIndex: ordinal, entry } : undefined;
+        }
+        if (!byDigest.size) return undefined;
+        const key = mediaType + ":" + createHash("sha256").update(b64, "base64").digest("hex");
+        const pos = used.get(key) ?? 0;
+        const slot = byDigest.get(key)?.[pos];
+        if (!slot || (callId && slot.imgIndex !== ordinal)) return undefined;
+        used.set(key, pos + 1);
+        return spillAvailable(slot.entry) ? slot : undefined;
+    };
 }
 
 function isObj(v: unknown): v is Record<string, unknown> {
@@ -254,35 +332,26 @@ export function parsedBodyMightCarryImages(parsed: unknown, protocol: WireProtoc
  * shapes, which is a handful per process. */
 const conversionWarned = new Set<string>();
 
-/** Fast O(1) spill cache avoiding repeated multi-hundred-MiB Buffer.from(b64, "base64")
- *  + SHA-256 passes on every full-replay turn of image-heavy sessions. Keyed by
- *  (sessionId, ref, idx, msgId, b64 length, head/tail 32 chars). Each hit still
+/** Avoid decoding and rewriting cached images. A host can reuse its message
+ *  id with a new screenshot of the same size, header and footer. Key on the
+ *  full encoded payload without allocating a decoded buffer. Each hit still
  *  verifies statSync(path).size === decodedBytes so truncated/deleted spills on
  *  disk are repaired immediately. */
 const SPILL_CACHE_MAX = 4096;
 const spillCache = new Map<string, IndexedImage>();
 
 function spillCacheKey(sessionId: string, ref: string, idx: number, msgId: string, im: RestorableImage): string {
-    const b = im.b64;
-    const head = b.slice(0, 32);
-    const tail = b.length > 32 ? b.slice(-32) : "";
-    return `${sessionId}\0${ref}\0${idx}\0${msgId}\0${im.mediaType}\0${b.length}\0${head}\0${tail}`;
+    const digest = createHash("sha256").update(im.b64).digest("hex");
+    return `${sessionId}\0${ref}\0${idx}\0${msgId}\0${im.mediaType}\0${digest}`;
 }
 
 function getCachedSpill(key: string): IndexedImage | undefined {
     const hit = spillCache.get(key);
     if (!hit) return undefined;
-    try {
-        const st = statSync(hit.path, { throwIfNoEntry: false });
-        if (st?.isFile() && st.size === hit.bytes) {
-            // True LRU: promote accessed key to most-recently-used position.
-            spillCache.delete(key);
-            spillCache.set(key, hit);
-            return hit;
-        }
-    } catch {}
     spillCache.delete(key);
-    return undefined;
+    if (!spillAvailable(hit)) return undefined;
+    spillCache.set(key, hit);
+    return hit;
 }
 
 function putCachedSpill(key: string, entry: IndexedImage): void {
@@ -300,45 +369,46 @@ export function buildIncomingImageIndexFromCores(
     msgs: readonly CoreMessage[],
     state: CompressionState,
     sessionId: string,
+    failed = new Set<string>(),
 ): Map<string, IndexedImage[]> {
     const index = new Map<string, IndexedImage[]>();
     const byRaw = state?.messageRefs?.byRaw;
     if (!byRaw || msgs.length === 0) return index;
     for (const m of msgs) {
         const ref = m.id ? byRaw[m.id] : undefined;
-        if (!ref || ref === BLOCKED_REF) continue;
+        if (!ref || ref === BLOCKED_REF || failed.has(ref)) continue;
         const imgs = messageImageBytes(m);
         if (imgs.length === 0) continue;
         const arr = index.get(ref) ?? [];
-        if (!index.has(ref)) index.set(ref, arr);
-        imgs.forEach((im, i) => {
+        for (const im of imgs) {
+            const i = arr.length;
             const cKey = spillCacheKey(sessionId, ref, i, m.id, im);
             const cached = getCachedSpill(cKey);
             if (cached) {
                 arr.push(cached);
-                return;
+                continue;
             }
-            // #1995 review: spill at index-time so the session retains only
-            // metadata + path (never base64). Skip-if-exists keeps the steady
-            // state to one stat per image per turn, not a full decode + write.
             const written = writeRestoredImageWithDigest(ref, i, im, sessionId);
-            if (!written) return;
-            const { path, sha256 } = written;
+            // Never shift a later image into a failed slot.
+            if (!written) {
+                failed.add(ref);
+                index.delete(ref);
+                break;
+            }
+            const { path, sha256, bytes } = written;
             let width: number | undefined;
             let height: number | undefined;
             try {
                 const d = decodeImageDims(im.b64);
                 if (d) { width = d.w; height = d.h; }
             } catch {}
-            let actualBytes = im.bytes;
-            try {
-                const st = statSync(path, { throwIfNoEntry: false });
-                if (st?.isFile()) actualBytes = st.size;
-            } catch {}
-            const entry: IndexedImage = { mediaType: im.mediaType, bytes: actualBytes, width, height, path, sha256 };
+            const entry: IndexedImage = { mediaType: im.mediaType, bytes, width, height, path, sha256 };
+            if (m.toolCallId) entry.toolCallId = m.toolCallId;
+            verifiedSpills.set(entry, { stamp: written.stamp, digest: sha256 });
             putCachedSpill(cKey, entry);
             arr.push(entry);
-        });
+        }
+        if (!failed.has(ref)) index.set(ref, arr);
     }
     return index;
 }
@@ -354,6 +424,7 @@ export function buildIncomingImageIndex(
     protocol: WireProtocol,
     state: CompressionState,
     sessionId: string,
+    failed = new Set<string>(),
 ): Map<string, IndexedImage[]> {
     const byRaw = state?.messageRefs?.byRaw;
     if (!byRaw) return new Map();
@@ -380,24 +451,19 @@ export function buildIncomingImageIndex(
     }
     const msgs = coreMsgsOf(result);
     if (!msgs) return new Map();
-    return buildIncomingImageIndexFromCores(msgs, state, sessionId);
+    return buildIncomingImageIndexFromCores(msgs, state, sessionId, failed);
 }
 
 function mergeImageIndex(
     fresh: Map<string, IndexedImage[]>,
     existing: Map<string, IndexedImage[]> | undefined,
+    failed: Set<string>,
 ): Map<string, IndexedImage[]> {
-    if (fresh.size === 0) return existing ?? new Map();
+    if (fresh.size === 0 && !failed.size) return existing ?? new Map();
     const merged = existing ? new Map(existing) : new Map<string, IndexedImage[]>();
-    const seen = new Set<string>();
-    for (const imgs of merged.values()) for (const im of imgs) seen.add(im.path);
-    for (const [ref, imgs] of fresh) {
-        const kept = imgs.filter((im) => !seen.has(im.path));
-        if (kept.length === 0) continue;
-        for (const im of kept) seen.add(im.path);
-        const prev = merged.get(ref);
-        merged.set(ref, prev ? [...prev, ...kept] : kept);
-    }
+    for (const ref of failed) merged.delete(ref);
+    // A refreshed ref owns its complete order, including repaired slots.
+    for (const [ref, imgs] of fresh) merged.set(ref, imgs);
     return merged;
 }
 
@@ -409,15 +475,17 @@ export function refreshIncomingImageIndexFromCores(
     sessionId: string,
     existing: Map<string, IndexedImage[]> | undefined,
 ): Map<string, IndexedImage[]> {
-    return mergeImageIndex(buildIncomingImageIndexFromCores(msgs, state, sessionId), existing);
+    const failed = new Set<string>();
+    const fresh = buildIncomingImageIndexFromCores(msgs, state, sessionId, failed);
+    return mergeImageIndex(fresh, existing, failed);
 }
 
 /** #2607: post-prepare refresh of the incoming-image index. prepare assigns
  *  numeric refs to this turn's NEW messages — and archivable media now folds by
  *  default — so their pixels must be archived BEFORE preflight or the model can
  *  fold them away unrecoverably. Re-indexes the same raw body against the
- *  post-prepare state and MERGES into the existing index (union by on-disk
- *  path): the entry-time pass already spilled files, and merging guards against
+ *  post-prepare state and MERGES into the existing index (fresh order
+ *  per ref): the entry-time pass already spilled files, and merging guards against
  *  any future ref pruning inside prepare. */
 export function refreshIncomingImageIndex(
     parsed: unknown,
@@ -426,7 +494,46 @@ export function refreshIncomingImageIndex(
     sessionId: string,
     existing: Map<string, IndexedImage[]> | undefined,
 ): Map<string, IndexedImage[]> {
-    return mergeImageIndex(buildIncomingImageIndex(parsed, protocol, state, sessionId), existing);
+    const failed = new Set<string>();
+    const fresh = buildIncomingImageIndex(parsed, protocol, state, sessionId, failed);
+    return mergeImageIndex(fresh, existing, failed);
+}
+
+// A live request can still need a folded image for an overflow retry. Keep
+// its recovery file out of the TTL / quota sweeps for exactly as long as a
+// reader is reachable. Neither map entries nor finalizers retain image bytes.
+type ImageReader = () => string;
+const imageReaders = new Map<string, WeakRef<ImageReader>>();
+const canonicalUrls = new WeakMap<IndexedImage, string>();
+const forgetReader = new FinalizationRegistry<string>(path => {
+    if (!imageReaders.get(path)?.deref()) imageReaders.delete(path);
+});
+
+function makeReader(path: string, sha256: string): ImageReader {
+    return () => {
+        const bytes = readFileSync(path);
+        if (createHash("sha256").update(bytes).digest("hex") !== sha256) throw new Error("folded image digest mismatch");
+        return bytes.toString("base64");
+    };
+}
+
+/** Offer a file-backed value only for a byte-exact, canonical round trip.
+ *  A missing, stale or unverified export leaves the original data in memory. */
+export function verifiedImageReader(entry: IndexedImage, b64: string, urlDigest: string): ImageReader | undefined {
+    const { path, sha256 } = entry;
+    if (!sha256 || Math.ceil(entry.bytes / 3) * 4 !== b64.length) return;
+    const read = imageReaders.get(path)?.deref() ?? makeReader(path, sha256);
+    if (canonicalUrls.get(entry) !== urlDigest || !spillAvailable(entry)) {
+        try {
+            if (read() !== b64) return;
+        } catch { return; }
+        canonicalUrls.set(entry, urlDigest);
+    }
+    if (imageReaders.get(path)?.deref() !== read) {
+        imageReaders.set(path, new WeakRef(read));
+        forgetReader.register(read, path);
+    }
+    return read;
 }
 
 /** Best-effort expiry for spilled restore files (#1995): `decompress imageRef`
@@ -441,6 +548,7 @@ export function pruneRetrieveImgExports(
     ttlMs = 7 * 24 * 3600 * 1000,
     maxFiles = DEFAULT_SPILL_MAX_FILES,
     maxBytes = DEFAULT_SPILL_MAX_BYTES,
+    active?: ReadonlyMap<string, readonly IndexedImage[]>,
 ): number {
     const dir = restoreExportDir(sessionId);
     let entries: string[];
@@ -452,9 +560,14 @@ export function pruneRetrieveImgExports(
     const now = Date.now();
     let removed = 0;
     const survivors: Array<{ path: string; mtimeMs: number; size: number }> = [];
+    // The request has already indexed these originals. Its reader pins
+    // are established only after prepare. Expire unreferenced exports only.
+    const claimed = new Set<string>();
+    if (active) for (const images of active.values()) for (const image of images) claimed.add(image.path);
     let totalBytes = 0;
     for (const name of entries) {
         const p = join(dir, name);
+        if (claimed.has(p) || imageReaders.get(p)?.deref()) continue;
         try {
             const st = statSync(p);
             if (!st.isFile()) continue;
@@ -505,6 +618,7 @@ export function describeRestorable(index: Map<string, IndexedImage[]>, cap = 50)
         const imgs = index.get(ref)!;
         for (let i = 0; i < imgs.length; i++) {
             const im = imgs[i];
+            if (!im || !spillAvailable(im)) continue;
             let note = im.mediaType.includes("/") ? im.mediaType.split("/").pop()! : im.mediaType;
             if (im.width != null && im.height != null) note += ` ${im.width}x${im.height}`;
             note += ` · ${Math.max(1, Math.round(im.bytes / 1024))}KB`;
@@ -553,23 +667,31 @@ function extFor(mediaType: string): string {
  *  numbering restarts at m00001 on a rebase (resetSessionCompression) while old
  *  spill files survive on disk, so a ref-only name plus skip-if-exists would
  *  silently return the PREVIOUS generation's pixels for a new image under a
- *  reused ref (#1995 review F1). With the content salt, same name implies same
- *  bytes — the skip stays a correct idempotency check — and different content
- *  lands in a different file, so a stale hit is impossible (orphaned old-gen
- *  files age out via the 7d prune). Returns null on write failure. */
-function writeRestoredImageWithDigest(ref: string, idx: number, img: RestorableImage, sessionId: string): { path: string; sha256: string } | null {
+ *  reused ref (#1995 review F1). Verify existing bytes before reusing a file. */
+function writeRestoredImageWithDigest(ref: string, idx: number, img: RestorableImage, sessionId: string): { path: string; sha256: string; bytes: number; stamp: string } | null {
     const safeRef = ref.replace(/[^a-zA-Z0-9_-]/g, "-");
     const dir = restoreExportDir(sessionId);
     const body = Buffer.from(img.b64, "base64");
     const sha256 = createHash("sha256").update(body).digest("hex");
     const digest = sha256.slice(0, 8);
     const path = join(dir, `${safeRef}${idx > 0 ? `-${idx}` : ""}-${digest}.${extFor(img.mediaType)}`);
+    if (!body.length) return null;
+    const entry = { path, sha256, bytes: body.length, mediaType: img.mediaType };
     try {
         const existing = statSync(path, { throwIfNoEntry: false });
-        if (existing?.isFile() && existing.size === body.length) return { path, sha256 };
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(path, body, { mode: 0o600 });
-        return { path, sha256 };
+        if (!existing?.isFile() || existing.size !== body.length || !readFileSync(path).equals(body)) {
+            mkdirSync(dir, { recursive: true });
+            const tmp = join(dir, randomUUID() + ".tmp");
+            try {
+                writeFileSync(tmp, body, { flag: "wx", mode: 0o600 });
+                renameSync(tmp, path);
+            } catch (e) {
+                try { unlinkSync(tmp); } catch {}
+                throw e;
+            }
+        }
+        const stamp = spillStamp(entry);
+        return stamp ? { ...entry, stamp } : null;
     } catch (e) {
         loggerLog("warn", `[image-restore] write failed (${path}): ${String(e)}`);
         return null;

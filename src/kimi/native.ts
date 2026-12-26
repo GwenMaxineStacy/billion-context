@@ -10,11 +10,13 @@ import { isPidAlive } from "../instance.js";
 import { nativeAttachOrigin, nativeProxyScriptPath, proxyEnvOrigin } from "../agent/native-bootstrap.js";
 import { reportRuntimeInfo, type RuntimeInfoReport } from "../agent/shared.js";
 import { defaultKimiLog, restoreKimiBackup, unrouteKimi } from "./unroute.js";
+import { writeRoute } from "../route-snapshot.js";
 import {
     applyKimiManagedConfig,
     resolveKimiRoute,
     scanKimiModelWindows,
     stampKimiPluginHeader,
+    unrouteKimiConfig,
     type KimiRouteState,
 } from "./toml-edit.js";
 export { restoreKimiBackup, unrouteKimi };
@@ -151,11 +153,9 @@ export async function routeKimiConfig(opts: RouteKimiOptions): Promise<KimiRoute
         extraLines: res.extraLines,
     };
     const authSource = res.authSource;
-    const bakPath = path.join(home, "config.toml.bili-bak");
     await withConfigLock(home, () => {
         const current = fs.readFileSync(cfgPath, "utf8");
-        if (!fs.existsSync(bakPath)) fs.writeFileSync(bakPath, current);
-        fs.writeFileSync(cfgPath, applyKimiManagedConfig(current, state));
+        writeRoute(cfgPath, current, applyKimiManagedConfig(current, state), () => unrouteKimiConfig(current));
     });
     // Re-resolve against the written text to catch self-apply corruption early.
     const check = resolveKimiRoute(fs.readFileSync(cfgPath, "utf8"), env);
@@ -179,7 +179,8 @@ export async function activateKimiPluginMode(applied: KimiRouteApplied, opts: Om
     const home = opts.kimiHome ?? resolveKimiHome(env);
     const cfgPath = path.join(home, "config.toml");
     await withConfigLock(home, () => {
-        fs.writeFileSync(cfgPath, stampKimiPluginHeader(fs.readFileSync(cfgPath, "utf8")));
+        const current = fs.readFileSync(cfgPath, "utf8");
+        writeRoute(cfgPath, current, stampKimiPluginHeader(current), () => unrouteKimiConfig(current));
     });
     const info: RuntimeInfoReport = {
         agent: "kimi",

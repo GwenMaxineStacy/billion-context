@@ -8344,7 +8344,7 @@ test("ensureProxyRunning non-debug: incompatible candidate skipped silently, rea
             { host: "127.0.0.1", port: 0, passthrough: false, debug: false, lane: "pi" },
             {
                 fetchImpl: async () => ({ ok: true }),
-                fetchHealthInfo: async () => ({ ok: true, instanceId: "inst-1", pid: 42434, watchdog: { armed: true } }),
+                fetchHealthInfo: async () => ({ ok: true, instanceId: "inst-1", pid: spawned ? 42434 : instPid, watchdog: { armed: true } }),
                 readInstanceFile: () => recordedInstance({ lane: "opencode", codeFingerprint: "deadbeef", pid: instPid }),
                 spawnImpl: () => {
                     spawned++;

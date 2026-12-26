@@ -1,3 +1,4 @@
+import { appendMediaRefsSection, collectFoldMediaRefs } from "./media-refs.js";
 import { parseBlockIdArg } from "./decompress.js";
 import type { CompressionState } from "./types.js";
 
@@ -103,10 +104,11 @@ export function rewriteBlockSummary(
   const target = resolveActiveBlock(state, raw);
   if ("error" in target) return { ok: false, id: String(raw).trim(), reason: target.error };
   const block = state.blocks.find((b) => b.blockId === target.blockId)!;
-  const next = typeof newSummary === "string" ? newSummary.trim() : "";
-  if (!next) {
+  const supplied = typeof newSummary === "string" ? newSummary.trim() : "";
+  if (!supplied) {
     return { ok: false, id: block.blockId, reason: "summary must be non-empty text" };
   }
+  const next = appendMediaRefsSection(supplied, collectFoldMediaRefs([], [block]));
   if (next === block.summary.trim()) {
     return { ok: false, id: block.blockId, reason: "new summary is identical to the current one — nothing to do" };
   }

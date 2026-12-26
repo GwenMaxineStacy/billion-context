@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+import { sha256Hex, sha256Raw } from "../src/storage/hash.ts";
 import { deflateSync } from "node:zlib";
 import { createInitialState } from "acp-kernel";
 import { loadNativeCore, nativeCoreStatus, _resetNativeLoaderForTest } from "../src/native/loader.ts";
@@ -53,23 +55,36 @@ function makeSyntheticPng(width: number, height: number, seed: number): Buffer {
     ]);
 }
 
-test("Rust native addon loads cleanly and reports slimmed ABI v2", () => {
+test("explicit native path requires the exact ABI v2 build, otherwise the addon is optional", () => {
+    const expected = process.env.BILI_NATIVE_CORE_PATH?.trim();
     const st = nativeCoreStatus();
-    assert.equal(st.loaded, true, `expected native addon to load (err=${st.error})`);
-    assert.ok(st.path && st.path.endsWith(".node"));
-    const native = loadNativeCore()!;
-    assert.equal(native.nativeAbiVersion(), 2);
+    const native = loadNativeCore();
+    if (expected) {
+        assert.equal(st.loaded, true, `expected native addon to load (err=${st.error})`);
+        assert.equal(st.path, resolve(expected), "another installed binary cannot satisfy the native lane");
+    }
+    if (native) {
+        assert.ok(st.path?.endsWith(".node"));
+        assert.equal(native.nativeAbiVersion(), 2);
+    } else {
+        assert.deepEqual(st, { loaded: false, path: null, error: null });
+    }
 });
 
-test("Differential parity: Rust SHA-256 and word-chunked byteLcpLen match Node/JS contracts", () => {
-    const native = loadNativeCore()!;
+test("storage hash parity with Node, plus native batch and byteLcpLen when loaded", () => {
+    const native = loadNativeCore();
     const samples = [Buffer.alloc(0), Buffer.from("hello"), Buffer.from("中文数据".repeat(1000))];
     for (const buf of samples) {
         const expectedHex = createHash("sha256").update(buf).digest("hex");
         const expectedRaw = createHash("sha256").update(buf).digest();
-        assert.equal(native.sha256Hex(buf), expectedHex);
-        assert.equal(native.sha256Raw(buf).equals(expectedRaw), true);
+        assert.equal(sha256Hex(buf), expectedHex);
+        assert.deepEqual(sha256Raw(buf), expectedRaw);
+        if (native) {
+            assert.equal(native.sha256Hex(buf), expectedHex);
+            assert.deepEqual(native.sha256Raw(buf), expectedRaw);
+        }
     }
+    if (!native) return;
     assert.deepEqual(
         native.sha256BatchHexNative(samples),
         samples.map((b) => createHash("sha256").update(b).digest("hex")),
@@ -80,6 +95,19 @@ test("Differential parity: Rust SHA-256 and word-chunked byteLcpLen match Node/J
     assert.equal(native.byteLcpLen(a, b), 16385);
     assert.equal(native.byteLcpLen(Buffer.alloc(0), a), 0);
     assert.equal(native.byteLcpLen(a, a), a.length);
+});
+
+test("hotpath metrics use the kernel tokenizer and only report available ABI v2 stages", async () => {
+    const { measureTokenAndNativeStages } = await import(new URL("../benchmarks/perf-hotpath.mjs", import.meta.url).href);
+    const { tokenizeCjkMs, rustMetrics } = measureTokenAndNativeStages("中英文 input", '{"role":"user"}');
+    assert.ok(Number.isFinite(tokenizeCjkMs) && tokenizeCjkMs >= 0);
+    if (loadNativeCore()) {
+        assert.equal(rustMetrics.nativeLoaded, true);
+        assert.ok(Number.isFinite(rustMetrics.w2_sha256_hex_ms));
+        assert.ok(Number.isFinite(rustMetrics.w2_byte_lcp_ms));
+    } else {
+        assert.equal(rustMetrics, null);
+    }
 });
 
 test("Rust SIMD microtask-batched image rescale matches contract and degrades transparently to pure-TS jimp when disabled", async () => {
@@ -112,14 +140,25 @@ test("Rust SIMD microtask-batched image rescale matches contract and degrades tr
     const prevDisable = process.env.BILI_DISABLE_NATIVE_CORE;
     process.env.BILI_IMAGE_RESCALE = "1";
     try {
-        delete process.env.BILI_DISABLE_NATIVE_CORE;
+        const native = loadNativeCore();
+        if (native) {
+            const batch = await native.rescaleImagesBatchAsync([png1, png2].map((data) => ({ mime: "image/png", data, maxDim: 1024 })));
+            assert.equal(batch.length, 2);
+            for (const item of batch) {
+                assert.ok(item);
+                assert.equal(item.width, 1024);
+                assert.equal(item.height, 576);
+                assert.equal(item.mime, "image/jpeg");
+            }
+        }
         clearRescaleEncodeCache();
-        const rustOut = await applyImageRescalePass(msgs, { session: dummySession, sessionId: "img-parity", log: () => {}, maxDim: 1024, toolArmed: true });
-        for (const item of rustOut) {
-            const rustParts = item.rawOpenaiContentParts as Array<{ type: string; image_url?: { url: string }; text?: string }>;
-            assert.equal(rustParts.length, 3);
-            assert.ok(rustParts[1]!.image_url!.url.startsWith("data:image/jpeg;base64,"));
-            assert.ok(rustParts[2]!.text!.includes("1024×576"));
+        const batchOut = await applyImageRescalePass(msgs, { session: dummySession, sessionId: "img-parity", log: () => {}, maxDim: 1024, toolArmed: true });
+        assert.equal(batchOut.length, msgs.length);
+        for (const item of batchOut) {
+            const parts = item.rawOpenaiContentParts as Array<{ type: string; image_url?: { url: string }; text?: string }>;
+            assert.equal(parts.length, 3);
+            assert.ok(parts[1]!.image_url!.url.startsWith("data:image/jpeg;base64,"));
+            assert.ok(parts[2]!.text!.includes("1024×576"));
         }
 
         // Pure-TS fallback when BILI_DISABLE_NATIVE_CORE=1

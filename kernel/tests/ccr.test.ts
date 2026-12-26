@@ -1661,3 +1661,16 @@ test("absorb candidates: marker mentions no longer exclude ordinary results (#14
   assert.equal(isAbsorbCandidate(srcMsg, config), true);
   assert.equal(isAbsorbCandidate(phMsg, config), false);
 });
+
+test("#4733: a frozen foreign alias cannot replace the live message with a retrieval pointer", () => {
+  const messages = [toolCall("c1", "x"), toolResult("r1", "x")];
+  const state = { ...createInitialState(), messageRefs: refsFor(messages) };
+  const store = storeOriginal(createContentStore(), {
+    ref: state.messageRefs.byRaw.r1!, rawId: "old", text: "foreign body",
+    kind: "shell output", tokens: 3, head: "foreign",
+  });
+  const out = storeLargeResults({ messages, state, store, config: ccrConfig(), countTokens });
+  assert.equal(out.messages[1], messages[1]);
+  assert.equal(out.store, store);
+  assert.equal(out.storedCount, 0);
+});

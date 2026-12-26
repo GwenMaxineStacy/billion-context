@@ -176,12 +176,18 @@ export function parseJsonBuffer(buf: Buffer, thresholdBytes = SAFE_WHOLE_STRING_
  *  heavily-escaped ~240 MiB strings that blow past V8's 512 MiB string limit. */
 function jsonEscapedStringBytes(s: string): number {
     let bytes = Buffer.byteLength(s, "utf8") + 2;
+    // The common base64 case has no JSON escapes or surrogate halves.
+    if (!/[\x00-\x1f"\\\ud800-\udfff]/.test(s)) return bytes;
     for (let i = 0; i < s.length; i++) {
         const c = s.charCodeAt(i);
         if (c === 0x22 || c === 0x5c || c === 0x08 || c === 0x0c || c === 0x0a || c === 0x0d || c === 0x09) {
             bytes += 1; // 1 byte -> 2 bytes (\X)
         } else if (c < 0x20) {
             bytes += 5; // 1 byte -> 6 bytes (\u00XX)
+        } else if (c >= 0xd800 && c <= 0xdfff) {
+            const next = s.charCodeAt(i + 1);
+            if (c < 0xdc00 && next >= 0xdc00 && next <= 0xdfff) i++;
+            else bytes += 3; // unpaired surrogate: UTF-8 replacement (3) -> JSON escape (6)
         }
     }
     return bytes;
@@ -208,7 +214,7 @@ export function estimateJsonBytesBounded(value: unknown, limit: number): number 
             if (total + cur.length + 2 > limit) return limit + 1;
             total += jsonEscapedStringBytes(cur);
         } else if (typeof cur === "number") {
-            total += 8;
+            total += Number.isFinite(cur) ? String(cur).length : 4;
         } else if (typeof cur === "boolean") {
             total += cur ? 4 : 5;
         } else if (Array.isArray(cur)) {
@@ -218,10 +224,12 @@ export function estimateJsonBytesBounded(value: unknown, limit: number): number 
         } else if (typeof cur === "object") {
             const entries = Object.entries(cur as Record<string, unknown>);
             total += 2;
+            let separator = 0;
             for (let i = entries.length - 1; i >= 0; i--) {
                 const [k, v] = entries[i];
                 if (v === undefined) continue;
-                total += jsonEscapedStringBytes(k) + 2; // "k":,
+                total += jsonEscapedStringBytes(k) + 1 + separator;
+                separator = 1;
                 if (total > limit) return limit + 1;
                 stack.push(v);
             }

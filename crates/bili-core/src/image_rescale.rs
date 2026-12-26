@@ -16,7 +16,6 @@ use rayon::prelude::*;
 use std::io::Cursor;
 
 const RESCALE_TRIGGER_BYTES: usize = 100 * 1024;
-const KEEP_RATIO: f64 = 0.8;
 const JPEG_QUALITY: u8 = 80;
 const PNG_HEAVY_BYTES: usize = 200 * 1024;
 const MAX_DECODE_EDGE: u32 = 16_384;
@@ -39,6 +38,14 @@ pub struct RescaleOutput {
     pub orig_bytes: usize,
     pub new_bytes: usize,
     pub mime: String,
+}
+
+fn beats_original(candidate: usize, original: usize) -> bool {
+    candidate as u128 * 5 < original as u128 * 4
+}
+
+fn beats_half(jpeg: usize, png: usize) -> bool {
+    jpeg as u128 * 2 < png as u128
 }
 
 fn normalize_mime(mime: &str) -> Option<&'static str> {
@@ -156,7 +163,6 @@ pub fn rescale_image(mime: &str, bytes: &[u8], max_dim: u32) -> Option<RescaleOu
         rgba_img.into_raw()
     };
 
-    let threshold = (orig_bytes as f64 * KEEP_RATIO) as usize;
     let mut same_buf = match norm_mime {
         "image/jpeg" => encode_jpeg(&rgba, tw, th)?,
         "image/png" => encode_png(&rgba, tw, th)?,
@@ -164,15 +170,15 @@ pub fn rescale_image(mime: &str, bytes: &[u8], max_dim: u32) -> Option<RescaleOu
         _ => return None,
     };
 
-    let mut same_wins = same_buf.len() < threshold;
+    let mut same_wins = beats_original(same_buf.len(), orig_bytes);
     // Fast/Sub PNG is 3-4x quicker for common screenshots, but complex
     // alpha-bearing PNGs (where JPEG fallback is forbidden to preserve alpha)
-    // can miss KEEP_RATIO under Fast/Sub when Default/Adaptive easily wins.
+    // can miss the savings threshold under Fast/Sub when Default/Adaptive easily wins.
     if norm_mime == "image/png" && !same_wins {
         if let Some(dense_buf) = encode_png_dense(&rgba, tw, th) {
             if dense_buf.len() < same_buf.len() {
                 same_buf = dense_buf;
-                same_wins = same_buf.len() < threshold;
+                same_wins = beats_original(same_buf.len(), orig_bytes);
             }
         }
     }
@@ -183,8 +189,8 @@ pub fn rescale_image(mime: &str, bytes: &[u8], max_dim: u32) -> Option<RescaleOu
         let need_jpeg_fallback = !same_wins || same_buf.len() > PNG_HEAVY_BYTES;
         if need_jpeg_fallback {
             if let Some(jpeg_buf) = encode_jpeg(&rgba, tw, th) {
-                let beats_orig = jpeg_buf.len() < threshold;
-                let beats_same = !same_wins || jpeg_buf.len() < same_buf.len() / 2;
+                let beats_orig = beats_original(jpeg_buf.len(), orig_bytes);
+                let beats_same = !same_wins || beats_half(jpeg_buf.len(), same_buf.len());
                 if beats_orig && beats_same {
                     out = Some(jpeg_buf);
                     out_mime = "image/jpeg";
@@ -225,6 +231,26 @@ pub fn rescale_images_batch(items: &[RescaleRequest]) -> Vec<Option<RescaleOutpu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_original_ratio() {
+        assert!(beats_original(81_920, 102_401));
+        assert!(!beats_original(81_921, 102_401));
+        assert!(beats_original(81_919, 102_400));
+        assert!(!beats_original(81_920, 102_400));
+        assert!(!beats_original(81_921, 102_400));
+        assert!(!beats_original(usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn strict_jpeg_ratio() {
+        assert!(beats_half(102_400, 204_801));
+        assert!(!beats_half(102_401, 204_801));
+        assert!(beats_half(102_399, 204_800));
+        assert!(!beats_half(102_400, 204_800));
+        assert!(!beats_half(102_401, 204_800));
+        assert!(!beats_half(usize::MAX, usize::MAX));
+    }
 
     #[test]
     fn rescale_1080p_opaque_png_shrinks_and_transcodes_to_jpeg() {

@@ -100,3 +100,41 @@ test("late file schemes still migrate when the kv row already holds other scheme
     assert.ok(kv["kv-resident"], "existing kv entries untouched by the late import");
     assert.ok(readPendingRefusals()["late-scheme"], "hydrated view serves the late entry");
 });
+
+test("cleared imports stay cleared until a later legacy refusal or a fresh local record", async () => {
+    const restart = async () => {
+        await flushResignPending();
+        _resetResignPendingForTest();
+        await hydrateResignPending();
+    };
+    const entry = { origin: "https://old.example", firstSeen: "2025-01-01T00:00:00.000Z", lastSeen: "2025-01-01T00:00:00.000Z", count: 2 };
+    const legacy = { imported: entry, sibling: entry };
+    const original = JSON.stringify(legacy);
+    fs.mkdirSync(stateBili, { recursive: true });
+    fs.writeFileSync(legacyFile, original);
+    await restart();
+    assert.equal(readPendingRefusals().imported?.count, 2);
+    clearSignedRefusal("IMPORTED");
+    clearSignedRefusal("sibling");
+    recordSignedRefusal("other", "https://other.example");
+    await restart();
+    assert.equal(readPendingRefusals().imported, undefined);
+    assert.equal(readPendingRefusals().sibling, undefined);
+    assert.ok(readPendingRefusals().other);
+    assert.equal(fs.readFileSync(legacyFile, "utf8"), original);
+    fs.writeFileSync(legacyFile, "{}");
+    await restart();
+    recordSignedRefusal("other", "https://other.example");
+    fs.writeFileSync(legacyFile, JSON.stringify({ ...legacy, imported: { ...entry, lastSeen: "2025-01-02T00:00:00.000Z", count: 1 } }));
+    await restart();
+    assert.equal(readPendingRefusals().imported?.count, 1);
+    assert.equal(readPendingRefusals().sibling, undefined);
+    clearSignedRefusal("imported");
+    fs.writeFileSync(legacyFile, JSON.stringify({ ...legacy, sibling: { ...entry, count: 3 } }));
+    await restart();
+    assert.equal(readPendingRefusals().sibling?.count, 3);
+    assert.equal(readPendingRefusals().imported, undefined);
+    recordSignedRefusal("imported", "https://fresh.example");
+    await restart();
+    assert.equal(readPendingRefusals().imported?.origin, "https://fresh.example");
+});

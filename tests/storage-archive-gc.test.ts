@@ -116,6 +116,21 @@ test("archive log: one append-only JSONL, one line per session, no per-session f
     }
 });
 
+test("retry immediately after a truncated append remains independently restorable", (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storage-archive-retry-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => {
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const opts = { archiveDir: dir };
+    store.ingestSession(planIngest(mkSession("retry", [mkMsg("id", "original")])));
+    fs.writeFileSync(path.join(dir, UnifiedStore.ARCHIVE_LOG_NAME), '{"sessionId":"retry"');
+    assert.ok(store.archiveSession("retry", opts).ok);
+    assert.ok(store.restoreArchived("retry", opts).ok);
+    assert.equal(JSON.parse(store.getMessages("retry")[0]!.content).text, "original");
+});
+
 test("archive log: a crashed append's truncated line cannot block other restores (#3901 review)", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storage-archive-trunc-"));
     try {

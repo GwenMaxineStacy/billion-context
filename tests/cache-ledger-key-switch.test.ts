@@ -103,6 +103,28 @@ test("cold rounds after a key switch stay charged to the rotation; a warm line c
     assert.ok(r.keySwitches.missedTokens >= 10_500);
 });
 
+for (const cached of [10_000, 8500, 8496]) {
+    test(`a switch at ${cached}/10000 only carries cold losses below the unrounded 85% threshold`, () => {
+        const session = makeSession();
+        turn(session, "b1", "a", T0, 10_000, 10_000);
+        turn(session, "b2", "b", T0 + 1000, 10_000, cached);
+        turn(session, "b3", "b", T0 + 2000, 10_000, 0);
+        const report = buildSessionCacheReport(session);
+        assert.equal(report.keySwitches.count, 1);
+        assert.equal(report.keySwitches.missedTokens, 10_000 - cached + (cached < 8500 ? 10_000 : 0));
+        assert.equal(report.totals.balanced, true);
+    });
+}
+
+test("84.96% during a cold tail does not close the switch window", () => {
+    const session = makeSession();
+    turn(session, "b1", "a", T0, 10_000, 10_000);
+    turn(session, "b2", "b", T0 + 1000, 10_000, 0);
+    turn(session, "b3", "b", T0 + 2000, 10_000, 8496);
+    turn(session, "b4", "b", T0 + 3000, 10_000, 0);
+    assert.equal(buildSessionCacheReport(session).keySwitches.missedTokens, 21_504);
+});
+
 test("lanes without credential capture never fabricate switch events (#2131)", () => {
     const session = makeSession();
     session.metadata.lastModel = "glm-5.3";

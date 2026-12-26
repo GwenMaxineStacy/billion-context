@@ -15,7 +15,8 @@
 // executeAnthropicProxyTool).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -134,12 +135,28 @@ test("#2626: non-string non-null imageRef is a loud param error, never a silent 
 test("#2626: explicit \"list\" (any case, padded) still selects image mode", () => {
     // An index with one entry so the list branch renders the enumeration rather
     // than the absent-index notice; the point is that we REACHED image mode.
-    const idx = new Map<string, unknown[]>([["m00042", [{ mediaType: "image/png", bytes: 88, width: 1, height: 1, path: "/nonexistent/x.png" }]]]);
+    const path = join(process.env.XDG_STATE_HOME!, "image.png");
+    const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+    writeFileSync(path, bytes);
+    const idx = new Map<string, unknown[]>([["m00042", [{ mediaType: "image/png", bytes: bytes.length, width: 1, height: 1, path }]]]);
     for (const v of ["list", "LIST", " List ", "\tlist\t"]) {
         const r = resolveDecompress({ imageRef: v }, imgCtx(idx));
         assert.equal(r.outcome, "success", `v=${JSON.stringify(v)}: ${r.text.slice(0, 120)}`);
         assert.match(r.text, /\[Restorable images \(1\):\]/, `v=${JSON.stringify(v)} must reach the image list`);
     }
+});
+
+test("a replaced spill cannot pass direct restore after the index verified it", () => {
+    const path = join(process.env.XDG_STATE_HOME!, "changed.png");
+    const bytes = Buffer.from([1, 2, 3]);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const ctx = imgCtx(new Map([["m00042", [{ mediaType: "image/png", bytes: 3, path, sha256 }]]]));
+    writeFileSync(path, bytes);
+    assert.equal(resolveDecompress({ imageRef: "m00042" }, ctx).outcome, "success");
+    writeFileSync(path, Buffer.from([3, 2, 1]));
+    const result = resolveDecompress({ imageRef: "m00042" }, ctx);
+    assert.equal(result.outcome, "failure");
+    assert.equal(result.text.includes(path), false);
 });
 
 test("#2626: a concrete mNNNNN imageRef still routes to image mode (no index → image failure, not text)", () => {

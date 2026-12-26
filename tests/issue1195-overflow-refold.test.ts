@@ -340,10 +340,11 @@ test("e2e #1195 C: when the folded retry is ALSO rejected, the client sees the R
     assert.equal(s!.metadata.confirmedContextLimits, undefined, "#987: nothing learned");
 });
 
-for (const scenario of ["fits-before-refold", "fits-after-refold", "still-oversized", "budget-retry-rate-limited", "mismatched-output"] as const) {
+for (const scenario of ["fits-before-refold", "small-completion", "fits-after-refold", "still-oversized", "budget-retry-rate-limited", "mismatched-output"] as const) {
     test(`e2e #1195: LiteLLM input ${scenario}`, async (t) => {
         const window = 128_000;
-        const firstInput = scenario === "fits-after-refold" || scenario === "still-oversized" ? 150_000 : 108_000;
+        const firstInput = scenario === "small-completion" ? window - 128 :
+            scenario === "fits-after-refold" || scenario === "still-oversized" ? 150_000 : 108_000;
         const foldedInput = scenario === "still-oversized" ? 129_000 : 108_000;
         const upstream = await recordedUpstream((call, res, raw) => {
             const { max_tokens: output } = JSON.parse(raw) as { max_tokens: number };
@@ -384,7 +385,7 @@ for (const scenario of ["fits-before-refold", "fits-after-refold", "still-oversi
 
         const proxyPort = (proxy.address() as { port: number }).port;
         const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstream.port}/v1/chat/completions`;
-        const body = JSON.stringify({ model: "claude-test", max_tokens: 32_000, stream: true, messages: bigConversation() });
+        const body = JSON.stringify({ model: "claude-test", max_tokens: scenario === "small-completion" ? 256 : 32_000, stream: true, messages: bigConversation() });
         const headers = { "content-type": "application/json", "x-acp-session": `refold-split-${scenario}` };
         const response = await fetch(url, { method: "POST", headers, body });
         const responseText = await response.text();
@@ -404,7 +405,7 @@ for (const scenario of ["fits-before-refold", "fits-after-refold", "still-oversi
             assert.ok(JSON.stringify(sends[1]).includes(SUMMARY_TEXT));
             return;
         }
-        if (scenario === "fits-before-refold") {
+        if (scenario === "fits-before-refold" || scenario === "small-completion") {
             assert.equal(response.status, 200, responseText);
             assert.match(responseText, /recovered/);
             assert.equal(upstream.bodies.length, 2, "the exact payload fits after a budget-only retry, without any summarization");

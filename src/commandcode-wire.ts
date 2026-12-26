@@ -10,6 +10,8 @@
 // rejected (undefined) and the caller relays the original bytes verbatim —
 // never a partial conversion. See docs/wire-contracts.md (WC-* entries).
 
+import { dropCompatFieldsJson } from "./compat-drop.js";
+
 export interface CommandcodeEnvelopeMeta {
     /** Every original top-level envelope key except `params`, verbatim. */
     rest: Record<string, unknown>;
@@ -207,7 +209,7 @@ function safeParseArgs(args: unknown): Record<string, unknown> {
  *  (joined "\n\n"); every other message converts block-for-block. Roles this
  *  codec does not know (e.g. a compat-roles rewrite target) degrade to user
  *  text rather than dropping content mid-forward (WC-2). */
-export function rewrapCommandcodeBody(flat: Record<string, unknown>, meta: CommandcodeEnvelopeMeta): Record<string, unknown> {
+export function rewrapCommandcodeBody(flat: Record<string, unknown>, meta: CommandcodeEnvelopeMeta, dropPaths: readonly string[] = []): Record<string, unknown> {
     const msgs = Array.isArray(flat.messages) ? flat.messages : [];
     const localNames = new Map<string, string>(meta.toolNames);
     const cc: Array<Record<string, unknown>> = [];
@@ -295,11 +297,19 @@ export function rewrapCommandcodeBody(flat: Record<string, unknown>, meta: Comma
     }
     const systemText = systems.length > 0 ? systems.join("\n\n") : meta.hadSystem ? meta.systemText : "";
     if (systemText.length > 0 || meta.hadSystem) params.system = systemText;
+    // Rebuilds can omit optional params. Prefer current values, and apply explicit
+    // drops to the restored fields too, without mutating nested retry defaults.
+    const optional: Record<string, unknown> = {};
     const maxTokens = typeof flat.max_tokens === "number" ? flat.max_tokens : meta.maxTokens;
-    if (maxTokens !== undefined) params.max_tokens = maxTokens;
+    if (maxTokens !== undefined) optional.max_tokens = maxTokens;
     const temperature = typeof flat.temperature === "number" ? flat.temperature : meta.temperature;
-    if (temperature !== undefined) params.temperature = temperature;
-    Object.assign(params, meta.extraParams);
+    if (temperature !== undefined) optional.temperature = temperature;
+    for (const [key, fallback] of Object.entries(meta.extraParams)) {
+        const value = Object.hasOwn(flat, key) ? flat[key] : fallback;
+        optional[key] = isObj(value) && dropPaths.some((path) => path.startsWith(key + ".")) ? structuredClone(value) : value;
+    }
+    dropCompatFieldsJson(optional, dropPaths);
+    Object.assign(params, optional);
     params.stream = true;
 
     return { ...meta.rest, params };

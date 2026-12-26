@@ -1,3 +1,5 @@
+import { ExchangeIds } from "./tool-pairs.js";
+import { hasGoogleSignature } from "./wire/bili-message.js";
 import { rawForRef, refForRaw, BLOCKED_REF } from "./refs.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
 import { isStoredPlaceholderText } from "./ccr.js";
@@ -97,25 +99,36 @@ export function isAbsorbCandidate(
   protectedCallIds?: Set<string>,
   failedCompressCallIds?: Set<string>,
 ): boolean {
-  if (msg.contentType !== "tool-result" || !msg.toolCallId) return false;
-  if (isStoredPlaceholderText(msg.text ?? "")) return false;
+  return msg.contentType === "tool-result" &&
+    !absorbRefusal(msg, config, latest, protectedCallIds, failedCompressCallIds);
+}
+
+// Only prompt thresholds are advisory. Direct execution uses exactly the
+// same hard gates, including the matched call's name on nameless results.
+function absorbRefusal(
+  msg: CoreMessage,
+  config: Config,
+  latest?: LatestProtected,
+  protectedCallIds?: Set<string>,
+  failedCompressCallIds?: Set<string>,
+): string | undefined {
   const cfg = resolveAbsorbConfig(config);
-  if (isAcpOrConfiguredTool(msg.toolName, cfg)) return false;
-  if (
-    isMessageProtectedWithPairing(
-      msg,
-      config,
-      protectedCallIds ?? NO_PROTECTED_CALLS,
-      failedCompressCallIds,
-    )
-  )
-    return false;
-  if (latest && isMessageLatestProtected(msg, latest)) return false;
-  for (const pattern of cfg.excludeTools) {
-    if (msg.toolName && matchToolPattern(msg.toolName, pattern)) return false;
+  if (!msg.toolCallId) return "has no tool-call id — cannot pair it for hiding";
+  if (isStoredPlaceholderText(msg.text ?? "")) return "is a stored placeholder";
+  if (hasGoogleSignature(msg)) return "carries a signed result";
+  if (cfg.mediaOnly && !hasMediaPayload(msg)) return "carries no media payload (compress.absorb.mediaOnly)";
+  const exchanges = protectedCallIds instanceof ExchangeIds ? protectedCallIds.exchanges : undefined;
+  const call = exchanges?.callFor(msg);
+  for (const name of [msg.toolName, call?.toolName]) {
+    if (isAcpOrConfiguredTool(name, cfg)) return "is an ACP-managed tool result";
+    if (name && cfg.excludeTools.some(pattern => matchToolPattern(name, pattern)))
+      return "is excluded by compress.absorb.excludeTools";
   }
-  if (cfg.mediaOnly && !hasMediaPayload(msg)) return false;
-  return true;
+  if (exchanges && (exchanges.ambiguous.has(exchanges.key(msg)) ||
+      exchanges.repeatedResults.has(exchanges.key(msg)))) return "has ambiguous tool-call pairing";
+  if (isMessageProtectedWithPairing(
+    msg, config, protectedCallIds ?? NO_PROTECTED_CALLS, failedCompressCallIds,
+  ) || (latest && isMessageLatestProtected(msg, latest))) return "is a protected tool result";
 }
 
 /** Drop tool-call + tool-result pairs recorded in state.absorbed. Both halves
@@ -170,8 +183,8 @@ export function appendAbsorbPrompts(
 
   let promptedCount = 0;
   const latest = collectLatestProtected(messages, config);
-  const protectedCallIds = collectProtectedToolCallIds(messages, config);
   const failedCompressCallIds = collectFailedCompressCallIds(messages, config);
+  const protectedCallIds = collectProtectedToolCallIds(messages, config, failedCompressCallIds);
   const out = messages.map((msg) => {
     if (
       !isAbsorbCandidate(
@@ -291,7 +304,6 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
     };
   }
 
-  const cfg = resolveAbsorbConfig(input.config);
   const rawId = rawForRef(input.state.messageRefs, input.ref.trim());
   if (!rawId) {
     return {
@@ -325,51 +337,15 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
       resultText: `absorb failed: ref ${input.ref} is a ${target.contentType}, not a tool result.`,
     };
   }
-  // #3371 discipline: screening and execution must share one judgment — a
-  // mediaOnly session never absorbs a target that isAbsorbCandidate would skip.
-  if (cfg.mediaOnly && !hasMediaPayload(target)) {
-    return {
-      state: input.state,
-      ok: false,
-      resultText: `absorb failed: ${input.ref} carries no media payload — absorb is scoped to image-bearing results (compress.absorb.mediaOnly).`,
-    };
-  }
-  if (isAcpOrConfiguredTool(target.toolName, cfg)) {
-    return {
-      state: input.state,
-      ok: false,
-      resultText: `absorb failed: ${target.toolName} is an ACP-managed tool result — it is not absorbable.`,
-    };
-  }
-  if (
-    isMessageProtectedWithPairing(
-      target,
-      input.config,
-      collectProtectedToolCallIds(input.messages, input.config),
-      collectFailedCompressCallIds(input.messages, input.config),
-    ) ||
-    isMessageLatestProtected(
-      target,
-      collectLatestProtected(input.messages, input.config),
-    )
-  ) {
-    return {
-      state: input.state,
-      ok: false,
-      resultText: `absorb failed: ${target.toolName} is a protected tool — its results must stay visible.`,
-    };
-  }
-  if (!target.toolCallId) {
-    return {
-      state: input.state,
-      ok: false,
-      resultText: `absorb failed: ref ${input.ref} has no tool-call id — cannot pair it for hiding.`,
-    };
-  }
-
-  const call = input.messages.find(
-    (m) => m.contentType === "tool-call" && m.toolCallId === target.toolCallId,
+  const failed = collectFailedCompressCallIds(input.messages, input.config);
+  const refusal = absorbRefusal(
+    target, input.config, collectLatestProtected(input.messages, input.config),
+    collectProtectedToolCallIds(input.messages, input.config, failed), failed,
   );
+  if (refusal || !target.toolCallId) {
+    return { state: input.state, ok: false, resultText: `absorb failed: ${input.ref} ${refusal}.` };
+  }
+  const call = failed.exchanges.callFor(target);
   const tokens = countTokens(target.text ?? "");
   const summaryTokens = countTokens(summary);
 

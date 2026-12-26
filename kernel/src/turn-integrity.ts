@@ -1,3 +1,4 @@
+import { ToolExchanges } from "./tool-pairs.js";
 import type { CoreMessage } from "./types.js";
 
 function isAssistantAct(msg: CoreMessage): boolean {
@@ -27,7 +28,7 @@ function isAssistantAct(msg: CoreMessage): boolean {
  *
  * @returns disjoint member-id arrays; a message appears in at most one group.
  */
-export function computeTurnGroups(messages: CoreMessage[]): string[][] {
+export function computeTurnGroups(messages: CoreMessage[], exchanges = new ToolExchanges(messages)): string[][] {
   const resultIdsByCallId = new Map<string, string[]>();
   for (const msg of messages) {
     if (
@@ -35,10 +36,10 @@ export function computeTurnGroups(messages: CoreMessage[]): string[][] {
       typeof msg.toolCallId === "string" &&
       msg.id
     ) {
-      let ids = resultIdsByCallId.get(msg.toolCallId);
+      let ids = resultIdsByCallId.get(exchanges.key(msg));
       if (!ids) {
         ids = [];
-        resultIdsByCallId.set(msg.toolCallId, ids);
+        resultIdsByCallId.set(exchanges.key(msg), ids);
       }
       ids.push(msg.id);
     }
@@ -101,7 +102,7 @@ export function computeTurnGroups(messages: CoreMessage[]): string[][] {
         m.contentType === "tool-call" &&
         typeof m.toolCallId === "string"
       ) {
-        const rids = resultIdsByCallId.get(m.toolCallId);
+        const rids = resultIdsByCallId.get(exchanges.key(m));
         if (rids) for (const rid of rids) members.add(rid);
       }
     }
@@ -138,7 +139,7 @@ export interface IntegrityPre {
 }
 
 /** One-pass build of {@link IntegrityPre} for a message array. */
-export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
+export function buildIntegrityPre(messages: CoreMessage[], exchanges = new ToolExchanges(messages)): IntegrityPre {
   const reasoningIds = new Set<string>();
   const callIds = new Set<string>();
   const callMessages: CoreMessage[] = [];
@@ -152,17 +153,17 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
       callIds.add(m.id);
       callMessages.push(m);
       if (typeof m.toolCallId === "string") {
-        callIdByMessageId.set(m.id, m.toolCallId);
+        callIdByMessageId.set(m.id, exchanges.key(m));
       }
     }
     if (m.contentType === "tool-result" && typeof m.toolCallId === "string") {
-      if (!resultIdByCallId.has(m.toolCallId)) {
-        resultIdByCallId.set(m.toolCallId, m.id);
+      if (!resultIdByCallId.has(exchanges.key(m))) {
+        resultIdByCallId.set(exchanges.key(m), m.id);
       }
-      let ids = resultIdsByCallId.get(m.toolCallId);
+      let ids = resultIdsByCallId.get(exchanges.key(m));
       if (!ids) {
         ids = [];
-        resultIdsByCallId.set(m.toolCallId, ids);
+        resultIdsByCallId.set(exchanges.key(m), ids);
       }
       ids.push(m.id);
     }
@@ -174,7 +175,7 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
     callIdByMessageId,
     resultIdByCallId,
     resultIdsByCallId,
-    groups: computeTurnGroups(messages),
+    groups: computeTurnGroups(messages, exchanges),
   };
 }
 

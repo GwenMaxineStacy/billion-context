@@ -96,7 +96,7 @@ function rebuild(f: Fixture): Prepared {
 }
 
 function gate(f: Fixture, rebuild: () => Promise<Prepared>) {
-    return preflightCompressIfNeeded(f.prepared, rebuild, f.req, Buffer.from(f.prepared.body), f.res,
+    return preflightCompressIfNeeded(f.prepared, rebuild, f.req, f.res,
         f.opts, f.core, f.config, f.config.modelContextLimit, "test-model", undefined, undefined, undefined, undefined, false, f.log, "abort-test");
 }
 

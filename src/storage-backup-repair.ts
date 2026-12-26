@@ -67,8 +67,10 @@ import { openSqliteDatabase } from "./storage/driver.js";
 import { migrateSchema, STORAGE_SCHEMA_VERSION } from "./storage/schema.js";
 import { integrityCachePath } from "./storage/integrity-check.js";
 import { StorageEngine } from "./storage/engine.js";
-import { migrateV1ToV2 } from "./storage/migrate-v2.js";
-import { parseEncryptionKey } from "./encrypt.js";
+import { liveWriterPid, migrateV1ToV2 } from "./storage/migrate-v2.js";
+import { decryptBytes, parseEncryptionKey } from "./encrypt.js";
+import { hmacSha256Raw, sha256Raw } from "./storage/hash.js";
+import { STORAGE_V2_SCHEMA_VERSION } from "./storage/schema-v2.js";
 import { nativeCoreStatus } from "./native/loader.js";
 
 interface CmdResult {
@@ -157,24 +159,7 @@ export function quickCheckVerdict(path: string): { ok: boolean; detail: string; 
     }
 }
 
-/** #4175 pid discipline: the live foreign pid holding <db>.lock, if any.
- *  A dead pid (stale lock) or unreadable file = no live writer. */
-export function liveWriterPid(dbPath: string): number | null {
-    const lockPath = `${dbPath}.lock`;
-    if (!existsSync(lockPath)) return null;
-    try {
-        const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-        if (typeof parsed.pid !== "number") return null;
-        try {
-            process.kill(parsed.pid, 0);
-            return parsed.pid;
-        } catch {
-            return null; // ESRCH: stale lock
-        }
-    } catch {
-        return null;
-    }
-}
+export { liveWriterPid };
 
 function indexDbPath(dir: string): string {
     return join(dir, "index.db");
@@ -182,9 +167,41 @@ function indexDbPath(dir: string): string {
 
 // --- backup -----------------------------------------------------------------
 
-function reserveBackupPath(dir: string, stamp: string): { pending: string; published: string } {
+// Pack the snapshot's exact CAS files, including encrypted bytes, so the
+// published database is portable and retention never needs a separate tree.
+function inlineSnapshotBlobs(snapshot: string, dir: string): void {
+    const { db } = openSqliteDatabase(snapshot);
+    try {
+        const version = db.prepare("PRAGMA user_version").get() as { user_version: number };
+        if (version.user_version !== STORAGE_V2_SCHEMA_VERSION) throw new Error("Unsupported v2 database");
+        db.exec("PRAGMA journal_mode = DELETE");
+        const key = process.env.BILI_ENCRYPTION_KEY ? parseEncryptionKey(process.env.BILI_ENCRYPTION_KEY) : null;
+        db.transaction(() => {
+            const rows = db.prepare("SELECT hash, file_relpath FROM blobs WHERE storage_kind = 'file'").all() as Array<{
+                hash: Uint8Array; file_relpath: string;
+            }>;
+            const pack = db.prepare("UPDATE blobs SET storage_kind = 'inline', file_relpath = NULL, inline_data = ? WHERE hash = ?");
+            for (const row of rows) {
+                const hex = Buffer.from(row.hash).toString("hex");
+                if (hex.length !== 64 || row.file_relpath !== `${hex.slice(0, 2)}/${hex.slice(2, 4)}/${hex}`) {
+                    throw new Error("Invalid v2 CAS path");
+                }
+                const bytes = readFileSync(join(dir, "blobs", row.file_relpath));
+                if (!sha256Raw(bytes).equals(row.hash) && (!key || !hmacSha256Raw(key, decryptBytes(bytes, key)).equals(row.hash))) {
+                    throw new Error(`Cannot verify external v2 blob ${hex}`);
+                }
+                pack.run(bytes, row.hash);
+            }
+            if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Invalid v2 snapshot references");
+        });
+    } finally {
+        db.close();
+    }
+}
+
+function reserveBackupPath(dir: string, stamp: string, prefix: string): { pending: string; published: string } {
     for (let n = 1; ; n++) {
-        const published = join(dir, `index-${stamp}${n === 1 ? "" : `-${n}`}.db`);
+        const published = join(dir, `${prefix}-${stamp}${n === 1 ? "" : `-${n}`}.db`);
         const pending = `${published}.pending`;
         try {
             closeSync(openSync(pending, "wx"));
@@ -201,7 +218,9 @@ function reserveBackupPath(dir: string, stamp: string): { pending: string; publi
 
 export async function runStorageBackupCommand(opts: { keep?: number; dir?: string; json?: boolean }): Promise<CmdResult> {
     const dir = opts.dir ?? sessionsDir();
-    const dbPath = indexDbPath(dir);
+    const v2 = existsSync(join(dir, "bili.db"));
+    const prefix = v2 ? "bili" : "index";
+    const dbPath = v2 ? join(dir, "bili.db") : indexDbPath(dir);
     if (!existsSync(dbPath)) return fail(`no index.db at ${dbPath} — nothing to back up`);
     const keep = opts.keep ?? 3;
     const outDir = join(dir, "backups");
@@ -211,18 +230,20 @@ export async function runStorageBackupCommand(opts: { keep?: number; dir?: strin
     let outPath: string;
     let size: number;
     try {
-        const slot = reserveBackupPath(outDir, utcStamp());
+        const slot = reserveBackupPath(outDir, utcStamp(), prefix);
         pending = slot.pending;
         outPath = slot.published;
         // VACUUM INTO: consistent snapshot, source untouched, no exclusive
         // lock — safe while a proxy serves the same dir (unlike `storage gc
         // --vacuum full`, which #4612 correctly keeps offline-only).
-        const { db } = openSqliteDatabase(dbPath);
+        const { db } = openSqliteDatabase(dbPath, undefined, { readOnly: true });
         try {
             db.prepare("VACUUM INTO ?").run(pending);
         } finally {
             db.close();
         }
+        if (v2) inlineSnapshotBlobs(pending, dir);
+        else if (existsSync(join(dir, "bili.db"))) throw new Error("v2 appeared during v1 backup, retry");
         const verdict = quickCheckVerdict(pending);
         if (!verdict.ok) return fail(`backup FAILED its own quick_check (${verdict.detail}) — the source db was not touched`);
         size = statSync(pending).size;
@@ -239,14 +260,14 @@ export async function runStorageBackupCommand(opts: { keep?: number; dir?: strin
     // Retention: newest `keep` snapshots survive, oldest pruned.
     const pruned: string[] = [];
     const snapshots = readdirSync(outDir)
-        .filter((f) => /^index-.*\.db$/.test(f))
+        .filter((f) => f.startsWith(prefix + "-") && f.endsWith(".db"))
         .flatMap((f) => {
             const path = join(outDir, f);
             const st = statSync(path, { throwIfNoEntry: false });
             // Older versions could leave a zero-byte final file after VACUUM failed.
             return st?.isFile() && st.size > 0 ? [{ path, mtimeMs: st.mtimeMs }] : [];
         })
-        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        .sort((a, b) => b.mtimeMs - a.mtimeMs || Number(b.path === outPath) - Number(a.path === outPath));
     for (const { path: p } of snapshots.slice(keep)) {
         try {
             unlinkSync(p);
@@ -351,6 +372,14 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
     if (!existsSync(from)) return fail(`no such backup file: ${from}`);
     const v = quickCheckVerdict(from);
     if (!v.ok) return fail(`refused: the backup itself failed quick_check${v.corrupt ? " (proven corrupt)" : ""} — ${v.detail}; try a different backup`);
+    const candidate = openReadOnly(from);
+    try {
+        if (candidate.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_messages'").get()) {
+            return fail("refused: a v2 snapshot cannot be restored as a v1 index.db");
+        }
+    } finally {
+        candidate.close();
+    }
     const sessionCount = countSessions(from);
     if (sessionCount === null || sessionCount === 0) return fail(`refused: the backup has no readable sessions table (${sessionCount ?? "unreadable"}) — a valid index.db always has one; try a different backup`);
 
@@ -882,6 +911,7 @@ function salvageNoBackup(dir: string, dbPath: string, json: boolean, ts: string)
 
 export async function runStorageRepairCommand(opts: { from?: string; dir?: string; json?: boolean }): Promise<CmdResult> {
     const dir = opts.dir ?? sessionsDir();
+    if (existsSync(join(dir, "bili.db"))) return fail("refused: repair supports v1 index.db only, v2 bili.db is present");
     const dbPath = indexDbPath(dir);
     if (!existsSync(dbPath)) return fail(`no index.db at ${dbPath} — nothing to repair`);
     const writer = liveWriterPid(dbPath);
@@ -911,13 +941,18 @@ export async function runStorageMigrateV2Command(opts: { dir?: string; stateDir?
     if (!existsSync(legacyDb)) return fail(`no legacy index.db at ${legacyDb} — nothing to migrate`);
     const keyEnv = process.env.BILI_ENCRYPTION_KEY;
     const encryptionKey = keyEnv ? parseEncryptionKey(keyEnv) : null;
-    const report = migrateV1ToV2({
-        legacyIndexPath: legacyDb,
-        legacyStateDir: opts.stateDir ?? stateDir(),
-        targetDir: dir,
-        keepBackup: true,
-        encryptionKey,
-    });
+    let report: ReturnType<typeof migrateV1ToV2>;
+    try {
+        report = migrateV1ToV2({
+            legacyIndexPath: legacyDb,
+            legacyStateDir: opts.stateDir ?? stateDir(),
+            targetDir: dir,
+            keepBackup: true,
+            encryptionKey,
+        });
+    } catch (err) {
+        return fail(`migration failed: ${String(err)}`);
+    }
     if (opts.json) return { code: 0, text: `${JSON.stringify(report, null, 2)}\n` };
     const lines = [
         `migrated ${legacyDb} -> ${report.targetDbPath} (${report.durationMs} ms)${encryptionKey ? " [AES-256-GCM]" : ""}`,
@@ -940,8 +975,9 @@ export async function runStorageV2StatsCommand(opts: { dir?: string; json?: bool
     const dir = opts.dir ?? sessionsDir();
     const keyEnv = process.env.BILI_ENCRYPTION_KEY;
     const encryptionKey = keyEnv ? parseEncryptionKey(keyEnv) : null;
-    const engine = StorageEngine.open(dir, { encryptionKey });
+    let engine: StorageEngine | undefined;
     try {
+        engine = StorageEngine.open(dir, { encryptionKey, readOnly: true });
         const stats = engine.stats();
         const native = nativeCoreStatus();
         const payload = { ...stats, nativeCore: native };
@@ -960,7 +996,9 @@ export async function runStorageV2StatsCommand(opts: { dir?: string; json?: bool
             `  kv rows:        ${stats.kv}`,
         ];
         return { code: 0, text: `${lines.join("\n")}\n` };
+    } catch (err) {
+        return fail(`Cannot inspect v2 bili.db: ${String(err)}`);
     } finally {
-        engine.close();
+        engine?.close();
     }
 }

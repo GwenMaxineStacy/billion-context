@@ -69,7 +69,10 @@ function residentFixture(id: string): Session {
     const session = getSession(id, { protocol: "openai", upstreamOrigin: "http://upstream" });
     session.state = compressed.state;
     for (const b of compressed.state.blocks) {
-        if (b.active) session.blockContents.set(b.blockId, { one: { text: `one-level fixture content of ${b.blockId}`, count: 4 }, full: { text: `full fixture content of ${b.blockId}`, count: 8 } });
+        if (b.active) session.blockContents.set(b.blockId, {
+            one: { text: `one-level fixture content of ${b.blockId}`, count: b.directMessageIds.length },
+            full: { text: `full fixture content of ${b.blockId}`, count: b.effectiveMessageIds.length },
+        });
     }
     return session;
 }
@@ -614,30 +617,18 @@ test("register landing after the child's first request still links late (#1362)"
     }
 });
 
-/** #2986: read a session record straight off disk by id (namespacing-agnostic),
- *  returning its metadata.derivedFromSessionId or undefined. Plain JSON only —
- *  the store defaults to unframed JSON (no zstd/encryption), so a raw parse is
- *  exact. Framed files fail the parse and are skipped. */
-function diskLineageId(dir: string, id: string): string | undefined {
-    const stack = [dir];
-    while (stack.length > 0) {
-        const cur = stack.pop()!;
-        let entries: fs.Dirent[];
-        try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
-        for (const e of entries) {
-            const full = path.join(cur, e.name);
-            if (e.isDirectory()) { stack.push(full); continue; }
-            if (!e.name.endsWith(".json")) continue;
-            try {
-                const parsed = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
-                const rec = parsed.payload && typeof parsed.payload === "object" ? parsed.payload : parsed;
-                if ((rec as { id?: unknown }).id !== id) continue;
-                const meta = (rec as { metadata?: { derivedFromSessionId?: unknown } }).metadata;
-                return typeof meta?.derivedFromSessionId === "string" ? meta.derivedFromSessionId : undefined;
-            } catch { /* non-JSON / framed — skip */ }
-        }
+/** Read from an independent connection. Envelopes can be disabled, and
+ *  the original session must still be live with its debounce timer pending. */
+async function diskLineageId(dir: string, id: string): Promise<string | undefined> {
+    const reader = new SessionStore({ enabled: true, dir, debounceMs: 60_000 });
+    try {
+        const loaded = await reader.loadAsync(id);
+        const value = loaded?.metadata.derivedFromSessionId;
+        return typeof value === "string" ? value : undefined;
+    } finally {
+        reader.cancelAll();
+        await reader.closeQuietlyAsync();
     }
-    return undefined;
 }
 
 test("derivedFromSessionId is durable on disk within a tick, not the debounce window (#2986)", async () => {
@@ -646,7 +637,8 @@ test("derivedFromSessionId is durable on disk within a tick, not the debounce wi
     // Huge debounce: if the link persisted ONLY via the debounced cadence it
     // would be ABSENT from disk for the whole poll window below. Only an
     // immediate write at link establishment can make it appear in time.
-    _setStoreForTest(new SessionStore({ enabled: true, dir, debounceMs: 60_000 }));
+    const store = new SessionStore({ enabled: true, dir, debounceMs: 60_000 });
+    _setStoreForTest(store);
     setRegistryForTest({});
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const parentConv = `pfa-parent-${run}`;
@@ -699,7 +691,7 @@ test("derivedFromSessionId is durable on disk within a tick, not the debounce wi
         const deadline = Date.now() + 3000;
         let lineage: string | undefined;
         for (;;) {
-            lineage = diskLineageId(dir, child.id);
+            lineage = await diskLineageId(dir, child.id);
             if (lineage !== undefined) break;
             if (Date.now() >= deadline) break;
             await new Promise((r) => setTimeout(r, 50));
@@ -708,6 +700,8 @@ test("derivedFromSessionId is durable on disk within a tick, not the debounce wi
     } finally {
         await close(proxy);
         await close(relay);
+        store.cancelAll();
+        await store.closeQuietlyAsync();
         rmrf(dir);
     }
 });

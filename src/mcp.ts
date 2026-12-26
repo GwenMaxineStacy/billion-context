@@ -124,7 +124,7 @@ function sendError(id: JsonRpcId, code: number, message: string): void {
     send({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-async function fetchManifest(): Promise<void> {
+export async function fetchManifest(): Promise<void> {
     const res = await fetch(`${resolveProxyOrigin()}/__bili/plugin/manifest`, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw new Error(`manifest fetch failed: ${res.status}`);
     const data = (await res.json()) as {

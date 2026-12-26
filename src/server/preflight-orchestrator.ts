@@ -22,7 +22,7 @@ import { patchResponsesInputWithToolImages as patchResponsesInput } from "../res
 import { markDirty, setPostRebuildAnchor, type Session } from "../session.js";
 import { beginPreflightHold } from "../transport/response-sink.js";
 import { applyEstimateCalibration, currentCalibrationFactor, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin } from "../util.js";
-import { dshLedgerFloorTokens, outputBudgetField, readOutputBudget } from "./budget.js";
+import { applicableInputTokens, dshLedgerFloorTokens, outputBudgetField, readOutputBudget } from "./budget.js";
 import {
     clearPreflightAbortGuard,
     evaluatePreflightAdmission,
@@ -37,6 +37,7 @@ import {
     DOOMED_PROBE_BYTES_PER_TOKEN,
     measuredBreakdownClause,
     measuredOutbound,
+    outboundMessageCount,
     outboundPayloadBreakdown,
     resolveUpstream,
     type PreflightFailFast,
@@ -162,7 +163,6 @@ export async function preflightCompressIfNeeded(
     prepared: Prepared,
     runPrepare: () => Promise<Prepared>,
     req: http.IncomingMessage,
-    inboundBody: Buffer,
     res: http.ServerResponse,
     opts: ProxyOptions,
     core: CompressionCore,
@@ -278,9 +278,7 @@ export async function preflightCompressIfNeeded(
     // single source of truth for that size (#1493) — armFailureShrink measures
     // the same quantity so a no-usage failure can't arm lastInputTokens to raw-
     // history scale and fire preflight on a payload that actually fits.
-    let { textEstimate, overheadEstimate, imageTokens } = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
-    let measuredWire = responsesPreflightMeter(prepared, limit);
-    let wireMeter = measuredWire && measuredWire.tokens > measuredWire.fuseWindow ? measuredWire : undefined;
+    // Measure only once, after resolving the provenance of the usage floor.
     // #553: anonymous requests resolve their session by prefix affinity. After
     // an ACP compression breaks the chain hash, the client's replay mints a NEW
     // session id (a fork) whose lastInputTokens is 0 — yet it carries the full
@@ -316,11 +314,11 @@ export async function preflightCompressIfNeeded(
     // untrusted when the request now routes elsewhere; the payload's own
     // (calibrated) estimate then judges it. Unprovenanced baselines (sessions
     // started before this field existed) keep the legacy behavior.
-    let baselineFloor = baselineFloorRaw;
+    let baselineFloor = baselineFloorRaw > 0 ? applicableInputTokens(session.stats, route?.upstream, model) : 0;
     const currentOrigin = normalizeUpstreamOrigin(route?.upstream);
     const baselineOrigin = normalizeUpstreamOrigin(session.stats.lastInputTokensOrigin);
-    if (baselineFloor > 0 && currentOrigin !== undefined && baselineOrigin !== undefined && baselineOrigin !== currentOrigin) {
-        log("info", `[${session.id}] preflight usage-baseline ~${baselineFloor} tok was measured on ${maskUrlForLog(baselineOrigin)}, request now routes to ${maskUrlForLog(currentOrigin)} — demoting to untrusted, judging by this payload's own estimate (#1933)`);
+    if (baselineFloorRaw > 0 && currentOrigin !== undefined && baselineOrigin !== undefined && baselineOrigin !== currentOrigin) {
+        log("info", `[${session.id}] preflight usage-baseline ~${baselineFloorRaw} tok was measured on ${maskUrlForLog(baselineOrigin)}, request now routes to ${maskUrlForLog(currentOrigin)} — demoting to untrusted, judging by this payload's own estimate (#1933)`);
         baselineFloor = 0;
     }
     // Identity fast path (2026-11-22 opencode 413 incident): when the server
@@ -378,18 +376,16 @@ export async function preflightCompressIfNeeded(
     // with a cross-model billing scale (currentCalibrationFactor).
     const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
     const kOrigin = session.stats.calibratedEstimateOrigin;
-    const recomputeTriggerMetrics = (p: Prepared) => {
+    const measureTrigger = (p: Prepared) => {
         const bd = outboundPayloadBreakdown(p, opts, route, req.url ?? "");
         const mw = responsesPreflightMeter(p, limit);
         const wm = mw && mw.tokens > mw.fuseWindow ? mw : undefined;
         const cText = applyEstimateCalibration(bd.textEstimate + bd.overheadEstimate, kFactor, kOrigin, currentOrigin);
         const cPayload = cText + bd.imageTokens;
-        const tCount = unknownBaseline
-            ? estimateCoreMessagesUpper(p.processedMessages) + bd.overheadEstimate + bd.imageTokens
-            : Math.max(baselineFloor, cPayload);
         const tChan = unknownBaseline
             ? estimateCoreMessagesUpper(p.processedMessages) + bd.overheadEstimate
             : cText;
+        const tCount = unknownBaseline ? tChan + bd.imageTokens : Math.max(baselineFloor, cPayload);
         const cTarget = compactionTakeover
             ? Math.max(1, Math.min(baseCompressionTarget, Math.floor(Math.max(tChan, 2) * 0.5)))
             : baseCompressionTarget;
@@ -399,29 +395,12 @@ export async function preflightCompressIfNeeded(
         const fires = compactionTakeover
             ? (tChan > 0 || bd.imageTokens > 0)
             : (wm !== undefined || (gWorth && (bd.imageTokens >= cTarget || dTrig >= tBudget)));
-        textEstimate = bd.textEstimate;
-        overheadEstimate = bd.overheadEstimate;
-        imageTokens = bd.imageTokens;
-        measuredWire = mw;
-        wireMeter = wm;
-        calibratedText = cText;
-        calibratedPayload = cPayload;
-        tokenCount = tCount;
-        textChannel = tChan;
-        compressionTarget = cTarget;
-        textBudget = tBudget;
-        decisionTrigger = dTrig;
-        triggerFires = fires;
+        return {
+            ...bd, wireMeter: wm, calibratedText: cText, calibratedPayload: cPayload,
+            tokenCount: tCount, textChannel: tChan, compressionTarget: cTarget, triggerFires: fires,
+        };
     };
-    let calibratedText = 0;
-    let calibratedPayload = 0;
-    let tokenCount = 0;
-    let textChannel = 0;
-    let compressionTarget = baseCompressionTarget;
-    let textBudget = 0;
-    let decisionTrigger = 0;
-    let triggerFires = false;
-    recomputeTriggerMetrics(prepared);
+    let { textEstimate, overheadEstimate, imageTokens, wireMeter, calibratedText, calibratedPayload, tokenCount, textChannel, compressionTarget, triggerFires } = measureTrigger(prepared);
     // #2283 sub-defect 2: pair upstream billing with the same-payload local estimate on
     // EVERY request (not only when preflight triggers) — the offline data source for the
     // chars/4 deviation distribution behind the #2273 RC2 calibration decision.
@@ -444,12 +423,11 @@ export async function preflightCompressIfNeeded(
     // that IS the #5000 case.
     const maxMessages = limitsMaxMessages();
     if (maxMessages > 0) {
-        const msgCount = prepared.processedMessages.length > 0 ? prepared.processedMessages.length : prepared.originalMessages.length;
-        if (msgCount > maxMessages) {
+        const msgCount = outboundMessageCount(prepared);
+        if (msgCount !== undefined && msgCount > maxMessages) {
             const gap = msgCount - maxMessages;
             const countMessage = `message count ${msgCount.toLocaleString("en-US")} exceeds the upstream wire limit ${maxMessages.toLocaleString("en-US")} (COUNT dimension — the messages[] array length is a hard upstream constraint that no byte/token estimate expresses, #5000: a 26,903-message session cleared every size gate and died at the upstream). Folding cannot close ~${gap.toLocaleString("en-US")} messages inside one preflight; reduce the session history — restart the session or rewind to an earlier point — and retry.`;
             log("error", `[${session.id}] preflight fail-fast 413 (retryable=false, count gate): ${countMessage}`);
-            noteLocalRefusal(session, currentOrigin, model, limit);
             return { failFast: true, status: 413, message: countMessage, retryable: false, respond: !res.writableEnded };
         }
     }
@@ -480,7 +458,7 @@ export async function preflightCompressIfNeeded(
                 log("info", `[${session.id}] emergency old-image dehydration archived ${dehydrated.archivedCount} image(s) and forged local Codex compaction reply`);
                 return prepared;
             }
-            recomputeTriggerMetrics(prepared);
+            ({ textEstimate, overheadEstimate, imageTokens, wireMeter, calibratedText, calibratedPayload, tokenCount, textChannel, compressionTarget, triggerFires } = measureTrigger(prepared));
             if (!compactionTakeover && !wireMeter && calibratedPayload < compressionTarget) {
                 const rebuiltMsgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
                 const rebuiltTextSize = estimateCoreMessages(rebuiltMsgs) + overheadEstimate;

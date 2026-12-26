@@ -191,3 +191,23 @@ test("#4348 control: the newest compress exchanges keep the hard-coded exemption
     "engine must push back on folding the newest exchanges",
   );
 });
+
+test("a reused wire id does not age a protected tool or a newer receipt", () => {
+  const { core, state, messages } = buildLace();
+  for (const m of messages) if (m.toolCallId) m.toolCallId = "same";
+  for (const m of messages) if (m.id === "c11" || m.id === "t11") m.toolName = "read";
+  const res = core.applyCompression({
+    ranges: [{
+      startRef: state.messageRefs.byRaw.t10!,
+      endRef: state.messageRefs.byRaw.post22!,
+      summary: "Fold aged receipts and the long filler while leaving all protected exchanges intact.",
+    }],
+    messages, state, config: defaultConfig(200000, {
+      protectedTools: ["read"], preserveRecentMessages: 0, preserveRecentTokens: 0,
+    }),
+  });
+  const covered = new Set(res.state.blocks[0]!.effectiveMessageIds);
+  for (const n of [10, 11, 12, 20, 21, 22]) {
+    for (const half of ["c", "t"]) assert.equal(covered.has(half + n), n === 10 || n === 12, half + n);
+  }
+});

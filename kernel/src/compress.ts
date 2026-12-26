@@ -1,3 +1,5 @@
+import { hasGoogleSignature } from "./wire/bili-message.js";
+import { toolPairBoundsByIndex } from "./tool-pairs.js";
 import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
 import { remintCoveredLiveIds } from "./instance-reid.js";
 import { prune } from "./prune.js";
@@ -571,21 +573,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
       let hasBlockBoundaryRange = false;
       let countedRanges = 0;
       const byIdForRange = new Map<string, CoreMessage>();
-      const pairMaxEndByCallId = new Map<string, number>();
-      const pairMinStartByCallId = new Map<string, number>();
-      for (let idx = 0; idx < input.messages.length; idx++) {
-        const m = input.messages[idx]!;
-        byIdForRange.set(m.id, m);
-        if (typeof m.toolCallId === "string" && m.toolCallId.length > 0) {
-          const prevMin = pairMinStartByCallId.get(m.toolCallId);
-          if (prevMin === undefined || idx < prevMin) {
-            pairMinStartByCallId.set(m.toolCallId, idx);
-          }
-          const prevMax = pairMaxEndByCallId.get(m.toolCallId);
-          if (prevMax === undefined || idx > prevMax) {
-            pairMaxEndByCallId.set(m.toolCallId, idx);
-          }
-        }
+      const pairBounds = toolPairBoundsByIndex(input.messages);
+      for (const m of input.messages) {
+        if (m) byIdForRange.set(m.id, m);
       }
       for (const [spec, resolution] of classifications) {
         if (resolution.status !== "ok" || skipSpecs.has(spec)) continue;
@@ -602,10 +592,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
           if (m.toolName === "compress" || m.toolName === "mcp__bili__compress") {
             continue;
           }
-          const pLo = pairMinStartByCallId.get(m.toolCallId);
-          const pHi = pairMaxEndByCallId.get(m.toolCallId);
-          if (pLo !== undefined && pLo < lo) lo = pLo;
-          if (pHi !== undefined && pHi > hi) hi = pHi;
+          const bounds = pairBounds[idx];
+          if (!bounds) continue;
+          if (bounds[0] < lo) lo = bounds[0];
+          if (bounds[1] > hi) hi = bounds[1];
         }
         if (lo >= 0 && hi >= lo && hi < input.messages.length) {
           for (let idx = lo; idx <= hi; idx++) {
@@ -1403,7 +1393,7 @@ const assignRefsNode: PipelineNode = {
     );
     const pathProtectedCallIds =
       hasProtection && hasPathPatterns
-        ? collectProtectedToolCallIds(io.messages, ctx.config)
+        ? collectProtectedToolCallIds(io.messages, ctx.config, failedCompressCallIds)
         : undefined;
     // Unrecoverable media (no stored bytes AND no re-access handle) rides
     // outside msg.text; folding one destroys it permanently with no restore
@@ -1439,6 +1429,7 @@ const assignRefsNode: PipelineNode = {
     const refResult = needsRefScan
       ? assignRefs(io.messages, {
           existing: io.state.messageRefs,
+          deadRefs: io.state.deadRefs,
           nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
           isProtected: protectedFn,
           // Ephemeral retrieval injections never consume a ref slot.
@@ -1764,18 +1755,18 @@ const emergencyTruncateNode: PipelineNode = {
     const liveRefs = new Set<string>();
     for (const m of io.messages) {
       const ref = io.state.messageRefs.byRaw[m.id];
-      if (ref !== undefined && ref !== BLOCKED_REF) liveRefs.add(ref);
+      if (ref !== undefined && ref !== BLOCKED_REF && !hasGoogleSignature(m)) liveRefs.add(ref);
     }
     const latchLive = latch.filter((e) => liveRefs.has(e.ref));
     let messages = io.messages;
     let replaySaved = 0;
-    if (latch.length > 0) {
-      const byRef = new Map(latch.map((e) => [e.ref, e.text]));
+    if (latchLive.length > 0) {
+      const byRef = new Map(latchLive.map((e) => [e.ref, e.text]));
       messages = io.messages.map((m) => {
         const ref = io.state.messageRefs.byRaw[m.id];
         const clipped =
           ref !== undefined && ref !== BLOCKED_REF ? byRef.get(ref) : undefined;
-        if (clipped === undefined || clipped === m.text) return m;
+        if (clipped === undefined || clipped === m.text || hasGoogleSignature(m)) return m;
         replaySaved += Math.max(
           0,
           ctx.countTokens(m.text ?? "") - ctx.countTokens(clipped),

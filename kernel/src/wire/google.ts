@@ -1,3 +1,4 @@
+import { hasGoogleSignature } from "./bili-message.js";
 import { hashId } from "./util.js";
 import { ClusterCounter } from "./message-id.js";
 import {
@@ -116,15 +117,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
       // aligns google results with the other dialects (identical logical
       // result ⇒ identical core text ⇒ identical id). Structured responses
       // keep their compact-JSON text.
-      const response = fr.response ?? {};
-      const text =
-        response &&
-        typeof response === "object" &&
-        !Array.isArray(response) &&
-        Object.keys(response).length === 1 &&
-        typeof (response as { output?: unknown }).output === "string"
-          ? ((response as { output: string }).output)
-          : jsonText(response);
+      const text = responseText(fr.response);
       const wireId = typeof fr.id === "string" ? fr.id : undefined;
       const queue = unmatchedCalls.get(fr.name);
       let paired: string | undefined;
@@ -472,6 +465,7 @@ export function conversationSignalGoogle(
 function reasoningPart(m: BiliMessage): GooglePart | undefined {
   const text = m.text ?? "";
   const head = rawParts(m)[0];
+  if (head && hasGoogleSignature(m)) return head;
   if (head) return { ...head, text, thought: true };
   if (m.googleThoughtSignature)
     return {
@@ -498,9 +492,25 @@ function toolCallPart(m: BiliMessage): GooglePart {
   };
 }
 
+function responseText(value: unknown): string {
+  const response = value ?? {};
+  if (typeof response === "object" && !Array.isArray(response) &&
+      Object.keys(response).length === 1 && "output" in response &&
+      typeof response.output === "string") return response.output;
+  return jsonText(response);
+}
+
 function toolResultParts(m: BiliMessage): GooglePart[] {
   const raw = rawParts(m);
-  if (raw.length > 0 && raw.every((p) => p.functionResponse)) return raw;
+  if (raw.length > 0 && raw.every((p) => p.functionResponse)) {
+    // googleToCore emits one response per core. Forward untouched payloads
+    // verbatim; a transformed core owns the output, including CCR redaction.
+    const part = raw[0]!;
+    const fr = part.functionResponse!;
+    if (raw.length !== 1 || hasGoogleSignature(m) || m.text === undefined ||
+        responseText(fr.response) === m.text) return raw;
+    return [{ ...part, functionResponse: { ...fr, response: { output: m.text } } }];
+  }
   return [
     {
       functionResponse: {
@@ -541,6 +551,7 @@ function contentParts(m: BiliMessage): GooglePart[] {
       });
     return parts;
   }
+  if (hasGoogleSignature(m)) return raw;
   const rawTexts = textPartsOf(raw);
   if (rawTexts.map((p) => p.text ?? "").join("\n") === text) return raw;
   // #3642: the canonical "[image]" marker never re-renders as a text part —

@@ -2,24 +2,9 @@ import type { SqliteEngineName } from "./driver.ts";
 import type { MessageContentStore } from "acp-kernel";
 import { UnifiedStore } from "./store.ts";
 
-/** #3931 / #3388 step 1 — the storage backend contract.
- *
- * The seam is at the OPERATION level, not the SQL-dialect level: each backend
- * implements the same set of storage operations natively, so per-backend
- * transaction/atomicity semantics survive (a dialect shim cannot preserve
- * `ingestSession`'s single-transaction CAS refcount discipline). The
- * interface is async because network backends (MySQL, step 2) are async;
- * the sqlite implementation below stays synchronous under the hood and
- * `Promise.resolve`-wraps its results — the hot-path cost is one microtask.
- *
- * `sqlite` is the default. `mysql` is IMPLEMENTED (#3388 step 2, #3931):
- * MysqlBackend implements the full contract against MySQL 8.0 (mysql2
- * driver — #3931 owner decision). Driver AND module load lazily inside
- * openBackend("mysql", dsn) through dynamic imports that survive bundling
- * as real runtime imports (#4008: a static import of the driver would hoist
- * to the top of dist and crash thin installs), so boots that do not select
- * mysql never resolve mysql2; the `indexPath` argument doubles as the DSN
- * for mysql, mirroring how SqliteBackend.open consumes the index path.
+/** Local SQLite is the sole registered backend. Operations retain their
+ * transaction scope (including CAS reference counts in ingestSession).
+ * The Promise interface is shared by export and injected async test stores.
  */
 
 export type {

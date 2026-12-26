@@ -821,7 +821,13 @@ export class PrefixAffinityResolver {
             if (orphanSuspect) { orphanSuspect = undefined; break; }
             orphanSuspect = [entry.sessionId];
         }
-        const sessionId = `pfa-${sha256(`${tailHash}\u0000${incomingDepth}`).slice(0, 16)}`;
+        // A grown chain can still own the deterministic key of its original seed.
+        // Every compatible chain has already returned from the match ladder.
+        const seed = `${tailHash}\u0000${incomingDepth}`;
+        let sessionId = `pfa-${sha256(seed).slice(0, 16)}`;
+        for (let n = 1; tracked.has(sessionId); n++) {
+            sessionId = `pfa-${sha256(`${seed}\u0000${n}`).slice(0, 16)}`;
+        }
         return {
             sessionId,
             matchedDepth: 0,

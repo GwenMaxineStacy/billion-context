@@ -10,7 +10,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { logRawStripCounts, stripRawStage, type RawStripCounts } from "../src/marker/engine.ts";
 import { MARKER_SPECS, type MarkerId, type MarkerScope, type MarkerSpec, type MarkerStage } from "../src/marker/spec.ts";
-import { MARKER_INTEGRITY_NOTE } from "../src/marker/anchors.ts";
+import { MARKER_INTEGRITY_NOTE, MARKER_SILENCE_CLAUSE } from "../src/marker/anchors.ts";
 import { buildVisibilityMarker } from "../src/loop/core.ts";
 
 // ── fixtures, one per MarkerId (raw stage) ────────────────────────────────
@@ -87,6 +87,22 @@ function assertStripped(body: unknown, counts: RawStripCounts, label: string): v
     assert.ok(counts.markerLines >= 2, `${label}: marker lines counted`);
     assert.ok(counts.carriers >= 1, `${label}: carrier counted`);
 }
+
+test("only historical full nudge tails count, preserving quoted clauses and latest pastes", () => {
+    for (const wire of ["openai", "anthropic", "responses", "google"] as const) {
+        const quoted = "请解释这段规则：" + MARKER_SILENCE_CLAUSE;
+        const full = NUDGE_ECHO + MARKER_SILENCE_CLAUSE;
+        for (const latest of [quoted, NUDGE_ECHO, full]) {
+            const items = [quoted, NUDGE_ECHO, full, latest].map((text) => wire === "google"
+                ? { role: "user", parts: [{ text }] }
+                : { role: "user", content: text });
+            const expected = structuredClone([items[0], items[3]]);
+            const key = wire === "google" ? "contents" : wire === "responses" ? "input" : "messages";
+            assert.equal(stripRawStage({ [key]: items }, wire).nudges, 2, wire);
+            assert.deepEqual(items, expected, wire);
+        }
+    }
+});
 
 test("engine: anthropic/openai messages walk strips every raw class", () => {
     for (const wire of ["anthropic", "openai"] as const) {

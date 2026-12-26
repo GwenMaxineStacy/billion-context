@@ -29,23 +29,23 @@ test("invalid_summary attempts name the exact rejection reason (#3635)", async (
     const overCap = await executor.execute(
         { content: "x".repeat(100), instructions: "summarize", maxSummaryChars: 10 },
         [candidate("y".repeat(15))], BUDGET);
-    assert.deepEqual(overCap, { status: "failed", reason: "exhausted", attempts: [{ targetIndex: 0, outcome: "invalid_summary", detail: "summary 15 chars exceeds cap 10" }] });
+    assert.deepEqual(overCap, { status: "failed", reason: "exhausted", attempts: [{ targetIndex: 0, outcome: "invalid_summary", rejection: "too_many_chars", detail: "summary 15 chars exceeds cap 10" }] });
 
     const tooShort = await executor.execute(
         { content: "x".repeat(100), instructions: "summarize", minSummaryChars: 100, maxSummaryChars: 1000 },
         [candidate("short")], BUDGET);
-    assert.deepEqual(tooShort, { status: "failed", reason: "exhausted", attempts: [{ targetIndex: 0, outcome: "invalid_summary", detail: "summary 5 chars below floor 100" }] });
+    assert.deepEqual(tooShort, { status: "failed", reason: "exhausted", attempts: [{ targetIndex: 0, outcome: "invalid_summary", rejection: "too_short", detail: "summary 5 chars below floor 100" }] });
 
     // The byte cap fires before the char checks (validator order).
     const overBytes = await executor.execute(
         { content: "x".repeat(100), instructions: "summarize" },
         [candidate("\u4e2d".repeat(10))], { ...BUDGET, maxSummaryBytes: 20 });
-    assert.deepEqual(overBytes, { status: "failed", reason: "exhausted", attempts: [{ targetIndex: 0, outcome: "invalid_summary", detail: "response 30 bytes exceeds byte cap 20" }] });
+    assert.deepEqual(overBytes, { status: "failed", reason: "exhausted", attempts: [{ targetIndex: 0, outcome: "invalid_summary", rejection: "too_many_bytes", detail: "response 30 bytes exceeds byte cap 20" }] });
 
     const empty = await executor.execute(
         { content: "x".repeat(100), instructions: "summarize" },
         [candidate(" \n")], BUDGET);
-    assert.deepEqual(empty, { status: "failed", reason: "exhausted", attempts: [{ targetIndex: 0, outcome: "invalid_summary", detail: "empty or non-string response" }] });
+    assert.deepEqual(empty, { status: "failed", reason: "exhausted", attempts: [{ targetIndex: 0, outcome: "invalid_summary", rejection: "empty", detail: "empty or non-string response" }] });
 });
 
 test("describeExternalSummaryFailure renders the detail and keeps its legacy form without one (#3635/#2484)", () => {

@@ -1,3 +1,4 @@
+import { hasGoogleSignature } from "./wire/bili-message.js";
 import { clampPrefix, clampWindow } from "./truncate.js";
 import type { Config, CoreMessage } from "./types.js";
 import { SUMMARY_HEADER, isRenderedSummaryMessage } from "./prune.js";
@@ -56,7 +57,7 @@ export function truncateLargeToolOutputs(
     const found: CoreMessage[] = [];
     for (let i = 0; i < protectedIndex; i++) {
       const message = messages[i]!;
-      if (!predicate(message)) continue;
+      if (!predicate(message) || hasGoogleSignature(message)) continue;
       const text = message.text ?? "";
       if (text.length === 0 || text.includes(TRUNCATION_MARKER)) continue;
       if (countTokens(text) < opts.minOutputTokens) continue;

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { safePrefix, safeSuffix } from "./text-safe.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
     computeFoldEconomics,
@@ -19,7 +20,7 @@ import { log as loggerLog } from "./logger.js";
 import { METADATA_CANONICAL_SYS_FP, METADATA_FOLD_COVERAGE, METADATA_LAST_RESPONSES_MODE, METADATA_SYSTEM_FP } from "./fold-reconcile.js";
 import { clearPostRebuildAnchor, markDirty, type Session } from "./session.js";
 import { isForeignMembership } from "./request-membership.js";
-import { billInputUsage } from "./billing.js";
+import { billInputUsage, billOutputUsage, type RequestBilling } from "./billing.js";
 import { recordUsageMeter } from "./server/session-meter.js";
 import { loadNativeCore } from "./native/loader.js";
 import { normalizeUpstreamOrigin } from "./util.js";
@@ -33,7 +34,7 @@ import {
     CALIBRATION_SAMPLE_WINDOW,
     ingestCalibrationPair as ingestCalibrationPairCore,
     learnedImageReserve,
-    noteOutboundContextEstimates,
+    noteOutboundContextEstimates as noteOutboundContextEstimatesCore,
     settleImageLearningFromFacts,
     type CalibrationPair,
     type ForwardedImageFacts,
@@ -46,7 +47,6 @@ export {
     CALIBRATION_SAMPLE_MIN,
     CALIBRATION_SAMPLE_WINDOW,
     learnedImageReserve,
-    noteOutboundContextEstimates,
     type LearnedImageCostEntry,
 };
 
@@ -567,9 +567,13 @@ const ORIGIN_MEDIA_SIDECAR_KEYS = new Set([
     "rawGoogleParts",
 ]);
 
+function mediaSample(value: string): string {
+    return `<b64:${value.length}:${safePrefix(value, 64)}..${safeSuffix(value, 64)}>`;
+}
+
 function summarizeLargeBase64ForEvidence(_key: string, value: unknown): unknown {
     if (typeof value === "string" && value.length > 16_384 && (value.startsWith("data:image/") || /^[A-Za-z0-9+/=\r\n]{256}$/.test(value.slice(0, 256)))) {
-        return `<b64:${value.length}:${value.slice(0, 64)}..${value.slice(-64)}>`;
+        return mediaSample(value);
     }
     return value;
 }
@@ -584,7 +588,7 @@ function originEvidenceJson(m: CoreMessage): string {
         if (k === "id" && idMinted) continue;
         if (GENERATED_METERING_FIELDS.includes(k)) continue;
         if (k === "imageBase64" && typeof v === "string" && v.length > 16_384) {
-            stripped[k] = `<b64:${v.length}:${v.slice(0, 64)}..${v.slice(-64)}>`;
+            stripped[k] = mediaSample(v);
             continue;
         }
         stripped[k] = v;
@@ -599,6 +603,7 @@ function originEvidenceJson(m: CoreMessage): string {
 // session.transient remains the fallback for callers outside the wrapper.
 type Capture = {
     session: Session;
+    usage?: UsageAttribution;
     requestId: string;
     round: number;
     sentBody?: SeamSlot;
@@ -620,13 +625,14 @@ let captureOrder = 0;
 /** Covers the entire forward, including awaited streaming/loop callbacks.
  *  Concurrent requests keep independent pending evidence; only settled pairs
  *  live on the session. It does not serialize upstream work or change the wire. */
-export async function withCacheCapture<T>(session: Session | undefined, fn: () => Promise<T>): Promise<T> {
+export async function withCacheCapture<T>(session: Session | undefined, fn: () => Promise<T>, usage?: UsageAttribution): Promise<T> {
     if (!session) return fn();
-    return captures.run({ session, requestId: randomUUID(), round: 0 }, async () => {
+    return captures.run({ session, usage, requestId: randomUUID(), round: 0 }, async () => {
         try { return await fn(); }
         finally {
             const capture = captures.getStore();
             if (capture) {
+                delete capture.usage;
                 delete capture.sentBody;
                 delete capture.inBody;
                 delete capture.imageFacts;
@@ -1298,7 +1304,7 @@ export function cacheLedgerIsEmpty(session: Session): boolean {
 //   M — boot boundary (preceding the first sample that carries rs=1); replay
 //       arms the restart sentinel so the fresh-cause fires exactly as live.
 //   S — one usage settlement: payload = { s: the EXACT recordCacheSample
-//       arguments, model: session.metadata.lastModel at settle time }. Replay
+//       arguments, model: the producing request's model }. Replay
 //       re-runs recordCacheSample verbatim.
 //   F — one fold pushed into the ledger: payload = the base fields of the
 //       fold row (at/S/sigma/X/V/Vp/bid). Replay re-pushes via pushFold.
@@ -1491,7 +1497,8 @@ function detectOrphanSweeps(session: Session, led: CacheLedger): void {
  *  billed prefix as an unexplained ttlRepay residual (#1536). */
 export function recordCacheSample(
     session: Session,
-    s: { at: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string },
+    s: UsageSample,
+    identity: { model?: unknown } = { model: session.metadata?.lastModel },
 ): void {
     const led = getCacheLedger(session);
     detectNewFolds(session, led);
@@ -1612,9 +1619,7 @@ export function recordCacheSample(
     const hitPct: number | null = known && s.input > 0 ? round1((effCached / s.input) * 100) : null;
     // Target identity (#1535 model, generalized to model|wire|upstream in #1536):
     // each component flags only when BOTH sides are known (unknown never flags).
-    const model = typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== ""
-        ? session.metadata.lastModel
-        : undefined;
+    const model = typeof identity.model === "string" && identity.model !== "" ? identity.model : undefined;
     const proto = typeof s.protocol === "string" && s.protocol !== "" ? s.protocol : undefined;
     const up = typeof s.upstream === "string" && s.upstream !== "" ? s.upstream : undefined;
     // #2131: credential fingerprint — the fourth identity component. Same
@@ -1701,7 +1706,7 @@ export function recordCacheSample(
     // identity changes (model recomputes everything, wire/upstream re-route); plain TTL expiry is the
     // unattributed remainder. A changed dimension also claims the bounded post-switch cold tail until a
     // warm line proves re-cache — so a switch that cools several rounds is fully charged to it.
-    const isWarm = known && s.input > 0 && (hitPct ?? 0) >= WARM_HIT_PCT;
+    const isWarm = known && s.input > 0 && effCached * 100 >= WARM_HIT_PCT * s.input;
     const seq = led.sampleSeq;
     const contWithin = (inv: { seq: number } | undefined): boolean =>
         inv !== undefined && !isWarm && seq - inv.seq <= SWITCH_COLD_ROUNDS;
@@ -1812,7 +1817,7 @@ export function recordCacheSample(
     else if (cause === "restart") agg.restartDropMissed += dec.ttlRepay;
     if (cause !== null) agg.attributedMissed += dec.ttlRepay;
     // Advance the trackers (measured samples only): a warm line retires every open cold-window, an expired
-    // window drops out, and a fresh change opens/replaces it.
+    // window drops out, and only a cold change opens/replaces it.
     if (isWarm) {
         led.invModel = undefined;
         led.invEff = undefined;
@@ -1829,18 +1834,15 @@ export function recordCacheSample(
         if (led.invKey && seq - led.invKey.seq > SWITCH_COLD_ROUNDS) led.invKey = undefined;
         if (led.invSp && seq - led.invSp.seq > SWITCH_COLD_ROUNDS) led.invSp = undefined;
         if (led.invProj && seq - led.invProj.seq > SWITCH_COLD_ROUNDS) led.invProj = undefined;
+        if (modelSwitched) led.invModel = { seq, at: s.at, from: led.lastKnownModel ?? null, to: model! };
+        if (effortSwitched) led.invEff = { seq, at: s.at, from: led.lastKnownEff ?? null, to: eff! };
+        if (wireSwitched) led.invWire = { seq, at: s.at, from: led.lastKnownProto ?? null, to: proto! };
+        if (upstreamSwitched) led.invUp = { seq, at: s.at, from: led.lastKnownUp ?? null, to: up! };
+        if (keySwitched) led.invKey = { seq, at: s.at, from: led.lastKnownKey ?? null, to: key! };
+        // #2867: projection flips also change forwarded bytes, but only host changes own invSp.
+        if (promptSwitched && !projFlip) led.invSp = { seq, at: s.at, from: led.lastKnownSp ?? null, to: sys! };
+        if (projFlip) led.invProj = { seq, at: s.at, from: led.lastKnownSp ?? null, to: sys! };
     }
-    if (modelSwitched) led.invModel = { seq, at: s.at, from: led.lastKnownModel ?? null, to: model! };
-    if (effortSwitched) led.invEff = { seq, at: s.at, from: led.lastKnownEff ?? null, to: eff! };
-    if (wireSwitched) led.invWire = { seq, at: s.at, from: led.lastKnownProto ?? null, to: proto! };
-    if (upstreamSwitched) led.invUp = { seq, at: s.at, from: led.lastKnownUp ?? null, to: up! };
-    if (keySwitched) led.invKey = { seq, at: s.at, from: led.lastKnownKey ?? null, to: key! };
-            // #2867: a pure projection flip also sets promptSwitched (the
-            // forwarded bytes did change) — opening invSp as well would let
-            // the cold tail re-charge "prompt" for the proxy's own mode
-            // switch. Only the host-side reading owns invSp.
-            if (promptSwitched && !projFlip) led.invSp = { seq, at: s.at, from: led.lastKnownSp ?? null, to: sys! };
-    if (projFlip) led.invProj = { seq, at: s.at, from: led.lastKnownSp ?? null, to: sys! };
     if (model !== undefined) led.lastKnownModel = model;
     if (eff !== undefined) led.lastKnownEff = eff;
     if (proto !== undefined) led.lastKnownProto = proto;
@@ -1891,11 +1893,59 @@ export function settleOverflowCalibration(
     session.stats.lastLocalTextEstimateOrigin = undefined;
 }
 
+// Snapshot prepare's evidence before releasing the pipeline lock. A concurrent
+// prepare can replace every one of these session fields before usage arrives.
+function usageEvidence(session: Session, protocol?: string) {
+    const sys = session.metadata?.[METADATA_SYSTEM_FP] as { fp?: unknown } | undefined;
+    const mode = protocol === "responses" ? session.metadata?.[METADATA_LAST_RESPONSES_MODE] : undefined;
+    const membership = session.transient?.requestMembership;
+    return {
+        membership: membership && { ...membership },
+        localPayloadUpper: session.stats.localInputEstimate ?? 0,
+        sysFp: typeof sys?.fp === "string" && sys.fp !== "" ? sys.fp : undefined,
+        canonFp: canonicalSysFpForSettle(session, protocol),
+        mode: mode === "plugin" || mode === "proxy" ? mode : undefined,
+    } as const;
+}
+
+export type UsageAttribution = Readonly<ReturnType<typeof usageEvidence> & { billing: RequestBilling }>;
+
+export function captureUsageAttribution(session: Session, protocol: string, billing: RequestBilling): UsageAttribution {
+    return { ...usageEvidence(session, protocol), billing };
+}
+
+export function noteRefoldUsage(session: Session, usage: UsageAttribution): void {
+    const capture = captures.getStore();
+    if (capture?.session === session) capture.usage = usage;
+}
+
+// The final wire body supersedes prepare's estimate, including on an accepted retry.
+export const noteOutboundContextEstimates: typeof noteOutboundContextEstimatesCore = (session, est) => {
+    noteOutboundContextEstimatesCore(session, est);
+    const capture = captures.getStore();
+    if (capture?.session === session && capture.usage) {
+        capture.usage = { ...capture.usage, localPayloadUpper: est.upperBound };
+    }
+};
+
+export function settleOutputUsage(session: Session, output: number): void {
+    const capture = captures.getStore();
+    session.stats.outputTokens += output;
+    billOutputUsage(session, output, capture?.session === session ? capture.usage?.billing : undefined);
+}
+
 export function settleUsageReport(
     session: Session,
     s: { total: number; reportedCached: number | null; output?: number; protocol?: string; upstream?: string; creation?: number; model?: string; context?: number },
     localTextEstimate?: number,
 ): void {
+    const capture = captures.getStore();
+    const usage = capture?.session === session ? capture.usage : undefined;
+    const evidence = usage ?? usageEvidence(session, s.protocol);
+    const stampedModel = usage !== undefined ? usage.billing.model
+        : typeof s.model === "string" && s.model !== "" ? s.model
+        : typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== "" ? session.metadata.lastModel
+        : undefined;
     // #793: a zero-total sample carries no information (gateway placeholder or
     // relay echo) — it must not clobber the last trusted lastInputTokens.
     if (s.total > 0) {
@@ -1905,7 +1955,7 @@ export function settleUsageReport(
         // per-request stamped price, in lockstep with the token counters above
         // (foreign #4805 payloads bill too: the tokens were really spent, the
         // gate only protects this conversation's anchor family).
-        billInputUsage(session, { total: s.total, cached: s.reportedCached, creation: s.creation });
+        billInputUsage(session, { total: s.total, cached: s.reportedCached, creation: s.creation }, usage?.billing);
         // #4805: id-membership gate — a report produced by a request whose
         // message ids do not join this session's known id family is foreign
         // billing data under a colliding session key (auxiliary host personas
@@ -1914,8 +1964,8 @@ export function settleUsageReport(
         // conversation's truth and must not touch the anchor family. Abstain
         // paths (no evidence / first turns / #2821 re-mints) settle exactly
         // as before: the gate only ever refuses the clearly-foreign.
-        if (isForeignMembership(session.transient?.requestMembership)) {
-            const m = session.transient!.requestMembership!;
+        if (isForeignMembership(evidence.membership)) {
+            const m = evidence.membership!;
             loggerLog("info", `[${session.id}] [membership] usage sample (total=${s.total}) refused anchor write: its request did not carry the conversation's latest message id (needle=${m.needle ?? "-"}) — foreign payload under a shared session id (#4805)`);
         } else {
         // Net out this turn's compress credit: the post-compress re-request
@@ -1925,11 +1975,10 @@ export function settleUsageReport(
         const contextTotal = s.context !== undefined && s.context > 0 ? s.context : s.total;
         const netInputTokens = Math.max(0, contextTotal - (session.stats.compressCreditTokens ?? 0));
         const settleOrigin = normalizeUpstreamOrigin(s.upstream);
-        const stampedModel = typeof s.model === "string" && s.model !== "" ? s.model
-            : typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== "" ? session.metadata.lastModel
-            : undefined;
+        if (usage && stampedModel === undefined) delete session.stats.lastInputTokensModel;
         recordUsageMeter(session, {
             netInputTokens,
+            localPayloadUpper: evidence.localPayloadUpper,
             origin: settleOrigin,
             model: stampedModel,
         });
@@ -2018,23 +2067,9 @@ export function settleUsageReport(
     // #3803: the generation-parameter fingerprint noted for THIS request at the
     // send chokepoint — same transient-slot pairing as the credential one above.
     const curEffFp = pendingCapture(session).sentBody?.effFp;
-    // #2350: the host's system-prompt fingerprint as noted for THIS request by
-    // fold-reconcile's wire sites (they precede this settle under the session
-    // lock). Sparse: lanes that never noted one (title-gen / compaction-trigger
-    // sidecars) carry no value and can neither flag nor advance the baseline.
-    const notedSys = session.metadata?.[METADATA_SYSTEM_FP] as { fp?: unknown } | undefined;
-    const curSysFp = typeof notedSys?.fp === "string" && notedSys.fp !== "" ? notedSys.fp : undefined;
-    // #2867: the canonical incoming fingerprint + compression mode ride along so
-    // recordCacheSample can tell a host-side prompt rewrite from bili's own
-    // projection/mode switch (responses lane only; other lanes omit both).
-    const curCanonFp = canonicalSysFpForSettle(session, s.protocol);
-    // Same lane-gate as the canon slot above: the mode stamp is written only by
-    // prepare-responses, so on a non-responses settle it would leak the last
-    // responses request's label into an inert-but-misleading line field.
-    const lastMode = s.protocol === "responses" ? (session.metadata?.[METADATA_LAST_RESPONSES_MODE] as unknown) : undefined;
     const led = getCacheLedger(session);
-    const usageSample: UsageSample = { at: Date.now(), input: s.total, cached: s.reportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined };
-    recordCacheSample(session, usageSample);
+    const usageSample: UsageSample = { at: Date.now(), input: s.total, cached: s.reportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: evidence.sysFp, canonFp: evidence.canonFp, effFp: curEffFp, mode: evidence.mode };
+    recordCacheSample(session, usageSample, { model: stampedModel });
     // Egress usage stream: the S row carries the EXACT sample arguments plus
     // the model baseline as seen at settle time (replay re-runs the same
     // call on the same ledger surface). M precedes S when this sample is the
@@ -2048,7 +2083,7 @@ export function settleUsageReport(
         const usageEvents: EgressUsageEvent[] = [];
         if (usageLine !== undefined && usageLine.rs === 1) usageEvents.push({ type: "M", at: usageLine.at });
         if (usageLine !== undefined) {
-            usageEvents.push({ type: "S", at: usageLine.at, payload: { s: usageSample, model: typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== "" ? session.metadata.lastModel : undefined } });
+            usageEvents.push({ type: "S", at: usageLine.at, payload: { s: usageSample, model: usageLine.model } });
             const stats = usageStatsJson(led);
             if (stats !== null && usageStatsSink) {
                 try { usageStatsSink(session.id, stats); } catch { /* the stream is truth — the stats row degrades, never the request */ }
@@ -2056,7 +2091,6 @@ export function settleUsageReport(
         }
         emitUsageEvents(session, usageEvents);
     }
-    const capture = captures.getStore();
     const sample = led.lines[led.lines.length - 1];
     if (capture?.session === session && sample) {
         sample.captureId = capture.requestId;
@@ -2795,10 +2829,8 @@ function formatInvalidation(r: BiliCacheReport): string {
 //       live invariant across and within batches), then advance
 //       lastBlockId past the fold's block so detectNewFolds (inside the
 //       S re-run) finds nothing already-observed;
-//   S — re-run recordCacheSample with the recorded arguments, after
-//       temporarily pinning metadata.lastModel to the recorded model
-//       (a model switch mid-stream must replay the per-sample baseline,
-//       not the load-time value).
+//   S — replay the recorded model, including an unknown model, independently
+//       of the session's load-time display model.
 // Returns the rebuilt ledger; the caller replaces whatever was under
 // LEDGER_KEY (which the bootstrap inside getCacheLedger would otherwise
 // seed with the current blocks' high-water — exactly what F replay then
@@ -2849,15 +2881,8 @@ export function rebuildCacheLedgerFromUsageEvents(
         if (ev.type !== "S") continue;
         const p = ev.payload as { s?: UsageSample; model?: string } | undefined;
         if (!p || !p.s || typeof p.s.input !== "number" || typeof p.s.at !== "number") continue;
-        const prevModel = meta.lastModel;
-        if (typeof p.model === "string" && p.model !== "") meta.lastModel = p.model;
-        try {
-            recordCacheSample(session, p.s);
-            appliedS += 1;
-        } finally {
-            if (typeof prevModel === "string" && prevModel !== "") meta.lastModel = prevModel;
-            else delete meta.lastModel;
-        }
+        recordCacheSample(session, p.s, p);
+        appliedS += 1;
     }
     if (appliedS > 0) led.lastBoot = BOOT_ID;
     return { lines: led.lines.length, folds: led.folds.length };

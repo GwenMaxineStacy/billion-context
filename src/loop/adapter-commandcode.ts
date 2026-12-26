@@ -211,7 +211,7 @@ export function createCommandcodeAdapter(
                     if (sawRealToolCall) {
                         // The provider-measured finish frame rides through
                         // verbatim — same as openai's raw finish chunk.
-                        yield { kind: "meta", chunk: lineBuf(line) } as ParsedStreamEvent;
+                        yield { kind: "meta", terminal: true, chunk: lineBuf(line) } as ParsedStreamEvent;
                     }
                     yield { kind: "done", finishReason: finalFinishReason ?? "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                 } else if (type === "error") {

@@ -132,7 +132,7 @@ function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
         }
         // nudge echoes: whole user message (exact tail match); an assistant
         // echo degrades to a space so tool_calls survive
-        if (typeof rec.content === "string" && isNudgeEchoText(rec.content)) {
+        if (!latestUserTurn && typeof rec.content === "string" && isNudgeEchoText(rec.content)) {
             if (role === "user") {
                 messages.splice(i, 1);
                 counts.nudges++;
@@ -151,7 +151,7 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
     let lastUserIdx = -1;
     for (let i = 0; i < contents.length; i++) {
         const c = contents[i];
-        if (isPlainRecord(c) && c.role === "user") lastUserIdx = i;
+        if (isPlainRecord(c) && (c.role === "user" || typeof c.role !== "string")) lastUserIdx = i;
     }
     for (let i = contents.length - 1; i >= 0; i--) {
         const c = contents[i];
@@ -178,10 +178,11 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
         );
         if (allPlain) {
             const joined = parts.map((p) => (p as Record<string, unknown>).text as string).join("");
-            if (isAcpPanelText(joined) || isNudgeEchoText(joined)) {
+            const panel = isAcpPanelText(joined);
+            if (panel || (!latestUserTurn && isNudgeEchoText(joined))) {
                 contents.splice(i, 1);
-                counts.panels += isAcpPanelText(joined) ? 1 : 0;
-                counts.nudges += isNudgeEchoText(joined) && !isAcpPanelText(joined) ? 1 : 0;
+                if (panel) counts.panels++;
+                else counts.nudges++;
             }
         }
     }
@@ -207,7 +208,7 @@ function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
         const latestUserTurn = i === lastUserIdx;
         if (typeof rec.content === "string") {
             rec.content = stripTextSlot(rec.content, counts, { latestUserTurn });
-            if (role === "user" && isNudgeEchoText(rec.content as string)) {
+            if (role === "user" && !latestUserTurn && isNudgeEchoText(rec.content as string)) {
                 input.splice(i, 1);
                 counts.nudges++;
             }

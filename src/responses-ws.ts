@@ -480,10 +480,39 @@ function resolveWsCheckpointLimitBytes(limitBytes: number): number {
  *  V8 heap blowup and V8 512 MiB string-length crash on oversize Codex WS). */
 export const WS_PRE_PARSED_BODY_PROP = Symbol.for("bili.wsPreParsedBody");
 
-export interface WsPreParsedBody {
+interface WsPreParsedBody {
     readonly parsed: JsonObject;
     readonly bytes: number;
     readonly serialize: () => Buffer;
+}
+
+function emptyRequestStream(this: http.IncomingMessage): void {
+    this.push(null);
+}
+
+/** Both the symbol and _read point to the same request. Transfer ownership
+ *  together so holding the synthetic request never pins a consumed frame. */
+export function takeWsPreParsedBody(req: http.IncomingMessage): WsPreParsedBody | undefined {
+    const target = req as http.IncomingMessage & { [WS_PRE_PARSED_BODY_PROP]?: WsPreParsedBody };
+    const value = target[WS_PRE_PARSED_BODY_PROP];
+    if (value !== undefined) {
+        delete target[WS_PRE_PARSED_BODY_PROP];
+        req._read = emptyRequestStream;
+    }
+    return value;
+}
+
+function attachWsPreParsedBody(req: http.IncomingMessage, parsed: JsonObject, bytes: number): void {
+    Object.defineProperty(req, WS_PRE_PARSED_BODY_PROP, {
+        value: { parsed, bytes, serialize: () => serializeJsonToBuffer(parsed) } satisfies WsPreParsedBody,
+        configurable: true,
+    });
+    // Ordinary stream consumers still receive the original serialized wire.
+    req._read = function () {
+        const value = takeWsPreParsedBody(req);
+        if (value) req.push(value.serialize());
+        req.push(null);
+    };
 }
 
 export class ResponsesWsHistory {
@@ -1510,7 +1539,11 @@ export class ResponsesWsSession implements WsBridgeSession {
             peer.send(errorFrame(code, message, status));
         };
         let body: JsonObject;
-        let approxBytes = 0;
+        if (data.length > this.budget) {
+            refuse("request_too_large", `response.create exceeds the ${Math.round(this.budget / (1024 * 1024))} MiB request limit`, 413);
+            return;
+        }
+        let approxBytes: number;
         let anchoredTailSig: string | undefined;
         // #4804: set ONLY on the delta short-circuit — legacy full-replay turns
         // commit flat (their body is already a complete reconstruction; chaining
@@ -1554,21 +1587,12 @@ export class ResponsesWsSession implements WsBridgeSession {
                 body = { ...priorRequest, ...requestFields, input: deltaInput, stream: true };
                 anchoredTailSig = cp.tailSig;
                 deltaContinuation = { id: continuedId!, tail: frame.input as unknown[] };
-                approxBytes = estimateJsonBytes(body);
             } else {
-                // One serialization per turn (#4804 part A): admission measures the same wire
-                // string the envelope pushes below, against the receive budget knob
-                // instead of the fixed 100 MiB cap that killed long sessions pre-dispatch.
-                // Fast-path full replays (no previous_response_id, array input): `expand()`
-                // only strips `type` and `previous_response_id` while we add `"stream":true`,
-                // so `data.length + 32` bounds the serialized UTF-8 byte length in O(1)
-                // without walking a multi-hundred-MiB object tree.
-                const isDirectFullReplay =
-                    (frame.previous_response_id === undefined || frame.previous_response_id === null) &&
-                    Array.isArray(frame.input);
                 body = { ...this.history.expand(frame), stream: true };
-                approxBytes = isDirectFullReplay ? data.length + 32 : estimateJsonBytes(body);
             }
+            // The normalized body may grow (history expansion) or shrink
+            // (type removal). Count its actual JSON bytes without allocating it.
+            approxBytes = estimateJsonBytesBounded(body, this.budget);
             if (approxBytes > this.budget) {
                 refuse("request_too_large", `response.create exceeds the ${Math.round(this.budget / (1024 * 1024))} MiB request limit`, 413);
                 return;
@@ -1721,6 +1745,17 @@ export class ResponsesWsSession implements WsBridgeSession {
             })();
             return;
         }
+        this.dispatchTurn(body, approxBytes, handshakeHeaders, anchoredTailSig, deltaContinuation);
+    }
+
+    private dispatchTurn(
+        body: JsonObject,
+        approxBytes: number,
+        handshakeHeaders: Record<string, string>,
+        anchoredTailSig?: string,
+        deltaContinuation?: { id: string; tail: unknown[] },
+    ): void {
+        const { source, peer } = this.context;
         const req = new http.IncomingMessage(source.socket);
         req.complete = true;
         req.method = "POST";
@@ -1731,47 +1766,18 @@ export class ResponsesWsSession implements WsBridgeSession {
             Object.defineProperty(req, WS_ANCHORED_REQ_PROP, { value: { tailSig: anchoredTailSig }, enumerable: false });
         }
         const retainForCommit = approxBytes <= this.history.maxCheckpointBytes();
-        const bodyForDispatch = body;
-        // Capture lightweight non-conversational head/directive items
-        // (`additional_tools`, `mcp_list_tools`, leading `system`/`developer`
-        // messages, native `compaction` blobs) BEFORE dispatch or `delete input`
-        // so both normal delta and >128 MiB `anchorOnly` checkpoints keep them.
-        const dispatchPreservedPrefix = cloneCheckpointItems(extractResponsesPreservedPrefix(bodyForDispatch.input));
-        let commitBody: JsonObject | undefined = retainForCommit ? bodyForDispatch : undefined;
-        // For oversize (>checkpointLimitBytes) turns, retain ONLY lightweight
-        // request metadata (without `input[]`) so we can pin a ~50 KiB anchor-only
-        // checkpoint on completion without retaining multi-hundred-MiB payloads.
+        // Full-frame buffers and the lazy stream must not escape into the
+        // checkpoint continuation. Keep only inputs that can actually commit.
+        const dispatchPreservedPrefix = cloneCheckpointItems(extractResponsesPreservedPrefix(body.input));
+        let commitBody: JsonObject | undefined = retainForCommit ? body : undefined;
         let commitMetaOnly: JsonObject | undefined;
         if (!retainForCommit) {
-            const stripped: JsonObject = { ...bodyForDispatch };
+            const stripped = { ...body };
             delete stripped.input;
             commitMetaOnly = stripped;
+            deltaContinuation = undefined;
         }
-        let cachedSerialized: Buffer | undefined;
-        const serializeBody = (): Buffer => {
-            if (cachedSerialized === undefined) cachedSerialized = serializeJsonToBuffer(bodyForDispatch);
-            return cachedSerialized;
-        };
-        Object.defineProperty(req, WS_PRE_PARSED_BODY_PROP, {
-            value: {
-                parsed: bodyForDispatch,
-                bytes: approxBytes,
-                serialize: serializeBody,
-            } satisfies WsPreParsedBody,
-            enumerable: false,
-            configurable: true,
-        });
-        // Lazy Readable backing: production handleRequest reads WS_PRE_PARSED_BODY_PROP
-        // directly without ever pulling from the stream (zero-copy, zero serialization),
-        // while any standard IncomingMessage stream consumer (req.on("data") / readBody)
-        // still receives the exact serialized JSON body on demand.
-        let streamPushed = false;
-        req._read = (): void => {
-            if (streamPushed) return;
-            streamPushed = true;
-            req.push(serializeBody());
-            req.push(null);
-        };
+        attachWsPreParsedBody(req, body, approxBytes);
         const res = new ResponsesWsResponse(req, peer);
         res.on("error", () => {});
         this.active = res;
@@ -1781,10 +1787,11 @@ export class ResponsesWsSession implements WsBridgeSession {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {
-                    const stampedTailSig = wsCommitTailSig(req);
+                    const canAnchor = getStore()?.unifiedReads?.() === true;
+                    const stampedTailSig = canAnchor ? wsCommitTailSig(req) : undefined;
                     if (commitBody !== undefined) {
                         this.history.commit(commitBody, res.response, {
-                            tailSig: stampedTailSig ?? computeTailSig(commitBody) ?? undefined,
+                            tailSig: canAnchor ? stampedTailSig ?? computeTailSig(commitBody) ?? undefined : undefined,
                             continuedId: deltaContinuation?.id,
                             tail: deltaContinuation?.tail,
                             preservedPrefix: dispatchPreservedPrefix,
@@ -1835,8 +1842,8 @@ export class ResponsesWsSession implements WsBridgeSession {
             } finally {
                 commitBody = undefined;
                 commitMetaOnly = undefined;
-                cachedSerialized = undefined;
-                delete (req as unknown as Record<symbol, unknown>)[WS_PRE_PARSED_BODY_PROP];
+                deltaContinuation = undefined;
+                takeWsPreParsedBody(req);
                 this.active = undefined;
                 this.busy = false;
                 this.finishDrainIfPending();

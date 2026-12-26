@@ -301,7 +301,7 @@ test("B2-7: egress kstate rebuild preserves nextBlockId floor, blockContents, ri
                 compressedTokens: 50,
                 createdAt: 1000,
                 survivedCount: 0,
-                generation: 1,
+                generation: "young",
                 expanded: false,
                 supersedesBlockId: null,
             },

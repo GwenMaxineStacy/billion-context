@@ -56,6 +56,7 @@ import { clearCalibrationPair, noteCalibrationPair } from "./cache-ledger.js";
 import { estimateCoreMessages } from "./preflight.js";
 import { estimateWireOverhead } from "./server/budget.js";
 import { imageTokensInParsedBody } from "./image-tokens.js";
+import { unsuccessfulJson } from "./loop/round-outcome.js";
 
 interface Block {
     type?: string;
@@ -66,6 +67,7 @@ interface Block {
 
 interface CompressLoopAnthropicOptions {
     signal?: AbortSignal;
+    settleRound?: (response: Record<string, unknown>) => void;
     /** Resolved upstream proxy URL (http://host:port) or undefined for direct. */
     proxyUrl?: string;
     /** Upstream origin of the loop's re-requests, for estimate calibration. */
@@ -98,6 +100,14 @@ export async function compressLoopAnthropicJson(
     let current = initialResponse;
     interface ProxyCall { id?: string; name: string; input: Record<string, unknown> }
     for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
+        options.settleRound?.(current);
+        if (unsuccessfulJson(current)) {
+            if (Array.isArray(current.content)) {
+                current.content = current.content.filter((block: Block) =>
+                    block?.type !== "tool_use" || typeof block.name !== "string" || !isProxyToolFor(block.name, session, config));
+            }
+            return current;
+        }
         const content = Array.isArray(current.content) ? (current.content as Block[]) : [];
         const proxyCalls: ProxyCall[] = [];
         let sawRealToolUse = false;

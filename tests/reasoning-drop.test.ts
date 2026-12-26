@@ -121,6 +121,19 @@ test("the run is still not summed across an earlier turn's text core", () => {
     assert.ok(out.some((m) => m.id === "r1") && out.some((m) => m.id === "r2"));
 });
 
+test("tail: only closed assistant turns release reasoning across text and parallel calls", () => {
+    for (const name of ["compress", "read"]) {
+        const turn = [R("x".repeat(3000)), TEXT("hm"), CALL(name)];
+        const pair = [...turn, CALL("read", "other"), RESULT()];
+        for (const active of [turn, [...turn, RESULT()], pair, [...pair, USER()], [...pair, RESULT("other")], turn.slice(0, 2).concat(TEXT())]) {
+            assert.equal(dropCompressReasoning(active, { tail: true }).length, active.length);
+        }
+        for (const closed of [[...turn, RESULT(), USER()], [...pair, RESULT("other"), USER()]]) {
+            assert.deepEqual(dropCompressReasoning(closed, { tail: true }), closed.slice(1));
+        }
+    }
+});
+
 test("tail:on steps over assistant text cores the same way", () => {
     const msgs = [USER("q"), R("x".repeat(3000), "r"), TEXT("part one"), TEXT("part two"), USER("next")];
     const out = dropCompressReasoning(msgs, { tail: true });

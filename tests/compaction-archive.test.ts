@@ -5,7 +5,7 @@ import type { Session } from "../src/session.ts";
 import { applyCompactionArchive, markCompactionBoundary, preCompactionArchiveOf } from "../src/session.ts";
 import { reconcileFoldCoverage } from "../src/fold-reconcile.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { resolveDecompress } from "../src/decompress-shared.ts";
+import { executeSearchContextTarget, resolveDecompress } from "../src/decompress-shared.ts";
 import { executeProxyTool, type LoopCtx } from "../src/loop/core.ts";
 
 function makeSession(): Session {
@@ -129,6 +129,10 @@ test("compaction archive: decompress on an archived block gives an explicit reas
     assert.match(out, /decompress FAILED/);
     assert.match(out, /pre-compaction archive/);
     assert.match(out, /no longer reachable/);
+    const search = executeSearchContextTarget({ query: "early" }, ctx.core, session.id, session.state, ctx);
+    assert.match(search.text, /^Found 1 block/);
+    assert.match(search.text, /\[archived — content replaced by client native compaction summary; decompress unavailable\]/);
+    assert.doesNotMatch(search.text, /restores it|top fetch targets/);
 });
 
 test("compaction archive: acp_status surfaces the archive aggregated by default, per-block on demand (#3105)", () => {

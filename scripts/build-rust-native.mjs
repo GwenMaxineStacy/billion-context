@@ -40,7 +40,10 @@ function detectWin32MsvcEnv() {
         }
     }
     if (msvcDir && sdkDir) {
-        env.PATH = `${path.join(msvcDir, "bin", "Hostx64", "x64")};${env.PATH ?? ""}`;
+        // Spreading process.env loses Windows' case-insensitive lookup. A
+        // second PATH key can hide the entire inherited Path, including cargo.
+        const pathKey = Object.keys(env).find(k => k.toUpperCase() === "PATH") ?? "PATH";
+        env[pathKey] = `${path.join(msvcDir, "bin", "Hostx64", "x64")};${env[pathKey] ?? ""}`;
         env.LIB = `${path.join(msvcDir, "lib", "x64")};${path.join(sdkDir, "ucrt", "x64")};${path.join(sdkDir, "um", "x64")}`;
     }
     return env;
@@ -52,6 +55,7 @@ const build = spawnSync("cargo", ["build", "--release", "-p", "bili-napi"], {
     env,
     stdio: "inherit",
 });
+if (build.error) throw build.error;
 if (build.status !== 0) process.exit(build.status ?? 1);
 
 const outDir = path.join(root, "native");

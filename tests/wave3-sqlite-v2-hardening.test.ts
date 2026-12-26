@@ -163,6 +163,9 @@ test("Wave 3A: BlobCasStore.sweepUnreferenced protects checkpoint blobs and swee
             const staleTmp = path.join(orphanDir, `${orphanHex}.tmp.9999.1`);
             writeFileSync(staleTmp, Buffer.from("stale-tmp"));
             const oldTime = new Date(Date.now() - 10 * 60 * 1000);
+            assert.equal(engine.maintain({ checkpoint: true }).orphanFilesDeleted, 0, "a writer may still be committing the new files");
+            assert.equal(existsSync(orphanFile), true);
+            utimesSync(orphanFile, oldTime, oldTime);
             utimesSync(staleTmp, oldTime, oldTime);
 
             const sweep = engine.maintain({ checkpoint: true });

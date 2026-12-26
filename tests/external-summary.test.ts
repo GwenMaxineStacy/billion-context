@@ -55,6 +55,32 @@ test("external summary: empty and oversized UTF-8 output fail over", async () =>
     assert.equal(result.status, "success");
 });
 
+for (const [reply, rejection, advice] of [
+    [" \n", "empty", /non-empty/],
+    ["x".repeat(20), "too_short", /minimum/],
+    ["中".repeat(70), "too_many_bytes", /budget\.maxSummaryBytes/],
+    ["x".repeat(101), "too_many_chars", /compress\.maxSummaryLength/],
+] as const) {
+    test(`external summary advice identifies ${rejection} at the validation gate`, async () => {
+        const batch = await new ExternalSummaryExecutor(1).executeBatch(
+            [{ ...work, minSummaryChars: 50, maxSummaryChars: 100 }], [successful(reply)], budget);
+        const hint = externalSummaryFailureAdvice(batch);
+        assert.match(hint, advice);
+        if (rejection === "empty" || rejection === "too_short") assert.doesNotMatch(hint, /request less|maxSummaryLength/);
+        assert.equal(batch.results[0]?.attempts[0]?.rejection, rejection);
+    });
+}
+
+test("mixed candidate failures never suggest shortening a below-floor summary", async () => {
+    const invalid = await new ExternalSummaryExecutor(1).execute(
+        { ...work, minSummaryChars: 50, maxSummaryChars: 100 }, [successful("short"), successful("x".repeat(120))], budget);
+    assert.doesNotMatch(externalSummaryFailureAdvice({ status: "finished", results: [invalid] }), /request less/);
+    const advice = externalSummaryFailureAdvice({ status: "deadline", results: [{ status: "deadline",
+        attempts: [invalid.attempts[0], { targetIndex: 1, outcome: "timeout" }] }] });
+    assert.match(advice, /budget\.totalTimeoutMs/);
+    assert.doesNotMatch(advice, /request less/);
+});
+
 test("external summary: invalid plans dispatch no calls", async () => {
     const executor = new ExternalSummaryExecutor(1);
     let calls = 0;

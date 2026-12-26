@@ -12,7 +12,7 @@ import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
 import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile } from "../registry.js";
-import { stampBillingPrice } from "../billing.js";
+import { resolveBillingPrice, stampBillingPrice, type RequestBilling } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexAutoCompactLimit, codexWindowNetsOutputHeadroom } from "../codex-models.js";
 import { resolveCodexHome } from "../client-config.js";
@@ -35,7 +35,7 @@ import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactIntercepts, codexCompactMode, codexNativeCompactTakeover, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
-import { WS_PRE_PARSED_BODY_PROP, type WsPreParsedBody } from "../responses-ws.js";
+import { takeWsPreParsedBody } from "../responses-ws.js";
 import { bodiesEqual, decodeBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import { classifyCompactionRequest } from "./compaction-lifecycle.js";
 import { emitPreflightError } from "../stream-error.js";
@@ -123,10 +123,11 @@ import { BodyTooLargeError, declPinConflictWarned, googleModelFromPath, googlePa
 import { headroomEffectiveLogged, headroomFallbackLogged, imageBillingFor, imageReserveFor, imageTokenCapFor, prepareCountTokens, resignSettingsFor, resolveKnownOutputCeiling, type Prepared } from "./prepare-helpers.js";
 import { buildForwardTarget, forwardUpstreamUrl, isPreflightFailFast, resolveUpstream, warnModelNameMissIfNew, warnRouteMissIfNew } from "./upstream-target.js";
 import { preflightCompressIfNeeded } from "./preflight-orchestrator.js";
+import { releaseFoldedResponseImages } from "./folded-images.js";
 import { forward } from "./relay.js";
 import { logRequestCost } from "./request-cost.js";
 import { normalizeVertexModelId } from "../vertex.js";
-import { CREDENTIAL_HEADER_NAMES } from "../cache-ledger.js";
+import { captureUsageAttribution, CREDENTIAL_HEADER_NAMES } from "../cache-ledger.js";
 import { requestModelFromBody } from "../upstream-throttle.js";
 import { tryAnswerEarlyHold } from "./relay.js";
 
@@ -493,7 +494,11 @@ async function handleRequest(
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
     const passthroughMark = headerValue(req, BILI_PASSTHROUGH_HEADER) === "1";
-    const wsPreParsed = (req as unknown as Record<symbol, unknown>)[WS_PRE_PARSED_BODY_PROP] as WsPreParsedBody | undefined;
+    let wsPreParsed = takeWsPreParsedBody(req);
+    const releaseRawBody = () => {
+        wsPreParsed = undefined;
+        bodyBuffer = Buffer.alloc(0);
+    };
     const ensureBodyBuffer = (): Buffer => {
         if (bodyBuffer.length === 0 && wsPreParsed !== undefined) bodyBuffer = wsPreParsed.serialize();
         return bodyBuffer;
@@ -3363,11 +3368,19 @@ async function handleRequest(
             // the closure (and with it its captured input-only state) once the
             // upstream response boundary is reached.
             let prepareCallCount = 0;
+            const priceHost = (() => { try { return new URL(route?.rewrittenUrl ?? upstreamOrigin).host; } catch { return undefined; } })();
+            let requestBilling: RequestBilling | undefined;
             let runPreparedPipeline: ((
                 respondFailFast: boolean,
                 overflowWindow?: number,
                 isOverflowRefold?: boolean,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isOverflowRefold = false) => {
+                const chain = parsed as ResponsesRequestBody;
+                const pureChainContinuation =
+                    protocol === "responses" && !responsesCompact && !wsLaneEnvelope && pluginMode &&
+                    typeof chain.previous_response_id === "string" && chain.previous_response_id.length > 0 &&
+                    !("x_bili_env" in chain) && !("x_bili_system" in chain) &&
+                    (!Array.isArray(chain.input) || chain.input.length === 0);
                 const runPrepareInner = async (): Promise<Prepared> => {
                     const isFirstPrepare = prepareCallCount++ === 0;
                     // #1820: consume one unit of post-rebuild anchor validity
@@ -3399,7 +3412,6 @@ async function handleRequest(
                     // session's stamped billing price (or stay tokens-only)
                     // while every existing consumer keeps reading the profile
                     // verbatim. The flag clears with the profile.
-                    const priceHost = (() => { try { return new URL(route?.rewrittenUrl ?? upstreamOrigin).host; } catch { return undefined; } })();
                     if (cs.priceProfile !== undefined && Object.keys(cs.priceProfile).length > 0) {
                         session.metadata.cachePriceProfile = cs.priceProfile;
                         session.metadata.cachePriceProfileAbs = false;
@@ -3413,12 +3425,6 @@ async function handleRequest(
                             delete session.metadata.cachePriceProfileAbs;
                         }
                     }
-                    // #4899: stamp the billing price for this request's model
-                    // (config `billing.prices` > models.dev) so the usage-report
-                    // settle path bills USD without re-resolving. Model-less
-                    // requests keep the previous stamp; a model with NO resolvable
-                    // price clears it (tokens-only display, never fake dollars).
-                    stampBillingPrice(session, requestModel, priceHost);
                     const visibilityMarkers = cs.visibilityMarkers ?? true;
                     const reasoningCfg = cs.reasoning;
                     // #1995/#2607: index recoverable historical images by ref from the RAW
@@ -3448,7 +3454,7 @@ async function handleRequest(
                         }
                         if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
                             session.lastImgPrune = Date.now();
-                            pruneRetrieveImgExports(session.id);
+                            pruneRetrieveImgExports(session.id, undefined, undefined, undefined, session.incomingImageIndex);
                         }
                     } else if (!protocol || countTokens) {
                         if (session.incomingImageIndex) session.incomingImageIndex = undefined;
@@ -3506,14 +3512,6 @@ async function handleRequest(
                     // already owns: no kernel, no dev injection, no plane
                     // side effects — the response-side ingest still updates
                     // the session from the answer).
-                    const pureChainContinuation =
-                        protocol === "responses" &&
-                        !responsesCompact &&
-                        !wsLaneEnvelope &&
-                        pluginMode &&
-                        typeof (work as ResponsesRequestBody).previous_response_id === "string" &&
-                        (work as ResponsesRequestBody).previous_response_id!.length > 0 &&
-                        (!Array.isArray((work as ResponsesRequestBody).input) || (work as ResponsesRequestBody).input!.length === 0);
                     // #6181 B3 + egress plane (PR #7857 review F2 → fix): the
                     // fast path skips prepareResponses — and with it the egress
                     // record/authority seam (ruling 7439-4's single shared
@@ -3600,7 +3598,10 @@ async function handleRequest(
                 // #1295: stamp the envelope meta onto every Prepared for this
                 // request (initial AND preflight re-prepares both flow through).
                 const runPrepare = async (): Promise<Prepared> => {
+                    // Re-prepares and overflow retries belong to the same priced request.
+                    const billing = requestBilling ??= stampBillingPrice(session, requestModel, priceHost);
                     const p = await runPrepareInner();
+                    p.usageAttribution = captureUsageAttribution(session, p.protocol, billing);
                     // C5 (PR #7684): a wire-lane change for this session is an
                     // EVENT — one loud line with the explicit cross-wire loss
                     // list (the stored history re-renders on the new lane from
@@ -3608,6 +3609,15 @@ async function handleRequest(
                     noteSessionLaneSwitch(session, p.protocol, p.originalMessages ?? p.processedMessages, log);
                     if (ccMeta !== undefined) p.commandcode = { meta: ccMeta };
                     if (wireFamily === "zed" && zedMeta !== undefined) p.zed = { meta: zedMeta };
+                    // Preflight and overflow retries may have folded more
+                    // images than the first prepare. Only newly covered
+                    // parts with a verified export can be discharged.
+                    if (!countTokens && !responsesCompact && protocol && !p.codexForge && bodyMayCarryImages) {
+                        session.incomingImageIndex = Array.isArray(p.originalMessages) && p.originalMessages.length > 0
+                            ? refreshIncomingImageIndexFromCores(p.originalMessages, session.state, session.id, session.incomingImageIndex)
+                            : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
+                        releaseFoldedResponseImages(p, parsed);
+                    }
                     return p;
                 };
                 // #332: codex's native remote-compaction request (trigger form)
@@ -3621,6 +3631,20 @@ async function handleRequest(
                 const compactionKind = classifyCompactionRequest(protocol, parsed, req.headers, responsesCompact);
                 const isCodexCompactTrigger = compactionKind === "codex-trigger";
                 const isCodexCompactPrompt = compactionKind === "codex-prompt";
+                // The signature/passthrough decisions have already run. Only
+                // compact, pure continuation and explicit dumps still need raw
+                // bytes. Overflow refolding uses the parsed request exclusively.
+                const keepDump = bodyDumpEnabled();
+                if (!responsesCompact && !pureChainContinuation && !isCodexCompactTrigger && !keepDump) {
+                    // The HTTP reader exclusively owns its large growable
+                    // allocation. An async frame can keep the decoded view
+                    // alive until EOF even after bodyBuffer was cleared.
+                    // Return its pages now, before preflight. Never resize
+                    // shared WS bytes or a passthrough/retry payload.
+                    const bytes = bodyBuffer.buffer;
+                    if (!wsPreParsed && bytes instanceof ArrayBuffer && bytes.resizable) bytes.resize(0);
+                    releaseRawBody();
+                }
                 if (isCodexCompactTrigger) {
                     const mode = codexCompactMode();
                     const gatePre = codexCompactGatePre(session, reqConfig.modelContextLimit);
@@ -3647,7 +3671,6 @@ async function handleRequest(
                                 prepared,
                                 runPrepareAfterCatchup,
                                 req,
-                                bodyBuffer,
                                 res,
                                 opts,
                                 core,
@@ -3692,6 +3715,7 @@ async function handleRequest(
                     // stuck on pre-compaction nudge/suppression state.
                     const resetPrepared: Prepared = {
                         protocol: "responses",
+                        usageAttribution: captureUsageAttribution(session, "responses", requestBilling ?? { model: requestModel || undefined, price: resolveBillingPrice(requestModel, priceHost) }),
                         body: forwardBody,
                         stream: original.stream === true,
                         session,
@@ -3736,11 +3760,6 @@ async function handleRequest(
                         p.resetAfterSuccess = true;
                     }
                     memProbe(opts.debug, log, session.id, "prepared", typeof p.body === "string" ? Buffer.byteLength(p.body) : p.body.byteLength);
-                    if (!countTokens && !responsesCompact && protocol && !p.codexForge && bodyMayCarryImages) {
-                        session.incomingImageIndex = Array.isArray(p.originalMessages) && p.originalMessages.length > 0
-                            ? refreshIncomingImageIndexFromCores(p.originalMessages, session.state, session.id, session.incomingImageIndex)
-                            : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
-                    }
                     if (!selfHealRoundDone && p.nudge !== undefined) {
                         selfHealRoundDone = true;
                         if (evaluateSelfHealRound(session, {
@@ -3821,7 +3840,6 @@ async function handleRequest(
                         prepared,
                         runPrepareForPreflight,
                         req,
-                        bodyBuffer,
                         res,
                         opts,
                         core,
@@ -3924,7 +3942,7 @@ async function handleRequest(
                 // lands under sid "unknown") but no longer get an INCOMING dump;
                 // acceptable because in those modes the proxy rewrites nothing,
                 // so the incoming side adds no attribution signal.
-                if (bodyDumpEnabled() && parsed && typeof parsed === "object") {
+                if (keepDump && parsed && typeof parsed === "object") {
                     try {
                         const rawDir = knobRawDumpDir();
                         try { fs.mkdirSync(rawDir, { recursive: true }); } catch { /* best-effort */ }
@@ -4054,7 +4072,7 @@ async function handleRequest(
                     // the callback; accepted outbound bodies still support
                     // retries.
                     admission.release();
-                    bodyBuffer = Buffer.alloc(0);
+                    releaseRawBody();
                     parsed = null;
                     affinityMessagesCache = null;
                     runPreparedPipeline = undefined;

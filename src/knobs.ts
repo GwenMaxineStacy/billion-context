@@ -1077,14 +1077,10 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
  *  absent default is pure-sqlite: after the dual-write fleet ran since #3818
  *  with digest reconciliation holding, JSON envelopes stop being written by
  *  default; explicit "full" keeps the historical #3818 semantics (dual-write
- *  by default), and "legacy" remains the one-line escape hatch. Future
- *  spellings follow the same shape (mysql = network backend mode, json =
- *  envelope-only alias for legacy). */
+ *  by default), and "legacy" remains the one-line escape hatch. "v2"
+ *  additionally selects the bili.db repository at store construction. */
 export type StorageMode = "legacy" | "shadow" | "full";
 
-/** Resolve the unified-storage level. Pure: env + file tier value in, mode out
- *  (total function — never throws; an explicit legacy or a garbage spelling
- *  degrades to legacy, only full absence lands on the default). */
 /** #3901/#3463: session retention window in days. Sessions whose
  *  updated_at is older than the cutoff are archived by gc() (export +
  *  tombstone + CAS release). 0 disables the age sweep entirely. env
@@ -1100,6 +1096,7 @@ export function resolveArchiveAfterDays(env: NodeJS.ProcessEnv = process.env, fi
     return 365;
 }
 
+/** Unknown values select legacy. An absent selection uses full SQLite mode. */
 export function resolveStorageMode(env: NodeJS.ProcessEnv = process.env, fileUnified?: string): StorageMode {
     const raw = env.BILI_STORAGE_UNIFIED?.trim().toLowerCase();
     if (raw) {

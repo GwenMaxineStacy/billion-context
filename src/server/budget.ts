@@ -3,7 +3,7 @@ import { googleSystemText, type BiliMessage, type GoogleRequestBody } from "acp-
 import { estimateCoreMessages } from "../core-estimate.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
-import { applyEstimateCalibration } from "../util.js";
+import { applyEstimateCalibration, normalizeUpstreamOrigin } from "../util.js";
 import { parseJsonBodySafe } from "../large-json.js";
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
@@ -164,6 +164,25 @@ export function countLoadedToolTokens(body: Record<string, unknown>): number {
  *  counting method as estimateInputTokens below. */
 export function countSystemAndToolsTokens(systemText: string | undefined, tools: unknown): number {
     return defaultCountTokens(systemText ?? "") + defaultCountTokens(JSON.stringify(modelVisibleTools(tools)));
+}
+
+interface InputBaseline {
+    lastInputTokens: number;
+    lastInputTokensSource?: string;
+    lastInputTokensOrigin?: string;
+    lastInputTokensModel?: string;
+}
+
+/** Only demote usage on a proven mismatch. Legacy sessions lack provenance,
+ *  and overflow arms represent rejection evidence, not usage estimates. */
+export function applicableInputTokens(stats: InputBaseline, origin?: string, model?: string): number {
+    if (stats.lastInputTokensSource === "usage") {
+        if (stats.lastInputTokensModel && model && stats.lastInputTokensModel !== model) return 0;
+        const measured = normalizeUpstreamOrigin(stats.lastInputTokensOrigin);
+        const current = normalizeUpstreamOrigin(origin);
+        if (measured && current && measured !== current) return 0;
+    }
+    return stats.lastInputTokens;
 }
 
 /** Conservative outbound-input estimate: the larger of the upstream-reported
@@ -350,10 +369,8 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
         + (protocol === "responses" ? countLoadedToolTokens(parsed) : 0);
 }
 
-/** Output-budget cap so input+output <= window. Returns the clamped budget, or
- *  undefined when no reduction is needed (requested already fits, or the cap
- *  drops below OUTPUT_CLAMP_FLOOR — i.e. input alone nearly fills the window,
- *  which is preflight/self-heal territory, not output starvation).
+/** Enforce the model ceiling independently of window planning. A window cap
+ *  below OUTPUT_CLAMP_FLOOR defers window recovery to preflight/self-heal.
  *  #2490 ledger regime: when the planning basis is the refused dsh raw ledger
  *  (dshLedgerFloorTokens), cap < 1024 means the HOST's own counter already
  *  sits at the window wall — bili's folds cannot shrink it (refused
@@ -369,7 +386,6 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
  *  (fail-closed preserved). The sub-floor surrender above (cap < OUTPUT_CLAMP_FLOOR)
  *  stays byte-identical. */
 export function clampOutputBudget(requested: number, inputEstimate: number, nativeWindow: number, knownOutputCeiling?: number): number | undefined {
-    const ceilingBound = typeof knownOutputCeiling === "number" && Number.isFinite(knownOutputCeiling) ? knownOutputCeiling : Number.POSITIVE_INFINITY;
     const clampFor = (est: number): number | undefined => {
         const margin = Math.max(OUTPUT_CLAMP_MIN_MARGIN, Math.ceil(est * OUTPUT_CLAMP_MARGIN_PCT));
         // #2011: max_tokens / max_completion_tokens / max_output_tokens are integer-typed on every
@@ -380,16 +396,11 @@ export function clampOutputBudget(requested: number, inputEstimate: number, nati
         // upstreams rejected the whole turn with `max_tokens: Input should be a valid integer`.
         // Floor at the decision point so the emitted budget is always an integer (floor <= exact
         // headroom, so input+output <= window still holds).
-        // #3833: the window headroom cap can sit ABOVE the model's declared output
-        // ceiling (window - est - margin > ceiling). The ceiling is a hard upstream bound
-        // (strict providers reject max_tokens above it with 400), so cap BOTH the headroom
-        // and the #3071 floor to min(·, ceiling); absent a known ceiling (Infinity) every
-        // term is byte-identical to before.
-        const cap = Math.min(Math.floor(nativeWindow - est - margin), ceilingBound);
+        const cap = Math.floor(nativeWindow - est - margin);
         if (cap < OUTPUT_CLAMP_FLOOR || cap >= requested) return undefined;
         // #3071: cap >= OUTPUT_CLAMP_FLOOR here. Never reduce below the capability
         // floor, bounded by raw headroom so input+output <= window still holds.
-        const floorOut = Math.min(OUTPUT_CLAMP_MIN_OUTPUT, Math.floor(nativeWindow - est), ceilingBound);
+        const floorOut = Math.min(OUTPUT_CLAMP_MIN_OUTPUT, Math.floor(nativeWindow - est));
         const clamped = Math.max(cap, floorOut);
         if (clamped >= requested) return undefined;
         return clamped;
@@ -397,14 +408,16 @@ export function clampOutputBudget(requested: number, inputEstimate: number, nati
     // #5278: judge on the safety-inflated estimate so a systematically low estimator
     // cannot eat the margin (see OUTPUT_CLAMP_ESTIMATE_SAFETY).
     const safe = clampFor(Math.ceil(inputEstimate * OUTPUT_CLAMP_ESTIMATE_SAFETY));
-    if (safe !== undefined) return safe;
     // The inflated estimate dropped the cap below the capability floor (input alone
     // nearly fills the window — preflight/self-heal territory) while the raw formula
     // would still clamp (the #2490/#3071 pinned ledger shapes). Re-run on the raw
     // estimate so we never surrender a clamp the raw formula applies — those regimes
     // stay byte-identical. Every other safe-path no-op implies the same no-op on the
     // raw path: a looser estimate only raises every term.
-    return clampFor(inputEstimate);
+    const windowBound = safe ?? clampFor(inputEstimate) ?? requested;
+    const capped = typeof knownOutputCeiling === "number" && knownOutputCeiling >= 1
+        ? Math.min(windowBound, Math.floor(knownOutputCeiling)) : windowBound;
+    return capped < requested ? capped : undefined;
 }
 
 /** #2490: translate the refused dsh compaction replay size (recorded on the
@@ -568,7 +581,7 @@ export function emergencyNudgeArmed(
 export function clampOutgoingOutput(
     rebuilt: Record<string, unknown>,
     field: OutputBudgetField,
-    ctx: { systemText: string; tools: unknown; processedMessages: CoreMessage[]; lastInputTokens: number; lastInputTokensSource?: string; nativeWindow: number; imageTokens: number; /** #2096: the headroom-adjusted window nudge/preflight enforce
+    ctx: InputBaseline & { systemText: string; tools: unknown; processedMessages: CoreMessage[]; model?: string; nativeWindow: number; imageTokens: number; /** #2096: the headroom-adjusted window nudge/preflight enforce
      *  (nativeWindow minus the output reservation). LOG HONESTY ONLY — the cap is
      *  deliberately computed against nativeWindow (the true upstream constraint
      *  input+out <= window), never against this one: when max_tokens > 25% of the
@@ -611,7 +624,8 @@ export function clampOutgoingOutput(
     // already bills them), so the clamp judges the payload on the same max(baseline, est +
     // reserve) caliber as preflight/metering instead of double-counting every image.
     const loadedToolTokens = field === "max_output_tokens" ? countLoadedToolTokens(rebuilt) : 0;
-    const inputEstimate = estimateInputTokens(ctx.processedMessages, ctx.systemText, ctx.tools, ctx.lastInputTokens, ctx.lastInputTokensSource, ctx.kFactor, ctx.kOrigin, ctx.origin, loadedToolTokens, ctx.imageTokens);
+    const baseline = applicableInputTokens(ctx, ctx.origin, ctx.model);
+    const inputEstimate = estimateInputTokens(ctx.processedMessages, ctx.systemText, ctx.tools, baseline, ctx.lastInputTokensSource, ctx.kFactor, ctx.kOrigin, ctx.origin, loadedToolTokens, ctx.imageTokens);
     // #2490: judge headroom against the larger of the folded view and the refused
     // raw ledger — see ctx.ledgerFloorTokens. Keeps the shape of estimateInputTokens'
     // internal max() (usage baseline never scales DOWN), so all three calibers stay
@@ -643,7 +657,10 @@ export function clampOutgoingOutput(
         // the input back under the enforced target. Say so instead of advertising
         // rescue right before the turn dies.
         const overTarget = ctx.headroomWindow !== undefined && ctx.headroomWindow < ctx.nativeWindow && planningInput >= ctx.headroomWindow;
-        log("info", `[${sessionId}] output budget clamped ${raw} -> ${capped} (input~${inputEstimate}${ledgerFloor > inputEstimate ? `, planning floor ${ledgerFloor} from the refused dsh compaction replay (#2490)` : ""}, window=${ctx.nativeWindow}); prevents input+output overflow (#453)${overTarget ? `; input already exceeds the headroom-adjusted target ~${ctx.headroomWindow} that nudge/preflight enforce — only compression can recover it, this clamp guarantees native-window fit only (#2096)` : ""}`);
+        const effect = planningInput + capped > ctx.nativeWindow
+            ? "enforces model output ceiling only; estimated input+output still exceeds the window"
+            : `prevents input+output overflow (#453)${overTarget ? `; input already exceeds the headroom-adjusted target ~${ctx.headroomWindow} that nudge/preflight enforce — only compression can recover it, this clamp guarantees native-window fit only (#2096)` : ""}`;
+        log("info", `[${sessionId}] output budget clamped ${raw} -> ${capped} (input~${inputEstimate}${planningInput > inputEstimate ? `, planning floor ${ledgerFloor} from the refused dsh compaction replay (#2490)` : ""}, window=${ctx.nativeWindow}); ${effect}`);
         onClamped?.({ raw, capped, window: ctx.nativeWindow, planningInput, ledgerFloor });
     }
 }

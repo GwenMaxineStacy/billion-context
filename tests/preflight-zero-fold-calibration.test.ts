@@ -113,7 +113,7 @@ async function run(s: Scenario) {
         const result = await preflightCompressIfNeeded(prepared, async () => {
             rebuilds++;
             return prepared;
-        }, req, Buffer.from(prepared.body), res, opts, core, config, limit,
+        }, req, res, opts, core, config, limit,
         "test-model", undefined, undefined, route, undefined, s.anonymous ?? false,
         (_level, msg) => logs.push(msg), "zero-fold-test");
         assert.equal(rebuilds, 0, "a rejected or unnecessary summary cannot rebuild the payload");

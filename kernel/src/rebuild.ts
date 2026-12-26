@@ -35,6 +35,7 @@ export function rebuildCompressionState(
   });
   const refResult = assignRefs(messages, {
     existing: state.messageRefs,
+    deadRefs: state.deadRefs,
     nextIndex: highestUsedIndex(state.messageRefs) + 1,
     shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
   });

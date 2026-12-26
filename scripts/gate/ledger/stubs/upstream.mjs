@@ -216,7 +216,13 @@ function fillerText(lane, tokens) {
 // Kernel nudge markers (kernel/src/nudge-text.ts — golden-pinned wording):
 // gentle voice = "This is an efficiency nudge to compress early …",
 // emergency voice = "⚠️ Context limit reached — compress now."
-const NUDGE_EMERGENCY = "Context limit reached"; // the only voice that makes folding expected (see the emergency-only gate below; the gentle "efficiency nudge to compress early" is advisory and models ignore it freely)
+const NUDGE_EMERGENCY = "Context limit reached";
+
+function messageContent(lane, item) {
+  if (lane === "ga") return item?.parts;
+  if (lane === "ir") return item?.input_content ?? item?.content;
+  return item?.content;
+}
 
 /** Kernel-internal summary calls (preflight/auto compression): the model is
  *  asked to WRITE a block summary, not to act. Distinguished by the kernel's
@@ -226,7 +232,11 @@ function hasCompressionSystem(lane, body) {
   const head = (s) => String(s ?? "").slice(0, 40).startsWith("Compression Philosophy");
   if (lane === "ga") return head(body?.systemInstruction);
   const msgs = lane === "ir" ? (body?.input ?? []) : (body?.messages ?? []);
-  return msgs.some((m) => m && m.role === "system" && head(typeof m.content === "string" ? m.content : (m.content?.[0]?.text ?? "")));
+  return Array.isArray(msgs) && msgs.some((m) => {
+    if (m?.role !== "system") return false;
+    const content = messageContent(lane, m);
+    return head(typeof content === "string" ? content : content?.[0]?.text);
+  });
 }
 
 /** One ref per MESSAGE: the FIRST ACP-tagged ref in each message, in order —
@@ -243,7 +253,7 @@ function headRefsOf(lane, body) {
   const msgs = lane === "ir" ? (body?.input ?? []) : (lane === "ga" ? (body?.contents ?? []) : (body?.messages ?? []));
   const nums = [];
   for (const m of msgs) {
-    const n = first(lane === "ga" ? m?.parts : m?.content);
+    const n = first(messageContent(lane, m));
     if (n != null) nums.push(n);
   }
   return nums;
@@ -255,18 +265,41 @@ function headRefsOf(lane, body) {
  *  rendered bytes changed between requests — token attrs / tag re-render —
  *  so a last-user-text boundary chased it and reset the cadence counter
  *  every round). They are not turn boundaries: skip them. */
-function isNudgeText(s) {
-  return s.startsWith("This is an efficiency nudge") || s.includes("Context limit reached");
+function isNudgeText(s, lane) {
+  if (lane !== "ir") return s.startsWith("This is an efficiency nudge") || s.includes(NUDGE_EMERGENCY);
+  return /^This is an efficiency nudge\b/i.test(s)
+    || /^(?:⚠️?\s*)?Context limit reached\b/i.test(s)
+    || /^\[bili-compress-directive\]/i.test(s);
 }
 
-/** Fingerprint of the LAST USER prompt (content len + tail 200 chars) — the
- *  turn boundary for the read-cadence fold counter: a new prompt resets the
- *  counter, so folds can only happen INSIDE the turn that did the reading. */
-function lastUserFingerprint(lane, body) {
+function irPrompt(input, pending) {
+  const items = typeof input === "string" ? [{ role: "user", content: input }] : input ?? [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    // A fold can prune the original plan. Only the result of our outstanding
+    // call can continue that plan, and a newer user prompt always wins.
+    if (item?.type === "function_call_output" && pending) {
+      if (item.call_id === pending.id) return pending.prompt;
+      pending = null;
+    }
+    if (item?.role !== "user") continue;
+    const content = messageContent("ir", item);
+    const parts = Array.isArray(content) ? content : [content];
+    const text = parts.map(p => {
+      if (typeof p === "string") return p;
+      return (p?.type === "input_text" || p?.type === "text") && typeof p.text === "string" ? p.text : "";
+    }).join("");
+    const prompt = text.replace(/^\x3cacp [^\x3e]*\x3em\d{5}\x3c\/acp\x3e\r?\n?/, "").trim();
+    if (!prompt || isNudgeText(prompt, "ir")) continue;
+    return prompt;
+  }
+  return null;
+}
+
+function lastUserPrompt(lane, body, pending) {
+  if (lane === "ir") return irPrompt(body?.input, pending);
   let content = null;
-  if (lane === "ir") {
-    for (let i = (body?.input ?? []).length - 1; i >= 0; i--) if (body.input[i]?.role === "user") { content = body.input[i]?.input_content ?? body.input[i]?.content; break; }
-  } else if (lane === "ga") {
+  if (lane === "ga") {
     // GA: tool results arrive as role:"user" contents with functionResponse
     // parts (no text) — same skip rule as AM tool_result.
     for (let i = (body?.contents ?? []).length - 1; i >= 0; i--) {
@@ -275,7 +308,7 @@ function lastUserFingerprint(lane, body) {
       if (!(c?.parts ?? []).some((p) => typeof p?.text === "string" && p.text.length > 0)) continue;
       const ptexts = (c.parts ?? []).filter((p) => typeof p?.text === "string").map((p) => p.text).join("");
       if (!ptexts.length) continue;
-      if (isNudgeText(ptexts)) continue;
+      if (isNudgeText(ptexts, lane)) continue;
       content = ptexts;
       break;
     }
@@ -288,15 +321,15 @@ function lastUserFingerprint(lane, body) {
       if (m?.role !== "user") continue;
       const texts = typeof m.content === "string" ? m.content : (Array.isArray(m.content) ? m.content.filter((b) => (typeof b === "string" ? b.length > 0 : b?.type === "text")).map((b) => (typeof b === "string" ? b : b?.text ?? "")).join("") : "");
       if (!texts.length) continue;
-      if (isNudgeText(texts)) continue;
+      if (isNudgeText(texts, lane)) continue;
       content = texts;
       break;
     }
   }
-  if (content == null) return null;
-  const s = typeof content === "string" ? content : JSON.stringify(content);
-  return s.length + ":" + s.slice(-200);
+  return content;
 }
+
+const shortFingerprint = text => text == null ? null : text.length + ":" + text.slice(-200);
 
 /** m-refs inside ACP tags only (prose examples carry bare refs — never trust
  *  those; a range endpoint that is not a live ref fails the apply). */
@@ -352,12 +385,14 @@ function hasCompressInHistory(lane, body) {
 
 /** Read plans out of the prompt: the S0 drivers phrase chunked reads as
  *  `read /path (offset N, limit M)` lines. Deduped, order-preserving. */
-function readPlanFromRaw(raw) {
+function readPlan(text, lane) {
   const plan = [];
   const seen = new Set();
-  const re = /read (\S+) \(offset (\d+), limit (\d+)\)/g;
+  const re = lane === "ir"
+    ? /\bread ([^\r\n]+?) \(offset (\d+), limit (\d+)\)/gi
+    : /read (\S+) \(offset (\d+), limit (\d+)\)/g;
   let m;
-  while ((m = re.exec(raw))) {
+  while ((m = re.exec(text))) {
     const key = `${m[1]}:${m[2]}`;
     if (!seen.has(key)) { seen.add(key); plan.push({ path: m[1], offset: Number(m[2]), limit: Number(m[3]) }); }
   }
@@ -384,9 +419,8 @@ function readToolArgNames(body) {
 /** Lane-correct `read` tool-call responses (same shape discipline as the
  *  compress responses: IC JSON/SSE tool_calls, AM tool_use + input_json_delta,
  *  GA functionCall, IR function_call). */
-function readResponse(lane, n, usage, model, arg, stream) {
+function readResponse(lane, n, usage, model, arg, stream, id) {
   const a = JSON.stringify(arg);
-  const id = `call_stub_r${n}`;
   if (lane === "ic" && !stream) {
     return JSON.stringify({
       id: `stub_ic_${n}`,
@@ -453,9 +487,8 @@ function compressArgs(minRef, maxRef) {
 
 /** Lane-correct compress responses. `n` is the lane request sequence,
  *  range = { min, max } ref span, stream = SSE shape when the lane streams. */
-function compressResponse(lane, n, usage, model, range, stream) {
+function compressResponse(lane, n, usage, model, range, stream, id) {
   const args = JSON.stringify(compressArgs(range.min, range.max));
-  const id = `call_stub_c${n}`;
   if (lane === "ic" && !stream) {
     return JSON.stringify({
       id: `stub_ic_${n}`,
@@ -517,6 +550,23 @@ function compressResponse(lane, n, usage, model, range, stream) {
  * state: { reqs: {ic,ir,am,ga}, amThinkingReplayed: [], gaThoughtReplayed: [], faults: [] }
  */
 export function startStubUpstream(opts = {}) {
+  const { srv, state } = createStubServer(opts);
+  return new Promise((resolve, reject) => {
+    srv.listen(opts.port ?? 0, "127.0.0.1", () => {
+      const port = srv.address().port;
+      resolve({
+        srv,
+        port,
+        url: `http://127.0.0.1:${port}`,
+        state,
+        close: () => new Promise((r) => srv.close(r)),
+      });
+    });
+    srv.on("error", reject);
+  });
+}
+
+export function createStubServer(opts = {}) {
   const base = opts.baseUrl ?? "http://127.0.0.1";
   const texts = opts.texts ?? {};
   const state = {
@@ -531,6 +581,7 @@ export function startStubUpstream(opts = {}) {
     turnReads: 0,           // read tool calls issued since the current turn's prompt (or last fold)
   };
   const seq = { ic: 0, ir: 0, am: 0, ga: 0 };
+  let pendingIr = null;
   // prefix-cache simulation bookkeeping: the cacheable prefix of request N is
   // the leading message sequence shared with request N-1 (a growing
   // conversation shares its whole previous array; a fold rewrites the prefix
@@ -634,7 +685,7 @@ export function startStubUpstream(opts = {}) {
       const promptTok = lane === "am" ? estimateAmTokens(body) : estimateTokens(body);
       const laneMsgsAll = lane === "ir" ? (body?.input ?? []) : lane === "ga" ? (body?.contents ?? []) : (body?.messages ?? []);
       const stream = lane === "ic" || lane === "ir" ? !!body?.stream : lane === "ga" ? u.pathname.endsWith(":streamGenerateContent") : false;
-      // cell-mode decision (priority: summary call > emergency fold > read
+      // cell-mode decision (priority: summary call > read cadence > read
       // plan > text):
       //   0. kernel-internal summary request (compression system prompt) →
       //      plain summary text. These are the preflight/auto-compress calls
@@ -642,11 +693,7 @@ export function startStubUpstream(opts = {}) {
       //      tool calls poisons the block content (observed: the stub
       //      matched a read plan quoted inside the summarized content and
       //      returned a `read` tool call as the "summary").
-      //   1. EMERGENCY nudge in the payload ("Context limit reached"; the
-      //      gentle "efficiency nudge" is advisory and real models ignore
-      //      it freely — a stub that folds on it poisons the short no-fold
-      //      turns) + no compress call at the tail of the history + >=8 NEW
-      //      messages since the previous nudge round → answer with the
+      //   1. After foldEvery reads without a recent compress, answer with the
       //      compress tool call (a real fold once the plugin host executes
       //      it). Range endpoints come from HEAD REFS (first tag per
       //      message) — never max-over-raw, because kernel prompt prose
@@ -662,6 +709,7 @@ export function startStubUpstream(opts = {}) {
       let range = null;
       let readArg = null;
       let readIdx = null;
+      let prompt = null;
       if (hasCompressionSystem(lane, body)) {
         mode = "summary";
       } else {
@@ -678,7 +726,8 @@ export function startStubUpstream(opts = {}) {
         // — a nudge-gated trigger made the t5a fold a per-machine coin flip
         // (CI: all six cells folds=1, A2/A3 red). The nudge itself stays
         // measured product-side (bit D5, log-based, no stub dependency).
-        const fp = lastUserFingerprint(lane, body);
+        prompt = lastUserPrompt(lane, body, pendingIr);
+        const fp = lane === "ir" ? prompt : shortFingerprint(prompt);
         if (fp !== null && fp !== state.lastTurnFp) { state.lastTurnFp = fp; state.turnReads = 0; }
         const foldEvery = opts.foldEvery ?? 24;
         let folded = false;
@@ -701,7 +750,8 @@ export function startStubUpstream(opts = {}) {
             if (endFinal - startNum + 1 < 4) {
               let lastTaggedIdx = -1;
               for (let i = laneMsgsAll.length - 1; i >= 0; i--) {
-                const s = typeof laneMsgsAll[i]?.content === "string" ? laneMsgsAll[i].content : JSON.stringify(laneMsgsAll[i]?.content ?? laneMsgsAll[i]?.parts ?? "");
+                const content = messageContent(lane, laneMsgsAll[i]);
+                const s = typeof content === "string" ? content : JSON.stringify(content ?? "");
                 if (/m\d{5}(?:\\u003c|<)\/acp>/.test(s)) { lastTaggedIdx = i; break; }
               }
               if (lastTaggedIdx >= 0) {
@@ -721,9 +771,8 @@ export function startStubUpstream(opts = {}) {
           }
         }
         if (!folded) {
-        const plan = readPlanFromRaw(raw);
-        // Idempotent issuance: the plan text lives in a user prompt that
-        // SURVIVES folds, while a fold PRUNES the read calls, so a
+        const plan = readPlan(lane === "ir" ? prompt ?? "" : raw, lane);
+        // Idempotent issuance: a fold can prune read calls, so a
         // history-counted plan (readIssuedCount) restarts after every fold
         // and the same chunks are re-read forever (the run5/6/7 storm). The
         // first never-issued plan item is the next read, whatever history
@@ -745,7 +794,7 @@ export function startStubUpstream(opts = {}) {
           appendFileSync(opts.trace, JSON.stringify({
             lane, seq: n, mode,
             nudge: raw.includes(NUDGE_EMERGENCY) ? "emergency" : raw.includes("efficiency nudge") ? "gentle" : null,
-            fp: (() => { const k = lastUserFingerprint(lane, body); return k ? k.slice(0, 16) : null; })(),
+            fp: shortFingerprint(prompt)?.slice(0, 16) ?? null,
             turnReads: state.turnReads, foldEvery: opts.foldEvery ?? 24,
             compressInHistory: hasCompressInHistory(lane, body),
             msgs: laneMsgsAll.length,
@@ -793,16 +842,18 @@ export function startStubUpstream(opts = {}) {
       }
 
       function respondNormal() {
+      const id = mode === "read" ? `call_stub_r${n}` : mode === "compress" ? `call_stub_c${n}` : null;
+      if (lane === "ir" && mode !== "summary") pendingIr = id && prompt ? { id, prompt } : null;
       if (mode === "read") {
         const sse = stream || lane === "am";
         res.writeHead(200, { "content-type": sse ? "text/event-stream" : "application/json" });
-        res.end(readResponse(lane, n, usage, model, readArg, sse));
+        res.end(readResponse(lane, n, usage, model, readArg, sse, id));
         return;
       }
       if (mode === "compress") {
         const sse = stream || lane === "am";
         res.writeHead(200, { "content-type": sse ? "text/event-stream" : "application/json" });
-        res.end(compressResponse(lane, n, usage, model, range, sse));
+        res.end(compressResponse(lane, n, usage, model, range, sse, id));
         return;
       }
       if (lane === "ic") {
@@ -837,19 +888,7 @@ export function startStubUpstream(opts = {}) {
       respondNormal();
     });
   });
-  return new Promise((resolve, reject) => {
-    srv.listen(opts.port ?? 0, "127.0.0.1", () => {
-      const port = srv.address().port;
-      resolve({
-        srv,
-        port,
-        url: `http://127.0.0.1:${port}`,
-        state,
-        close: () => new Promise((r) => srv.close(r)),
-      });
-    });
-    srv.on("error", reject);
-  });
+  return { srv, state };
 }
 function rule_match_desc(fault) {
   return fault.match ? "predicate" : "always";

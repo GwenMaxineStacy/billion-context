@@ -20,7 +20,7 @@ import type { ImageBillingMode } from "./image-tokens.js";
 import type { ReasoningGuardConfig } from "./reasoning-guard.js";
 import type { OutputSteeringConfig } from "./output-steering.js";
 import { parseExternalSummaryChain, type ExternalSummaryChain, validSummaryCredentialName } from "./external-summary-settings.js";
-import { parseBillingSettings, setBillingOverrides } from "./billing-settings.js";
+import { billingOverrides, parseBillingSettings, setBillingOverrides } from "./billing-settings.js";
 import { parseEgressTransformEntries, type EgressTransformEntry } from "./egress-transforms.js";
 
 export function safeReadJson(path: string): unknown {
@@ -1341,11 +1341,10 @@ function mitmTwinCovers(routes: ProviderRoutes, target: URL): boolean {
  *  deliberately NOT checked here — keeping config load free of client-config
  *  file IO — and stay covered by the runtime [route] miss warning (#2317),
  *  which carries the same scheme-mismatch hint. */
-function warnInertMitmLaneKeys(routes: ProviderRoutes, env: NodeJS.ProcessEnv): void {
-    const fileConfig = loadConfigFile();
+function warnInertMitmLaneKeys(routes: ProviderRoutes, env: NodeJS.ProcessEnv, fileConfig: FileConfig): void {
     const mitmEnabled = (env.BILI_MITM ?? (fileConfig.mitm?.enabled === false ? "0" : "1")) !== "0";
     if (!mitmEnabled) return;
-    const whitelist = [...DEFAULT_MITM_DOMAINS, ...resolveMitmDomains(env)];
+    const whitelist = [...DEFAULT_MITM_DOMAINS, ...resolveMitmDomains(env, fileConfig)];
     for (const key of Object.keys(routes)) {
         let u: URL;
         try {
@@ -1394,7 +1393,7 @@ function warnCompressOnlyFieldsAtRouteRoot(key: string, obj: Record<string, unkn
  *  Exported so the whole-file config save path (web/api.ts) classifies URL
  *  lanes vs named recipes with the SAME predicate the runtime uses, instead
  *  of an https-only regex that mis-rejects documented mitm:// lanes (#5620). */
-export function isUrlLikeKey(key: string): boolean {
+function isUrlLikeKey(key: string): boolean {
     return /^(https?|mitm):\/\//i.test(key.trim());
 }
 
@@ -1521,18 +1520,20 @@ function isNamedProviderRecipeShape(value: unknown): boolean {
     return obj.baseUrl !== undefined || obj.api !== undefined;
 }
 
-export function collectNamedProviders(providers: Record<string, unknown>): Record<string, NamedProviderRecipe> {
+export function collectNamedProviders(providers: Record<string, unknown>, strict = false): Record<string, NamedProviderRecipe> {
     const out: Record<string, NamedProviderRecipe> = {};
     for (const [key, value] of Object.entries(providers)) {
         if (isUrlLikeKey(key) || value === null || typeof value !== "object" || Array.isArray(value)) continue;
         if (!isNamedProviderRecipeShape(value)) continue;
         if (!validSummaryCredentialName(key)) {
+            if (strict) throw new Error(`invalid recipe name "${key}"`);
             warnNamedProviderOnce(`recipe-name:${key}`, `providers."${key}" is not a valid recipe name ([A-Za-z0-9][A-Za-z0-9_-]{0,63}) — the entry is ignored`);
             continue;
         }
         try {
             out[key] = parseNamedProviderRecipe(value);
         } catch (error) {
+            if (strict) throw new Error(`invalid recipe on named provider "${key}": ${String(error)}`);
             warnNamedProviderOnce(`recipe:${key}`, `providers."${key}" has an invalid recipe (${error instanceof Error ? error.message : String(error)}) — chains referencing it are disabled`);
         }
     }
@@ -1545,21 +1546,34 @@ export function collectNamedProviders(providers: Record<string, unknown>): Recor
  *  to routes and refreshes both on web Apply. */
 export function loadNamedProviders(env: NodeJS.ProcessEnv = process.env): Record<string, NamedProviderRecipe> {
     const fileConfig = loadConfigFile();
-    const out: Record<string, NamedProviderRecipe> = {};
-    const routesPath = env.ACP_PROVIDERS ?? fileConfig.providersPath ?? "";
-    if (routesPath) {
-        const parsed = safeReadJson(routesPath);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) Object.assign(out, collectNamedProviders(parsed as Record<string, unknown>));
-    }
-    if (fileConfig.providers) {
-        const inline = collectNamedProviders(fileConfig.providers as unknown as Record<string, unknown>);
-        for (const [name, recipe] of Object.entries(inline)) if (out[name] === undefined) out[name] = recipe;
-    }
-    return out;
+    return resolveNamedProviders(fileConfig, externalProviders(fileConfig, env));
+}
+
+function externalProviders(file: FileConfig, env: NodeJS.ProcessEnv, strict = false): Record<string, unknown> {
+    const path = env.ACP_PROVIDERS ?? file.providersPath;
+    if (!path) return {};
+    if (typeof path !== "string") throw new Error("providersPath must be a string");
+    let parsed: unknown;
+    if (strict) {
+        const raw = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+        try { parsed = JSON.parse(raw); }
+        catch { throw new Error("external providers file is not valid JSON"); }
+    } else parsed = safeReadJson(path);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    if (strict) throw new Error("external providers must be an object");
+    return {};
+}
+
+function resolveNamedProviders(file: FileConfig, external: Record<string, unknown>, strict = false): Record<string, NamedProviderRecipe> {
+    return { ...collectNamedProviders(file.providers ?? {}, strict), ...collectNamedProviders(external, strict) };
 }
 
 export function loadRoutes(env: NodeJS.ProcessEnv = process.env): ProviderRoutes {
     const fileConfig = loadConfigFile();
+    return resolveRoutes(fileConfig, env, externalProviders(fileConfig, env));
+}
+
+function resolveRoutes(fileConfig: FileConfig, env: NodeJS.ProcessEnv, external: Record<string, unknown>, validatePort?: number): ProviderRoutes {
     const routes: ProviderRoutes = {};
     const aliases: Array<{ target: string; route: ProviderRoute }> = [];
     // urlWins=true for the external ACP_PROVIDERS source (its entries replace
@@ -1570,10 +1584,33 @@ export function loadRoutes(env: NodeJS.ProcessEnv = process.env): ProviderRoutes
     // outranks alias fields regardless of which file either came from.
     const ingest = (key: string, value: unknown, urlWins: boolean): void => {
         rejectLegacyRoute(key, value);
-        const route = parseRouteEntry(value);
+        let route: ProviderRoute | undefined;
+        try { route = parseRouteEntry(value); } catch (error) {
+            if (validatePort === undefined) throw error;
+            throw new Error(`invalid provider entry for ${key || "(empty)"}: ${String(error)}`);
+        }
+        if (validatePort !== undefined && (!key || !route)) throw new Error(`invalid provider entry: ${key || "(empty)"}`);
         if (!route) return;
         const obj = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
         const urlLike = isUrlLikeKey(key);
+        if (validatePort !== undefined) {
+            try { validateHttpProxy(route.proxy, validatePort); } catch (error) {
+                throw new Error(`invalid provider proxy for ${key}: ${String(error)}`);
+            }
+            if (!urlLike && obj) {
+                if ("bind" in obj && (typeof obj.bind !== "string" || !normalizeBindTarget(obj.bind))) {
+                    throw new Error(`invalid bind on named provider "${key}"`);
+                }
+                if (!isNamedProviderRecipeShape(obj)) {
+                    if ("credentialRef" in obj || "apiKeyEnv" in obj || "apiKey" in obj) {
+                        throw new Error(`invalid recipe on named provider "${key}": credentials need a complete recipe`);
+                    }
+                    if (!("bind" in obj) && Object.keys(obj).some(k => k !== "compactionOptIn")) {
+                        throw new Error(`invalid recipe on named provider "${key}": routing fields need "bind"`);
+                    }
+                }
+            }
+        }
         // Before the bind branch on purpose: these keys are inert even on a
         // validly bound alias — parseRouteEntry never parses them, so the
         // fold onto the target lane cannot carry them.
@@ -1594,27 +1631,21 @@ export function loadRoutes(env: NodeJS.ProcessEnv = process.env): ProviderRoutes
         const normKey = normalizeUrlKey(key);
         if (urlWins || !routes[normKey]) routes[normKey] = route;
     };
-    const routesPath = env.ACP_PROVIDERS ?? fileConfig.providersPath ?? "";
-    if (routesPath) {
-        const parsed = safeReadJson(routesPath);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) ingest(k, v, true);
-        }
-    }
+    for (const [k, v] of Object.entries(external)) ingest(k, v, true);
     if (fileConfig.providers) {
         for (const [k, v] of Object.entries(fileConfig.providers)) ingest(k, v, false);
     }
     for (const { target, route } of aliases) {
         routes[target] = fillRouteGaps(routes[target], route) as ProviderRoute;
     }
-    warnInertMitmLaneKeys(routes, env);
+    warnInertMitmLaneKeys(routes, env, fileConfig);
     return routes;
 }
 
 /** Resolved passthrough state shared by loadOptions and the web config API
  *  (single source of truth — the GET handler must not re-derive it). */
-export function passthroughState(env: NodeJS.ProcessEnv): { enabled: boolean; source: "env" | "file" | null } {
-    const filePassthrough = loadConfigFile().passthrough === true;
+export function passthroughState(env: NodeJS.ProcessEnv, fileConfig = loadConfigFile()): { enabled: boolean; source: "env" | "file" | null } {
+    const filePassthrough = fileConfig.passthrough === true;
     if (env.ACP_PASSTHROUGH !== undefined) return { enabled: env.ACP_PASSTHROUGH === "1", source: "env" };
     return { enabled: filePassthrough, source: filePassthrough ? "file" : null };
 }
@@ -1747,20 +1778,29 @@ export function isMcpBiliCompress(toolName: string): boolean {
 }
 
 export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions {
-    // --- Source 1: JSON config file (~/.config/billion-context/billion-context.json) ---
-    // The canonical, user-editable config. Loaded first so env vars below can
-    // override it (env wins for environment-specific overrides).
-    const fileConfig = loadConfigFile();
+    const candidate = compileOptions(loadConfigFile(), env);
+    candidate.publish();
+    return candidate.options;
+}
 
-    // #4899: parse + publish the billing price overrides here so every reload
-    // path (startup, web Apply onChanged, /__bili/config reload) funnels
-    // through ONE setter — deep settle sites read the module table, no
-    // options plumbing. Invalid shape drops the whole block loudly (#155).
+/** Resolve one snapshot without publishing its prices or changing active routes.
+ *  Startup retains its tolerant file handling. Live changes must be valid. */
+export function compileOptions(fileConfig: FileConfig, env: NodeJS.ProcessEnv, strict = false) {
+    if (strict) {
+        for (const key of ["upstream", "updateTag", "providersPath"] as const) {
+            if (fileConfig[key] != null && typeof fileConfig[key] !== "string") throw new Error(`${key} must be a string`);
+        }
+        if (fileConfig.providers !== undefined && (!fileConfig.providers || typeof fileConfig.providers !== "object" || Array.isArray(fileConfig.providers))) {
+            throw new Error("providers must be an object");
+        }
+    }
+
+    // #4899: all three entry points share the same deferred publication.
     const billingSettings = parseBillingSettings(fileConfig.billing);
     if (fileConfig.billing !== undefined && billingSettings === undefined) {
+        if (strict && fileConfig.billing !== null) throw new Error("invalid billing settings");
         loggerLog("warn", '[acp-config] ignoring invalid "billing" block (expected { prices: { "<model>": { input, output?, cacheRead?, cacheWrite? } } } with $/Mtok numbers)');
     }
-    setBillingOverrides(billingSettings?.prices);
 
     // #3651: BILI_ALLOW_DSH_COMPACTION no longer exists — surface a stale value
     // once instead of silently ignoring it (§7.3 honest output).
@@ -1777,12 +1817,13 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     const rawHost = env.ACP_HOST ?? fileConfig.host ?? "127.0.0.1";
     const host = rawHost === "localhost" ? "127.0.0.1" : rawHost;
     const upstream = (env.ACP_UPSTREAM ?? fileConfig.upstream ?? "https://api.anthropic.com").replace(/\/$/, "");
-    const routes = loadRoutes(env);
-    const namedProviders = loadNamedProviders(env);
+    const external = externalProviders(fileConfig, env, strict);
+    const routes = resolveRoutes(fileConfig, env, external, strict ? port : undefined);
+    const namedProviders = resolveNamedProviders(fileConfig, external, strict);
     warnAbsorbPluginDivergences(routes, fileConfig.compress?.absorb);
     warnCcrPluginDivergences(routes, fileConfig.compress);
     const modelEndpoints = parseModelEndpointPatterns(fileConfig.modelEndpointPatterns);
-    const passthrough = passthroughState(env);
+    const passthrough = passthroughState(env, fileConfig);
     const modelContextLimit = parseInt(env.ACP_MODEL_CONTEXT_LIMIT ?? `${fileConfig.modelContextLimit ?? 200000}`, 10);
     const biliProxy = nonEmpty(env.BILI_UPSTREAM_PROXY);
     const webProxy = nonEmpty(fileConfig.upstreamProxy);
@@ -1860,7 +1901,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
             throw new Error(`[acp-config] invalid upstream proxy for ${url}: ${String(error)}`);
         }
     }
-    return {
+    const options: ProxyOptions = {
         port,
         host,
         upstream,
@@ -1931,15 +1972,26 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         // first request. Absent → [] → every call site short-circuits (no-op).
         egressTransforms: parseEgressTransformEntries(fileConfig.egressTransforms),
     };
+    function publish(onChanged?: (value: ProxyOptions) => void) {
+        const previous = billingOverrides();
+        try {
+            setBillingOverrides(billingSettings?.prices);
+            onChanged?.(options);
+        } catch (error) {
+            setBillingOverrides(previous);
+            throw error;
+        }
+    }
+    return { options, publish };
 }
 
 /** The resolved mitm.domains tier exactly as loadOptions computes it (config
  *  file ∪ BILI_MITM_DOMAINS, deduped). Exported so launchers can mirror the
  *  precise whitelist their proxy child will use when deciding MITM vs blind
  *  tunnel (#1403) — pass the env the CHILD will see, not process.env. */
-export function resolveMitmDomains(env: NodeJS.ProcessEnv): string[] {
+export function resolveMitmDomains(env: NodeJS.ProcessEnv, fileConfig = loadConfigFile()): string[] {
     return dedupeDomains([
-        ...(loadConfigFile().mitm?.domains ?? []),
+        ...(fileConfig.mitm?.domains ?? []),
         ...splitCsv(env.BILI_MITM_DOMAINS),
     ]);
 }
@@ -3832,7 +3884,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     return out;
 }
 
-export function rejectLegacyRoute(key: string, value: unknown): void {
+function rejectLegacyRoute(key: string, value: unknown): void {
     if (typeof value !== "string") return;
     const masked = maskUrlForLog(value);
     throw new Error(

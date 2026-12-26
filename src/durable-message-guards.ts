@@ -518,19 +518,7 @@ export function withDurableProtection(config: Config, classifier: DurableMessage
  *  later resends is expected host behavior, accounted out of drift, NEVER
  *  pinned. Same KDD #9 discipline: per-host entries with traffic evidence. */
 export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
-    dsh: (msg) =>
-        dshSkillCatalogPath(msg) ??
-        dshWorkspaceInstructionsPath(msg) ??
-        dshRuntimeContextPath(msg) ??
-        dshMcpCatalogPath(msg) ??
-        dshTimeContextPath(msg) ??
-        dshPastedImagePath(msg) ??
-        dshToolJobNoticePath(msg) ??
-        dshMnemonPath(msg) ??
-        dshSubagentSettledPath(msg) ??
-        dshAgentRelayPath(msg) ??
-        dshImageHandlePath(msg) ??
-        dshImageOffloadPlaceholderPath(msg),
+    dsh: dshDurableToolPath,
 };
 
 /** #5142: raw-content pre-filter markers for the stored-row backfill — the

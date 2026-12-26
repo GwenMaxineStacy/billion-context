@@ -231,7 +231,7 @@ test("renderSessionJsonlFromSession dereferences via an injected content store",
     assert.equal(msg.message.text, "hello");
 });
 
-test("--jsonl enforces the backend selection at open time: the mysql stub fails with its documented error (#3932 review)", async () => {
+test("--jsonl never exports local data for a removed backend (#3932 review)", async () => {
     await withMode("full", async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-jsonl-backend-"));
         try {
@@ -242,18 +242,14 @@ test("--jsonl enforces the backend selection at open time: the mysql stub fails 
             store.cancelAll();
             assert.ok(fs.existsSync(path.join(dir, "folded", "index.db")), "full-mode corpus ingest must leave index.db behind");
 
-            // #3931 step 3: the backend selection binds at STORE construction —
-            // a store built under "mysql" without a DSN has no sqlite shadow at
-            // all (boot warns; the envelope is the only sink), so this leg
-            // ingests under the sqlite default and selects mysql only for the
-            // export call, which is the surface under test here.
+            // Ingest under SQLite, then select a different source at export.
             process.env.BILI_STORAGE_BACKEND = "mysql";
 
             await assert.rejects(
                 () => exportSession(session.id, { dir: path.join(dir, "folded"), jsonl: true }),
                 (err: unknown) => {
                     const msg = String((err as Error).message);
-                    return msg.includes("mysql") && msg.includes("no DSN");
+                    return msg.includes("mysql") && msg.includes("SQLite");
                 },
                 "a deliberate mysql selection must fail at open time, not silently read sqlite",
             );

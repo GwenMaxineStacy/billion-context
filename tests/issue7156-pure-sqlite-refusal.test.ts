@@ -110,7 +110,7 @@ test("pure-sqlite stance: truth table (mirrors the persist jsonWriterOff switch)
     // pure-sqlite stance even if everything else says sqlite.
     assert.equal(storageStancePureSqlite({ BILI_ENCRYPTION_KEY: "secret" }), false, "encryption keeps the envelope as sole source of truth");
     // Non-sqlite backends keep the envelope as the sync read path → not pure.
-    assert.equal(storageStancePureSqlite({}, undefined, undefined, "mysql"), false, "network backends are never the pure-sqlite stance");
+    assert.equal(storageStancePureSqlite({}, undefined, undefined, "mysql"), true, "a retired selection resolves to the active SQLite backend");
     // The escape hatch is tri-state and never implied by storage config.
     assert.equal(legacyDegradeAllowed({}), false);
     assert.equal(legacyDegradeAllowed({ BILI_STORAGE_ALLOW_LEGACY_DEGRADE: "1" }), true);

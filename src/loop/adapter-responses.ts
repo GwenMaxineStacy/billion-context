@@ -352,11 +352,11 @@ export function createResponsesAdapter(
                 const total = tagFilter.stats().dropCount;
                 if (total > 1) loggerLog("warn", `[tag-echo] stripped ${total} occurrence(s) total in this response`);
             };
-            const normalizeCompletedResponse = (rawResp: Record<string, unknown> | null): Record<string, unknown> | null => {
+            const normalizeTerminalResponse = (rawResp: Record<string, unknown> | null, completed: boolean): Record<string, unknown> | null => {
                 if (!rawResp) return null;
-                const stripped = stripResponsesText(rawResp, absorbArmedLocal, shippedRequestText) as Record<string, unknown>;
+                const stripped = stripResponsesText({ ...rawResp }, absorbArmedLocal, shippedRequestText) as Record<string, unknown>;
                 const normalized: Record<string, unknown> = { ...stripped };
-                if (createdRespId) normalized.id = createdRespId;
+                if (completed && createdRespId) normalized.id = createdRespId;
                 if (Array.isArray(stripped.output)) {
                     const output: unknown[] = [];
                     stripped.output.forEach((rawItem, arrayIndex) => {
@@ -397,7 +397,7 @@ export function createResponsesAdapter(
                                 item.content = cleanedParts;
                             }
                         }
-                        if (itemType === "message" && round > 1 && !suppressTextLifecycle) {
+                        if (completed && itemType === "message" && round > 1 && !suppressTextLifecycle) {
                             const origId = typeof item.id === "string" ? item.id : "";
                             const mapped = remapped.get(origId)
                                 ?? (typeof item.output_index === "number" ? remappedByIndex.get(item.output_index) : undefined)
@@ -414,6 +414,13 @@ export function createResponsesAdapter(
                     normalized.output = output;
                 }
                 return normalized;
+            };
+            const failureFrame = (type: string, obj: Record<string, unknown>, raw: Buffer): Buffer => {
+                const response = obj.response as Record<string, unknown> | undefined;
+                if (!Array.isArray(response?.output) || !response.output.length) return raw;
+                const clean = normalizeTerminalResponse(response, false);
+                return JSON.stringify(clean?.output) === JSON.stringify(response.output)
+                    ? raw : rebuildResponsesEvent(type, { ...obj, response: clean });
             };
             for await (const eventStr of readSseFrames(upstream)) {
                 const explicitType = extractEventType(eventStr);
@@ -758,7 +765,7 @@ export function createResponsesAdapter(
                 } else if (type === "response.completed") {
                     yield* flushFilter();
                     yield* settleNamelessDiag();
-                    responseObj = normalizeCompletedResponse((obj.response as Record<string, unknown>) ?? null);
+                    responseObj = normalizeTerminalResponse((obj.response as Record<string, unknown>) ?? null, true);
                     terminalKind = "completed";
                     terminalRaw = null;
                     const respUsage = (responseObj as Record<string, unknown> | null)?.usage as
@@ -774,36 +781,28 @@ export function createResponsesAdapter(
                     maybeWarnDegenerate("completed");
                     maybeSummarizeStrips();
                     yield { kind: "done", finishReason: "completed", thinking: sawReasoning } as ParsedStreamEvent;
-                } else if (type === "response.incomplete") {
+                } else if (type === "response.incomplete" || type === "response.failed" || type === "response.error" || type === "error") {
                     yield* flushFilter();
                     yield* settleNamelessDiag();
-                    terminalKind = "incomplete";
-                    terminalRaw = rawBuf;
-                    const incResp = (obj.response as Record<string, unknown> | undefined);
-                    const incUsage = incResp?.usage as Record<string, unknown> | undefined;
-                    if (incUsage) {
-                        const pd = incUsage.input_tokens_details as Record<string, unknown> | undefined;
+                    terminalKind = type === "response.incomplete" ? "incomplete" : "failed";
+                    terminalRaw = failureFrame(type, obj, rawBuf);
+                    const terminalResp = (obj.response as Record<string, unknown> | undefined);
+                    const terminalUsage = terminalResp?.usage as Record<string, unknown> | undefined;
+                    if (terminalUsage) {
+                        const pd = terminalUsage.input_tokens_details as Record<string, unknown> | undefined;
                         yield {
                             kind: "usage",
-                            inputTokens: typeof incUsage.input_tokens === "number" ? incUsage.input_tokens : undefined,
-                            outputTokens: typeof incUsage.output_tokens === "number" ? incUsage.output_tokens : undefined,
+                            inputTokens: typeof terminalUsage.input_tokens === "number" ? terminalUsage.input_tokens : undefined,
+                            outputTokens: typeof terminalUsage.output_tokens === "number" ? terminalUsage.output_tokens : undefined,
                             cachedTokens: typeof pd?.cached_tokens === "number" ? pd.cached_tokens : undefined,
                         } as ParsedStreamEvent;
                     }
-                    // #2904: a max-output truncation that left nothing visible is
-                    // degenerate too (budget spent on reasoning before any
-                    // prose/tool call). The completed branch already warns; the
-                    // incomplete one did not — that gap is why #2904's
-                    // reasoning-only length turns logged no degenerate signal.
-                    const incDetails = incResp?.incomplete_details as Record<string, unknown> | undefined;
-                    maybeWarnDegenerate(typeof incDetails?.reason === "string" ? incDetails.reason : "incomplete");
-                    yield { kind: "done", finishReason: "incomplete", thinking: sawReasoning } as ParsedStreamEvent;
-                } else if (type === "response.failed" || type === "response.error") {
-                    yield* flushFilter();
-                    yield* settleNamelessDiag();
-                    terminalKind = "failed";
-                    terminalRaw = rawBuf;
-                    yield { kind: "done", finishReason: "failed" } as ParsedStreamEvent;
+                    if (terminalKind === "incomplete") {
+                        const details = terminalResp?.incomplete_details as Record<string, unknown> | undefined;
+                        maybeWarnDegenerate(typeof details?.reason === "string" ? details.reason : "incomplete");
+                    }
+                    yield { kind: "done", finishReason: terminalKind, thinking: sawReasoning } as ParsedStreamEvent;
+                    return;
                 } else if (type.startsWith("response.reasoning")) {
                     // #1881: reasoning prose (summaries) streams through its own
                     // per-summary filter instead of the raw passthrough this

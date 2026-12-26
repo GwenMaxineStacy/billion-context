@@ -6,17 +6,14 @@ import { configDir, configFile } from "../paths.js";
 import { defaultPrompts, isValidPackName, sanitizePackSurface, type PromptPackFile } from "acp-kernel";
 import { resolveCompressSurfaceDetailed } from "../compress-settings.js";
 import {
-    collectNamedProviders,
-    isUrlLikeKey,
+    compileOptions,
     loadNamedProviders,
     parseBiliConfig,
     parseCacheKeepaliveSettings,
     parseCompressSettings,
-    parseNamedProviderRecipe,
-    parseRouteEntry,
     parseUpstreamProxyMode,
     passthroughState,
-    rejectLegacyRoute,
+    type ProxyOptions,
     type UpstreamProxyMode,
 } from "../config.js";
 import { log } from "../logger.js";
@@ -37,29 +34,29 @@ type ConfigShape = Record<string, unknown> & {
 // loader uses (loadConfigFile → parseBiliConfig), else a JSONC config that works at
 // runtime would show "not valid JSON" here and block every PUT. A genuinely malformed
 // file still throws — that is what keeps the PUT-block guard in configParseError honest.
-function readConfigRaw(): { value: unknown; error: string | null } {
-    if (!existsSync(configFile())) return { value: undefined, error: null };
-    let raw: string;
-    try { raw = readFileSync(configFile(), "utf8").replace(/^\uFEFF/, ""); }
-    catch { return { value: undefined, error: null }; }
-    try { return { value: parseBiliConfig(raw), error: null }; }
-    catch (e) { return { value: undefined, error: String(e) }; }
+function readConfigRaw(): { value?: ConfigShape; bytes?: Buffer; error?: string } {
+    let bytes: Buffer;
+    try { bytes = readFileSync(configFile()); }
+    catch (error) {
+        return (error as NodeJS.ErrnoException).code === "ENOENT" ? {} : { error: String(error) };
+    }
+    try {
+        const value = parseBiliConfig(bytes.toString("utf8").replace(/^\uFEFF/, ""));
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected a JSON object");
+        return { value: value as ConfigShape, bytes };
+    } catch (error) { return { error: String(error) }; }
 }
 
 function readConfig(): ConfigShape {
-    const { value } = readConfigRaw();
-    return value && typeof value === "object" && !Array.isArray(value) ? value as ConfigShape : {};
+    return readConfigRaw().value ?? {};
 }
 
 /** The config file exists on disk but does not parse as JSON/JSONC (genuinely broken
  *  syntax, not just comments/trailing commas which are valid JSONC per #3572). Distinct
  *  from "missing": a broken file must never be silently rebuilt from {} by a PUT — that
  *  would wipe every field the loader could not read. Only real syntax errors block it. */
-function configParseError(): string | null {
-    if (!existsSync(configFile())) return null;
-    const { value, error } = readConfigRaw();
-    if (value && typeof value === "object" && !Array.isArray(value)) return null;
-    return `config file is not valid JSON: ${configFile()}${error ? ` (${error})` : ""}`;
+function configParseError({ error } = readConfigRaw()): string | null {
+    return error ? `config file is not valid JSON: ${configFile()} (${error})` : null;
 }
 
 /** Raw inline `providers` block exactly as written in the config file. The
@@ -83,14 +80,14 @@ export function readUpstreamSettings(): { mode: UpstreamProxyMode; proxy?: strin
     };
 }
 
-function atomicWriteConfig(config: ConfigShape): void {
+function atomicWriteConfig(bytes: Buffer): void {
     const filePath = configFile();
     mkdirSync(dirname(filePath), { recursive: true });
     const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
     let descriptor: number | undefined;
     try {
         descriptor = openSync(tempPath, "wx", 0o600);
-        writeFileSync(descriptor, JSON.stringify(config, null, 2) + "\n", "utf8");
+        writeFileSync(descriptor, bytes);
         fsyncSync(descriptor);
         closeSync(descriptor);
         descriptor = undefined;
@@ -271,10 +268,39 @@ export async function handleSummaryCredentialPut(req: IncomingMessage, res: Serv
     res.end(JSON.stringify({ ok: true, configured: body.key !== null }));
 }
 
+function prepareConfig(config: ConfigShape, boundPort: number) {
+    const env = boundPort > 0 ? { ...process.env, ACP_PORT: String(boundPort) } : process.env;
+    const candidate = compileOptions(config as Parameters<typeof compileOptions>[0], env, true);
+    const { compress, routes, namedProviders } = candidate.options;
+    // Match the request path: file recipes take precedence over agent fallback.
+    const recipes = { ...agentProviderRecipes(), ...namedProviders };
+    function validateChain(chain: unknown) {
+        if (chain === undefined) return;
+        try {
+            const parsed = parseExternalSummaryChain(chain);
+            if (parsed.enabled) expandExternalSummaryChain(parsed, recipes);
+        } catch (error) {
+            throw new Error(`compress.externalSummary cannot be resolved: ${String(error)}`);
+        }
+    }
+    validateChain(compress?.externalSummary);
+    for (const route of Object.values(routes)) {
+        validateChain(route.compress?.externalSummary);
+        for (const model of Object.values(route.models ?? {})) validateChain(model?.compress?.externalSummary);
+    }
+    return candidate;
+}
+
+export function prepareConfigReload(boundPort: number) {
+    const current = readConfigRaw();
+    if (!current.value) throw new Error(configParseError(current) ?? "config file is missing");
+    return prepareConfig(current.value, boundPort);
+}
+
 export async function handleConfigPut(
     req: IncomingMessage,
     res: ServerResponse,
-    onChanged?: () => void,
+    onChanged?: (options: ProxyOptions) => void,
     biliPort: number = 8787,
 ): Promise<void> {
     const raw = await readJsonBody(req);
@@ -284,8 +310,34 @@ export async function handleConfigPut(
     // drop every field the JSON loader could not read. Refuse instead —
     // the user fixes the syntax error by hand (the GET view surfaces
     // parseError with the path) and PUT works again.
-    const parseError = configParseError();
+    const current = readConfigRaw();
+    const parseError = configParseError(current);
     if (parseError) return sendError(res, 409, `${parseError} — fix the syntax error by hand, then retry; refusing to overwrite`);
+    function apply(next: ConfigShape): boolean {
+        let candidate: ReturnType<typeof prepareConfig>;
+        try { candidate = prepareConfig(next, biliPort); }
+        catch (error) {
+            sendError(res, 400, `invalid config: ${String(error)}`);
+            return false;
+        }
+        let written = false;
+        try {
+            atomicWriteConfig(Buffer.from(JSON.stringify(next, null, 2) + "\n"));
+            written = true;
+            candidate.publish(onChanged);
+            return true;
+        } catch (error) {
+            let message = `failed to apply config: ${String(error)}`;
+            if (written) {
+                try {
+                    if (current.bytes) atomicWriteConfig(current.bytes);
+                    else unlinkSync(configFile());
+                } catch (rollback) { message += `; restore failed: ${String(rollback)}`; }
+            }
+            sendError(res, 500, message);
+            return false;
+        }
+    }
     const body = raw as Record<string, unknown>;
     const hasProviders = Object.prototype.hasOwnProperty.call(body, "providers");
     const hasProxy = Object.prototype.hasOwnProperty.call(body, "upstreamProxy");
@@ -321,27 +373,6 @@ export async function handleConfigPut(
                 return sendError(res, 400, "port must be an integer between 1 and 65535");
             }
         }
-        if (next.providers !== undefined) {
-            if (typeof next.providers !== "object" || Array.isArray(next.providers)) return sendError(res, 400, "providers must be an object");
-            for (const [url, value] of Object.entries(next.providers as Record<string, unknown>)) {
-                let route: ReturnType<typeof parseRouteEntry>;
-                try { route = parseRouteEntry(value); } catch (error) {
-                    return sendError(res, 400, `invalid provider entry for ${url || "(empty)"}: ${String(error)}`);
-                }
-                if (!url || !route) return sendError(res, 400, `invalid provider entry: ${url || "(empty)"}`);
-                // Named entries may carry a dialing recipe (baseUrl/api/...) —
-                // validate its shape at save time too, so the chain
-                // references below can only fail on dangling names. Classify
-                // URL lanes via the runtime's isUrlLikeKey (incl. mitm://), not
-                // an https-only regex, or documented lanes mis-fail (#5620).
-                if (!isUrlLikeKey(url)) {
-                    try { parseNamedProviderRecipe(value); } catch (error) {
-                        return sendError(res, 400, `invalid recipe on named provider "${url}": ${String(error)}`);
-                    }
-                }
-                try { validateHttpProxy(route.proxy, biliPort); } catch (error) { return sendError(res, 400, `invalid provider proxy for ${url}: ${String(error)}`); }
-            }
-        }
         if (next.upstreamProxy !== undefined) {
             if (next.upstreamProxy !== null && typeof next.upstreamProxy !== "string") return sendError(res, 400, "upstreamProxy must be a string or null");
             try { validateHttpProxy(typeof next.upstreamProxy === "string" ? next.upstreamProxy.trim() || undefined : undefined, biliPort); } catch (error) { return sendError(res, 400, String(error)); }
@@ -350,27 +381,9 @@ export async function handleConfigPut(
         if (next.compress !== undefined && next.compress !== null && parseCompressSettings(next.compress) === undefined) return sendError(res, 400, "invalid compress settings");
         // #4899: same loud validation for the billing block in whole-file saves.
         if (next.billing !== undefined && next.billing !== null && parseBillingSettings(next.billing) === undefined) return sendError(res, 400, 'invalid billing settings (expected { prices: { "<model>": { input, output?, cacheRead?, cacheWrite? } } }, prices in $/Mtok)');
-        if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null && parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined) return sendError(res, 400, "invalid cacheKeepalive settings");
-        // The chain references named recipes — validate the expansion against
-        // the providers table BEING SAVED (not the on-disk one), so a save
-        // cannot strand the config on a dangling reference. Only enabled
-        // chains are strict (a disabled chain is inert by contract).
-        if (next.compress !== undefined && next.compress !== null) {
-            const parsed = parseCompressSettings(next.compress);
-            if (parsed?.externalSummary?.enabled === true) {
-                // #2336: agent-registry recipes are a fallback layer — a
-                // chain may reference them without duplicating the dialing
-                // config in the file (file recipes win on name collision,
-                // matching the request-path merge order).
-                const fileRecipes = next.providers !== undefined && typeof next.providers === "object" && !Array.isArray(next.providers)
-                    ? collectNamedProviders(next.providers as Record<string, unknown>)
-                    : loadNamedProviders();
-                const recipes = { ...agentProviderRecipes(), ...fileRecipes };
-                try { expandExternalSummaryChain(parsed.externalSummary, recipes); } catch (error) {
-                    return sendError(res, 400, `compress.externalSummary cannot be resolved: ${String(error)}`);
-                }
-            }
-        }
+        try {
+            if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null && parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined) return sendError(res, 400, "invalid cacheKeepalive settings");
+        } catch (error) { return sendError(res, 400, String(error)); }
         if (next.passthrough !== undefined && next.passthrough !== null && typeof next.passthrough !== "boolean") return sendError(res, 400, "passthrough must be a boolean or null");
         if (next.passthrough === true && passthroughState(process.env).source === "env") return sendError(res, 409, "passthrough is forced by the ACP_PASSTHROUGH environment variable (or --passthrough flag); unset it and restart to change here");
         if (next.imageRescaleMaxDim !== undefined && next.imageRescaleMaxDim !== null) {
@@ -393,12 +406,7 @@ export async function handleConfigPut(
         // #3666: dsh.* settings were removed — whole-file saves preserve any
         // leftover dsh keys verbatim (the load path warns once that they are
         // ignored), so there is nothing to validate or reconcile here.
-        try {
-            atomicWriteConfig(next);
-            onChanged?.();
-        } catch (error) {
-            return sendError(res, 500, `failed to apply config: ${String(error)}`);
-        }
+        if (!apply(next)) return;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, applied: ["config file"] }, null, 2));
         return;
@@ -409,25 +417,7 @@ export async function handleConfigPut(
         if (!body.providers || typeof body.providers !== "object" || Array.isArray(body.providers)) {
             return sendError(res, 400, "providers must be an object");
         }
-        // Validate-only: the RAW entry is what gets written back, so identity
-        // fields outside the routing schema (`bind`, `compactionOptIn`) survive
-        // the save round-trip (#1469). The runtime table is rebuilt from these
-        // values by loadRoutes at startup / hot-reload.
-        rawProviders = {};
-        for (const [url, value] of Object.entries(body.providers as Record<string, unknown>)) {
-            try { rejectLegacyRoute(url, value); } catch (error) {
-                return sendError(res, 400, String(error));
-            }
-            let route: ReturnType<typeof parseRouteEntry>;
-            try { route = parseRouteEntry(value); } catch (error) {
-                return sendError(res, 400, `invalid provider entry for ${url || "(empty)"}: ${String(error)}`);
-            }
-            if (!url || !route) return sendError(res, 400, `invalid provider entry: ${url || "(empty)"}`);
-            try { validateHttpProxy(route.proxy, biliPort); } catch (error) {
-                return sendError(res, 400, `invalid provider proxy for ${url}: ${String(error)}`);
-            }
-            rawProviders[url] = value;
-        }
+        rawProviders = body.providers as Record<string, unknown>;
     }
 
     let proxy: string | undefined;
@@ -455,18 +445,6 @@ export async function handleConfigPut(
     if (hasCompress) {
         compress = body.compress === null ? {} : parseCompressSettings(body.compress);
         if (compress === undefined) return sendError(res, 400, "invalid compress settings");
-        // Same dangling-reference guard as the whole-file save: the chain
-        // must expand against the providers BEING SAVED (or the on-disk
-        // table when providers are untouched) plus the agent-registry
-        // fallback layer (#2336 — file recipes win on name collision).
-        if (compress.externalSummary?.enabled === true) {
-            const fileRecipes = hasProviders && body.providers !== null && typeof body.providers === "object" && !Array.isArray(body.providers)
-                ? collectNamedProviders(body.providers as Record<string, unknown>)
-                : loadNamedProviders();
-            try { expandExternalSummaryChain(compress.externalSummary, { ...agentProviderRecipes(), ...fileRecipes }); } catch (error) {
-                return sendError(res, 400, `compress.externalSummary cannot be resolved: ${String(error)}`);
-            }
-        }
     }
 
     // #4899: billing prices — the pricing editor's structured save. An empty
@@ -513,7 +491,7 @@ export async function handleConfigPut(
         }
     }
 
-    const config = readConfig();
+    const config = current.value ?? {};
     if (hasProviders) config.providers = rawProviders;
     if (hasProxy) {
         if (proxy) config.upstreamProxy = proxy;
@@ -544,12 +522,7 @@ export async function handleConfigPut(
         if (body.codexCompact === null) delete config.codexCompact;
         else config.codexCompact = (body.codexCompact as string).trim().toLowerCase();
     }
-    try {
-        atomicWriteConfig(config);
-        onChanged?.();
-    } catch (error) {
-        return sendError(res, 500, `failed to apply config: ${String(error)}`);
-    }
+    if (!apply(config)) return;
     const changed: string[] = [];
     if (hasProviders) changed.push(`${Object.keys(rawProviders ?? {}).length} routes`);
     if (hasProxy || hasMode) changed.push("network");

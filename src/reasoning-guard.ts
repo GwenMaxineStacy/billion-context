@@ -187,10 +187,11 @@ export function buildTerminalEvent(opts: {
         resp.incomplete_details = { reason: opts.incompleteReason };
         return { type: "response.incomplete", response: resp };
     }
-    const status = typeof tresp.status === "string" ? tresp.status : "completed";
-    resp.status = status;
-    if (tresp.incomplete_details !== undefined) resp.incomplete_details = tresp.incomplete_details;
     const evType = typeof opts.upstreamTerminal?.["type"] === "string" ? opts.upstreamTerminal["type"] : "response.completed";
+    const fallback = TERMINAL_TYPES.has(evType) ? evType.slice("response.".length) : "completed";
+    resp.status = typeof tresp.status === "string" ? tresp.status : fallback;
+    if (tresp.error !== undefined) resp.error = tresp.error;
+    if (tresp.incomplete_details !== undefined) resp.incomplete_details = tresp.incomplete_details;
     return { type: evType, response: resp };
 }
 
@@ -566,9 +567,7 @@ export async function runReasoningGuard(p: GuardParams): Promise<Usage | null> {
             st.roundNo++;
             const nextBody = nextRoundBody(st.baseBody, [...st.origInput, ...st.replayTail]);
             const serialized = serializeBodySafe(nextBody);
-            const roundBody: string | Buffer = typeof serialized === "string"
-                ? scrubLoneSurrogatesOnWire(serialized)
-                : serialized;
+            const roundBody = scrubLoneSurrogatesOnWire(serialized);
             const roundHeaders = { ...p.reqHeaders };
             let roundRes: Awaited<ReturnType<typeof fetchWithTimeout>>;
             p.resign?.(roundHeaders, roundBody);

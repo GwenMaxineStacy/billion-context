@@ -648,19 +648,26 @@ test("performSelfRestart: port taken over by another bili instance → parent ex
     const { log, entries } = makeLog();
     const record: SpawnRecord = {};
     let finished = 0;
-    // A live non-listening process standing in for a peer bili instance.
-    const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], { stdio: "ignore" });
+    let peer: ChildProcess | undefined;
     try {
-        assert.ok(sleeper.pid, "sleeper pid for the fake peer");
-        // A live bili peer now owns our port (e.g. a host respawn that beat the
-        // replacement): resuming THIS old-code copy would ladder-drift it onto
-        // a fresh port nobody routes to — the zombie half of the leak.
-        writeRegistryEntry({ instanceId: "superseding-peer", pid: sleeper.pid, port, origin: `http://127.0.0.1:${port}`, startedAt: Date.now(), lane: "dsh" });
         const result = await performSelfRestart({
             server, host: "127.0.0.1", port,
             installDir: makeInstall("1.0.1"),
             runningVersion: "1.0.0", diskVersion: "1.0.1",
             log, inFlightProvider: () => 0,
+            preSpawnFlush: async () => {
+                const instanceId = "superseding-peer";
+                peer = spawn(process.execPath, ["-e", [
+                    "const http = require('node:http');",
+                    "const body = JSON.stringify({ ok: true, pid: process.pid, instanceId: process.argv[2] });",
+                    "const srv = http.createServer((req, res) => res.end(body));",
+                    "srv.listen(Number(process.argv[1]), '127.0.0.1', () => process.send('ready'));",
+                ].join("\n"), String(port), instanceId], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+                const child = peer;
+                await Promise.race([once(child, "message"), once(child, "exit")]);
+                assert.ok(child.pid && child.exitCode === null, "peer must be listening before the replacement starts");
+                writeRegistryEntry({ instanceId, pid: child.pid, port, origin: `http://127.0.0.1:${port}`, startedAt: Date.now(), lane: "dsh" });
+            },
             spawnImpl: makeSpawn(makeCrashStub("stub-superseded.mjs"), port, record),
             settleMs: 500, readyTimeoutMs: 3000,
             finish: () => { finished++; },
@@ -671,7 +678,7 @@ test("performSelfRestart: port taken over by another bili instance → parent ex
         assert.match(entries.join("\n"), /served by bili instance pid \d+ — exiting instead of resuming/s);
     } finally {
         record.child?.kill();
-        try { sleeper.kill("SIGKILL"); } catch {}
+        peer?.kill();
         server.closeAllConnections?.();
         await new Promise<void>((r) => server.close(() => r()));
     }

@@ -59,6 +59,23 @@ test("WS admission honors the receive budget knob in both directions (#4804)", a
     }
 });
 
+test("WS admission compares the received frame and its normalized body to the exact limit", async () => {
+    const limit = 1024 * KiB;
+    for (const delta of [-16, -1, 0, 1]) {
+        let dispatches = 0;
+        const { context, sent, socket } = makeContext(async () => { dispatches += 1; });
+        try {
+            const encode = (text: string) => Buffer.from(JSON.stringify({ type: "response.create", input: [{ role: "user", content: text }] }));
+            const data = encode("x".repeat(limit + delta - encode("").length));
+            assert.equal(data.length, limit + delta);
+            new ResponsesWsSession(context).onMessage(data, false);
+            await tick();
+            assert.equal(dispatches, delta <= 0 ? 1 : 0, `frame delta ${delta}`);
+            assert.equal(refusals(sent).at(-1)?.code, delta <= 0 ? undefined : "request_too_large");
+        } finally { socket.destroy(); }
+    }
+});
+
 test("WS checkpoint accounting honors the receive budget knob in both directions (#4804)", () => {
     const history = new ResponsesWsHistory();
     // Combined serialized request+output ~1.2 MiB > 1 MiB: checkpoint must NOT be retained.

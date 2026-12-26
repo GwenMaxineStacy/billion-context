@@ -912,7 +912,7 @@ export function createGoogleAdapter(
                         // so the stub carries NO parts — resending them duplicates
                         // the prose on the wire.
                         const finishChunk = parts.length > 0 ? sseFrame(cloneChunk(parsed, { parts: [] })) : rawBuf;
-                        yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
+                        yield { kind: "meta", terminal: true, chunk: finishChunk } as ParsedStreamEvent;
                         yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
                     } else {
                         yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;

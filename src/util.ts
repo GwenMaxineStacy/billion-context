@@ -432,11 +432,16 @@ const CONTEXT_OVERFLOW_PATTERNS: RegExp[] = [
     /range of input length should be \[/i,
 ];
 
-function toTokenNumber(s: string): number | undefined {
-    const n = parseInt(s.replace(/,/g, ""), 10);
+function statedTokenCount(s: string): number | undefined {
+    const n = Number(s.replace(/,/g, ""));
+    return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+function plausibleWindow(s: string): number | undefined {
+    const n = statedTokenCount(s);
     // A plausible window is at least a few thousand tokens; smaller numbers in
     // the message (e.g. "5 inputs", a request id) are not the window.
-    return Number.isFinite(n) && n >= 1000 ? n : undefined;
+    return n !== undefined && n >= 1000 ? n : undefined;
 }
 
 /** Best-effort extraction of the real context window from an overflow error
@@ -445,21 +450,21 @@ function toTokenNumber(s: string): number | undefined {
 function parseOverflowWindow(text: string): number | undefined {
     // "130000 tokens > 128000 maximum" (Anthropic) → the maximum, not the total.
     let m = text.match(/>\s*(\d[\d,]*)\s*maximum/i);
-    if (m) return toTokenNumber(m[1]);
+    if (m) return plausibleWindow(m[1]);
     // #554/#570: "exceed_context_size_error (198,277 / 198,661 > 150,528)"
     // (llama.cpp family) — A/B are payload sizes; only the number after ">" inside
     // the parens is the limit.
     m = text.match(/\(\s*\d[\d,]*\s*\/\s*\d[\d,]*\s*>\s*(\d[\d,]+)\s*\)/);
-    if (m) return toTokenNumber(m[1]);
+    if (m) return plausibleWindow(m[1]);
     // Gemini: "The input token count (1012345) exceeds the maximum number of
     // tokens allowed (1048576)." — the number after "allowed" is the window; the
     // first parenthesized number is the rejected payload and must not be used.
     m = text.match(/maximum number of tokens allowed\s*\((\d[\d,]*)\)/i);
-    if (m) return toTokenNumber(m[1]);
+    if (m) return plausibleWindow(m[1]);
     // DashScope: "Range of input length should be [1, 1000000]" — the upper
     // bound is the input ceiling; the lower bound is not a window.
     m = text.match(/range of input length should be \[\s*\d[\d,]*\s*,\s*(\d[\d,]*)\s*\]/i);
-    if (m) return toTokenNumber(m[1]);
+    if (m) return plausibleWindow(m[1]);
     m =
         text.match(/maximum context length is (\d[\d,]*)/i) ??
         text.match(/maximum context length of (\d[\d,]*)/i) ??
@@ -468,7 +473,7 @@ function parseOverflowWindow(text: string): number | undefined {
         text.match(/context length\s*\((\d[\d,]*)\s*token/i) ??
         text.match(/limit of (\d[\d,]*)\s*token/i) ??
         text.match(/(\d[\d,]*)\s*maximum\b/i);
-    if (m) return toTokenNumber(m[1]);
+    if (m) return plausibleWindow(m[1]);
     // CJK: the window is the number ATTACHED TO the limit word (上限 / 最大 /
     // 限制), never the payload size quoted elsewhere in the same sentence —
     // "本次请求约 1748713 tokens，超过单次上限 1500000 tokens" must read 1500000.
@@ -480,7 +485,7 @@ function parseOverflowWindow(text: string): number | undefined {
     m =
         text.match(/(\d[\d,]*)\s*(?:个\s*)?tokens?\s*(?:的)?(?:上限|最大|限制)/i) ??
         text.match(/(?:上限|最大(?:值|限制)?|限制)[^。；;！!\n]{0,20}?(\d[\d,]*)\s*(?:个\s*)?tokens?/i);
-    if (m) return toTokenNumber(m[1]);
+    if (m) return plausibleWindow(m[1]);
     return undefined;
 }
 
@@ -491,19 +496,19 @@ function parseOverflowCounts(text: string): { total?: number; messages?: number;
     // OpenAI/DeepSeek: "...you requested 1160518 tokens (904518 in the
     // messages, 256000 in the completion)."
     let m = text.match(/requested\s+(\d[\d,]*)\s*tokens?\s*\(\s*(\d[\d,]*)\s*in the messages,\s*(\d[\d,]*)\s*in the completion\s*\)/i);
-    if (m) return { total: toTokenNumber(m[1]), messages: toTokenNumber(m[2]), completion: toTokenNumber(m[3]) };
+    if (m) return { total: statedTokenCount(m[1]), messages: statedTokenCount(m[2]), completion: statedTokenCount(m[3]) };
     // SGLang/LiteLLM: "requested a total of N tokens: M tokens from the
     // input messages and C tokens for the completion".
     m = text.match(/requested\s+a\s+total\s+of\s+(\d[\d,]*)\s*tokens?\s*:\s*(\d[\d,]*)\s*tokens?\s+from the input messages\s+and\s+(\d[\d,]*)\s*tokens?\s+for the completion\b/i);
-    if (m) return { total: toTokenNumber(m[1]), messages: toTokenNumber(m[2]), completion: toTokenNumber(m[3]) };
+    if (m) return { total: statedTokenCount(m[1]), messages: statedTokenCount(m[2]), completion: statedTokenCount(m[3]) };
     // Anthropic: "prompt is too long: 130000 tokens > 128000 maximum" — the
     // first number IS the prompt (messages) size; no completion split stated.
     m = text.match(/prompt is too long:\s*(\d[\d,]*)\s*tokens?\s*>/i);
-    if (m) return { total: toTokenNumber(m[1]), messages: toTokenNumber(m[1]) };
+    if (m) return { total: statedTokenCount(m[1]), messages: statedTokenCount(m[1]) };
     // Gemini: "The input token count (1012345) exceeds the maximum number of
     // tokens allowed (1048576)."
     m = text.match(/input token count\s*\((\d[\d,]*)\)\s*exceeds/i);
-    if (m) return { total: toTokenNumber(m[1]), messages: toTokenNumber(m[1]) };
+    if (m) return { total: statedTokenCount(m[1]), messages: statedTokenCount(m[1]) };
     // CJK relay (#3947 field body): "本次请求约 1748713 tokens，超过单次上限
     // 1500000 tokens" — the rejected payload's count is the number ADJACENT TO
     // THE OVERFLOW PREDICATE (number-tokens-超过), never the limit attached to
@@ -513,7 +518,7 @@ function parseOverflowCounts(text: string): { total?: number; messages?: number;
     // CEILING, not a measurement. A rejection bills input only — no completion
     // has run yet — so total and messages carry the same number (#3450).
     for (const mm of text.matchAll(/(?:请求|输入)([^。；;！!\n]{0,12}?)(\d[\d,]*)\s*(?:个\s*)?tokens?\s*[，,]?\s*(?:超过|超出|超限)/gi)) {
-        const n = toTokenNumber(mm[2]);
+        const n = statedTokenCount(mm[2]);
         if (n !== undefined && !/(?:支持|最大|上限|限制|允许)/.test(mm[1])) return { total: n, messages: n };
     }
     return {};

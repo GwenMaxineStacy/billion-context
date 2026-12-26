@@ -155,6 +155,43 @@ test("executeSearchContext: throwing originals provider degrades to summary-only
     assert.ok(!out.includes("Original-text hit(s)"), "no original section on provider failure");
 });
 
+test("original previews preserve literal evidence after lowercase expansion and astral characters", () => {
+    const { core, state } = makeSessionWithBlock();
+    const query = "needle-target";
+    for (const prefix of ["İ".repeat(400), "x".repeat(400), "🦀".repeat(200) + "x"]) {
+        const text = prefix + " " + query;
+        const out = executeSearchContext({ query }, core, state, undefined, undefined, () => [{ blockId: "b1", text }]);
+        const preview = out.text.split("\n").find((line) => line.startsWith("  "));
+        assert.ok(preview?.endsWith(query), out.text);
+        assert.ok(!hasUnpairedSurrogate(out.text));
+    }
+});
+
+test("summary truncation cannot turn a lower-ranked summary match into an original-only hit", () => {
+    const { core, state } = makeSessionWithBlock();
+    const first = state.blocks[0]!;
+    first.summary = "needle needle";
+    state.blocks.push({ ...first, blockId: "b2", summary: "needle" }, { ...first, blockId: "b3", summary: "other" });
+    const originals = () => [{ blockId: "b2", text: "needle needle duplicate" }, { blockId: "b3", text: "needle unique" }];
+    const out = executeSearchContext({ query: "needle", limit: 1 }, core, state, undefined, undefined, originals);
+    assert.match(out.text, /showing 1 of 2 candidates/);
+    assert.doesNotMatch(out.text, /b2 \(original|not in any summary|no summary mentions/);
+    assert.match(out.text, /b3 \(original text, not in this block's summary\)/);
+    assert.match(out.text, /needle unique/);
+    const both = executeSearchContext({ query: "needle", limit: 2 }, core, state, undefined, undefined, originals);
+    assert.match(both.text, /b2 \(T1\)/);
+    assert.doesNotMatch(both.text, /duplicate/);
+});
+
+test("a failed or empty original provider cannot claim a search of the originals", () => {
+    const { core, state } = makeSessionWithBlock();
+    const args = { query: "missingneedle" };
+    const summaryOnly = executeSearchContext(args, core, state);
+    for (const provider of [() => { throw new Error("unavailable"); }, () => [], () => [{ blockId: "nonexistent", text: args.query }]]) {
+        assert.deepEqual(executeSearchContext(args, core, state, undefined, undefined, provider), summaryOnly);
+    }
+});
+
 test("executeSearchContext: matching block → Found listing with id/topic/preview", () => {
     const { core, state } = makeSessionWithBlock();
     const out = executeSearchContext({ query: "auth token" }, core, state).text;

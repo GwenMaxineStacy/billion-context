@@ -229,6 +229,18 @@ test("searchBlocks: preview centers on the matched term", () => {
   assert.ok(!r[0].preview.startsWith("padding padding"));
 });
 
+test("preview maps lowercase hits back to the original UTF-16 window", () => {
+  for (const needle of ["NEEDLE", "词", "🦀", "ΟΣ"]) {
+    const text = "İ".repeat(400) + " " + needle;
+    const docs = messageDocs([{ ref: "m1", role: "user", text }]);
+    const [hit] = searchBlocks(docs, needle.toLowerCase(), {
+      algorithm: "substring",
+      previewLength: 40,
+    });
+    assert.equal(hit?.preview, "…" + "İ".repeat(9) + " " + needle);
+  }
+});
+
 // ─────────────────────────────────────────────────────────────────────────
 // Generic behavior + algorithm selection
 // ─────────────────────────────────────────────────────────────────────────

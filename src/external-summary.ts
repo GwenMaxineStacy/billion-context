@@ -59,9 +59,12 @@ interface SummaryPoolOptions {
     readonly concurrency?: number;
 }
 
+type SummaryRejection = "empty" | "too_short" | "too_many_bytes" | "too_many_chars";
+
 interface SummaryAttempt {
     readonly targetIndex: number;
     readonly outcome: "success" | "error" | "timeout" | "invalid_summary" | "cancelled";
+    readonly rejection?: SummaryRejection;
     /** #3635: WHY an invalid_summary reply was rejected wholesale — before, a
      *  discarded over-cap summary left only this bare outcome as a trace. */
     readonly detail?: string;
@@ -88,17 +91,17 @@ function positiveInteger(value: number): boolean {
     return Number.isSafeInteger(value) && value > 0;
 }
 
-/** #3635: name WHY a candidate reply failed the length/shape gate. Mirrors the
- *  validator's check order below so the stated reason always matches the cause
- *  that rejected the reply. Pure numbers + fixed words — never echoes payload. */
-function invalidSummaryDetail(value: unknown, limits: SummaryBudget, request: Readonly<SummaryWork>): string {
-    if (typeof value !== "string" || !value.trim()) return "empty or non-string response";
+/** #3635: return a payload-free diagnosis at the gate that rejected the reply. */
+function summaryRejection(value: unknown, limits: SummaryBudget, request: Readonly<SummaryWork>): { rejection: SummaryRejection; detail: string } | undefined {
+    const chars = typeof value === "string" ? value.trim().length : 0;
+    if (typeof value !== "string" || !chars) return { rejection: "empty", detail: "empty or non-string response" };
     const bytes = Buffer.byteLength(value, "utf8");
-    if (bytes > limits.maxSummaryBytes) return `response ${bytes} bytes exceeds byte cap ${limits.maxSummaryBytes}`;
-    const chars = value.trim().length;
+    if (bytes > limits.maxSummaryBytes) return { rejection: "too_many_bytes", detail: `response ${bytes} bytes exceeds byte cap ${limits.maxSummaryBytes}` };
     const floor = request.minSummaryChars ?? 1;
-    if (chars < floor) return `summary ${chars} chars below floor ${floor}`;
-    return `summary ${chars} chars exceeds cap ${request.maxSummaryChars}`;
+    if (chars < floor) return { rejection: "too_short", detail: `summary ${chars} chars below floor ${floor}` };
+    const cap = request.maxSummaryChars ?? 0;
+    if (cap > 0 && chars > cap) return { rejection: "too_many_chars", detail: `summary ${chars} chars exceeds cap ${cap}` };
+    return undefined;
 }
 
 /** #6885: a non-fetch rejection's SAFE cause, if it has one. The executor used
@@ -138,11 +141,28 @@ function summaryErrorDetail(error: unknown): SummaryErrorDetail | undefined {
 export function externalSummaryFailureAdvice(batch: ExternalSummaryBatchResult): string {
     const result = batch.status === "failed" ? undefined : (batch.results.find((entry) => entry.status !== "success") ?? batch.results[0]);
     if (result === undefined) return "see the attempt outcomes for the cause.";
+    const invalid = result.attempts.filter((attempt) => attempt.outcome === "invalid_summary");
     if (result.status === "deadline" || result.attempts.some((attempt) => attempt.outcome === "timeout")) {
+        if (invalid.length > 0) {
+            return "check the timeout budgets (budget.totalTimeoutMs / budget.targetTimeoutMs) and the reported validation failures before retrying.";
+        }
         return "candidates ran out of budget before a summary completed, so raise the external-summary budget (budget.totalTimeoutMs / budget.targetTimeoutMs) or request less via per-range summaryMaxChars.";
     }
-    if (result.attempts.some((attempt) => attempt.outcome === "invalid_summary")) {
-        return "summaries longer than the configured cap are rejected whole, so raise compress.maxSummaryLength or request less via per-range summaryMaxChars.";
+    if (invalid.length > 0) {
+        if (invalid.every((attempt) => attempt.rejection === "too_short")) {
+            return "the summary fell below the required minimum length. Ask the summarizer for more detail within the configured limits.";
+        }
+        if (invalid.every((attempt) => attempt.rejection === "empty")) {
+            return "the summarizer must return non-empty text. Check that the configured model produces a text response.";
+        }
+        if (invalid.every((attempt) => attempt.rejection === "too_many_bytes")) {
+            return "the summary exceeded the UTF-8 byte limit. Check budget.maxSummaryBytes against the required summary length.";
+        }
+        if (invalid.every((attempt) => attempt.rejection === "too_many_chars"
+            || (attempt.rejection === undefined && /^summary \d+ chars exceeds cap \d+$/.test(attempt.detail ?? "")))) {
+            return "summaries longer than the configured cap are rejected whole, so raise compress.maxSummaryLength or request less via per-range summaryMaxChars.";
+        }
+        return "check each rejected summary against the reported text and length requirements.";
     }
     if (result.attempts.some((attempt) => attempt.outcome === "error" && attempt.detail !== undefined)) {
         return "the attempts below name the failing cause — address that cause; a rejected or unparseable reply is not fixed by raising the summary cap.";
@@ -358,12 +378,12 @@ export class ExternalSummaryExecutor {
                         // (upstream rejection).
                         if (!result.warnedByCandidate) log("warn", `[external-summary] candidate <t${targetIndex}> failed: ${result.detail}`);
                     }
-                } else if (typeof result.value !== "string" || !result.value.trim()
-                    || Buffer.byteLength(result.value, "utf8") > limits.maxSummaryBytes
-                    || result.value.trim().length < (request.minSummaryChars ?? 1)
-                    || ((request.maxSummaryChars ?? 0) > 0 && result.value.trim().length > request.maxSummaryChars!)) {
-                    attempts.push({ targetIndex, outcome: "invalid_summary", detail: invalidSummaryDetail(result.value, limits, request) });
                 } else {
+                    const rejected = summaryRejection(result.value, limits, request);
+                    if (rejected) {
+                        attempts.push({ targetIndex, outcome: "invalid_summary", ...rejected });
+                        continue;
+                    }
                     attempts.push({ targetIndex, outcome: "success" });
                     return { status: "success", summary: result.value, targetIndex, attempts };
                 }

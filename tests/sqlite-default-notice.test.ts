@@ -62,8 +62,8 @@ test("encryption key set ⇒ unified sidecar blocked, notice silent", () => {
     assert.equal(sqliteDefaultNoticeActive({ ...process.env, BILI_ENCRYPTION_KEY: "k" }), false);
 });
 
-test("non-sqlite backend (mysql) ⇒ envelopes kept, notice silent", () => {
-    assert.equal(sqliteDefaultNoticeActive({ ...process.env, BILI_STORAGE_BACKEND: "mysql" }), false);
+test("retired mysql selection falls back to SQLite and keeps the default notice", () => {
+    assert.equal(sqliteDefaultNoticeActive({ ...process.env, BILI_STORAGE_BACKEND: "mysql" }), true);
 });
 
 test("dismissal hides the notice for later polls", () => {

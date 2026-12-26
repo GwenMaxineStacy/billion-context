@@ -229,6 +229,7 @@ export async function main(opts: WatchdogDeps & { runStdio?: () => void } = {}):
     // Track what THIS running claude dialed: the managed block's last-repinned
     // URL wins (settings.json), then the installer pin / live discovery.
     const state: MutableWatchdogState = { origin: readClaudeManagedBaseUrl() ?? resolveProxyOrigin(), failures: 0 };
+    process.env.BILI_MCP_PROXY = state.origin;
     startWatchdog(state, plan, log, opts);
     (opts.runStdio ?? runMcpStdio)();
 }

@@ -1,3 +1,8 @@
+import { createCore } from "../src/compress.js";
+import { defaultConfig } from "../src/config.js";
+import { createInitialState } from "../src/state.js";
+import { DEFAULT_CCR_CONFIG } from "../src/ccr.js";
+import { DEFAULT_ABSORB_CONFIG, ABSORB_PROMPT_MARKER } from "../src/absorb.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { extractImageMedia } from "../src/media.js";
@@ -386,7 +391,7 @@ test("injectGoogleSystem goes into the leading user content, else prepends one",
   assert.equal(injectGoogleSystem(contents, []), contents);
 });
 
-test("google: edited core text re-renders plain while sibling raw parts and signature survive", () => {
+test("google: signed text and sibling raw parts survive a core edit verbatim", () => {
   const body: GoogleRequestBody = {
     contents: [
       { role: "user", parts: [{ text: "go" }] },
@@ -407,7 +412,7 @@ test("google: edited core text re-renders plain while sibling raw parts and sign
   modelText.text = "hello [m00002]";
   const contents = coreToGoogle(msgs);
   assert.deepEqual(contents[1]!.parts, [
-    { text: "hello [m00002]", thoughtSignature: "sig-t" },
+    { text: "hello", thoughtSignature: "sig-t" },
     { videoMetadata: { startOffset: 0 } },
   ]);
 });
@@ -525,4 +530,71 @@ test("coreToGoogle: Claude-family target emits functionResponse before text (#53
     { functionResponse: { name: "add", response: { result: 66 }, id: "c1" } },
     { text: "nudge" },
   ]);
+});
+
+test("google text-only processTurn preserves signed parts but tags unsigned text", () => {
+  const signed = [
+    { thought: true, text: "thinking", thoughtSignature: "sig-r" },
+    { text: "hello", thoughtSignature: "sig-t" },
+    { functionCall: { name: "read", args: { path: "a" }, id: "c" }, thoughtSignature: "sig-c" },
+  ];
+  const { msgs } = googleToCore({ contents: [{ role: "user", parts: [{ text: "go" }] }, { role: "model", parts: signed }] });
+  const turn = createCore().processTurn({ messages: msgs, state: createInitialState(), config: defaultConfig(200000), tokenCount: 50, renderTags: "text-only" });
+  assert.equal(turn.messages.find(m => m.role === "assistant" && m.contentType === "text")!.text, "hello");
+  const out = coreToGoogle(turn.messages);
+  assert.equal(JSON.stringify(out[1]!.parts), JSON.stringify(signed));
+  assert.match(out[0]!.parts[0]!.text!, /m00001/);
+});
+
+for (const mode of ["ccr", "absorb"]) test("google response reflects " + mode + " without mutating raw sidecars", () => {
+  const output = "original ".repeat(800);
+  const raw = { functionResponse: { name: "read", id: "c", response: { output }, extra: 1 } };
+  const { msgs } = googleToCore({ contents: [
+    { role: "model", parts: [{ functionCall: { name: "read", args: {}, id: "c" } }] },
+    { role: "user", parts: [raw] },
+  ] });
+  const config = defaultConfig(200000, {
+    ccr: { ...DEFAULT_CCR_CONFIG, enabled: mode === "ccr", minToolTokens: 1 },
+    absorb: { ...DEFAULT_ABSORB_CONFIG, enabled: mode === "absorb", minToolTokens: 1, mediaOnly: false, contextThresholdPct: 0 },
+  });
+  const turn = createCore().processTurn({ messages: msgs, state: createInitialState(), config, tokenCount: 2000, renderTags: "text-only" });
+  const text = turn.messages.find(m => m.contentType === "tool-result")!.text!;
+  assert.notEqual(text, output);
+  if (mode === "absorb") assert.ok(text.includes(ABSORB_PROMPT_MARKER));
+  else assert.ok(!text.includes(output));
+  const part = coreToGoogle(turn.messages).flatMap(c => c.parts).find(p => p.functionResponse)!;
+  assert.equal(raw.functionResponse.response.output, output);
+  assert.deepEqual(part, { functionResponse: { ...raw.functionResponse, response: { output: text } } });
+});
+
+test("standalone signature and signed responses survive processing and direct edits", () => {
+  const contents = [
+    { role: "model", parts: [{ thoughtSignature: "sig-only" }] },
+    { role: "user", parts: [{ thoughtSignature: "sig-fr", functionResponse: {
+      name: "read", id: "x", response: { output: "original".repeat(500) },
+    } }] },
+  ];
+  const before = JSON.stringify(contents);
+  const { msgs } = googleToCore({ contents });
+  const config = defaultConfig(200000, {
+    ccr: { ...DEFAULT_CCR_CONFIG, enabled: true, minToolTokens: 1 },
+    absorb: { ...DEFAULT_ABSORB_CONFIG, enabled: true, minToolTokens: 1, mediaOnly: false, contextThresholdPct: 0 },
+  });
+  const turn = createCore().processTurn({
+    messages: msgs, config, state: createInitialState(), tokenCount: 10000,
+    renderTags: "text-plus-tool-result",
+  });
+  assert.deepEqual(turn.messages.map(m => m.text), msgs.map(m => m.text));
+  assert.equal(JSON.stringify(coreToGoogle(turn.messages)), before);
+  assert.equal(JSON.stringify(coreToGoogle(msgs.map(m => ({ ...m, text: "changed" })))), before);
+});
+
+test("old emergency clips never replay over signed text", () => {
+  const { msgs } = googleToCore({ contents: [{ role: "model", parts: [{ text: "hello", thoughtSignature: "sig" }] }] });
+  const state = createInitialState();
+  state.emergencyTruncateLatch = [{ ref: "m00001", text: "old clip" }];
+  const turn = createCore().processTurn({
+    messages: msgs, state, tokenCount: 10, config: defaultConfig(200000), renderTags: "text-only",
+  });
+  assert.equal(turn.messages[0]!.text, "hello");
 });

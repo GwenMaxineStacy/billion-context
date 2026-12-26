@@ -25,6 +25,7 @@ import { proxyDispatcher } from "./upstream-proxy.js";
 import { safePrefix, safeSuffix } from "./text-safe.js";
 import { serializeBodySafe } from "./large-json.js";
 import { isProxyToolFor } from "./absorb.js";
+import { unsuccessfulJson } from "./loop/round-outcome.js";
 
 interface CompressLoopResponsesCtx {
     signal?: AbortSignal;
@@ -38,6 +39,7 @@ interface CompressLoopResponsesCtx {
     /** Upstream origin of the loop's re-requests, for estimate calibration. */
     upstreamOrigin?: string;
     textProtocol?: boolean;
+    settleRound?: (response: Record<string, unknown>) => void;
     /** #862: when `false`, suppress 📦/❌ visibility markers (same contract as
      *  LoopCtx.visibilityMarkers). Default (undefined) keeps markers on. */
     visibilityMarkers?: boolean;
@@ -82,12 +84,13 @@ function responsesJsonOutput(response: Record<string, unknown>): {
                     textParts.push(part as Record<string, unknown>);
                 }
             }
-        } else if (value.type === "function_call") {
+        } else if (value.type === "function_call" || value.type === "custom_tool_call") {
+            const args = value.type === "custom_tool_call" ? value.input : value.arguments;
             calls.push({
                 itemId: typeof value.id === "string" ? value.id : "",
                 callId: typeof value.call_id === "string" ? value.call_id : "",
                 name: typeof value.name === "string" ? value.name : "",
-                arguments: typeof value.arguments === "string" ? value.arguments : "",
+                arguments: typeof args === "string" ? args : "",
             });
         }
     }
@@ -141,13 +144,11 @@ async function surfaceProxyJson(
         }
         if (ctx.visibilityMarkers !== false) markers.push(buildVisibilityMarker(call.name, result));
     }
-    const executedCallIds = new Set(proxyCalls.map((c) => c.callId));
     const rawOut = Array.isArray(current.output) ? [...(current.output as unknown[])] : [];
     const out = rawOut.filter((item) => {
         if (typeof item !== "object" || item === null) return true;
         const rec = item as Record<string, unknown>;
         if (rec.type !== "function_call" && rec.type !== "custom_tool_call") return true;
-        if (typeof rec.call_id === "string" && executedCallIds.has(rec.call_id)) return false;
         if (typeof rec.name === "string" && isProxyToolFor(rec.name, ctx.session, ctx.config)) return false;
         return true;
     });
@@ -179,21 +180,29 @@ export async function compressLoopResponsesJson(
 ): Promise<Record<string, unknown>> {
     let current = initialResponse;
     for (let loopCount = 1; loopCount <= MAX_LOOP_ROUNDS; loopCount++) {
+        ctx.settleRound?.(current);
         current = stripResponsesText(current);
         const output = responsesJsonOutput(current);
         const extracted = extractResponsesTextTriggers(output.text);
-        const allCalls = [...output.calls, ...extracted.calls.map((c): FunctionCallAccumulator => ({ itemId: `fc_${c.callId}`, callId: c.callId, name: c.name, arguments: c.arguments }))].filter((call) => call.name.length > 0);
+        const allCalls = [...output.calls, ...extracted.calls.map((c): FunctionCallAccumulator => ({ itemId: `fc_${c.callId}`, callId: c.callId, name: c.name, arguments: c.arguments }))];
         const proxyCalls = allCalls.filter((call) => isProxyToolFor(call.name, ctx.session, ctx.config));
         const realCalls = allCalls.filter((call) => !isProxyToolFor(call.name, ctx.session, ctx.config));
         const mutatingProxy = proxyCalls.filter((call) => MUTATING_PROXY_TOOLS.has(call.name));
+        if (unsuccessfulJson(current)) {
+            if (extracted.calls.length > 0) replaceResponsesJsonText(output.textParts, extracted.clean);
+            // Strip internal calls without executing them or changing the terminal status.
+            if (proxyCalls.length > 0) return surfaceProxyJson(current, [], ctx);
+            return current;
+        }
         // #1459: the gate decides ONLY whether to re-request. Proxy tools are
         // executed in BOTH branches — mirroring the streaming loop, which runs
         // every proxy call before its `realCalls === 0` decision. A mixed
         // round (compress trigger + real tool call) executes the compress and
         // relays the response WITHOUT re-requesting, same as streaming.
-        if (mutatingProxy.length === 0 || realCalls.length > 0) {
+        if (mutatingProxy.length === 0 || realCalls.length > 0 || loopCount === MAX_LOOP_ROUNDS) {
+            if (loopCount === MAX_LOOP_ROUNDS) ctx.log(`[acp-proxy: responses JSON compress loop limit (${MAX_LOOP_ROUNDS}) reached]`);
             if (proxyCalls.length > 0) {
-                replaceResponsesJsonText(output.textParts, extracted.clean);
+                if (extracted.calls.length > 0) replaceResponsesJsonText(output.textParts, extracted.clean);
                 current = await surfaceProxyJson(current, proxyCalls, ctx);
             }
             return current;
@@ -300,6 +309,5 @@ export async function compressLoopResponsesJson(
             result.clearTimer();
         }
     }
-    ctx.log(`[acp-proxy: responses JSON compress loop limit (${MAX_LOOP_ROUNDS}) reached]`);
     return current;
 }

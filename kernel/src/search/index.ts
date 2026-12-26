@@ -160,11 +160,7 @@ export async function searchBlocksAsync(
  */
 function makePreview(text: string, query: string, len: number): string {
   if (!text) return "";
-  const terms = query
-    .toLowerCase()
-    .trim()
-    .split(/\s+/)
-    .filter((t) => t.length > 1);
+  const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
   if (terms.length === 0) return clampPrefix(text, len);
 
   const lower = text.toLowerCase();
@@ -172,7 +168,7 @@ function makePreview(text: string, query: string, len: number): string {
   for (const term of terms) {
     const idx = lower.indexOf(term);
     if (idx >= 0) {
-      hitIdx = idx;
+      hitIdx = lower.length === text.length ? idx : originalOffset(text, idx);
       break;
     }
   }
@@ -185,4 +181,16 @@ function makePreview(text: string, query: string, len: number): string {
   const prefix = start > 0 ? "…" : "";
   const suffix = end < text.length ? "…" : "";
   return prefix + clampWindow(text, start, end).trim() + suffix;
+}
+
+// Whole-string casing preserves contextual sigma but may expand a character
+// (İ → i + combining dot). Only the original UTF-16 offset can slice text.
+function originalOffset(text: string, lowerIndex: number): number {
+  let offset = 0;
+  for (const char of text) {
+    lowerIndex -= char.toLowerCase().length;
+    if (lowerIndex < 0) break;
+    offset += char.length;
+  }
+  return offset;
 }

@@ -4,7 +4,6 @@
 // attach). Mirrors planNativeKimi (#963); per-session routing means no URL is
 // ever frozen at install time.
 
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { LAUNCHER_DEFAULT_HOST, ensureProxyRunning, findLiveAttachableInstance } from "../launcher.js";
@@ -12,7 +11,8 @@ import { isPidAlive } from "../instance.js";
 import { nativeAttachOrigin, nativeProxyScriptPath, proxyEnvOrigin } from "../agent/native-bootstrap.js";
 import { reportRuntimeInfo, type RuntimeInfoReport } from "../agent/shared.js";
 import { resolveZcodeNativePort, zcodeDirectPrefixes } from "../config.js";
-import { defaultZcodeLog, removeZcodeSnapshots as removeSnapshots, restoreZcodeBackup, unrouteZcode } from "./unroute.js";
+import { defaultZcodeLog, restoreZcodeBackup, unrouteZcode } from "./unroute.js";
+import { writeRoute } from "../route-snapshot.js";
 export { restoreZcodeBackup, unrouteZcode };
 import {
     applyZcodeRouting,
@@ -21,6 +21,7 @@ import {
     detectZcodeStore,
     resolveZcodeDataDir,
     stampZcodePluginHeader,
+    unrouteZcodeText,
     zcodeSigningBlocksRouting,
     zcodeStoreCandidates,
     ZcodeRoutePolicy,
@@ -150,36 +151,6 @@ interface RouteZcodeOptions {
     readonly policy?: ZcodeRoutePolicy;
 }
 
-// #1002 snapshot discipline: .bili-bak holds the state before bili's LATEST
-// write, re-snapshotted whenever the file changed since our previous write —
-// i.e. user edits made while native mode is active are never lost on restore.
-function hashText(text: string): string {
-    return crypto.createHash("sha256").update(text).digest("hex");
-}
-
-function snapshotAndWrite(file: string, text: string): void {
-    const bak = `${file}.bili-bak`;
-    const last = `${file}.bili-last`;
-    if (fs.existsSync(file)) {
-        let cur: string;
-        try {
-            cur = hashText(fs.readFileSync(file, "utf8"));
-        } catch {
-            return;
-        }
-        let prev: string | undefined;
-        try {
-            prev = fs.readFileSync(last, "utf8").trim();
-        } catch {}
-        if (!(prev === cur && fs.existsSync(bak))) fs.copyFileSync(file, bak);
-    }
-    fs.writeFileSync(file, text);
-    try {
-        fs.writeFileSync(last, `${hashText(text)}\n`);
-    } catch {}
-}
-
-// removeSnapshots moved to ./unroute.ts
 
 /** Policy for entry points that don't thread a resolved policy through
  *  options (mcp-entry watchdog, SessionStart hook, drift repair, exit
@@ -254,16 +225,18 @@ export async function routeZcodeConfig(opts: RouteZcodeOptions): Promise<ZcodeRo
         log(SIGNING_BLOCK_MESSAGE);
         return undefined;
     }
-    let text: string;
-    try {
-        text = fs.readFileSync(file, "utf8");
-    } catch {
+    if (!fs.existsSync(file)) {
         log(`no ${file} — nothing to route`);
         return undefined;
     }
     const port = Number.parseInt(new URL(opts.origin).port, 10);
     if (!Number.isInteger(port) || port <= 0) throw new Error(`cannot derive a port from proxy origin ${opts.origin}`);
-    const applied = applyZcodeRouting(text, kind, opts.origin, policy);
+    const applied = await withConfigLock(dataDir, () => {
+        const current = fs.readFileSync(file, "utf8");
+        const result = applyZcodeRouting(current, kind, opts.origin, policy);
+        if (result.wrapped.length > 0) writeRoute(file, current, result.text, () => unrouteZcodeText(current, kind).text);
+        return result;
+    });
     if (applied.wrapped.length === 0) {
         log("no routable provider entry found — leaving the config untouched");
         if (applied.skipped.length > 0) {
@@ -272,9 +245,6 @@ export async function routeZcodeConfig(opts: RouteZcodeOptions): Promise<ZcodeRo
         logNoRouteNextSteps({ kind, dataDir, env, origin: opts.origin, policy, skipped: applied.skipped, log });
         return undefined;
     }
-    await withConfigLock(dataDir, () => {
-        snapshotAndWrite(file, applied.text);
-    });
     // Re-apply against the written text to catch self-apply corruption early
     // (must be a fixed point: same wrapped set, byte-stable output).
     const check = applyZcodeRouting(fs.readFileSync(file, "utf8"), kind, opts.origin, policy);
@@ -301,7 +271,8 @@ export async function activateZcodePluginMode(applied: ZcodeRouteApplied, opts: 
     const log = opts.log ?? defaultLog;
     const dataDir = opts.dataDir ?? resolveZcodeDataDir(env);
     await withConfigLock(dataDir, () => {
-        fs.writeFileSync(applied.file, stampZcodePluginHeader(fs.readFileSync(applied.file, "utf8"), applied.kind));
+        const current = fs.readFileSync(applied.file, "utf8");
+        writeRoute(applied.file, current, stampZcodePluginHeader(current, applied.kind), () => unrouteZcodeText(current, applied.kind).text);
     });
     const info: RuntimeInfoReport = {
         agent: "zcode",

@@ -51,6 +51,11 @@ describe("#6021 dshImageOffloadPlaceholderPath units", () => {
     });
 
     test("BOTH registries resolve the production shape (wiring)", () => {
+        assert.notEqual(durableMessageToolPaths, oneShotCarrierPaths);
+        assert.equal(durableMessageToolPaths.dsh, oneShotCarrierPaths.dsh);
+        const echo = mk("echo", "assistant", PLACEHOLDER);
+        assert.equal(durableMessageToolPaths.dsh!(echo), undefined);
+        assert.equal(oneShotCarrierPaths.dsh!(echo), undefined);
         const msg = mk("w", "user", `${PLACEHOLDER}有点小问题，这些unknown的按键应该是手柄按键，不应该统计`);
         assert.equal(durableMessageToolPaths.dsh!(msg), "oneshot/image-offload-placeholder", "slot-exclusion registry");
         assert.equal(oneShotCarrierPaths.dsh!(msg), "oneshot/image-offload-placeholder", "drift-accounting registry");

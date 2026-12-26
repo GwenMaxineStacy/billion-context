@@ -17,7 +17,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, readSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { mkdirSync, fstatSync, writeFileSync, appendFileSync, readFileSync, readSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
@@ -45,6 +45,7 @@ import {
 import { egressPlaneGateOn } from "../knobs.js";
 import {
     diffBlockSet,
+    blockLifecycle,
     egressBlockAppend,
     egressBlockReplay,
     egressBlockView,
@@ -84,6 +85,19 @@ import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
 import { listInstances, type RegistryEntry } from "../instance.js";
 import type { MessageContentStore } from "acp-kernel";
+
+function appendArchiveLine(file: string, line: string): void {
+    const fd = openSync(file, "a+");
+    try {
+        const size = fstatSync(fd).size;
+        const last = Buffer.alloc(1);
+        if (size > 0 && readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error("Cannot verify archive line boundary");
+        appendFileSync(fd, size > 0 && last[0] !== 10 ? "\n" + line : line);
+        fsyncSync(fd);
+    } finally {
+        closeSync(fd);
+    }
+}
 
 /** #3250: run a PASSIVE wal_checkpoint every N successful ingests. The
  *  built-in autocheckpoint alone cannot guarantee reclamation in a long-lived
@@ -2589,8 +2603,7 @@ export class UnifiedStore {
                             compressedTokens: typeof meta.compressedTokens === "number" ? meta.compressedTokens : (carried?.compressedTokens ?? null),
                             createdAt: typeof meta.createdAt === "number" ? meta.createdAt : (b.createdAt ?? carried?.createdAt ?? null),
                             survivedCount: typeof meta.survivedCount === "number" ? meta.survivedCount : (carried?.survivedCount ?? null),
-                            generation: typeof meta.generation === "number" ? meta.generation : (carried?.generation ?? null),
-                            expanded: typeof meta.expanded === "boolean" ? meta.expanded : (carried?.expanded ?? null),
+                            ...blockLifecycle(meta),
                         });
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
@@ -4487,7 +4500,7 @@ export class UnifiedStore {
             // #4796 follow-up: scoped collection (see collectZeroRefIn) —
             // the reported count is what THIS archive collected.
             contentRowsDeleted = this.collectZeroRefIn(rel);
-            appendFileSync(exportPath, archiveLine);
+            appendArchiveLine(exportPath, archiveLine);
         });
         loggerLog("info", `[#3901] archived ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)`);
         return { ok: true, exportPath, contentRowsDeleted };
@@ -4690,7 +4703,7 @@ export class UnifiedStore {
             contentRowsDeleted = this.collectZeroRefIn(wanted);
             this.clearSessionStructureCaches(sessionId);
             // Publish only after the sweep, while append failures can still roll it back.
-            appendFileSync(exportPath, archiveLine);
+            appendArchiveLine(exportPath, archiveLine);
         });
         loggerLog("info", `[#5312] archived block ${blockId} from ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)`);
         return { ok: true, exportPath, contentRowsDeleted };
@@ -5966,6 +5979,10 @@ export class UnifiedStore {
      *  serialization. A missing CAS row (corruption / manual surgery) falls
      *  back to the split form rather than throwing — visible, not silent. */
     private hydrateMedia(content: string): string {
+        return UnifiedStore.hydrateMediaContent(content, (hash) => this.getContent(hash));
+    }
+
+    static hydrateMediaContent(content: string, getContent: (hash: string) => string | null, strict = false): string {
         let out = content;
         if (out.includes("\"$media\"")) {
             try {
@@ -5973,7 +5990,7 @@ export class UnifiedStore {
                 let mutated = false;
                 const hydrateLeaf = (slot: unknown): string | undefined => {
                     if (slot !== null && typeof slot === "object" && !Array.isArray(slot) && typeof (slot as { $media?: unknown }).$media === "string") {
-                        const bytes = this.getContent((slot as { $media: string }).$media);
+                        const bytes = getContent((slot as { $media: string }).$media);
                         if (typeof bytes === "string" && bytes.length > 0) return bytes;
                     }
                     return undefined;
@@ -6011,7 +6028,8 @@ export class UnifiedStore {
                     }
                 }
                 if (mutated) out = JSON.stringify(parsed);
-            } catch {
+            } catch (err) {
+                if (strict) throw err;
                 // fall through: raw-sidecar pass below still runs
             }
         }
@@ -6020,7 +6038,7 @@ export class UnifiedStore {
             out = out.replace(
                 /data:([a-zA-Z0-9.+\/\-]+);base64,\{\$media:([0-9a-f]{64})\}/g,
                 (all: string, mime: string, hash: string) => {
-                    const bytes = this.getContent(hash);
+                    const bytes = getContent(hash);
                     return typeof bytes === "string" && bytes.length > 0 ? `data:${mime};base64,${bytes}` : all;
                 },
             );

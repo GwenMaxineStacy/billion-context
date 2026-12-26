@@ -143,6 +143,11 @@ test("open objective at m00010 survives fold + distillation hops (#442)", () => 
     "lineage spans the request across the merge",
   );
 
+  assert.equal(state.blocks[0]!.active, false);
+  const one = collectBlockContent(state, b2, messages);
+  assert.equal(one.count, 1);
+  assert.ok(one.text.includes(state.blocks[0]!.summary));
+  assert.deepEqual(collectBlockContent(state, b2, []), one);
   const restored = collectBlockContent(state, b2, messages, { full: true });
   assert.ok(
     restored.text.includes(OBJECTIVE),

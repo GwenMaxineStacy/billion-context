@@ -9,8 +9,7 @@ export { billingOverrides, parseBillingSettings, setBillingOverrides, type Billi
  * Two faces share this module:
  *  - SPEND accounting: every upstream usage report settles a running USD
  *    ledger on `session.stats.costUsd` (input / cacheRead / cacheWrite /
- *    output), billed at the price stamped on the session by the request
- *    that produced the report (latest-wins, like `activePack`).
+ *    output), billed at the price resolved by the producing request.
  *  - SAVINGS estimate: the web panel prices fold economics with the same
  *    `{w,r,q}` profile the cache report already uses
  *    (`metadata.cachePriceProfile`) — see `savedUsdFromFolds`.
@@ -35,6 +34,11 @@ interface ResolvedBillingPrice {
     cacheWrite: number;
     source: "config" | "registry";
 }
+
+export type RequestBilling = {
+    readonly model: string | undefined;
+    readonly price: Readonly<ResolvedBillingPrice> | undefined;
+};
 
 function posNum(v: unknown): number | undefined {
     return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
@@ -82,18 +86,17 @@ function finalize(row: CostRow, source: "config" | "registry"): ResolvedBillingP
     };
 }
 
-/** Stamp the resolved price on the session (per request, latest-wins) so
- *  settle-time billing never re-resolves and always matches the model that
- *  produced the report — a mid-session model switch reprices immediately.
- *  Model-less requests keep the previous stamp. */
-export function stampBillingPrice(session: Session, model: string | undefined, host?: string): void {
-    if (model === undefined || model === "") return;
-    const p = resolveBillingPrice(model, host);
-    if (p !== undefined) {
-        session.metadata.billingPrice = { input: p.input, output: p.output, cacheRead: p.cacheRead, cacheWrite: p.cacheWrite, source: p.source, model };
+/** The session stamp is for display. A missing price in the request snapshot
+ *  means tokens only, even when a model-less turn keeps the display stamp. */
+export function stampBillingPrice(session: Session, model: string | undefined, host?: string): RequestBilling {
+    if (!model) return { model: undefined, price: undefined };
+    const price = resolveBillingPrice(model, host);
+    if (price !== undefined) {
+        session.metadata.billingPrice = { ...price, model };
     } else {
         delete session.metadata.billingPrice;
     }
+    return { model, price };
 }
 
 /** Metadata is persisted user-editable JSON — re-validate on read (same
@@ -128,8 +131,8 @@ export function validCostUsd(v: unknown): { input: number; cacheRead: number; ca
  *  rate, cache reads at cacheRead, cache writes (anthropic-style creation)
  *  at cacheWrite. `total` is the normalized prompt total (split semantics:
  *  fresh + read + creation; inclusive semantics: cached folded in). */
-export function billInputUsage(session: Session, s: { total: number; cached: number | null; creation?: number }): void {
-    const price = stampedBillingPrice(session);
+export function billInputUsage(session: Session, s: { total: number; cached: number | null; creation?: number }, billing?: RequestBilling): void {
+    const price = billing === undefined ? stampedBillingPrice(session) : billing.price;
     if (price === undefined || !(s.total > 0)) return;
     const st = session.stats.costUsd ?? (session.stats.costUsd = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
     const cached = Math.max(0, s.cached ?? 0);
@@ -141,9 +144,9 @@ export function billInputUsage(session: Session, s: { total: number; cached: num
 }
 
 /** Bill output tokens — called exactly where stats.outputTokens accumulates. */
-export function billOutputUsage(session: Session, out: number): void {
+export function billOutputUsage(session: Session, out: number, billing?: RequestBilling): void {
     if (!(out > 0)) return;
-    const price = stampedBillingPrice(session);
+    const price = billing === undefined ? stampedBillingPrice(session) : billing.price;
     if (price === undefined) return;
     const st = session.stats.costUsd ?? (session.stats.costUsd = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
     st.output += (out * price.output) / 1e6;

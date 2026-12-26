@@ -253,11 +253,8 @@ test("overflow: compression really happens in codex; bulk folded, sentinels reta
 	// 502 on the warmup turn once the system prompt counts. The 600-line
 	// filler (~5k tokens) makes the crossing decisive by turn 2; the warmup
 	// fold then carries sentinels into every later payload (assertions below).
-	// NOTE #7545/#7546 ("转发前折叠一次性门槛"): the preflight fold is ONE-SHOT
-	// per session — later over-window turns are forwarded as-is by design
-	// (overflow recovery = #1195 in-request refold + egress fuse), so this
-	// test asserts exactly one summary call plus the gate log line, not
-	// repeated folding.
+	// Codex proactive takeover (#321) stays armed on fresh over-window turns.
+	// Each load turn should commit once and carry the prior sentinels.
 	const ctx = await startCtx(18_000);
 	t.after(() => teardown(ctx));
 
@@ -272,25 +269,25 @@ test("overflow: compression really happens in codex; bulk folded, sentinels reta
 
 	const log = logs(ctx);
 	assert.match(log, /preflight compressed|compress requested|\[Compressed m\d/, "a real compression event must occur once context exceeds the window");
-	assert.match(log, /one-shot fold is already spent/, "after the one preflight fold, later over-window turns must be blocked by the #7545 gate (forwarded as-is) — a missing line means the gate never engaged");
+	assert.match(log, /Codex proactive takeover .*bypassing one-shot preflight gate/);
+	assert.doesNotMatch(log, /one-shot fold is already spent/);
 
 	const oracle = readOracle(ctx.reqLog);
 	const summaries = oracle.filter((o) => o.isSummary);
-	assert.equal(summaries.length, 1, `the #7545 one-shot gate folds exactly once; a second summary call means the gate leaked (got ${summaries.length})`);
+	assert.equal(summaries.length, 4, "one real summary per over-window turn, no retry loop");
 	const mains = oracle.filter((o) => !o.isSummary);
-	assert.ok(mains.length >= 2, "expected several forwarded requests");
+	assert.equal(mains.length, 5, "warmup plus four compression turns");
+	assert.deepEqual(oracle.map((o) => o.isSummary), [false, true, false, true, false, true, false, true, false]);
+	for (const request of mains.slice(1)) {
+		const text = allInputText(request.input);
+		assert.match(text, /\[Compressed conversation section\]/);
+		for (const s of planted) assert.ok(text.includes(String(s)), "sentinel lost on an intermediate turn");
+	}
 	const lens = mains.map((m) => m.inputLen);
 	const minLen = Math.min(...lens);
 	const peak = Math.max(...lens);
 	const fillerBytes = [2, 3, 4, 5].reduce((acc, k) => acc + filler(k, 600).length, 0);
-	assert.ok(peak > minLen, `post-gate turns are forwarded raw, so the wire must grow across the load turns (min=${minLen}, peak=${peak})`);
-	assert.ok(peak < minLen + fillerBytes, `post-gate growth must be bounded by one copy of the raw fillers (min=${minLen}, peak=${peak}, filler=${fillerBytes} bytes) — exceeding it means history is being duplicated, not just forwarded`);
-
-	const lastMain = allInputText(mains[mains.length - 1].input);
-	assert.match(lastMain, /\[Compressed conversation section\]/, "final payload must carry the summary block");
-	for (const s of planted) {
-		assert.ok(lastMain.includes(String(s)), `sentinel ${s} must survive compression into the final payload`);
-	}
+	assert.ok(peak < minLen + fillerBytes, `load turns must save space against uncompressed history (min=${minLen}, peak=${peak}, filler=${fillerBytes} bytes)`);
 });
 
 test("under-window: no compression occurs (control)", { skip: skipReason }, async (t) => {

@@ -118,7 +118,12 @@ export function installWebSocketBridge(
     /** #300/#3073: this server's per-instance identity for the x-bili-hop chain stamp (see WsBridgeContext.instanceId). */
     instanceId?: string,
 ): (req: http.IncomingMessage, socket: Duplex, head: Buffer) => boolean {
-    const wss = new WebSocketServer({ noServer: true, maxPayload: limitsReceiveBytes(), perMessageDeflate: false });
+    // ws 8.22 coerces maxPayload to a signed int32 in Receiver. Passing the
+    // 5 GiB default directly turns it into 1 GiB. Start with a bounded cap
+    // even on an incompatible receiver and restore the full budget below.
+    const receiveLimit = limitsReceiveBytes();
+    const receiverCap = Math.min(receiveLimit, 0x7fff_ffff);
+    const wss = new WebSocketServer({ noServer: true, maxPayload: receiverCap, perMessageDeflate: false });
     const sessions = new Set<{ session: WsBridgeSession; peer: WebSocket }>();
     const draining = new Set<{ session: WsBridgeSession; peer: WebSocket }>();
     const pendingUpgrades = new Set<Duplex>();
@@ -251,6 +256,15 @@ export function installWebSocketBridge(
                 return;
             }
             wss.handleUpgrade(source, socket, head, peer => {
+                if (receiveLimit > receiverCap) {
+                    // setSocket has constructed the receiver. No input is
+                    // dispatched until after this synchronous callback.
+                    const receiver = (peer as unknown as { _receiver?: { _maxPayload?: number } })._receiver;
+                    if (receiver?._maxPayload === receiverCap) receiver._maxPayload = receiveLimit;
+                    else if (receiver?._maxPayload !== receiveLimit) {
+                        log("warn", `[${codec.name}] ws receiver does not expose a compatible maxPayload, using ${receiverCap} bytes`);
+                    }
+                }
                 const label = `[${codec.name}] [conn=${++connectionId}] [session=${JSON.stringify(conversationId.slice(0, 128))}]`;
                 const trace: WsBridgeLog = (level, message) => log(level, `${label} ${message}`);
                 const session = codec.createSession({ log: trace, peer, source, upstreamUrl: upstream, dispatch, codec, instanceId });

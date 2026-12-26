@@ -12,6 +12,7 @@
 
 import { estimateMessageMediaMass, extractImageMedia, hasUnrecoverableMediaPayload, type CoreMessage } from "acp-kernel";
 import { decodeImageDims } from "./image-tokens.js";
+import { detachResponsesCarrier } from "./responses-tool-output.js";
 
 /** The codec's own placeholder for an anthropic image block (wire/index.js).
  *  renderRange replaces exactly this string with the richer note below. */
@@ -158,7 +159,9 @@ export function hasLargeMediaSidecars(messages: readonly CoreMessage[]): boolean
  *  placeholders stay accurate after resident media eviction. */
 export function stripLargeMediaSidecars(messages: CoreMessage[]): CoreMessage[] {
     let changed = false;
-    const out = messages.map((m) => {
+    const out = messages.map((source) => {
+        const m = detachResponsesCarrier(source);
+        if (m !== source) changed = true;
         const rec = m as unknown as Record<string, unknown>;
         const stripB64 = typeof rec.imageBase64 === "string" && rec.imageBase64.length > LARGE_MEDIA_THRESHOLD_BYTES;
         const stripRespImgPart = rec.rawResponseImagePart !== undefined && typeof (rec.rawResponseImagePart as Record<string, unknown>)?.image_url === "string" && ((rec.rawResponseImagePart as Record<string, unknown>).image_url as string).length > LARGE_MEDIA_THRESHOLD_BYTES;

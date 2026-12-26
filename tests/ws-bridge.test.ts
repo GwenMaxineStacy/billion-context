@@ -76,6 +76,36 @@ test("ws bridge: second codec claims its own path+marker and exchanges frames", 
     }
 });
 
+test("ws bridge preserves receive budgets above the signed 32-bit range and still enforces small limits", async (t) => {
+    const saved = process.env.BILI_RECEIVE_BODY_BYTES;
+    t.after(() => {
+        if (saved === undefined) delete process.env.BILI_RECEIVE_BODY_BYTES;
+        else process.env.BILI_RECEIVE_BODY_BYTES = saved;
+    });
+    for (const bytes of [8, 5 * 1024 ** 3, 2 ** 32, 2 ** 31]) {
+        process.env.BILI_RECEIVE_BODY_BYTES = String(bytes);
+        const { server, port } = await harness([fakeCodec]);
+        const socket = new WebSocket(`ws://127.0.0.1:${port}/bili/fake/http://127.0.0.1:9/echo`, {
+            headers: { "x-bili-plugin": "fakehost", "x-bili-plugin-conversation": "cap_" + bytes },
+        });
+        const closed = new Promise<number>(resolve => socket.once("close", resolve));
+        try {
+            await new Promise<void>((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject); });
+            const peer = [...RecordingSession.live].at(-1)!.context.peer;
+            const receiver = Reflect.get(peer, "_receiver");
+            assert.equal(receiver._maxPayload, bytes);
+            if (bytes === 8) {
+                socket.send("123456789");
+                assert.equal(await closed, 1009);
+            }
+        } finally {
+            socket.terminate();
+            await closed;
+            await new Promise(resolve => server.close(resolve));
+        }
+    }
+});
+
 test("ws bridge: marker mismatch or foreign path falls through unclaimed", async () => {
     const { server, handler } = await harness([fakeCodec]);
     try {

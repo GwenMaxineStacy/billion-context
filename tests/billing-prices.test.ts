@@ -10,10 +10,13 @@ process.env.NODE_ENV = "test";
 // Isolate state from the real machine state (same discipline as
 // tests/price-profile-stamp.test.ts) and keep the config hermetic — a
 // developer's real billion-context.json must not leak billing overrides in.
-process.env.XDG_STATE_HOME = `${import.meta.dirname ?? "."}/.billing-state-${process.pid}`;
+process.env.XDG_STATE_HOME = mkdtempSync(path.join(tmpdir(), "bili-billing-state-"));
 process.env.BILI_CONFIG_FILE = path.join(mkdtempSync(path.join(tmpdir(), "bili-billing-")), "no-config.json");
 
-import { defaultConfig } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig } from "acp-kernel";
+import { createAnthropicAdapter, runCompressLoop } from "../src/loop/index.ts";
+import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
+import { METADATA_CANONICAL_SYS_FP, METADATA_LAST_RESPONSES_MODE, METADATA_SYSTEM_FP } from "../src/fold-reconcile.ts";
 import {
     billInputUsage,
     billOutputUsage,
@@ -27,9 +30,20 @@ import {
     type BillingPrice,
 } from "../src/billing.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { _resetPluginStateForTest } from "../src/plugin.ts";
+import { _resetPluginStateForTest, applyUsageSample, pipePluginChatWithStrip } from "../src/plugin.ts";
 import { _resetSessionsForTest, listSessions } from "../src/session.ts";
-import { settleUsageReport } from "../src/cache-ledger.ts";
+import {
+    captureUsageAttribution,
+    getCacheLedger,
+    noteOutboundContextEstimates,
+    noteRefoldUsage,
+    rebuildCacheLedgerFromUsageEvents,
+    setEgressUsageSink,
+    settleOutputUsage,
+    settleUsageReport,
+    withCacheCapture,
+    type EgressUsageEvent,
+} from "../src/cache-ledger.ts";
 import type { Session } from "../src/session.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { startServer } from "../src/server.ts";
@@ -218,6 +232,180 @@ test("#4899 billInputUsage: prices the settled report (fresh at input, read at c
     const c2 = s.stats.costUsd!;
     assert.ok(Math.abs(c2.input - (1000 * 3 + 1000 * 3) / 1e6) < 1e-12, `inclusive second report adds fresh 1000 (${c2.input})`);
     assert.ok(Math.abs(c2.cacheRead - (400 * 0.3 + 400 * 0.3) / 1e6) < 1e-12, "cache reads accumulate");
+});
+
+function anthropicStream(gate: Promise<void>): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+        async start(c) {
+            const emit = (type: string, data: object) => c.enqueue(new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`));
+            emit("message_start", { message: { id: "msg_a", role: "assistant", content: [], usage: { input_tokens: 1000, cache_read_input_tokens: 400, cache_creation_input_tokens: 100 } } });
+            await gate;
+            emit("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+            emit("content_block_delta", { index: 0, delta: { type: "text_delta", text: "ok" } });
+            emit("content_block_stop", { index: 0 });
+            emit("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 200 } });
+            emit("message_stop", {});
+            c.close();
+        },
+    });
+}
+
+for (const reverse of [false, true]) {
+    test(`overlapping forwards settle the producing model and price, reverse=${reverse}`, async (t) => {
+        resetState();
+        setBillingOverrides({
+            "alpha": { input: 1, output: 5, cacheRead: 0.5, cacheWrite: 2 },
+            "beta": { input: 10, output: 50, cacheRead: 5, cacheWrite: 20 },
+        });
+        const s = fakeSession();
+        const events: EgressUsageEvent[] = [];
+        setEgressUsageSink((_, batch) => events.push(...batch));
+        t.after(() => setEgressUsageSink(null));
+        const start = (model: string) => {
+            s.metadata.lastModel = model;
+            const usage = captureUsageAttribution(s, "anthropic", stampBillingPrice(s, model));
+            const gate = Promise.withResolvers<void>();
+            const done = withCacheCapture(s, async () => {
+                const upperBound = model === "alpha" ? 1700 : 2100;
+                noteOutboundContextEstimates(s, { upperBound, scaledText: upperBound, imageTokens: 0, calibrated: false });
+                const res = { write: () => true, end() {}, once() {}, destroyed: false, writableEnded: false } as unknown as import("node:http").ServerResponse;
+                await pipePluginChatWithStrip(anthropicStream(gate.promise), res, "anthropic", s);
+            }, usage);
+            return async () => { gate.resolve(); await done; };
+        };
+        const a = start("alpha");
+        const b = start("beta");
+        setBillingOverrides({ alpha: { input: 88 }, beta: { input: 99 } });
+        const order = reverse ? ["beta", "alpha"] : ["alpha", "beta"];
+        await (reverse ? b : a)();
+        const first = { ...s.stats.costUsd };
+        const firstUpper = s.stats.lastUsagePayloadUpper;
+        await (reverse ? a : b)();
+        assert.equal(first.input, reverse ? 0.01 : 0.001);
+        assert.equal(first.output, reverse ? 0.01 : 0.001);
+        assert.equal(firstUpper, reverse ? 2100 : 1700);
+        assert.equal(s.stats.lastUsagePayloadUpper, reverse ? 1700 : 2100);
+        assert.deepEqual(s.stats.costUsd, { input: 0.011, cacheRead: 0.0022, cacheWrite: 0.0022, output: 0.011 });
+        assert.equal(s.stats.inputTokens, 3000);
+        assert.equal(s.stats.outputTokens, 400);
+        assert.equal(s.stats.lastInputTokensModel, order[1]);
+        assert.equal(s.metadata.lastModel, "beta");
+        assert.equal(stampedBillingPrice(s)?.input, 10);
+        assert.deepEqual(getCacheLedger(s).lines.map(line => line.model), order);
+        assert.equal(getCacheLedger(s).agg.switches, 1);
+        assert.deepEqual(events.flatMap(e => e.type === "S" ? [e.payload.model] : []), order);
+        const restored = fakeSession();
+        restored.metadata.lastModel = "loaded";
+        rebuildCacheLedgerFromUsageEvents(restored, JSON.parse(JSON.stringify(events)));
+        assert.deepEqual(getCacheLedger(restored).lines.map(line => line.model), order);
+        assert.equal(restored.metadata.lastModel, "loaded");
+    });
+}
+
+test("billing keeps model-less and unpriced requests tokens-only across a priced forward and replay", async (t) => {
+    resetState();
+    setBillingOverrides({ priced: { input: 10 } });
+    const s = fakeSession();
+    const events: EgressUsageEvent[] = [];
+    setEgressUsageSink((_, batch) => events.push(...batch));
+    t.after(() => setEgressUsageSink(null));
+    stampBillingPrice(s, "priced");
+    s.metadata.lastModel = s.stats.lastInputTokensModel = "priced";
+    const absent = captureUsageAttribution(s, "responses", stampBillingPrice(s, undefined));
+    assert.equal(stampedBillingPrice(s)?.input, 10);
+    const unknown = captureUsageAttribution(s, "responses", stampBillingPrice(s, "unpriced"));
+    assert.equal(stampedBillingPrice(s), undefined);
+    stampBillingPrice(s, "priced");
+    for (const usage of [absent, unknown]) {
+        await withCacheCapture(s, async () => {
+            settleUsageReport(s, { total: 1000, reportedCached: null, protocol: "responses", output: 200 });
+            settleOutputUsage(s, 200);
+        }, usage);
+        assert.equal(s.stats.lastInputTokensModel, usage.billing.model);
+        assert.equal(s.stats.costUsd, undefined);
+    }
+    assert.equal(s.stats.inputTokens, 2000);
+    assert.equal(s.stats.outputTokens, 400);
+    assert.deepEqual(getCacheLedger(s).lines.map(line => line.model), [undefined, "unpriced"]);
+    rebuildCacheLedgerFromUsageEvents(s, JSON.parse(JSON.stringify(events)));
+    assert.deepEqual(getCacheLedger(s).lines.map(line => line.model), [undefined, "unpriced"]);
+    assert.equal(s.metadata.lastModel, "priced");
+});
+
+test("billing serial controls keep missing samples empty and settle output independently", async () => {
+    resetState();
+    setBillingOverrides({ alpha: { input: 1, output: 5 } });
+    const s = fakeSession();
+    for (const sample of [{ inputTokens: 1000 }, { inputTokens: 1000 }, {}, { outputTokens: 200 }]) {
+        const usage = captureUsageAttribution(s, "openai", stampBillingPrice(s, "alpha"));
+        await withCacheCapture(s, async () => applyUsageSample(s, sample, "openai"), usage);
+    }
+    assert.deepEqual(s.stats.costUsd, { input: 0.002, cacheRead: 0, cacheWrite: 0, output: 0.001 });
+    assert.equal(s.stats.inputTokens, 2000);
+    assert.equal(s.stats.outputTokens, 200);
+    assert.equal(s.stats.lastInputTokens, 1000);
+    assert.equal(getCacheLedger(s).agg.switches, 0);
+    assert.deepEqual(getCacheLedger(s).lines.map(line => line.model), ["alpha", "alpha"]);
+});
+
+test("billing refold adopts only its accepted evidence and foreign usage cannot replace the meter", async (t) => {
+    resetState();
+    const events: EgressUsageEvent[] = [];
+    setEgressUsageSink((_, batch) => events.push(...batch));
+    t.after(() => setEgressUsageSink(null));
+    setBillingOverrides({ alpha: { input: 1 }, beta: { input: 10 } });
+    const s = fakeSession();
+    const billing = stampBillingPrice(s, "alpha");
+    const initial = captureUsageAttribution(s, "responses", billing);
+    s.transient = { requestMembership: { member: false, needle: "old" } };
+    s.metadata[METADATA_SYSTEM_FP] = { fp: "sys-a" };
+    s.metadata[METADATA_CANONICAL_SYS_FP] = { fp: "canon-a" };
+    s.metadata[METADATA_LAST_RESPONSES_MODE] = "plugin";
+    const accepted = captureUsageAttribution(s, "responses", billing);
+    s.transient.requestMembership!.member = true;
+    s.metadata[METADATA_SYSTEM_FP] = { fp: "sys-b" };
+    s.metadata[METADATA_CANONICAL_SYS_FP] = { fp: "canon-b" };
+    s.metadata[METADATA_LAST_RESPONSES_MODE] = "proxy";
+    const other = captureUsageAttribution(s, "responses", stampBillingPrice(s, "beta"));
+    await withCacheCapture(s, async () => {
+        noteRefoldUsage(s, accepted);
+        await withCacheCapture(s, async () => {
+            applyUsageSample(s, { inputTokens: 300 }, "responses");
+        }, other);
+        applyUsageSample(s, { inputTokens: 1000 }, "responses");
+    }, initial);
+    assert.equal(s.stats.lastInputTokensModel, "beta");
+    assert.equal(s.stats.lastInputTokens, 300);
+    assert.equal(s.stats.inputTokens, 1300);
+    assert.equal(s.stats.costUsd?.input, 0.004);
+    assert.deepEqual(getCacheLedger(s).lines.map(l => [l.model, l.sp, l.pm]), [
+        ["beta", "sys-b", "proxy"],
+        ["alpha", "sys-a", "plugin"],
+    ]);
+    assert.deepEqual(events.flatMap(e => e.type === "S" ? [[e.payload.model, e.payload.s.sysFp, e.payload.s.canonFp, e.payload.s.mode]] : []), [
+        ["beta", "sys-b", "canon-b", "proxy"],
+        ["alpha", "sys-a", "canon-a", "plugin"],
+    ]);
+});
+
+test("billing proxy loop SSE keeps both halves of a split report when the next model is unpriced", async () => {
+    resetState();
+    setBillingOverrides({ alpha: { input: 1, output: 5 } });
+    const s = fakeSession();
+    s.state = createInitialState();
+    const usage = captureUsageAttribution(s, "anthropic", stampBillingPrice(s, "alpha"));
+    const stream = anthropicStream(Promise.resolve());
+    const body = { model: "alpha", messages: [], stream: true, max_tokens: 500 };
+    const ctx = { core: createCore(), config: defaultConfig(100_000), messages: [], session: s, log: () => {}, protocol: "anthropic" as const };
+    await withCacheCapture(s, async () => {
+        s.metadata.lastModel = "unpriced";
+        stampBillingPrice(s, "unpriced");
+        for await (const _ of runCompressLoop(stream, ctx, body, { url: "http://mock", headers: {} }, createAnthropicAdapter(body), buildCompressSystemPrompt())) { /* drain */ }
+    }, usage);
+    assert.equal(s.stats.lastInputTokensModel, "alpha");
+    assert.equal(s.stats.outputTokens, 200);
+    assert.deepEqual(s.stats.costUsd, { input: 0.001, cacheRead: 0.0004, cacheWrite: 0.0001, output: 0.001 });
+    assert.deepEqual(getCacheLedger(s).lines.map(l => [l.model, l.input, l.output]), [["alpha", 1500, 200]]);
 });
 
 test("#4899 billInputUsage: unpriced session bills nothing, corrupt stamp disables billing", () => {

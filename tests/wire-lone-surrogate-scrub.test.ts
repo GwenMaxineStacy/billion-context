@@ -15,6 +15,7 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
+import { scrubLoneSurrogatesOnWire } from "../src/text-safe.ts";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -26,6 +27,18 @@ const WINDOW = 32_000;
 // unpaired code units (the file stays valid UTF-8 for every tool in the chain).
 const LONE_LOW = JSON.parse('"\\udcca"');
 const PAIR = JSON.parse('"\\ud83d\\udcca"');
+
+test("chunked processed JSON follows string surrogate rules without changing clean or original bytes", () => {
+    const slash = "\\";
+    const clean = Buffer.from(JSON.stringify(["中文", PAIR, slash + "udcca"]));
+    assert.strictEqual(scrubLoneSurrogatesOnWire(clean), clean);
+    const text = JSON.stringify(["a".repeat(64 * 1024 - 5) + LONE_LOW, "x" + slash + LONE_LOW, slash + "udcca", "\ud840", PAIR]);
+    const original = Buffer.from(text);
+    const fixed = scrubLoneSurrogatesOnWire(original);
+    assert.ok(Buffer.isBuffer(fixed));
+    assert.equal(fixed.toString(), scrubLoneSurrogatesOnWire(text));
+    assert.equal(original.toString(), text, "raw bytes may still belong to the prepared view");
+});
 
 /** The proxy renders model-visible text into content blocks and may prefix an
  *  <acp …> ref tag; this pulls the text back out for content assertions. */

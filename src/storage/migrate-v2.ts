@@ -1,8 +1,23 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { BlockStatus } from "acp-kernel";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName } from "./driver.js";
 import { StorageEngine } from "./engine.js";
+import { UnifiedStore } from "./store.js";
+import { resolveCcrContentStore } from "./ingest.js";
+import type { CcrLedgerRow } from "./slim.js";
+
+function blockView(raw: string) {
+    const parsed = parseJsonSafe(raw);
+    return parsed && typeof parsed.count === "number" ? parsed : { text: raw, count: 1 };
+}
+
+function assertDestinationAbsent(file: string): void {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+        if (existsSync(file + suffix)) throw new Error(`[migrate-v2] refusing to replace existing ${file + suffix}`);
+    }
+}
 
 interface MigrateV1ToV2Options {
     /** Path to the legacy v1 SQLite database (opened STRICTLY read-only). */
@@ -88,7 +103,31 @@ function sniffMediaType(bytes: Buffer): string {
     return "application/octet-stream";
 }
 
-/** Atomic, zero-data-loss v1 → v2 pure-SQLite migrator.
+/** #4175 pid discipline: the live pid holding <db>.lock, if any.
+ *  A dead pid (stale lock) or unreadable file = no live writer. */
+export function liveWriterPid(dbPath: string): number | null {
+    const lockPath = `${dbPath}.lock`;
+    if (!existsSync(lockPath)) return null;
+    try {
+        const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
+        if (typeof parsed.pid !== "number" || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) return null;
+        try {
+            process.kill(parsed.pid, 0);
+            return parsed.pid;
+        } catch (err) {
+            return (err as NodeJS.ErrnoException).code === "ESRCH" ? null : parsed.pid;
+        }
+    } catch {
+        return null;
+    }
+}
+
+function requireOfflineSource(dbPath: string): void {
+    const writer = liveWriterPid(dbPath);
+    if (writer !== null) throw new Error(`[migrate-v2] refused: stop the active v1 writer (pid ${writer}) before migration`);
+}
+
+/** Offline v1 → v2 pure-SQLite migrator.
  *  Reads EVERY real v1 schema column and table (`sessions`, `messages`,
  *  `message_media`, `blocks`, `orphan_blocks`, `refs`, `dead_refs`,
  *  `checkpoints`, `ccr_entries`, `state_fields`, `session_ext`,
@@ -100,18 +139,14 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
     if (!existsSync(opts.legacyIndexPath)) {
         throw new Error(`[migrate-v2] legacy index.db not found: ${opts.legacyIndexPath}`);
     }
+    requireOfflineSource(opts.legacyIndexPath);
     mkdirSync(opts.targetDir, { recursive: true });
-    const stagingName = `bili.v2.db.migrating.${process.pid}.${t0}`;
+    const stagingName = `bili.v2.db.migrating.${randomUUID()}`;
     const stagingPath = path.join(opts.targetDir, stagingName);
     const finalPath = path.join(opts.targetDir, "bili.db");
-
+    assertDestinationAbsent(finalPath);
     const legacy = openSqliteDatabase(opts.legacyIndexPath, opts.engine, { readOnly: true });
-    const v2 = StorageEngine.open(opts.targetDir, {
-        dbFilename: stagingName,
-        engine: opts.engine,
-        encryptionKey: opts.encryptionKey ?? null,
-        compress: opts.compress ?? false,
-    });
+    let staging: StorageEngine | undefined;
 
     let sessionsMigrated = 0;
     let messagesMigrated = 0;
@@ -127,6 +162,23 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
 
     try {
         const src = legacy.db;
+        const version = () => (src.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
+        const initialVersion = version();
+        src.exec("BEGIN");
+        if (!tableExists(src, "sessions")) throw new Error("[migrate-v2] missing v1 sessions table");
+        const sessionRows = src.prepare("SELECT * FROM sessions").all() as Array<Record<string, unknown>>;
+        // KDD #23–25: even a pre-latch flow can be newer than every projected row.
+        if (sessionRows.some(s => parseJsonSafe(s.metadata_json)?.egressAuthority === true) ||
+            ["egress_flow", "egress_block_flow", "egress_usage", "egress_state", "egress_block_state"]
+                .some(name => tableExists(src, name) && src.prepare(`SELECT 1 FROM ${name} LIMIT 1`).get())) {
+            throw new Error("[migrate-v2] egress history cannot be migrated losslessly; keep using index.db");
+        }
+        const v2 = staging = StorageEngine.open(opts.targetDir, {
+            dbFilename: stagingName,
+            engine: opts.engine,
+            encryptionKey: opts.encryptionKey ?? null,
+            compress: opts.compress ?? false,
+        });
         const hasContent = tableExists(src, "content");
         const hasMessages = tableExists(src, "messages");
         const hasMessageMedia = tableExists(src, "message_media");
@@ -143,13 +195,13 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
 
         const contentCache = new Map<string, Buffer>();
         const readLegacyContent = (hash: string | null): Buffer => {
-            if (!hash || !hasContent) return Buffer.alloc(0);
+            if (!hash || !hasContent) throw new Error("[migrate-v2] missing content reference");
             const hit = contentCache.get(hash);
             if (hit) return hit;
             const row = src.prepare("SELECT bytes FROM content WHERE hash = ?").get(hash) as
                 | { bytes: Uint8Array | Buffer | string | null }
                 | undefined;
-            if (!row || row.bytes === null || row.bytes === undefined) return Buffer.alloc(0);
+            if (row?.bytes == null) throw new Error(`[migrate-v2] missing content ${hash}`);
             const buf = typeof row.bytes === "string"
                 ? Buffer.from(row.bytes, "utf8")
                 : Buffer.isBuffer(row.bytes)
@@ -158,10 +210,6 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
             if (contentCache.size < 4096) contentCache.set(hash, buf);
             return buf;
         };
-
-        const sessionRows = tableExists(src, "sessions")
-            ? (src.prepare("SELECT * FROM sessions").all() as Array<Record<string, unknown>>)
-            : [];
 
         for (const s of sessionRows) {
             const sid = String(s.session_id);
@@ -198,13 +246,23 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                 }
             }
 
+            // v1 keeps first-sight stamps outside the serialized message bytes.
+            // Keep them by immutable rid, including rows retained for history.
+            const messageTimestamps: Record<number, number> = {};
             const msgInputs = hasMessages
                 ? (src
                       .prepare("SELECT * FROM messages WHERE session_id = ? ORDER BY seq ASC")
                       .all(sid) as Array<Record<string, unknown>>)
                       .map((m, idx) => {
                           const seq = Number(m.seq ?? idx);
-                          const body = readLegacyContent(typeof m.content_hash === "string" ? m.content_hash : null);
+                          const raw = readLegacyContent(typeof m.content_hash === "string" ? m.content_hash : null);
+                          const body = UnifiedStore.hydrateMediaContent(raw.toString("utf8"), hash => {
+                              const bytes = readLegacyContent(hash);
+                              if (!bytes.length) throw new Error("[migrate-v2] empty media");
+                              return bytes.toString("utf8");
+                          }, true);
+                          if (!parseJsonSafe(body)) throw new Error(`[migrate-v2] invalid message ${sid}/${seq}`);
+                          if (typeof m.ts === "number") messageTimestamps[seq] = m.ts;
                           const mediaBytes = mediaBySeq.get(seq);
                           return {
                               rid: seq,
@@ -220,6 +278,16 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                           };
                       })
                 : [];
+            const tail = parseJsonSafe(s.tail_json);
+            const live = new Set(msgInputs.filter(m => m.retiredAt === null).map(m => m.rid));
+            for (const seqs of [tail?.tailSeqs, tail?.pluginSnapshotSeqs]) {
+                if (seqs != null && (!Array.isArray(seqs) || seqs.some(seq => !live.has(seq)))) {
+                    throw new Error(`[migrate-v2] missing message in ${sid} tail or plugin snapshot`);
+                }
+            }
+            if (archivedAt !== null && !msgInputs.length) {
+                throw new Error(`[migrate-v2] restore archived session ${sid} before migration`);
+            }
 
             const blkInputs = hasBlocks
                 ? (src
@@ -234,7 +302,7 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                                   : readLegacyContent(typeof b.summary_hash === "string" ? b.summary_hash : null).toString("utf8");
                           const payloadJson = typeof b.payload_json === "string" ? b.payload_json : null;
                           const payload = parseJsonSafe(payloadJson);
-                          // Preserve v1 `one_hash` content + block relational metadata inside detail JSON
+                          if (!payload) throw new Error(`[migrate-v2] invalid block payload in ${sid}`);
                           const oneContent =
                               typeof b.one_hash === "string" && b.one_hash.length > 0
                                   ? readLegacyContent(b.one_hash).toString("utf8")
@@ -248,7 +316,7 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                               ...(typeof b.covered_hash === "string" ? { coveredHash: b.covered_hash } : {}),
                               ...(typeof b.start_msgid === "string" ? { startMsgId: b.start_msgid } : {}),
                               ...(typeof b.end_msgid === "string" ? { endMsgId: b.end_msgid } : {}),
-                              ...(oneContent !== null && oneContent.length > 0 ? { one: oneContent } : {}),
+                              content: { full: blockView(summaryText), one: oneContent === null ? null : blockView(oneContent) },
                           };
                           const runId =
                               payload && typeof payload.runId === "string"
@@ -271,7 +339,7 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                               status: legacyBlockStatus(Number(b.active ?? 0), payload),
                               startSeq: b.start_seq === null || b.start_seq === undefined ? null : Number(b.start_seq),
                               endSeq: b.end_seq === null || b.end_seq === undefined ? null : Number(b.end_seq),
-                              summary: summaryText,
+                              summary: typeof payload.summary === "string" ? payload.summary : summaryText,
                               detail: Object.keys(detailObj).length > 0 ? JSON.stringify(detailObj) : payloadJson,
                               compressedTokens,
                               survivedCount,
@@ -280,38 +348,37 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                       })
                 : [];
 
-            // Migrate real v1 `ccr_entries` (content_hash JSON envelope + orig_hash original text)
-            const ccrInputs = hasCcr
-                ? (src
-                      .prepare("SELECT * FROM ccr_entries WHERE session_id = ? ORDER BY ord ASC")
-                      .all(sid) as Array<Record<string, unknown>>)
-                      .map((c) => {
-                          const envBuf = readLegacyContent(typeof c.content_hash === "string" ? c.content_hash : null);
-                          const envObj = parseJsonSafe(envBuf.toString("utf8"));
-                          const origBuf = typeof c.orig_hash === "string" ? readLegacyContent(c.orig_hash) : Buffer.alloc(0);
-                          const content = origBuf.length > 0
-                              ? origBuf.toString("utf8")
-                              : typeof envObj?.content === "string"
-                                  ? envObj.content
-                                  : envBuf.toString("utf8");
-                          return {
-                              ref: String(c.ccr_key ?? c.ref ?? c.entry_key ?? ""),
-                              kind: String(envObj?.kind ?? c.kind ?? "text"),
-                              tokens: Number(envObj?.tokens ?? c.tokens ?? 0),
-                              chars: Number(envObj?.chars ?? c.chars ?? content.length),
-                              head: String(envObj?.head ?? c.head ?? content.slice(0, 120)),
-                              content,
-                              createdAt: Number(envObj?.createdAt ?? c.created_at ?? updatedAt),
-                          };
-                      })
-                      .filter((c) => c.ref.length > 0)
+            const ledger: CcrLedgerRow[] = hasCcr
+                ? (src.prepare("SELECT * FROM ccr_entries WHERE session_id = ? ORDER BY ord").all(sid) as Record<string, unknown>[])
+                    .map(c => ({
+                        key: String(c.ccr_key),
+                        content: readLegacyContent(String(c.content_hash)).toString("utf8"),
+                        origContent: typeof c.orig_hash === "string" ? readLegacyContent(c.orig_hash).toString("utf8") : null,
+                    }))
                 : [];
+            const envelope = typeof s.ccr_json === "string" ? s.ccr_json : null;
+            const ccr = resolveCcrContentStore(envelope, ledger, sid);
+            if (envelope !== null && (!ccr?.byRef || !ccr.byHash)) {
+                throw new Error(`[migrate-v2] incomplete CCR store for ${sid}`);
+            }
+            const byRef = ccr?.byRef ?? Object.fromEntries(ledger.map(r => [r.key, JSON.parse(r.content)]));
+            const originals = new Map(ledger.map(r => [r.key, r.origContent]));
+            const ccrInputs = Object.keys(byRef).map(ref => {
+                const entry = byRef[ref];
+                const content = ccr?.byHash[entry.hash] ?? originals.get(ref) ?? entry.content;
+                if (typeof content !== "string") throw new Error(`[migrate-v2] missing CCR original ${sid}/${ref}`);
+                return {
+                    ref, content, kind: entry.kind ?? "text", tokens: entry.tokens ?? 0,
+                    chars: entry.chars ?? content.length, head: entry.head ?? content.slice(0, 120),
+                    createdAt: entry.createdAt ?? updatedAt,
+                };
+            });
 
             // Migrate real v1 `refs` + `dead_refs` into `session_refs`
             const deadByRef = new Map<string, number>();
             if (hasDeadRefs) {
                 const deadRows = src
-                    .prepare("SELECT ref, recorded_at FROM dead_refs WHERE session_id = ?")
+                    .prepare("SELECT ref, recorded_at FROM dead_refs WHERE session_id = ? ORDER BY ord")
                     .all(sid) as Array<{ ref: string; recorded_at: number }>;
                 for (const dr of deadRows) {
                     deadByRef.set(dr.ref, Number(dr.recorded_at ?? updatedAt));
@@ -334,20 +401,28 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
             }
 
             const stateDomains: Record<string, unknown> = {};
+            if (Object.keys(messageTimestamps).length) stateDomains.messageTimestamps = messageTimestamps;
             for (const [col, domain] of [
                 ["meta_json", "meta"],
                 ["stats_json", "stats"],
                 ["metadata_json", "metadata"],
                 ["kstate_json", "kstate"],
                 ["tail_json", "tail"],
-                ["ccr_json", "ccrEnvelope"],
                 ["orphans_json", "legacyOrphans"],
             ] as const) {
                 const raw = s[col];
                 if (typeof raw === "string" && raw.length > 0) {
-                    try { stateDomains[domain] = JSON.parse(raw); } catch { stateDomains[domain] = raw; }
+                    stateDomains[domain] = JSON.parse(raw);
                 }
             }
+            if (deadByRef.size) stateDomains.kstate = { ...kstateObj, deadRefs: [...deadByRef.keys()] };
+            if (ccr || ledger.length) {
+                const referenced = new Set(ccrInputs.map(row => byRef[row.ref].hash));
+                const orphanByHash = Object.fromEntries(Object.entries(ccr?.byHash ?? {}).filter(([key]) => !referenced.has(key)));
+                stateDomains.contentStoreMeta = { byRef, orphanByHash };
+            }
+            if (tail?.tailFolded === true) stateDomains.lastMessagesFolded = true;
+            if (stateDomains.legacyOrphans) stateDomains.orphanBlocks = stateDomains.legacyOrphans;
             // Preserve lineage & namespace provenance from v1 `sessions`
             if (s.parent_session_id || s.fork_point_seq !== null || s.namespace || s.r3_latched_at) {
                 stateDomains.lineage = {
@@ -364,7 +439,7 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                 if (sfRows.length > 0) {
                     const sfObj: Record<string, unknown> = {};
                     for (const row of sfRows) {
-                        try { sfObj[row.field] = JSON.parse(row.value_json); } catch { sfObj[row.field] = row.value_json; }
+                        sfObj[row.field] = JSON.parse(row.value_json);
                     }
                     stateDomains.stateFields = sfObj;
                 }
@@ -374,11 +449,11 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
                     .prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?")
                     .all(sid) as Array<{ block_id: string; one_json: string | null; full_json: string }>;
                 if (obRows.length > 0) {
-                    const obObj: Record<string, unknown> = {};
+                    const obObj = { ...(stateDomains.orphanBlocks as Record<string, unknown>) };
                     for (const row of obRows) {
                         obObj[row.block_id] = {
-                            ...(row.one_json ? { one: parseJsonSafe(row.one_json) ?? row.one_json } : {}),
-                            full: parseJsonSafe(row.full_json) ?? row.full_json,
+                            one: row.one_json === null ? null : blockView(row.one_json),
+                            full: blockView(row.full_json),
                         };
                     }
                     stateDomains.orphanBlocks = obObj;
@@ -558,24 +633,34 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
             throw new Error(`[migrate-v2] quick_check failed: ${verdict}`);
         }
 
-        // Flush WAL into staging file cleanly before atomic rename
+        // Checkpoint the private file only. The source snapshot must still
+        // match, including commits that only exist in the v1 WAL.
         v2.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         v2.close();
-        legacy.db.close();
-
-        // Optional safety backup of legacy index.db (never modifies original)
+        staging = undefined;
+        src.exec("COMMIT");
         let backupPath: string | null = null;
         if (opts.keepBackup !== false) {
             backupPath = path.join(opts.targetDir, "index.db.pre-v2.bak");
-            copyFileSync(opts.legacyIndexPath, backupPath);
+            if (existsSync(backupPath)) backupPath += "." + randomUUID();
+            src.prepare("VACUUM INTO ?").run(backupPath);
         }
-
-        // Remove stale WAL/SHM next to target finalPath before atomic swap
-        for (const suffix of ["-wal", "-shm"]) {
-            try { rmSync(`${finalPath}${suffix}`, { force: true }); } catch { /* ignore */ }
-            try { rmSync(`${stagingPath}${suffix}`, { force: true }); } catch { /* ignore */ }
+        // For an in-place cutover reserve the writer slot through publication.
+        // Keep the version probe on the original read-only connection. The
+        // reservation performs no writes and its close rolls it back.
+        const inPlace = path.resolve(opts.targetDir) === path.dirname(path.resolve(opts.legacyIndexPath));
+        const reservation = inPlace ? openSqliteDatabase(opts.legacyIndexPath, opts.engine).db : undefined;
+        try {
+            reservation?.exec("BEGIN IMMEDIATE");
+            requireOfflineSource(opts.legacyIndexPath);
+            if (version() !== initialVersion) throw new Error("[migrate-v2] source changed during migration");
+            assertDestinationAbsent(finalPath);
+            // Atomic no-replace publication, including a concurrent creator.
+            linkSync(stagingPath, finalPath);
+        } finally {
+            reservation?.close();
         }
-        renameSync(stagingPath, finalPath);
+        legacy.db.close();
 
         return {
             ok: true,
@@ -596,11 +681,12 @@ export function migrateV1ToV2(opts: MigrateV1ToV2Options): MigrationReport {
             durationMs: Date.now() - t0,
         };
     } catch (err) {
-        try { v2.close(); } catch { /* ignore */ }
+        try { staging?.close(); } catch { /* ignore */ }
         try { legacy.db.close(); } catch { /* ignore */ }
-        for (const suffix of ["", "-wal", "-shm"]) {
+        throw err;
+    } finally {
+        for (const suffix of ["", "-wal", "-shm", "-journal"]) {
             try { rmSync(`${stagingPath}${suffix}`, { force: true }); } catch { /* ignore */ }
         }
-        throw err;
     }
 }

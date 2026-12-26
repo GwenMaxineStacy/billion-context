@@ -29,6 +29,7 @@ billion-context/
 │   │   ├── observability.ts      #   Body dumps (dumps/req-*.json, raw/*), unrecognized-path stats
 │   │   ├── preflight-admission.ts #   Pure preflight admission and abort-backoff state machine
 │   │   ├── preflight-orchestrator.ts #   Preflight compression hold/run orchestration decoupled from server.ts
+│   │   ├── folded-images.ts      #   Release durable folded Responses images while preserving exact overflow replay
 │   │   ├── prepare-anthropic.ts  #   Anthropic request preparation (fold → rebuild → system/nudge injection) (#1440)
 │   │   ├── prepare-google.ts     #   Gemini request preparation incl. :countTokens twin (#1440)
 │   │   ├── prepare-helpers.ts    #   Shared per-wire prepare/compress/policy helpers extracted from server.ts
@@ -111,8 +112,10 @@ billion-context/
 │   ├── output-steering.ts        # Output-side compression: verbosity steering / effort routing (#1093)
 │   ├── image-tokens.ts           # Image token cost estimation (pixels/bytes modes, #767)
 │   ├── image-note.ts             # Image-block placeholder → rich note rendering
+│   ├── image-dehydrate.ts        # Roll older seen images into local recovery pointers while preserving the unseen tail
 │   ├── image-rescale.ts          # Deterministic egress image rescale (outbound copy only, restore receipt) (#3400)
 │   ├── image-restore.ts          # Recovery channel for folded images by mNNNNN ref, file-first (#1995)
+│   ├── route-snapshot.ts         # Kimi and ZCode managed writes and user edit detection
 │   ├── absorb.ts                 # absorb tool (kernel ACP_TOOL_NAMES extension)
 │   ├── compress-loop-anthropic.ts # Non-stream Anthropic proxy-tool loop (#5957)
 │   ├── compress-loop-responses.ts # Compress loop for Responses API format
@@ -248,6 +251,7 @@ billion-context/
 │   ├── loop/                     # Unified compress loop (wire-independent core)
 │   │   ├── index.ts              #   Stream-failure presentation options (#1455)
 │   │   ├── core.ts               #   Protocol-neutral event model + tool adjudication
+│   │   ├── round-outcome.ts      #   Shared outcome checks before streaming and JSON tool execution
 │   │   ├── adapter-anthropic.ts  #   Anthropic wire adapter
 │   │   ├── adapter-commandcode.ts #   commandcode wire adapter: envelope unwrap/re-wrap over the OpenAI-family loop (#1295)
 │   │   ├── adapter-openai.ts     #   OpenAI chat adapter
@@ -428,6 +432,7 @@ When navigating this codebase, these are the load-bearing entry points:
 
 - **Request pipeline** — `src/server.ts` is the single HTTP entry; everything flows through `createServer()` → route matching → `forward()`. The file is large by design (one pipeline, many wire shapes).
 - **Loop core** — `src/loop/core.ts` owns the protocol-neutral event model and all tool-call adjudication. Wire adapters (`adapter-*.ts`) translate between wire events and the core's event vocabulary.
+- **Round completion** — `src/loop/round-outcome.ts` classifies failed and incomplete rounds before either streaming or JSON handling may run tools.
 - **Knobs** — every behavior knob resolves through `src/knobs.ts` (env > config file > default, #2030). Never add a new `process.env` read in a leaf module — see AGENTS.md "Environment Variable Discipline".
 - **Update path** — `src/update.ts` is deliberately self-contained and conservative; it installs via tarball extraction (not `npm install`) to avoid lifecycle-script surprises on user machines. It is load-bearing infrastructure: changes require a no-op validation release first (§5).
 - **Agent plugins** — `src/agent/*.ts` are thin host-specific adapters; shared logic lives in `src/agent/shared.ts`. Each host has a `-native.ts` bootstrap gate variant.

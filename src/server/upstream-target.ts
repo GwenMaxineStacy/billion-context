@@ -385,6 +385,21 @@ export function measuredBreakdownClause(b: RawBodyBreakdown): string {
     return `messages ~${b.messages.toLocaleString("en-US")} · tools[] ~${b.tools.toLocaleString("en-US")} · system ~${b.system.toLocaleString("en-US")} · other ~${b.other.toLocaleString("en-US")}`;
 }
 
+/** The opt-in COUNT limit measures protocol items, never split cores.
+ *  Unknown wire shapes have no proven count and cannot justify a refusal.
+ *  Prepared.parsedBody is reusable only for the bytes it serialized. */
+export function outboundMessageCount(prepared: Pick<Prepared, "protocol" | "body" | "parsedBody">, wire = prepared.body): number | undefined {
+    let value: unknown = wire === prepared.body ? prepared.parsedBody : undefined;
+    if (value === undefined) {
+        try { value = parseJsonBodySafe(wire); } catch { return undefined; }
+    }
+    if (!value || typeof value !== "object") return undefined;
+    const key = prepared.protocol === "responses" ? "input" : prepared.protocol === "google" ? "contents" : "messages";
+    const items = (value as Record<string, unknown>)[key];
+    if (Array.isArray(items)) return items.length;
+    return key === "input" && typeof items === "string" ? 1 : undefined;
+}
+
 export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown }): MeasuredOutbound | undefined {
     let parsed: unknown = prepared.parsedBody;
     if (parsed === undefined) {

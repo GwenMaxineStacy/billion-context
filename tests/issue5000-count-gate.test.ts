@@ -39,7 +39,7 @@ import { rmrf } from "./tmp-rm.ts";
 const WINDOW = 20_000;
 const COUNT_LIMIT = 500;
 
-type Call = { bytes: number };
+type Call = { bytes: number; wireMessages?: number };
 
 function chatSse(text: string): string {
     const chunk = (delta: Record<string, unknown>, finish: string | null, extra?: Record<string, unknown>): string =>
@@ -68,7 +68,8 @@ function makeUpstream(): { server: http.Server; calls: Call[] } {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
-            calls.push({ bytes: Buffer.concat(chunks).length });
+            const bytes = Buffer.concat(chunks);
+            calls.push({ bytes: bytes.length, wireMessages: JSON.parse(bytes.toString("utf8")).messages?.length });
             res.writeHead(200, { "content-type": "text/event-stream" });
             res.end(chatSse("forwarded answer"));
         });
@@ -140,6 +141,31 @@ const post = (ctx: Ctx, messages: Array<{ role: string; content: string }>, with
         body: JSON.stringify({ ...(withModel ? { model: "gpt-test" } : {}), stream: true, messages }),
     });
 
+for (const protocol of ["responses", "anthropic"] as const) {
+    test("count gate sees one wire message despite 501 split content parts on " + protocol, async () => {
+        const restore = armCountLimit();
+        const { ctx, calls, close } = await setup();
+        try {
+            const responses = protocol === "responses";
+            const messages = [{
+                role: "user",
+                content: Array.from({ length: COUNT_LIMIT + 1 }, (_, i) => ({ type: responses ? "input_text" : "text", text: "item " + i })),
+            }];
+            const response = await fetch(ctx.url.replace("chat/completions", responses ? "responses" : "messages"), {
+                method: "POST",
+                headers: { ...ctx.headers, "x-acp-session": "split-count-" + protocol },
+                body: JSON.stringify({ model: "gpt-test", stream: false, ...(responses ? { input: messages } : { messages, max_tokens: 800 }) }),
+            });
+            const text = await response.text();
+            assert.equal(response.status, 200, text.slice(0, 500));
+            assert.equal(calls.length, 1);
+        } finally {
+            restore();
+            close();
+        }
+    });
+}
+
 test(`e2e #5000: a TOKEN-FIT body over the upstream's count limit is answered 413 with the COUNT dimension — zero upstream calls (BILI_MAX_MESSAGES=${COUNT_LIMIT})`, async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bili-5000a-"));
     const disarm = armCountLimit();
@@ -157,7 +183,7 @@ test(`e2e #5000: a TOKEN-FIT body over the upstream's count limit is answered 41
         assert.equal(r.status, 413, `over-count body must fail fast (got ${r.status}): ${body.slice(0, 300)}`);
         assert.equal(parsed.error?.code, "preflight_compress_failed", "the preflight fail-fast house shape");
         assert.equal(parsed.error?.retryable, false, "retrying re-sends the same 600-message history (#2847 semantics)");
-        assert.match(parsed.error?.message ?? "", /message count 600 exceeds the upstream wire limit 500/, "the COUNT math is in the operator-facing message");
+        assert.match(parsed.error?.message ?? "", /message count 601 exceeds the upstream wire limit 500/, "600 original messages plus one injected system message on the wire");
         assert.match(parsed.error?.message ?? "", /COUNT dimension/, "the dimension names itself — it is not a byte/token judgment");
         assert.match(parsed.error?.message ?? "", /restart the session or rewind/, "the actionable remedy is present (folding cannot close the gap in one preflight)");
         // THE behavior under test: the doomed payload NEVER reaches the upstream
@@ -181,7 +207,7 @@ test("e2e #5000: the SAME over-count body without a model (preflight's !model ea
 
         assert.equal(r.status, 413, `no-model over-count body must fail fast (got ${r.status}): ${body.slice(0, 300)}`);
         assert.equal(parsed.error?.retryable, false, "non-retryable — retrying re-sends the same history");
-        assert.match(parsed.error?.message ?? "", /message count 600 exceeds the upstream wire limit 500/, "the COUNT math is present");
+        assert.match(parsed.error?.message ?? "", /message count 601 exceeds the upstream wire limit 500/, "the wire count includes the injected system message");
         assert.equal(calls.length, 0, `upstream must see zero calls (got ${JSON.stringify(calls)})`);
     } finally {
         disarm();
@@ -199,6 +225,7 @@ test("e2e #5000 control: under-count bodies forward unchanged when the gate is a
         const ub = await under.text();
         assert.equal(under.status, 200, `400 messages < the 500 limit must forward (got ${under.status}): ${ub.slice(0, 300)}`);
         assert.equal(calls.length, 1, "the under-count body reached the upstream");
+        assert.equal(calls[0]!.wireMessages, 401, "400 inbound messages produce 401 wire messages");
     } finally {
         disarm();
         await close();

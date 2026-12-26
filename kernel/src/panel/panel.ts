@@ -86,11 +86,15 @@ export function buildStatusPanel(input: StatusPanelInput): string {
   const externalBlockIds = input.externalBlockIds;
   const bd = nudge?.contextBreakdown;
   const limit = modelContextLimit;
-  const classified = bd
-    ? bd.system + bd.tool + bd.summaries + bd.code + bd.text
-    : 0;
-  const systemPromptTokens = input.systemPromptTokens;
-  const sentTotal = classified + systemPromptTokens;
+  const categories = [
+    { label: "Tool", value: bd?.tool ?? 0 },
+    { label: "SysPrompt", value: input.systemPromptTokens },
+    { label: "Text", value: bd?.text ?? 0 },
+    { label: "Code", value: bd?.code ?? 0 },
+    { label: "Summaries", value: bd?.summaries ?? 0 },
+    { label: "System", value: bd?.system ?? 0 },
+  ];
+  const sentTotal = categories.reduce((sum, cat) => sum + cat.value, 0);
   // Same-scale derivation only: both sides use the core's countTokens
   // estimate (kernel default = CJK-aware defaultCountTokens). The host
   // footer's tokenCount (provider-anchored, session-tree) is displayed as
@@ -133,14 +137,6 @@ export function buildStatusPanel(input: StatusPanelInput): string {
     }
     lines.push("");
     lines.push("Token Breakdown (sent view):");
-
-    const categories: Array<{ label: string; value: number }> = [
-      { label: "Tool", value: bd.tool },
-      { label: "SysPrompt", value: systemPromptTokens },
-      { label: "Text", value: bd.text },
-      { label: "Code", value: bd.code },
-      { label: "Summaries", value: bd.summaries },
-    ];
 
     for (const cat of categories) {
       if (cat.value <= 0) continue;

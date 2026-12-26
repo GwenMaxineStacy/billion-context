@@ -23,6 +23,7 @@
  * per-row plane to read).
  */
 import { matchAppendWindow, matchWindow, windowOf } from "./identity.ts";
+import { validateMsgIds } from "../msgid-pin.js";
 import { snapL1Lookup, snapL1WindowRead, snapL1WindowUpsert } from "../storage/snap.ts";
 import type { DbLike } from "../storage/snap.ts";
 import type { WorldDecision } from "./types.ts";
@@ -282,24 +283,21 @@ export function stage0Decide(input: Stage0Input): Stage0Result {
 }
 
 /** The R3 identity check for a cohort host that DECLARED the dual-channel:
- *  the per-element msgid list must cover EVERY element of the body. A short
- *  (or empty, when the body is non-empty) collection is the identity gate
- *  fault → the caller throws FoundationRejectError (400, zero side effects)
- *  and records the fault on the tracker.
+ *  the caller classifies the form first. A complete collection must cover
+ *  its declared width and pass entry validation, even for unsplit messages.
  *
  *  @param declared    the host profile declares per-element msgids (cohort).
  *  @param elementCount  the body element count (the msgs to be parsed).
- *  @param msgids      the collected per-element msgids (null/undefined =
- *                     the host sent none).
+ *  @param msgids      collected ids or their existing validation result.
  *  @returns true when the turn may proceed (non-cohort, or full collection).
  */
 export function checkR3Identity(
     declared: boolean,
     elementCount: number,
-    msgids: string[] | null | undefined,
+    msgids: string[] | ReturnType<typeof validateMsgIds> | null | undefined,
 ): boolean {
     if (!declared) return true; // non-cohort: sticky order>hash degrade
     if (elementCount === 0) return true;
-    if (!msgids || msgids.length !== elementCount) return false;
-    return true;
+    const result = Array.isArray(msgids) ? validateMsgIds(msgids, elementCount) : msgids;
+    return result?.ok === true && result.ids.length === elementCount;
 }

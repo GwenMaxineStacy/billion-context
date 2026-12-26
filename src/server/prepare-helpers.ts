@@ -37,8 +37,7 @@ import {
 import { recordConflict } from "../conflict-watch.js";
 import { estimateCoreMessagesUpper } from "../core-estimate.js";
 import {
-    countVisualImagesInParsedBody,
-    countVisualImagesInRawBody,
+    imageTokenBreakdown,
     imageTokensInParsedBody,
     imageTokensInRawBody,
     resolveImageBilling,
@@ -74,6 +73,7 @@ import { droppedOpenaiParts } from "../wire-drop-warn.js";
 import type { ZedEnvelopeMeta } from "../zed-wire.js";
 import { launcherMaxOutput } from "./context-window.js";
 import type { SeparatorManifest } from "./responses-ordering.js";
+import type { UsageAttribution } from "../cache-ledger.js";
 
 export type Prepared = {
     body: string | Buffer;
@@ -101,6 +101,7 @@ export type Prepared = {
     anthropicClientCacheControls?: Map<string, unknown>;
     openaiSystemText?: string;
     model?: string;
+    usageAttribution?: UsageAttribution;
     google?: { system?: string; model?: string };
     systemNotes?: string[];
     attachedRetrievals?: PendingRetrieval[];
@@ -189,18 +190,9 @@ export function imageReserveFor(
 ): number {
     const billing = imageBillingFor(opts, upstreamUrl);
     const cap = imageTokenCapFor(opts, upstreamUrl);
+    const { visualTokens, nonVisualTokens, visualCount } = imageTokenBreakdown(protocol, body, billing, cap);
+    if (visualTokens <= 0) return nonVisualTokens;
     const raw = typeof body === "string" || Buffer.isBuffer(body);
-    const prior = raw
-        ? imageTokensInRawBody(protocol, body as string | Buffer, billing, cap)
-        : imageTokensInParsedBody(protocol, body, billing, cap);
-    if (prior <= 0) return prior;
-    // Align consume side with training (`countVisualImagesIn*Body`): opaque
-    // non-image parts (redacted_thinking, files, custom JSON) must never be
-    // multiplied by the visual per-image EMA.
-    const nImages = raw
-        ? countVisualImagesInRawBody(protocol, body as string | Buffer)
-        : countVisualImagesInParsedBody(protocol, body);
-    if (nImages <= 0) return prior;
     const bodyModel = !raw && body && typeof body === "object" && typeof (body as { model?: unknown }).model === "string"
         ? (body as { model: string }).model
         : undefined;
@@ -208,7 +200,8 @@ export function imageReserveFor(
         (typeof model === "string" && model.length > 0 ? model : undefined)
         ?? (bodyModel && bodyModel.length > 0 ? bodyModel : undefined)
         ?? (typeof session.metadata?.lastModel === "string" && session.metadata.lastModel.length > 0 ? session.metadata.lastModel : undefined);
-    return learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap, prior, effectiveModel) ?? prior;
+    const learned = learnedImageReserve(session, upstreamHost(upstreamUrl), visualCount, `${billing}:${cap}`, cap, visualTokens, effectiveModel);
+    return nonVisualTokens + (learned ?? visualTokens);
 }
 
 class BoundedWarnSet extends Set<string> {

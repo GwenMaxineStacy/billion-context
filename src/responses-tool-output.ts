@@ -9,6 +9,18 @@ type PartBoundMessage = CoreMessage & {
     [responsesPartBinding]?: { source: ResponseInputItem; part: ResponseContentPart; sourceId: string };
 };
 
+/** Carrier ownership belongs to a live projection. Every sibling, including
+ *  a caption left on its own after folding, points at the whole input item.
+ *  Never sever that link in place: the active projection still patches the
+ *  exact original item when all of its parts survive. */
+export function detachResponsesCarrier(message: CoreMessage): CoreMessage {
+    const bound = message as PartBoundMessage;
+    if (!bound[responsesPartBinding]) return message;
+    const copy = { ...bound };
+    delete copy[responsesPartBinding];
+    return copy;
+}
+
 export function responsesToolImageParts(item: unknown): ResponseContentPart[] | undefined {
     if (typeof item !== "object" || item === null) return undefined;
     const raw = item as Record<string, unknown>;

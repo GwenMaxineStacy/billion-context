@@ -1,3 +1,4 @@
+import { hasGoogleSignature } from "./wire/bili-message.js";
 import { BLOCKED_REF } from "./refs.js";
 import { RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { resolveAbsorbConfig } from "./absorb.js";
@@ -96,6 +97,11 @@ export function applyViewLatch(io: NodeIO, ctx?: PipelineContext): NodeIO {
       continue;
     }
     const transformed = post.get(m.id);
+    // A stale transformation must never replace a signed payload (#1960).
+    if (hasGoogleSignature(m)) {
+      if (transformed) out.push(m);
+      continue;
+    }
     const prevEntry = prev?.[ref];
     if (prevEntry) {
       // REPLAY the latched bytes — a transform's fresh output for an
