@@ -490,6 +490,7 @@ export function stampEgressRids(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
+    state?: { blocks?: readonly { active?: boolean; effectiveMessageIds?: readonly string[] }[] },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
     let view: EgressViewRow[];
@@ -541,6 +542,13 @@ export function stampEgressRids(
             if (match !== -1) p = match;
         }
     }
+    const coveredIds = new Set<string>();
+    if (state?.blocks) {
+        for (const b of state.blocks) {
+            if (!b.active || !b.effectiveMessageIds) continue;
+            for (const mid of b.effectiveMessageIds) coveredIds.add(mid);
+        }
+    }
     let touched = false;
     const out = new Array<BiliMessage>(msgs.length);
     for (let i = 0; i < msgs.length; i++) {
@@ -575,6 +583,12 @@ export function stampEgressRids(
                 out[i] = { ...m, ledgerSeq: n };
                 continue;
             }
+            out[i] = m;
+        } else if (coveredIds.has(m.id)) {
+            // Already covered by an active block: core.processTurn will prune
+            // this raw message before diffEgressView runs, so it must NOT
+            // consume ++nextRid (which would jump post-fold tail rids by +K
+            // and break chronological ledgerSeq monotonicity).
             out[i] = m;
         } else {
             // Unmatched new row: allocate the exact next rid `diffEgressView`

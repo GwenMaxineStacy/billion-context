@@ -673,6 +673,8 @@ export class UnifiedStore {
      *  cannot delete a file a live handle pins, #2771/#4347). Static path
      *  equality at open — no peer probing, no race. */
     readonly sharedTopology: boolean;
+    private readonly walJournalSizeLimitBytes: number;
+    private walTruncateBackoffUntil = 0;
     /** #4609: a check that RAN IN THIS LIFETIME (sync scan or background
      * verdict) said the file set is sound — a clean close then refreshes the
      * verdict cache onto the post-checkpoint stats so the next boot skips
@@ -696,13 +698,14 @@ export class UnifiedStore {
     private releaseDecrement: ReturnType<SqliteDatabase["prepare"]> | null = null;
     private releaseDelete: ReturnType<SqliteDatabase["prepare"]> | null = null;
 
-    private constructor(db: SqliteDatabase, engine: SqliteEngineName, engineSource: SqliteEngineSource, lockPath: string | null, foreignLockHolder: { pid: number } | null, dbPath: string) {
+    private constructor(db: SqliteDatabase, engine: SqliteEngineName, engineSource: SqliteEngineSource, lockPath: string | null, foreignLockHolder: { pid: number } | null, dbPath: string, walJournalSizeLimitBytes: number) {
         this.db = db;
         this.engine = engine;
         this.engineSource = engineSource;
         this.lockPath = lockPath;
         this.foreignLockHolder = foreignLockHolder;
         this.dbPath = dbPath;
+        this.walJournalSizeLimitBytes = walJournalSizeLimitBytes;
         // #8167: the shared-topology class is a static fact about the PATH
         // (is this the dir every peer's sessionsDir() resolves to?), never a
         // probe for live peers — see the field comment above.
@@ -1005,7 +1008,8 @@ export class UnifiedStore {
             if (detail !== null) throw new StorageIntegrityError(path, detail.slice(0, 400));
             throw err;
         }
-        const store = new UnifiedStore(db, used, source, lockPath, foreignLockHolder, path);
+        const walLimit = opts?.walJournalSizeLimitBytes ?? WAL_JOURNAL_SIZE_LIMIT;
+        const store = new UnifiedStore(db, used, source, lockPath, foreignLockHolder, path, walLimit);
         if (foreignLockHolder !== null) store.noteForeignWriterSeen(foreignLockHolder.pid);
         if (bootVerdictFresh) store.noteIntegrityOk();
         // #3250: converge the frames an unclean exit left behind (SIGKILL /
@@ -1087,7 +1091,7 @@ export class UnifiedStore {
         const { db, engine, source } = openSqliteDatabase(this.dbPath, this.engine, { readOnly: true });
         try {
             db.exec("PRAGMA query_only = ON; BEGIN DEFERRED");
-            const reader = new UnifiedStore(db, engine, source, null, null, this.dbPath);
+            const reader = new UnifiedStore(db, engine, source, null, null, this.dbPath, this.walJournalSizeLimitBytes);
             return await read(reader);
         } finally {
             db.close(); // read-only close: rolls back the transaction; cannot delete shared state (#8167)
@@ -3577,24 +3581,46 @@ export class UnifiedStore {
                 ms >= 100 || row.busy > 0 ? "info" : "debug",
                 `[storage] periodic WAL checkpoint at ingest ${tickIngest}: busy=${row.busy} log=${row.log} checkpointed=${row.checkpointed} took=${ms}ms`,
             );
-            // When every WAL frame has already been checkpointed (busy=0 and
-            // log==checkpointed) and no foreign bili process is sharing this
-            // DB (#8167/#7156), reclaim oversized (>64 MiB) sparse WAL files
-            // left behind by a large burst transaction so disk/stat overhead
-            // does not stay pinned at 250+ MiB forever.
-            if (row.busy === 0 && row.log === row.checkpointed && this.activeForeignWriter() === null) {
+            // Reclaim oversized (>64 MiB) sparse WAL files ONLY on private
+            // (non-sharedTopology) stores or when an explicit positive journal
+            // size limit is configured (#7674/#8167/#7156 forbid live TRUNCATE
+            // on the machine-global shared index.db under default unlimited
+            // WAL). Temporarily drop busy_timeout to 0 so TRUNCATE never stalls
+            // the Node event loop waiting on a concurrent reader, inspect the
+            // returned busy flag, and back off 60s when busy > 0.
+            if (
+                (!this.sharedTopology || this.walJournalSizeLimitBytes > 0) &&
+                row.busy === 0 &&
+                row.log === row.checkpointed &&
+                this.activeForeignWriter() === null &&
+                Date.now() >= this.walTruncateBackoffUntil
+            ) {
                 let walBytes = 0;
                 try {
                     walBytes = statSync(`${this.dbPath}-wal`).size;
                 } catch { /* absent */ }
                 if (walBytes > 64 * 1024 * 1024) {
                     const t1 = performance.now();
-                    this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+                    let tRow: { busy: number; log: number; checkpointed: number } | undefined;
+                    try {
+                        this.db.exec("PRAGMA busy_timeout = 0");
+                        tRow = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number; log: number; checkpointed: number } | undefined;
+                    } finally {
+                        try { this.db.exec("PRAGMA busy_timeout = 5000"); } catch { /* ignore */ }
+                    }
                     const truncMs = Math.round(performance.now() - t1);
-                    loggerLog(
-                        "info",
-                        `[storage] truncated idle oversize WAL (${formatDbSize(walBytes)} -> 0 B) at ingest ${tickIngest} took=${truncMs}ms`,
-                    );
+                    if (tRow && tRow.busy === 0) {
+                        loggerLog(
+                            "info",
+                            `[storage] truncated idle oversize WAL (${formatDbSize(walBytes)} -> 0 B) at ingest ${tickIngest} took=${truncMs}ms`,
+                        );
+                    } else {
+                        this.walTruncateBackoffUntil = Date.now() + 60_000;
+                        loggerLog(
+                            "debug",
+                            `[storage] skipped idle oversize WAL truncate at ingest ${tickIngest} (busy=${tRow?.busy ?? "?"}) took=${truncMs}ms; backing off 60s`,
+                        );
+                    }
                 }
             }
         } catch (err) {

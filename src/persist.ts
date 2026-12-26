@@ -645,11 +645,10 @@ export class SessionStore {
      *  metadata proxy — checking isDroppedMetadata must not flip frozen → false
      *  and let the idle spill thin the frozen session into self-invalidation. */
     private readonly egressFrozenIds = new Set<string>();
-    /** Reference to the latest raw `session.lastMessages` array already
-     *  ingested into the unified SQLite store, so pure-SQLite sessions can
-     *  release multi-GB inline media sidecars without waiting for debounced
-     *  metadata/stats saves. */
-    private readonly ingestedRawTailRef = new Map<string, CoreMessage[]>();
+    /** Weak identity set of `session.lastMessages` arrays already ingested into
+     *  the unified SQLite store, so idle-spill can fold resident tails without
+     *  pinning multi-GB raw arrays on the V8 heap across turns. */
+    private readonly ingestedRawTailRef = new WeakSet<CoreMessage[]>();
     private readonly debounceMs: number;
 
     constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow; v2?: boolean }) {
@@ -3510,7 +3509,7 @@ export class SessionStore {
                 // The raw rows stay interned from the saves that saw them;
                 // folded saves present the envelope render (no override),
                 // which the delta path already routes to the full ingest.
-                const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
+                const tail = session.lastMessagesFolded !== true && session.lastMessagesMediaSpilled !== true ? session.lastMessages : undefined;
                 if (!this.egressProjectionFrozen(session)) {
                     const liveCcr = this.shadowLiveCcr(session);
                     this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
@@ -3523,7 +3522,7 @@ export class SessionStore {
                             preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
                         });
                     if (tail && tail.length > 0 && this.shadow) {
-                        this.ingestedRawTailRef.set(session.id, tail);
+                        this.ingestedRawTailRef.add(tail);
                     }
                 }
                 this.noteOwnCommit(session.id, record);
@@ -3714,10 +3713,10 @@ export class SessionStore {
         return store !== undefined && isDroppedContentStore(store) && session.contentStoreDirty !== true;
     }
 
-    /** Local saves with no raw tail in hand (resident tail folded or absent)
-     *  must not overwrite the unfolded raw tail already stored in the index. */
+    /** Local saves with no raw tail in hand (resident tail folded, media-spilled,
+     *  or absent) must not overwrite the unfolded raw tail already stored in the index. */
     private shadowPreserveStoredRawTail(session: Session): boolean {
-        return session.lastMessagesFolded === true || session.lastMessages === undefined || session.lastMessages.length === 0;
+        return session.lastMessagesFolded === true || session.lastMessagesMediaSpilled === true || session.lastMessages === undefined || session.lastMessages.length === 0;
     }
 
     /** #4804 anchored WS delta persistence: appends ONLY the newly arrived
@@ -3804,7 +3803,7 @@ export class SessionStore {
             }
             const payload = session.decompositionLog;
             if (payload !== undefined) session.decompositionLog = undefined;
-            const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
+            const tail = session.lastMessagesFolded !== true && session.lastMessagesMediaSpilled !== true ? session.lastMessages : undefined;
             const liveCcr = this.shadowLiveCcr(session);
             this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                 tail && tail.length > 0
@@ -3816,21 +3815,25 @@ export class SessionStore {
                     preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
                 });
             if (tail && tail.length > 0) {
-                this.ingestedRawTailRef.set(session.id, tail);
                 // Pure-SQLite mode: raw messages + CAS media blobs are durable
-                // in index.db now. Release multi-MB inline media sidecars from
-                // `session.lastMessages` immediately so 500–1,000 image turns
-                // do not pin gigabytes of duplicate base64 across a long stream.
+                // in index.db now. Strip >4 KiB inline media sidecars in place
+                // while keeping the unpruned message sequence (leaving
+                // lastMessagesFolded=false) so mid-turn saves, #6947 handoffReply,
+                // and #6780 durabilitySkip stay intact without pinning GBs of
+                // base64 on the V8 heap.
                 if (
                     this.writerOffActive() &&
                     this.shadow.readsUnified &&
                     !this.shadow.stats.disabled &&
                     hasLargeMediaSidecars(tail)
                 ) {
-                    const folded = boundedFoldedSnapshot(session);
-                    session.lastMessages = folded ? stripResidentMediaSidecars(folded) : folded;
-                    session.lastMessagesFolded = true;
+                    const stripped = stripResidentMediaSidecars(tail);
+                    session.lastMessages = stripped;
+                    session.lastMessagesMediaSpilled = true;
+                    this.ingestedRawTailRef.add(stripped);
                     invalidateSessionWeight(session);
+                } else {
+                    this.ingestedRawTailRef.add(tail);
                 }
             }
             this.noteOwnCommit(session.id, record);
@@ -4227,8 +4230,8 @@ export class SessionStore {
             if (this.enabled && this.shadow?.readsUnified === true && !this.shadow.stats.disabled) {
                 const existing = session.blockContents;
                 if (existing instanceof LazyBlockContents) {
-                    existing.drop();
-                } else if (existing.size > 0) {
+                    if (!existing.isDropped && this.allBlockContentsLanded(session)) existing.drop();
+                } else if (existing.size > 0 && this.allBlockContentsLanded(session)) {
                     const meta = session.meta ?? undefined;
                     const lazy = new LazyBlockContents(session.id, meta, (id, m) => {
                         return this.loadResidentFields(id, m ?? {}, { blockContents: true })?.blockContents ?? null;
@@ -4270,7 +4273,7 @@ export class SessionStore {
                 session.lastMessages &&
                 session.lastMessages.length > 0 &&
                 session.lastMessagesFolded !== true &&
-                this.ingestedRawTailRef.get(session.id) === session.lastMessages
+                this.ingestedRawTailRef.has(session.lastMessages)
             ) {
                 this.foldResidentTail(session);
                 invalidateSessionWeight(session);
@@ -4457,6 +4460,7 @@ export class SessionStore {
         const folded = boundedFoldedSnapshot(session);
         session.lastMessages = folded ? stripResidentMediaSidecars(folded) : folded;
         session.lastMessagesFolded = true;
+        session.lastMessagesMediaSpilled = false;
     }
 
     /** #5506: the EXACT metadata shape buildRecord persists ({...live,
@@ -4641,7 +4645,6 @@ export class SessionStore {
         this.writerOffPending.delete(id);
         this.durabilityArms.delete(id);
         this.egressFrozenIds.delete(id);
-        this.ingestedRawTailRef.delete(id);
         this.ownCommit.delete(id);
         this.staleWarnAt.delete(id);
         this.frozenNoticeAt.delete(id);
@@ -4652,6 +4655,28 @@ export class SessionStore {
         this.preoomPending.delete(id);
         this.deferredPostSnapshot.delete(id);
         this.droppedResidentSessions.delete(id);
+    }
+
+    /** True only when every resident blockContent entry for `session` is
+     *  already persisted in the unified SQLite store (blocks / egress_block_state),
+     *  preventing egress-frozen idle spills from dropping freshly compressed
+     *  originals before the next turn records them. */
+    private allBlockContentsLanded(session: Session): boolean {
+        if (!this.shadow || this.shadow.stats.disabled) return false;
+        const live = session.blockContents;
+        if (live.size === 0) return true;
+        try {
+            const persisted = this.shadow.readResidentFieldsFor(session.id, { blockContents: true })?.blockContents;
+            if (!persisted || persisted.size < live.size) return false;
+            for (const [bid, content] of live.entries()) {
+                const stored = persisted.get(bid);
+                if (!stored) return false;
+                if ((content.full?.count ?? 0) > 0 && (stored.full?.count ?? 0) === 0) return false;
+            }
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     /** Active session IDs currently persisted in the unified SQLite index

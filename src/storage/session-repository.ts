@@ -120,17 +120,24 @@ export class SessionRepository {
 
     /** Atomically persist a full `Session` snapshot in one SQLite transaction. */
     saveSession(session: Session, now = Date.now()): { opSeq: number } {
-        const msgs = Array.isArray(session.lastMessages) ? session.lastMessages : [];
-        const upsertMessages = msgs.map((m, idx) => ({
-            rid: idx,
-            pos: (idx + 1) * 1024,
-            msgid: m.id,
-            role: m.role,
-            contentType: m.contentType ?? "text",
-            tokens: Math.ceil((m.text?.length ?? 0) / 4),
-            body: JSON.stringify(m),
-            createdAt: typeof m.ts === "number" ? m.ts : now,
-        }));
+        const preserveRawMessages =
+            session.lastMessagesFolded === true ||
+            session.lastMessagesMediaSpilled === true ||
+            !Array.isArray(session.lastMessages) ||
+            session.lastMessages.length === 0;
+        const msgs = !preserveRawMessages && Array.isArray(session.lastMessages) ? session.lastMessages : [];
+        const upsertMessages = preserveRawMessages
+            ? undefined
+            : msgs.map((m, idx) => ({
+                  rid: idx,
+                  pos: (idx + 1) * 1024,
+                  msgid: m.id,
+                  role: m.role,
+                  contentType: m.contentType ?? "text",
+                  tokens: Math.ceil((m.text?.length ?? 0) / 4),
+                  body: JSON.stringify(m),
+                  createdAt: typeof m.ts === "number" ? m.ts : now,
+              }));
 
         const upsertBlocks = session.state.blocks.map((b, idx) => {
             const content = session.blockContents.get(b.blockId);
@@ -229,8 +236,7 @@ export class SessionRepository {
             },
             now,
             opKind: "save",
-            upsertMessages,
-            retireAfterRid: msgs.length,
+            ...(upsertMessages !== undefined ? { upsertMessages, retireAfterRid: msgs.length } : {}),
             upsertBlocks,
             replaceBlocks: true,
             upsertCcr,

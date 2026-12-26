@@ -2008,22 +2008,26 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                         anchorsDirty = true;
                     }
                 }
-                if (Object.keys(anchors).length > MAX_ANCHORS) {
+                const anchorKeys = Object.keys(anchors);
+                let totalAnchors = anchorKeys.length;
+                if (totalAnchors > MAX_ANCHORS) {
                     // Evict uncovered stale anchors first so head-block anchors
                     // survive long 30+ wave sessions past MAX_ORDER messages.
                     const keep = new Set(nextIds);
-                    for (const id of Object.keys(anchors)) {
-                        if (Object.keys(anchors).length <= MAX_ANCHORS) break;
+                    for (const id of anchorKeys) {
+                        if (totalAnchors <= MAX_ANCHORS) break;
                         if (!covered.has(id) && !keep.has(id)) {
                             delete anchors[id];
+                            totalAnchors--;
                             anchorsDirty = true;
                         }
                     }
-                    if (Object.keys(anchors).length > MAX_ANCHORS) {
-                        for (const id of Object.keys(anchors)) {
-                            if (Object.keys(anchors).length <= MAX_ANCHORS) break;
-                            if (!covered.has(id)) {
+                    if (totalAnchors > MAX_ANCHORS) {
+                        for (const id of anchorKeys) {
+                            if (totalAnchors <= MAX_ANCHORS) break;
+                            if (anchors[id] !== undefined && !covered.has(id)) {
                                 delete anchors[id];
+                                totalAnchors--;
                                 anchorsDirty = true;
                             }
                         }

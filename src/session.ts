@@ -759,6 +759,10 @@ export type Session = {
      *  the state ranges). Cleared by snapshotMessages on the next live
      *  request — the client re-sends full raw history, restoring the invariant. */
     lastMessagesFolded?: boolean;
+    /** True when pure-SQLite ingest already persisted the full raw tail and
+     *  stripped >4 KiB inline media sidecars from `lastMessages` mid-turn
+     *  while keeping the unpruned message sequence intact (#6947/#6780). */
+    lastMessagesMediaSpilled?: boolean;
     pluginSnapshot?: CoreMessage[];
     /** #3301: original message decompositions supplied by an external state
      *  converter (e.g. opencode-acp migration) at import time. Transient
@@ -1934,6 +1938,7 @@ export function snapshotMessages(session: Session, messages: CoreMessage[]): voi
         session.lastMessages = messages;
         const wasFolded = session.lastMessagesFolded === true;
         session.lastMessagesFolded = false;
+        session.lastMessagesMediaSpilled = false;
         delete session.metadata.handoffResponse;
         if (wasFolded) getStore().onRawTailRestored(session);
     }

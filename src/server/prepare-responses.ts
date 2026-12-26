@@ -495,7 +495,7 @@ export async function prepareResponses(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, session.state);
         // On anchored WS delta turns, `deltaMsgs` holds ONLY the 2-6 new items,
         // while `renderMsgs` is the full canonical conversation view. Every
         // whole-conversation pass (orphan GC, fold coverage, compaction checks,

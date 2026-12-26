@@ -1695,6 +1695,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // skipSet keys are stable across folds because refs are content-fingerprinted,
     // so a range found unusable is never retried within this invocation.
     const skipSet = new Set<string>();
+    let coalescingDisabled = false;
     // #2638: seed with the session-level memory of spans whose previews returned a
     // structural "no new compressible messages" verdict — without this, every request
     // re-nominates and re-rejects them (the permanent rejection loop). The kernel keeps
@@ -2428,7 +2429,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // serial preflight lane so preflight compresses them in 1-2 calls instead
         // of 19+ sequential calls and avoids creating dozens of tiny fragmented
         // blocks. External-summary lanes already dispatch batches concurrently.
-        const coalesced = !emergencyFold && !deps.externalSummary && skipSet.size === 0
+        const coalesced = !emergencyFold && !deps.externalSummary && !coalescingDisabled
             ? coalescePreflightRanges(ranges, messages, deps.session.state, {
                 zoneBoundaryRefNum: zoneBoundary,
                 ...(limit >= 100_000
@@ -3465,6 +3466,10 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         deps.log("warn", `[preflight] range ${skipKey} got a deterministic empty summary (${unusableDetail}); skipping without halving — a normal stop with zero text is not size-driven (#2832)`);
                         noteSkip(`${skipKey}: deterministic empty summary (${unusableDetail})`);
                         skipSet.add(skipKey);
+                        if (coalesced.mergedCount > 0) {
+                            coalescedRetryUncoalesced = true;
+                            coalescingDisabled = true;
+                        }
                         break;
                     }
                     const floorUnits = baselineKnown ? 2 * MIN_CHUNK_TOKENS : 2 * minChars;
@@ -3476,7 +3481,10 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     deps.log("warn", `[preflight] range ${skipKey} produced no usable summary even at minimum size (${unusableDetail}); skipping it`);
                     noteSkip(`${skipKey}: no usable summary even at minimum size (${unusableDetail})`);
                     skipSet.add(skipKey);
-                    if (coalesced.mergedCount > 0) coalescedRetryUncoalesced = true;
+                    if (coalesced.mergedCount > 0) {
+                        coalescedRetryUncoalesced = true;
+                        coalescingDisabled = true;
+                    }
                     break;
                 }
                 await commitFold(skipKey, startRef, endRef, summary, planned.effectiveMessageIds, outcome?.external || externalFold, targetKey);
