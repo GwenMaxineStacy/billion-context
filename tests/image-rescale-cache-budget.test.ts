@@ -7,7 +7,10 @@ import { applyImageRescalePass, clearRescaleEncodeCache } from "../src/image-res
 
 // Isolate the rescale knob from any host config: the pass must run on the
 // default (enabled) posture, matching the issue3400 suite's isolation.
+// This suite mocks Jimp.read with synthetic 128-byte headers to test cache
+// eviction budgets, so bypass the optional Rust native rescaler when present.
 process.env.BILI_CONFIG_FILE = "/nonexistent/bili-image-rescale-cache-budget.json";
+process.env.BILI_DISABLE_NATIVE_CORE = "1";
 
 // Exercise the production admission/eviction paths with small payloads; the
 // real-codec benchmark uses the unchanged default 64 MiB budget. The encode

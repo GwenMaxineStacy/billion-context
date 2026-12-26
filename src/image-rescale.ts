@@ -30,6 +30,7 @@
 
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { BLOCKED_REF } from "acp-kernel";
 import { parseDataUrl, type BiliMessage } from "acp-kernel/wire";
 import { decodeImageDims } from "./image-tokens.js";
 import { imageRescaleEnabled, imageRescaleMaxDim } from "./knobs.js";
@@ -324,6 +325,7 @@ function formatKb(bytes: number): number {
  *  so the same history always produces the same outbound bytes. */
 export function buildRescaleNote(opts: {
     ref?: string;
+    index?: number;
     toolArmed: boolean;
     width: number;
     height: number;
@@ -335,14 +337,18 @@ export function buildRescaleNote(opts: {
 }): string {
     const head = `[bili][resized] 本图已降采样/downsampled: now ${opts.width}×${opts.height} (${opts.kb}KB), original ${opts.origWidth}×${opts.origHeight} (${opts.origKb}KB)`;
     if (opts.ref !== undefined && opts.toolArmed) {
-        return `${head}. (≈${opts.ratio.toFixed(1)}×) Call acp_read_original_image("${opts.ref}") to read the original when full-resolution detail matters (small text, colors, alignment). 需要原分辨率细节时调用该工具读取原图,按需读取。`;
+        const call = opts.index !== undefined && opts.index > 1
+            ? `acp_read_original_image("${opts.ref}", index=${opts.index})`
+            : `acp_read_original_image("${opts.ref}")`;
+        return `${head}. (≈${opts.ratio.toFixed(1)}×) Call ${call} to read the original when full-resolution detail matters (small text, colors, alignment). 需要原分辨率细节时调用该工具读取原图,按需读取。`;
     }
     return `${head}。`;
 }
 
-function noteFor(ctx: RescaleCtx, ref: string | undefined, r: RescaledImage): string {
+function noteFor(ctx: RescaleCtx, ref: string | undefined, r: RescaledImage, index?: number): string {
     return buildRescaleNote({
         ref,
+        ...(index !== undefined && index > 1 ? { index } : {}),
         toolArmed: ctx.toolArmed,
         width: r.width,
         height: r.height,
@@ -369,7 +375,7 @@ interface RescaleCtx {
 function refFor(session: Session, id: string | undefined): string | undefined {
     if (typeof id !== "string" || id.length === 0) return undefined;
     const ref = session.state.messageRefs.byRaw[id];
-    return typeof ref === "string" && ref.length > 0 ? ref : undefined;
+    return typeof ref === "string" && ref.length > 0 && ref !== BLOCKED_REF ? ref : undefined;
 }
 
 function logCompression(ctx: RescaleCtx, ref: string | undefined, r: RescaledImage): void {
@@ -432,10 +438,12 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
         const content = block.content as unknown[];
         const changed: unknown[] = [];
         let any = false;
+        let imgIndex = 0;
         const ref = refFor(ctx.session, m.id);
         for (const part of content) {
             const p = asPart(part);
             if (p?.type === "image") {
+                imgIndex += 1;
                 const src = asPart(p.source);
                 if (src?.type === "base64" && typeof src.data === "string" && !matchesOriginalImageReceipt(src.data, content)) {
                     const r = await rescaleImage(typeof src.media_type === "string" ? src.media_type : "image/png", src.data, ctx.maxDim);
@@ -443,7 +451,7 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
                         any = true;
                         logCompression(ctx, ref, r);
                         changed.push({ ...p, source: { ...src, media_type: r.mime, data: r.base64 } });
-                        changed.push({ type: "text", text: noteFor(ctx, ref, r) });
+                        changed.push({ type: "text", text: noteFor(ctx, ref, r, imgIndex) });
                         continue;
                     }
                 }
@@ -462,9 +470,11 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
         const parts = m.rawOpenaiContentParts as unknown[];
         const changed: unknown[] = [];
         let any = false;
+        let imgIndex = 0;
         for (const part of parts) {
             const p = asPart(part);
             if (p?.type === "image_url") {
+                imgIndex += 1;
                 const url = asPart(p.image_url)?.url;
                 if (typeof url === "string" && url.startsWith("data:")) {
                     const d = parseDataUrl(url);
@@ -474,7 +484,7 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
                             any = true;
                             logCompression(ctx, ref, r);
                             changed.push({ ...p, image_url: { ...(asPart(p.image_url) ?? {}), url: `data:${r.mime};base64,${r.base64}` } });
-                            changed.push({ type: "text", text: noteFor(ctx, ref, r) });
+                            changed.push({ type: "text", text: noteFor(ctx, ref, r, imgIndex) });
                             continue;
                         }
                     }
@@ -518,19 +528,23 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
     const parts = m.rawGoogleParts as unknown[];
     const changed: unknown[] = [];
     let any = false;
+    let imgIndex = 0;
     const notes: string[] = [];
     const ref = refFor(ctx.session, m.id);
     for (const part of parts) {
         const p = asPart(part);
         const inline = p ? asPart(p.inlineData) : undefined;
-        if (inline && typeof inline.data === "string" && !matchesOriginalImageReceipt(inline.data, parts)) {
-            const r = await rescaleImage(typeof inline.mimeType === "string" ? inline.mimeType : "image/png", inline.data, ctx.maxDim);
-            if (r) {
-                any = true;
-                logCompression(ctx, ref, r);
-                changed.push({ ...p, inlineData: { ...inline, mimeType: r.mime, data: r.base64 } });
-                notes.push(noteFor(ctx, ref, r));
-                continue;
+        if (inline && typeof inline.data === "string") {
+            imgIndex += 1;
+            if (!matchesOriginalImageReceipt(inline.data, parts)) {
+                const r = await rescaleImage(typeof inline.mimeType === "string" ? inline.mimeType : "image/png", inline.data, ctx.maxDim);
+                if (r) {
+                    any = true;
+                    logCompression(ctx, ref, r);
+                    changed.push({ ...p, inlineData: { ...inline, mimeType: r.mime, data: r.base64 } });
+                    notes.push(noteFor(ctx, ref, r, imgIndex));
+                    continue;
+                }
             }
         }
         changed.push(part);
@@ -553,10 +567,12 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
     const content = item[partsKey] as unknown[];
     const changed: unknown[] = [];
     let first: RescaledImage | undefined;
+    let imgIndex = 0;
     const ref = refFor(ctx.session, m.id);
     for (const part of content) {
         const p = asPart(part);
         if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
+            imgIndex += 1;
             const d = parseDataUrl(p.image_url);
             if (d && !(toolOutput && matchesOriginalImageReceipt(d.base64, content))) {
                 const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
@@ -564,11 +580,18 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
                     if (!first) first = r;
                     logCompression(ctx, ref, r);
                     changed.push({ ...p, image_url: `data:${r.mime};base64,${r.base64}` });
-                    // NO note part inside the item: coreToResponses' verbatim
-                    // condition compares the item's display text against
-                    // m.text — an inserted text part breaks the round-trip and
-                    // silently drops the image. The annotation rides a
-                    // separate adjacent message instead.
+                    if (toolOutput) {
+                        // Tool outputs render through rebuildToolImages, which
+                        // emits raw.output verbatim when m.text matches the
+                        // joined input_text parts — keep the note inline right
+                        // beside its shrunken image without collapsing parts.
+                        changed.push({ type: "input_text", text: noteFor(ctx, ref, r, imgIndex) });
+                    }
+                    // For non-tool message items, NO note part inside the item:
+                    // coreToResponses' verbatim condition compares the item's
+                    // display text against m.text — an inserted text part breaks
+                    // the round-trip and silently drops the image. The
+                    // annotation rides a separate adjacent message instead.
                     continue;
                 }
             }
@@ -577,7 +600,14 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
     }
     if (!first) return undefined;
     const copy: BiliMessage = { ...m, rawResponsesItem: { ...item, [partsKey]: changed } };
-    if (toolOutput) return [{ ...copy, text: `${m.text ?? ""}\n\n${noteFor(ctx, ref, first)}` }];
+    if (toolOutput) {
+        const joinedText = changed
+            .map((part) => asPart(part))
+            .filter((part): part is Part => part?.type === "input_text" && typeof part.text === "string")
+            .map((part) => part.text as string)
+            .join("\n");
+        return [{ ...copy, text: joinedText }];
+    }
     const noteMsg: BiliMessage = { id: `acp_imgnote_${m.id}`, role: "user", contentType: "text", text: noteFor(ctx, ref, first) };
     return [copy, noteMsg];
 }
@@ -735,6 +765,15 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
             const partsKey = i?.type === "message" ? "content" : i?.type === "function_call_output" || i?.type === "custom_tool_call_output" ? "output" : undefined;
             if (partsKey !== undefined && i !== undefined && Array.isArray(i[partsKey])) {
                 const parts = i[partsKey] as unknown[];
+                let nextImgIdx = 0;
+                const imgIndexByPart = parts.map((part) => {
+                    const p = asPart(part);
+                    if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
+                        nextImgIdx += 1;
+                        return nextImgIdx;
+                    }
+                    return 0;
+                });
                 const partResults = await Promise.all(
                     parts.map(async (part, index) => {
                         const p = asPart(part);
@@ -751,7 +790,7 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
                                     logCompression(ctx, ref, r);
                                     return [
                                         { ...p, image_url: `data:${r.mime};base64,${r.base64}` },
-                                        { type: "input_text", text: noteFor(ctx, ref, r) },
+                                        { type: "input_text", text: noteFor(ctx, ref, r, imgIndexByPart[index]) },
                                     ];
                                 }
                             }

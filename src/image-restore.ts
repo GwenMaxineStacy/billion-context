@@ -30,7 +30,7 @@ import {
     type OpenAIRequestBody,
     type ResponsesRequestBody,
 } from "acp-kernel/wire";
-import { extractImageMedia, type CompressionState, type CoreMessage } from "acp-kernel";
+import { BLOCKED_REF, extractImageMedia, type CompressionState, type CoreMessage } from "acp-kernel";
 import { log as loggerLog } from "./logger.js";
 import { stateDir } from "./paths.js";
 import { decodeImageDims } from "./image-tokens.js";
@@ -274,7 +274,12 @@ function getCachedSpill(key: string): IndexedImage | undefined {
     if (!hit) return undefined;
     try {
         const st = statSync(hit.path, { throwIfNoEntry: false });
-        if (st?.isFile() && st.size === hit.bytes) return hit;
+        if (st?.isFile() && st.size === hit.bytes) {
+            // True LRU: promote accessed key to most-recently-used position.
+            spillCache.delete(key);
+            spillCache.set(key, hit);
+            return hit;
+        }
     } catch {}
     spillCache.delete(key);
     return undefined;
@@ -301,7 +306,7 @@ export function buildIncomingImageIndexFromCores(
     if (!byRaw || msgs.length === 0) return index;
     for (const m of msgs) {
         const ref = m.id ? byRaw[m.id] : undefined;
-        if (!ref) continue;
+        if (!ref || ref === BLOCKED_REF) continue;
         const imgs = messageImageBytes(m);
         if (imgs.length === 0) continue;
         const arr = index.get(ref) ?? [];
@@ -428,7 +433,15 @@ export function refreshIncomingImageIndex(
  *  needs the bytes long after the wire dropped them, but sessions end and disk
  *  is not infinite — default TTL one week. Prunes only THIS session's export
  *  dir. Errors are swallowed (eviction must never take down a request). */
-export function pruneRetrieveImgExports(sessionId: string, ttlMs = 7 * 24 * 3600 * 1000): number {
+const DEFAULT_SPILL_MAX_FILES = 512;
+const DEFAULT_SPILL_MAX_BYTES = 256 * 1024 * 1024;
+
+export function pruneRetrieveImgExports(
+    sessionId: string,
+    ttlMs = 7 * 24 * 3600 * 1000,
+    maxFiles = DEFAULT_SPILL_MAX_FILES,
+    maxBytes = DEFAULT_SPILL_MAX_BYTES,
+): number {
     const dir = restoreExportDir(sessionId);
     let entries: string[];
     try {
@@ -438,12 +451,34 @@ export function pruneRetrieveImgExports(sessionId: string, ttlMs = 7 * 24 * 3600
     }
     const now = Date.now();
     let removed = 0;
+    const survivors: Array<{ path: string; mtimeMs: number; size: number }> = [];
+    let totalBytes = 0;
     for (const name of entries) {
         const p = join(dir, name);
         try {
             const st = statSync(p);
-            if (st.isFile() && now - st.mtimeMs > ttlMs) { unlinkSync(p); removed++; }
+            if (!st.isFile()) continue;
+            if (now - st.mtimeMs > ttlMs) {
+                unlinkSync(p);
+                removed++;
+            } else {
+                survivors.push({ path: p, mtimeMs: st.mtimeMs, size: st.size });
+                totalBytes += st.size;
+            }
         } catch {}
+    }
+    if ((maxFiles > 0 && survivors.length > maxFiles) || (maxBytes > 0 && totalBytes > maxBytes)) {
+        survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        let remaining = survivors.length;
+        for (const item of survivors) {
+            if ((maxFiles <= 0 || remaining <= maxFiles) && (maxBytes <= 0 || totalBytes <= maxBytes)) break;
+            try {
+                unlinkSync(item.path);
+                removed++;
+                remaining--;
+                totalBytes -= item.size;
+            } catch {}
+        }
     }
     if (removed > 0) {
         try {

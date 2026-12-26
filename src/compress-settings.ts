@@ -402,6 +402,7 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
             minToolTokens: s.ccr.minToolTokens ?? d.minToolTokens,
             excludeTools: s.ccr.excludeTools ?? [...d.excludeTools],
             maxHeadChars: s.ccr.maxHeadChars ?? d.maxHeadChars,
+            retrieveInlineTokens: s.ccr.retrieveInlineTokens ?? d.retrieveInlineTokens,
         };
     }
     // Host-marked current-task prompts: the kernel already hard-excludes any

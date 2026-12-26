@@ -16,6 +16,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "./logger.js";
 import { stateDir } from "./paths.js";
+import { restoreExportDirName } from "./image-restore.js";
 import { getRegisteredSessionStore } from "./session-store-hook.js";
 import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
@@ -212,7 +213,12 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         return toolFail(`[${retrieveToolName(session)} FAILED: ref (an mNNNNN id) is required]`);
     }
-    const result = applyRetrieve({ store: contentStoreOf(session), ref, exportDir: retrievalExportDir() });
+    const result = applyRetrieve({
+        store: contentStoreOf(session),
+        ref,
+        exportDir: retrievalExportDir(session.id),
+        inlineTokenLimit: effectiveCcr(session)?.retrieveInlineTokens,
+    });
     if (!result.ok) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         loggerLog("info", `[ccr] retrieve ${ref}: miss (${result.reason})`);
@@ -235,12 +241,13 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
 }
 
 /** Host side of the kernel RetrievalExport effect: exports land under
- *  <stateDir>/retrieve/<ref>.txt with 0600 (folded conversation content is
+ *  <stateDir>/retrieve/<sessionDir>/<ref>.txt with 0600 (folded conversation
+ *  content is per-session so two sessions' mNNNNN refs never collide, and is
  *  not world-readable on multi-user hosts), parents created on demand.
- *  Content-addressed by ref, so a repeated retrieve rewrites identical
- *  bytes (idempotent; the kernel already deduped by content). */
-function retrievalExportDir(): string {
-    return join(stateDir(), "retrieve");
+ *  Content-addressed by session + ref, so a repeated retrieve rewrites
+ *  identical bytes (idempotent; the kernel already deduped by content). */
+export function retrievalExportDir(sessionId?: string): string {
+    return sessionId ? join(stateDir(), "retrieve", restoreExportDirName(sessionId)) : join(stateDir(), "retrieve");
 }
 
 function writeRetrievalExport(exported: RetrievalExport): boolean {

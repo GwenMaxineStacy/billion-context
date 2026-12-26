@@ -10,7 +10,7 @@
 // summarization model costs billed image tokens (#488/#496 territory) and
 // fails outright when the configured compress model has no vision support.
 
-import { extractImageMedia, type CoreMessage } from "acp-kernel";
+import { estimateMessageMediaMass, extractImageMedia, hasUnrecoverableMediaPayload, type CoreMessage } from "acp-kernel";
 import { decodeImageDims } from "./image-tokens.js";
 
 /** The codec's own placeholder for an anthropic image block (wire/index.js).
@@ -56,7 +56,15 @@ export function messageImages(m: CoreMessage): ImageRef[] {
  *  `[image: png]` / `[image]` as detail becomes unavailable. Dimensions come
  *  from decodeImageDims (container-header scan only — no full decode). */
 export function imagePlaceholders(m: CoreMessage): string[] {
-    return messageImages(m).map((ref) => {
+    const imgs = messageImages(m);
+    if (imgs.length === 0) {
+        const stripped = (m as unknown as Record<string, unknown>).strippedImageNotes;
+        if (Array.isArray(stripped) && stripped.length > 0) {
+            return stripped.filter((s): s is string => typeof s === "string");
+        }
+        return [];
+    }
+    return imgs.map((ref) => {
         // #3398: opaque payloads have no pixels to describe — a distinct
         // `[media: …]` marker so readers don't mistake them for restorable images.
         if (ref.label && !ref.b64) return `[media: ${ref.label}]`;
@@ -68,6 +76,118 @@ export function imagePlaceholders(m: CoreMessage): string[] {
         }
         return note ? `[image: ${note}]` : IMAGE_PLACEHOLDER;
     });
+}
+
+const LARGE_MEDIA_THRESHOLD_BYTES = 4096;
+
+function arrayHasLargeMediaPart(parts: unknown): boolean {
+    if (!Array.isArray(parts)) return false;
+    for (const p of parts) {
+        if (!p || typeof p !== "object") continue;
+        const rec = p as Record<string, unknown>;
+        if (typeof rec.image_url === "string" && rec.image_url.length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+        if (rec.image_url && typeof rec.image_url === "object" && typeof (rec.image_url as Record<string, unknown>).url === "string" && ((rec.image_url as Record<string, unknown>).url as string).length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+        if (typeof rec.file_data === "string" && rec.file_data.length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+        if (rec.file && typeof rec.file === "object" && typeof (rec.file as Record<string, unknown>).file_data === "string" && ((rec.file as Record<string, unknown>).file_data as string).length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+        const src = rec.source as Record<string, unknown> | undefined;
+        if (src && typeof src.data === "string" && src.data.length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+        const inline = rec.inlineData as Record<string, unknown> | undefined;
+        if (inline && typeof inline.data === "string" && inline.data.length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+    }
+    return false;
+}
+
+function anthropicBlockHasLargeMedia(block: unknown): boolean {
+    if (!block || typeof block !== "object") return false;
+    const rec = block as Record<string, unknown>;
+    // Never strip redacted_thinking / thinking / text blocks.
+    if (rec.type === "redacted_thinking" || rec.type === "thinking") return false;
+    const src = rec.source as Record<string, unknown> | undefined;
+    if (src && typeof src.data === "string" && src.data.length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+    if (rec.type === "tool_result" && Array.isArray(rec.content)) {
+        return arrayHasLargeMediaPart(rec.content);
+    }
+    return false;
+}
+
+function responsesItemHasLargeMedia(item: unknown): boolean {
+    if (!item || typeof item !== "object") return false;
+    const rec = item as Record<string, unknown>;
+    return arrayHasLargeMediaPart(rec.content) || arrayHasLargeMediaPart(rec.output);
+}
+
+function openaiContentHasLargeMedia(val: unknown): boolean {
+    if (typeof val === "string") {
+        return val.length > LARGE_MEDIA_THRESHOLD_BYTES && (val.includes("data:image/") || val.includes(";base64,"));
+    }
+    if (val && typeof val === "object") {
+        const rec = val as Record<string, unknown>;
+        if (typeof rec.image_url === "string" && rec.image_url.length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+        if (rec.image_url && typeof rec.image_url === "object" && typeof (rec.image_url as Record<string, unknown>).url === "string" && ((rec.image_url as Record<string, unknown>).url as string).length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+        if (rec.file && typeof rec.file === "object" && typeof (rec.file as Record<string, unknown>).file_data === "string" && ((rec.file as Record<string, unknown>).file_data as string).length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+    }
+    return false;
+}
+
+function messageHasLargeMediaSidecars(m: CoreMessage): boolean {
+    const rec = m as unknown as Record<string, unknown>;
+    if (typeof rec.imageBase64 === "string" && rec.imageBase64.length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+    if (rec.rawResponseImagePart !== undefined && typeof (rec.rawResponseImagePart as Record<string, unknown>)?.image_url === "string" && ((rec.rawResponseImagePart as Record<string, unknown>).image_url as string).length > LARGE_MEDIA_THRESHOLD_BYTES) return true;
+    if (rec.rawResponsesItem !== undefined && responsesItemHasLargeMedia(rec.rawResponsesItem)) return true;
+    if (rec.rawAnthropicBlock !== undefined && anthropicBlockHasLargeMedia(rec.rawAnthropicBlock)) return true;
+    if (rec.rawOpenaiContentParts !== undefined && arrayHasLargeMediaPart(rec.rawOpenaiContentParts)) return true;
+    if (rec.rawOpenaiContent !== undefined && openaiContentHasLargeMedia(rec.rawOpenaiContent)) return true;
+    if (rec.rawGoogleParts !== undefined && arrayHasLargeMediaPart(rec.rawGoogleParts)) return true;
+    return false;
+}
+
+/** O(N) fast predicate: true when any message in `messages` holds a >4 KiB
+ *  inline media sidecar that `stripLargeMediaSidecars` would evict. */
+export function hasLargeMediaSidecars(messages: readonly CoreMessage[]): boolean {
+    for (const m of messages) {
+        if (messageHasLargeMediaSidecars(m)) return true;
+    }
+    return false;
+}
+
+/** Strip ONLY actual large inline media sidecars (>4 KiB base64/data-URL) from
+ *  in-RAM message snapshots while preserving non-media sidecars (e.g.
+ *  `redacted_thinking`, `reasoning`, `function_call`) AND retaining lightweight
+ *  `strippedMediaMass`, `strippedUnrecoverableMedia`, and `strippedImageNotes`
+ *  so kernel media-mass accounting, unrecoverable-media guards, and summary
+ *  placeholders stay accurate after resident media eviction. */
+export function stripLargeMediaSidecars(messages: CoreMessage[]): CoreMessage[] {
+    let changed = false;
+    const out = messages.map((m) => {
+        const rec = m as unknown as Record<string, unknown>;
+        const stripB64 = typeof rec.imageBase64 === "string" && rec.imageBase64.length > LARGE_MEDIA_THRESHOLD_BYTES;
+        const stripRespImgPart = rec.rawResponseImagePart !== undefined && typeof (rec.rawResponseImagePart as Record<string, unknown>)?.image_url === "string" && ((rec.rawResponseImagePart as Record<string, unknown>).image_url as string).length > LARGE_MEDIA_THRESHOLD_BYTES;
+        const stripRespItem = rec.rawResponsesItem !== undefined && responsesItemHasLargeMedia(rec.rawResponsesItem);
+        const stripAnth = rec.rawAnthropicBlock !== undefined && anthropicBlockHasLargeMedia(rec.rawAnthropicBlock);
+        const stripOaiParts = rec.rawOpenaiContentParts !== undefined && arrayHasLargeMediaPart(rec.rawOpenaiContentParts);
+        const stripOaiSingle = rec.rawOpenaiContent !== undefined && openaiContentHasLargeMedia(rec.rawOpenaiContent);
+        const stripGoogle = rec.rawGoogleParts !== undefined && arrayHasLargeMediaPart(rec.rawGoogleParts);
+        if (!stripB64 && !stripRespImgPart && !stripRespItem && !stripAnth && !stripOaiParts && !stripOaiSingle && !stripGoogle) {
+            return m;
+        }
+        changed = true;
+        const mass = estimateMessageMediaMass(m);
+        const unrecoverable = hasUnrecoverableMediaPayload(m);
+        const notes = imagePlaceholders(m);
+        const copy: Record<string, unknown> = { ...rec };
+        if (stripB64) delete copy.imageBase64;
+        if (stripRespImgPart) delete copy.rawResponseImagePart;
+        if (stripRespItem) delete copy.rawResponsesItem;
+        if (stripAnth) delete copy.rawAnthropicBlock;
+        if (stripOaiParts) delete copy.rawOpenaiContentParts;
+        if (stripOaiSingle) delete copy.rawOpenaiContent;
+        if (stripGoogle) delete copy.rawGoogleParts;
+        if (mass.count > 0) copy.strippedMediaMass = mass;
+        if (unrecoverable) copy.strippedUnrecoverableMedia = true;
+        if (notes.length > 0) copy.strippedImageNotes = notes;
+        return copy as unknown as CoreMessage;
+    });
+    return changed ? out : messages;
 }
 
 /** #1995: summary-side placeholders with the message's mNNNNN ref appended

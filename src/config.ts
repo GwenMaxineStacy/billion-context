@@ -646,6 +646,9 @@ export type CompressSettings = {
         /** Max characters for the placeholder head/command preview (kernel
          *  default 96). */
         maxHeadChars?: number;
+        /** Inline token threshold for retrieve responses (kernel default 4000).
+         *  Originals at or above this limit export to a session-scoped file. */
+        retrieveInlineTokens?: number;
     };
     /** [#1336] Planning-aware retrieval: when `planAware` is true,
      *  search_context re-ranks its candidate blocks against the session's
@@ -1664,12 +1667,12 @@ function warnAbsorbPluginDivergences(routes: ProviderRoutes, baseAbsorb?: Compre
 interface CcrOverrideDivergence {
     /** Where the override lives, e.g. "provider https://api.x.com" or "provider https://api.x.com model gpt-4". */
     level: string;
-    field: "enabled" | "toolName" | "minToolTokens" | "excludeTools" | "maxHeadChars";
+    field: "enabled" | "toolName" | "minToolTokens" | "excludeTools" | "maxHeadChars" | "retrieveInlineTokens";
     value: unknown;
     effective: unknown;
 }
 
-const CCR_FIELDS = ["enabled", "toolName", "minToolTokens", "excludeTools", "maxHeadChars"] as const;
+const CCR_FIELDS = ["enabled", "toolName", "minToolTokens", "excludeTools", "maxHeadChars", "retrieveInlineTokens"] as const;
 
 /** Pure: list every provider/model ccr field that would be ignored in plugin
  *  sessions (base config governs there). Empty when base ccr is not enabled —
@@ -3710,13 +3713,13 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const co = c as Record<string, unknown>;
             const cleaned: NonNullable<CompressSettings["ccr"]> = {};
-            for (const key of ["enabled", "minToolTokens", "excludeTools", "toolName", "maxHeadChars"] as const) {
+            for (const key of ["enabled", "minToolTokens", "excludeTools", "toolName", "maxHeadChars", "retrieveInlineTokens"] as const) {
                 if (!(key in co)) continue;
                 const v = co[key];
                 if (key === "enabled") {
                     if (typeof v !== "boolean") { ok = false; continue; }
                     cleaned.enabled = v;
-                } else if (key === "minToolTokens" || key === "maxHeadChars") {
+                } else if (key === "minToolTokens" || key === "maxHeadChars" || key === "retrieveInlineTokens") {
                     if (typeof v !== "number" || !Number.isFinite(v)) { ok = false; continue; }
                     cleaned[key] = v;
                 } else if (key === "excludeTools") {

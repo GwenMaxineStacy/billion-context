@@ -568,7 +568,7 @@ const ORIGIN_MEDIA_SIDECAR_KEYS = new Set([
 ]);
 
 function summarizeLargeBase64ForEvidence(_key: string, value: unknown): unknown {
-    if (typeof value === "string" && value.length > 16_384 && (value.startsWith("data:image/") || /^[A-Za-z0-9+/=\r\n]{16384,}$/.test(value.slice(0, 256)))) {
+    if (typeof value === "string" && value.length > 16_384 && (value.startsWith("data:image/") || /^[A-Za-z0-9+/=\r\n]{256}$/.test(value.slice(0, 256)))) {
         return `<b64:${value.length}:${value.slice(0, 64)}..${value.slice(-64)}>`;
     }
     return value;
