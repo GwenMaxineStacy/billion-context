@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ResponsesRequestBody } from "acp-kernel/wire";
@@ -47,7 +47,8 @@ for (const tool of [false, true]) test("folded image is file-backed, survives pr
     release();
     assert.equal(typeof Object.getOwnPropertyDescriptor(part, "image_url")?.get, "function", "raw overflow input still retains the base64");
     if (!tool) assert.equal(typeof Object.getOwnPropertyDescriptor(img.rawResponseImagePart!, "image_url")?.get, "function");
-    pruneRetrieveImgExports(session.id, -1, 1, 1);
+    utimesSync(path, 1, 1); // exceed both the normal TTL and the quota below
+    assert.equal(pruneRetrieveImgExports(session.id, undefined, 1, 1), 0);
     assert.deepEqual(readFileSync(path), bytes);
     assert.equal(JSON.stringify(body), input);
     assert.equal(JSON.stringify(patch(projection, projection.msgs)), before);
@@ -64,7 +65,8 @@ test("an indexed export survives pruning before the first prepare, including a l
     session.lastMessagesMediaSpilled = false;
     session.metadata.egressAuthority = true;
     prepared.processedMessages.push(img);
-    pruneRetrieveImgExports(session.id, -1, 1, 1, session.incomingImageIndex);
+    utimesSync(path, 1, 1); // exceed both the normal TTL and the quota below
+    assert.equal(pruneRetrieveImgExports(session.id, undefined, 1, 1, session.incomingImageIndex), 0);
     assert.ok(readFileSync(path).length);
     release();
     assert.equal(Object.getOwnPropertyDescriptor(part, "image_url")?.get, undefined);

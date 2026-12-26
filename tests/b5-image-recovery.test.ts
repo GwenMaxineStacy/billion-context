@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -49,6 +49,18 @@ function responses(item: object) {
 }
 
 type Context = ReturnType<typeof fixture>;
+
+function pruneExpired(ctx: Context): number {
+    // A newly created file's mtime can be ahead of Date.now() on Windows.
+    // Exercise the real one-week TTL on known-old files, including the race
+    // where the encoder has started but has not yet yielded a result.
+    const expired = new Date("2000-01-01T00:00:00Z");
+    for (const images of ctx.session.incomingImageIndex!.values()) {
+        for (const entry of images) utimesSync(entry.path, expired, expired);
+    }
+    return pruneRetrieveImgExports(ctx.session.id);
+}
+
 function notes(out: unknown[]) {
     const found: string[] = [];
     JSON.stringify(out, (_, value) => {
@@ -104,7 +116,7 @@ test("stale, incomplete and missing tool indexes preserve original parts without
         if (mode === "empty") ctx.session.incomingImageIndex!.clear();
         if (mode === "missing") delete ctx.session.incomingImageIndex;
         if (mode === "wrong") entries.reverse();
-        if (mode === "expired") assert.equal(pruneRetrieveImgExports(ctx.session.id, -1), 2);
+        if (mode === "expired") assert.equal(pruneExpired(ctx), 2);
         for (const out of [dehydrateOlderImagesResponsesItems(items, ctx), await applyImageRescaleItems(items, ctx)]) {
             assert.ok(JSON.stringify(out).includes(blue), mode + " must preserve the second original");
             assert.equal(notes(out).length, mode === "short" ? 1 : 0, mode);
@@ -156,7 +168,7 @@ test("missing legacy digests require actual bytes, and pruned files disappear fr
     assert.ok(dehydrateOlderImagesResponsesItems(items, ctx) === items);
     assert.equal((await executeReadOriginalImage({ ref: "m00001" }, ctx.session, log)).outcome, "failure");
     assert.deepEqual(describeRestorable(index), []);
-    assert.equal(pruneRetrieveImgExports(ctx.session.id, -1), 1);
+    assert.equal(pruneExpired(ctx), 1);
     assert.deepEqual(describeRestorable(index), []);
     assert.equal(dehydrateOlderImagesResponsesItems(items, { ...ctx, toolArmed: false }), items);
 });
@@ -189,7 +201,7 @@ for (const [name, fields] of Object.entries({
         }
         const local = JSON.stringify(dehydrateOlderImagesCore(msgs, { ...ctx, toolArmed: false }));
         assert.ok(local.includes("local=") && !local.includes("acp_read_original_image"));
-        assert.equal(pruneRetrieveImgExports(ctx.session.id, -1), count);
+        assert.equal(pruneExpired(ctx), count);
         assert.ok(dehydrateOlderImagesCore(msgs, ctx) === msgs);
         assert.equal((await applyImageRescalePass(msgs, ctx))[0] === msgs[0], true);
         ctx.session.metadata.imageDehydrateWatermarkRefSeq = 0;
@@ -200,7 +212,7 @@ for (const [name, fields] of Object.entries({
 test("Responses does not advertise a file evicted during asynchronous encoding", async () => {
     const { ctx, items } = responses(tool());
     const pending = applyImageRescaleItems(items, ctx);
-    assert.equal(pruneRetrieveImgExports(ctx.session.id, -1), 2);
+    assert.equal(pruneExpired(ctx), 2);
     const out = await pending;
     assert.ok(JSON.stringify(out) === JSON.stringify(items));
 });
