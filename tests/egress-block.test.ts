@@ -138,6 +138,37 @@ test("replay determinism: I/U op sequence → same block set", () => {
     } finally { close(H); }
 });
 
+test("a batch closes all position gaps once without reordering the block history", () => {
+    const H = open();
+    try {
+        const id = "many";
+        const make = (type: "I" | "U" | "D", i: number): EgressBlockOp =>
+            ({ type, blockId: "b" + i, snapshot: snap({ reaped: type === "D", active: type !== "D", tier: type === "U" ? 2 : 1 }) });
+        egressBlockAppend(H.db, id, Array.from({ length: 64 }, (_, i) => make("I", i)), null, 1);
+        H.db.exec(`CREATE TEMP TABLE moved(block_id TEXT);
+            CREATE TEMP TRIGGER count_moves AFTER UPDATE OF pos ON egress_block_state
+            BEGIN INSERT INTO moved VALUES (NEW.block_id); END;`);
+        const ops = [make("D", 39), make("I", 64), make("U", 62), make("D", 1),
+            ...Array.from({ length: 31 }, (_, i) => make("D", 2 * i))];
+        const seqs = egressBlockAppend(H.db, id, ops, null, 2);
+        const after = [...egressBlockView(H.db, id)];
+        assert.deepEqual(after, [...egressBlockReplay(H.db, id, seqs.at(-1)!).blocks]);
+        assert.equal(after.length, 32);
+        assert.deepEqual(after.slice(-3).map(([k]) => k), ["b62", "b63", "b64"]);
+        const moved = H.db.prepare("SELECT block_id FROM moved").all() as { block_id: string }[];
+        assert.ok(moved.length <= after.length, `${moved.length} shifts for ${after.length} survivors`);
+        assert.equal(new Set(moved.map(r => r.block_id)).size, moved.length);
+        assert.throws(() => egressBlockAppend(H.db, id, [make("D", 3), make("D", 3)], null, 3), EgressBlockCorruptError);
+        assert.throws(() => egressBlockAppend(H.db, id, [make("D", 3), make("U", 3)], null, 3), EgressBlockCorruptError);
+        assert.throws(() => egressBlockAppend(H.db, id, [make("I", 65), make("I", 65)], null, 3), EgressBlockCorruptError);
+        assert.deepEqual([...egressBlockView(H.db, id)], after);
+        // A same-connection edit keeps both the cache stamp and data_version.
+        H.db.prepare("UPDATE egress_block_state SET pos = 32 WHERE session_id = ? AND block_id = ?").run(id, "b64");
+        assert.throws(() => egressBlockAppend(H.db, id, [make("I", 65)], null, 4), EgressBlockCorruptError);
+        assert.deepEqual([...egressBlockReplay(H.db, id, seqs.at(-1)! + 10).blocks], after);
+    } finally { close(H); }
+});
+
 test("reap = terminal D row with the full final snapshot; the state row is physically deleted (7773)", () => {
     const H = open();
     try {

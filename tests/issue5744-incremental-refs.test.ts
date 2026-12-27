@@ -101,7 +101,7 @@ interface StatementMeter {
 
 /** Counts statement executions whose SQL touches the refs table. \brefs\b
  *  matches the refs table only (never dead_refs — no word boundary before it). */
-function instrument(store: UnifiedStore): StatementMeter {
+function instrument(store: UnifiedStore, table = /\brefs\b/): StatementMeter {
     const db = (store as unknown as {
         db: { prepare(q: string): unknown } & Record<string, unknown>;
     }).db;
@@ -109,7 +109,7 @@ function instrument(store: UnifiedStore): StatementMeter {
     let touching = 0;
     db.prepare = ((q: string) => {
         const stmt = orig(q);
-        const isRefs = /\brefs\b/.test(q);
+        const isRefs = table.test(q);
         return {
             run: (...args: unknown[]) => {
                 if (isRefs) touching += 1;
@@ -135,6 +135,32 @@ function instrument(store: UnifiedStore): StatementMeter {
         },
     };
 }
+
+test("batched dead_refs preserve ordinals, refreshed timestamps and lifted tombstones across chunks", () => {
+    const dir = tmpdir("bili-dead-refs-");
+    const { shadow, store } = openPair(dir);
+    const meter = instrument((shadow as unknown as { sync: UnifiedStore }).sync, /\bdead_refs\b/);
+    try {
+        const legacy = mkLegacy("dead-batch", 6);
+        for (const n of [1025, 281, 140, 139, 0]) {
+            const refs = Array.from({ length: n }, (_, i) => refToken(i + n + 10));
+            legacy.lastSeen++;
+            legacy.state.deadRefs = refs;
+            meter.reset();
+            assert.equal(shadow.record(legacy), true);
+            assert.deepEqual(store.getDeadRefs(legacy.id).map(r => ({ ...r })), refs.map((ref, ord) => ({
+                ord, ref, refNum: Number(ref.slice(1)), recordedAt: legacy.lastSeen,
+            })));
+            assert.ok(meter.refsTouching() > 0 && meter.refsTouching() <= 3 + Math.ceil(n / 140),
+                `${n} tombstones used ${meter.refsTouching()} statements`);
+        }
+    } finally {
+        meter.dispose();
+        shadow.close();
+        store.close();
+        rmBestEffort(dir);
+    }
+});
 
 test("#5744: steady-state saves touch O(new) refs rows, never the full history", () => {
     const dir = tmpdir("bili-5744-steady-");

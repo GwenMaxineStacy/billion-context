@@ -2632,12 +2632,18 @@ export class UnifiedStore {
             // reappears) — the array is authoritative, so rows at ords the
             // incoming set no longer covers are stale and must go.
             this.db.prepare("DELETE FROM dead_refs WHERE session_id = ? AND ord >= ?").run(s.sessionId, input.deadRefs.length);
-            for (const d of input.deadRefs) {
-                this.db
-                    .prepare(
-                        "INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id, ord) DO UPDATE SET ref = excluded.ref, ref_num = excluded.ref_num, recorded_at = excluded.recorded_at",
-                    )
-                    .run(s.sessionId, d.ord, d.ref, d.refNum, d.recordedAt);
+            // Keep the same SQLite parameter budget as refs. The lastSeen
+            // timestamp belongs to this save even when the tombstone survives.
+            const deadPerChunk = Math.floor(REF_STMT_MAX_PARAMS / 5);
+            for (let i = 0; i < input.deadRefs.length; i += deadPerChunk) {
+                const rows = input.deadRefs.slice(i, i + deadPerChunk);
+                const params: unknown[] = [];
+                for (const d of rows) params.push(s.sessionId, d.ord, d.ref, d.refNum, d.recordedAt);
+                this.db.prepare(
+                    "INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES " +
+                        rows.map(() => "(?, ?, ?, ?, ?)").join(", ") +
+                        " ON CONFLICT(session_id, ord) DO UPDATE SET ref = excluded.ref, ref_num = excluded.ref_num, recorded_at = excluded.recorded_at",
+                ).run(...params);
             }
 
             // refs: the incoming array is AUTHORITATIVE — native compaction
@@ -3733,6 +3739,36 @@ export class UnifiedStore {
         const reactivatedSeqs = new Set<number>();
         const repairedSeqs = new Set<number>();
         const claimedSeqs = new Set<number>();
+        // A missed version used to re-read and hash every older blob with
+        // the same id for each new version. Advance through each candidate
+        // once, live before retired, remembering only verified identities.
+        const verified = new Map<number[], { next: number; byIdentity: Map<string, number[]> }>();
+        const matchLegacy = (candidates: number[] | undefined, ident: string): number | undefined => {
+            if (!candidates || !ident) return;
+            if (candidates.length === 1) {
+                const seq = candidates[0]!;
+                if (claimedSeqs.has(seq)) return;
+            }
+            let scan = verified.get(candidates);
+            if (!scan) {
+                scan = { next: 0, byIdentity: new Map() };
+                verified.set(candidates, scan);
+            }
+            const known = scan.byIdentity.get(ident)?.find(seq => !claimedSeqs.has(seq));
+            if (known !== undefined) return known;
+            while (scan.next < candidates.length) {
+                const seq = candidates[scan.next++]!;
+                if (claimedSeqs.has(seq)) continue;
+                const hash = hashBySeq.get(seq);
+                const actual = hash && this.verifiedContentIdentity(hash);
+                if (!actual) continue;
+                if (actual === ident) return seq;
+                const same = scan.byIdentity.get(actual);
+                if (same) same.push(seq);
+                else scan.byIdentity.set(actual, [seq]);
+            }
+            return undefined;
+        };
         const repairs: { seq: number; msgId: string; from: string; to: string; content: string; identity: string; media?: MessageRow["media"] }[] = [];
         const identityUpdates: { seq: number; identity: string }[] = [];
         const refBackfills: { seq: number; ref: string; refNum: number }[] = [];
@@ -3767,32 +3803,9 @@ export class UnifiedStore {
             // for rewind-redo reactivation) seq in place as a repair
             // (preserving #4390 D4-1 seq stability and avoiding duplicate rows).
             if (abs === undefined) {
-                const candidates = liveSeqByMsgId.get(m.msgId);
-                if (candidates) {
-                    const hit = candidates.find((cand) => {
-                        if (claimedSeqs.has(cand)) return false;
-                        const storedHash = hashBySeq.get(cand);
-                        return storedHash !== undefined && this.verifyBoundaryContentIdentity(storedHash, ident);
-                    });
-                    if (hit !== undefined) {
-                        abs = hit;
-                        seqByIdentity.set(key, abs);
-                    }
-                }
-            }
-            if (abs === undefined) {
-                const retiredCandidates = retiredSeqByMsgId.get(m.msgId);
-                if (retiredCandidates) {
-                    const hit = retiredCandidates.find((cand) => {
-                        if (claimedSeqs.has(cand)) return false;
-                        const storedHash = hashBySeq.get(cand);
-                        return storedHash !== undefined && this.verifyBoundaryContentIdentity(storedHash, ident);
-                    });
-                    if (hit !== undefined) {
-                        abs = hit;
-                        seqByIdentity.set(key, abs);
-                    }
-                }
+                abs = matchLegacy(liveSeqByMsgId.get(m.msgId), ident)
+                    ?? matchLegacy(retiredSeqByMsgId.get(m.msgId), ident);
+                if (abs !== undefined) seqByIdentity.set(key, abs);
             }
             if (abs === undefined) {
                 abs = nextSeq++;
@@ -4026,14 +4039,18 @@ export class UnifiedStore {
      *  the stored content blob exists, hashes to `contentHash`, and yields
      *  `expectedIdentity` (O(1) PK lookup on the single boundary row). */
     verifyBoundaryContentIdentity(contentHash: string, expectedIdentity: string): boolean {
-        if (!this.legacyTablesPresent || !contentHash || !expectedIdentity) return false;
+        return !!expectedIdentity && this.verifiedContentIdentity(contentHash) === expectedIdentity;
+    }
+
+    private verifiedContentIdentity(contentHash: string): string | undefined {
+        if (!this.legacyTablesPresent || !contentHash) return undefined;
         const row = this.db
             .prepare("SELECT bytes FROM content WHERE hash = ?")
             .get(contentHash) as { bytes: Uint8Array } | undefined;
-        if (!row) return false;
+        if (!row) return undefined;
         const buf = Buffer.from(row.bytes);
-        if (sha256Hex(buf) !== contentHash) return false;
-        return identityOfStoredContent(buf.toString("utf8")) === expectedIdentity;
+        if (sha256Hex(buf) !== contentHash) return undefined;
+        return identityOfStoredContent(buf.toString("utf8"));
     }
 
     /** #3919: identity-only point read backing the delta path's head probe —

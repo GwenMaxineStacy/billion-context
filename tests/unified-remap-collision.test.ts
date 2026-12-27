@@ -137,6 +137,58 @@ function openFixture(sessionId: string): Fixture {
     };
 }
 
+test("a full remap verifies each prior version at most once per shared message id", () => {
+    const fx = openFixture("many-versions");
+    try {
+        const store = fx.openStore();
+        const raw = (store as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
+        const plan = (gen: string) => {
+            const input = fullInput(fx.sessionId, G1);
+            input.messages = Array.from({ length: 48 }, (_, seq) => ({
+                ...fullInput(fx.sessionId, JSON.stringify({ id: X, role: "user", contentType: "text", text: gen + seq })).messages[0]!,
+                seq, refNum: seq + 1,
+            }));
+            input.tailSeqs = input.messages.map(m => m.seq);
+            return input;
+        };
+        store.ingestSession(plan("previous-"));
+        const original = raw.prepare.bind(raw);
+        const prior = Number((original("SELECT count(*) AS n FROM messages").get() as { n: number }).n);
+        assert.equal(prior, 49);
+        let probes = 0;
+        raw.prepare = (sql: string) => {
+            if (/SELECT bytes FROM content WHERE hash/i.test(sql)) probes++;
+            return original(sql);
+        };
+        try { assert.equal(store.ingestSession(plan("next-"), undefined, { completeLog: true }), true); }
+        finally { raw.prepare = original; }
+        assert.ok(probes <= prior, `${probes} CAS lookups for ${prior} candidates`);
+        assert.equal(Number((original("SELECT COUNT(*) AS n FROM messages WHERE retired_at IS NULL").get() as { n: number }).n), 48);
+        assert.deepEqual(store.tailSeqs(fx.sessionId), Array.from({ length: 48 }, (_, i) => prior + i));
+        assert.equal(store.ingestSession(plan("previous-"), undefined, { completeLog: true }), true);
+        assert.deepEqual(store.tailSeqs(fx.sessionId), Array.from({ length: 48 }, (_, i) => i + 1));
+    } finally { fx.closeAll(); }
+});
+
+for (const retiredAt of [null, 123]) {
+    test(`a skipped legacy candidate remains available for the next version (retiredAt=${retiredAt})`, () => {
+        const fx = openFixture("legacy-hit");
+        try {
+            const version = (text: string, wireIndex: number) => JSON.stringify({ id: X, role: "user", contentType: "text", text, wireIndex });
+            const old = version("legacy", 1);
+            fx.rawInsert({ hash: sha256Hex(old), bytes: old, retiredAt });
+            const store = fx.openStore();
+            const plan = fullInput(fx.sessionId, version("different", 2));
+            plan.messages.push({ ...fullInput(fx.sessionId, version("legacy", 3)).messages[0]!, seq: 1, refNum: 2 });
+            plan.tailSeqs = [0, 1];
+            assert.equal(store.ingestSession(plan, undefined, { completeLog: true }), true);
+            assert.deepEqual(store.tailSeqs(fx.sessionId), [2, 1]);
+            assert.equal(fx.contentRefcount(sha256Hex(old)), 0);
+            assert.equal(fx.contentRefcount(sha256Hex(version("legacy", 3))), 1);
+        } finally { fx.closeAll(); }
+    });
+}
+
 test("#4793: LIVE sibling holds the target bytes → retired before the adopting UPDATE, ingest succeeds", () => {
     const fx = openFixture("u4793-live");
     try {

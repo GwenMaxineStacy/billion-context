@@ -2153,7 +2153,7 @@ export class BatchedViewVerification {
     // #5677: the parsed row rides along with its signature so the FIRST
     // divergent slot can be field-diffed without re-reading the store; the
     // verifier is per-sample and short-lived, so the extra retention is bounded.
-    private readonly messages = new Map<number, { sig: ReturnType<typeof messageSignature>; raw: unknown }>();
+    private readonly messages = new Map<number, { sig?: ReturnType<typeof messageSignature>; raw: unknown }>();
     private readonly keys = new Set<string>();
     private headerDiag: DriftDiagnostics | null = null;
     private drift = false;
@@ -2222,8 +2222,15 @@ export class BatchedViewVerification {
     addMessages(rows: MessageRow[]): void {
         for (const row of rows) {
             const raw = JSON.parse(row.content);
-            this.messages.set(row.seq, { sig: messageSignature(raw), raw });
+            this.messages.set(row.seq, { raw });
         }
+    }
+
+    // All rows still participate in pruning and gap detection. Only the
+    // compared suffix needs canonicalization and media hashing. This cache
+    // lives for one verification and owns its freshly parsed rows.
+    private signature(row: { raw: unknown; sig?: ReturnType<typeof messageSignature> }) {
+        return row.sig ??= messageSignature(row.raw);
     }
 
     private changed(key: string): void {
@@ -2281,7 +2288,7 @@ export class BatchedViewVerification {
                     const seq = positions.get(item);
                     return seq === undefined
                         ? messageSignature(m).digest === messageSignature(item).digest
-                        : verifiedSpillSignature(m).digest === this.messages.get(seq)!.sig.digest;
+                        : verifiedSpillSignature(m).digest === this.signature(this.messages.get(seq)!).digest;
                 });
             };
             if (matches(projected)) return;
@@ -2326,13 +2333,13 @@ export class BatchedViewVerification {
                 : key === "lastMessages" && this.preserveRawTail
                     ? verifiedSpillSignature(message)
                     : messageSignature(message);
-            if (want !== undefined && want.digest !== rec.sig.digest) {
+            if (want !== undefined && want.digest !== this.signature(rec).digest) {
                 this.changed(key);
                 if (key === "lastMessages" && expected && !this.tailSlot) {
                     const fields = diffFieldNames(expected[wantIndex], rec.raw);
                     this.tailSlot = fields === undefined
-                        ? { index, expect: want.slot, got: rec.sig.slot }
-                        : { index, expect: want.slot, got: rec.sig.slot, fields };
+                        ? { index, expect: want.slot, got: this.signature(rec).slot }
+                        : { index, expect: want.slot, got: this.signature(rec).slot, fields };
                 }
             }
             index++;
@@ -2387,10 +2394,8 @@ function missingSlot(): DriftSlotFingerprint {
  *
  *  Rows are written media-SPLIT (`planIngest` -> `splitMediaContent`: an
  *  `imageBase64` payload and every >=2 KiB data URL become `{"$media":hash}`
- *  CAS references), but `UnifiedStore.getMessages()` returns them media-
- *  HYDRATED (`hydrateMedia` inlines the payload again) — the verifier reads the
- *  tail through exactly that accessor, so its leg is hydrated while the
- *  envelope's `lastMessages` keeps the split form.
+ *  CAS references). The synchronous verifier requests rawSplit rows, while
+ *  other readers can supply hydrated media. Both must compare equal.
  *
  *  Hashing the canonical JSON as-is therefore compares a ~2 KB placeholder
  *  against a ~200 KB inlined payload for the SAME message and marks drift: a
@@ -2415,8 +2420,7 @@ function verifiedSpillSignature(message: CoreMessage): ReturnType<typeof message
 function messageSignature(value: unknown): { digest: string; slot: DriftSlotFingerprint } {
     const cleaned = normalizeMessageForDigest(value);
     const json = JSON.stringify(canonicalize(cleaned)) ?? "null";
-    const normalized = splitMediaContent(json).content;
-    const digest = sha256(normalized);
+    const { content: normalized, hash: digest } = splitMediaContent(json);
     const message = cleaned as { id?: unknown; role?: unknown } | null;
     return {
         digest,

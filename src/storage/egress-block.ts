@@ -658,27 +658,43 @@ export function egressBlockAppend(
         // and U/D on a missing target are corrupt (the block log is
         // append-only; a block is born exactly once and dies exactly once).
         const current = egressBlockView(db, sessionId);
-        let live = current.size;
+        // A writer on this same connection can change positions without
+        // changing either data_version or the cached count/op_seq. Validate
+        // order (without loading summary payloads) before deriving append slots.
+        const order = db.prepare("SELECT pos, block_id FROM egress_block_state WHERE session_id = ? ORDER BY pos")
+            .all(sessionId) as { pos: number; block_id: string }[];
+        let index = 0;
+        for (const id of current.keys()) {
+            if (order[index]?.pos !== index || order[index]?.block_id !== id) {
+                throw new EgressBlockCorruptError(sessionId, `state order changed at position ${index}`);
+            }
+            index++;
+        }
+        const inserted = new Set<string>();
+        const removed = new Set<string>();
         for (const op of ops) {
-            const existing = current.get(op.blockId);
             if (op.type === "I") {
-                if (existing !== undefined) throw new EgressBlockCorruptError(sessionId, `duplicate I for block ${op.blockId}`);
-                live++;
+                if (current.has(op.blockId) || inserted.has(op.blockId)) throw new EgressBlockCorruptError(sessionId, `duplicate I for block ${op.blockId}`);
+                inserted.add(op.blockId);
             } else {
-                if (existing === undefined) throw new EgressBlockCorruptError(sessionId, `${op.type} for missing block ${op.blockId}`);
-                if (op.type === "D") live--;
+                if (!current.has(op.blockId) || removed.has(op.blockId)) throw new EgressBlockCorruptError(sessionId, `${op.type} for missing block ${op.blockId}`);
+                if (op.type === "D") removed.add(op.blockId);
             }
         }
+        const live = current.size + inserted.size - removed.size;
         firstOpSeq = blockNextSeq(db, sessionId);
         const wm = flowWatermark(db, sessionId);
+        // Keep append order even if a batch removes an earlier position.
+        // Gaps are private to this transaction until its final compaction.
+        let nextPos = current.size;
+        let firstGap = Infinity;
         for (let i = 0; i < ops.length; i++) {
             const op = ops[i];
             const opSeq = firstOpSeq + i;
             const payload = JSON.stringify(op.snapshot);
             db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
             if (op.type === "I") {
-                const pos = (db.prepare("SELECT COALESCE(MAX(pos), -1) AS p FROM egress_block_state WHERE session_id = ?").get(sessionId) as { p: number }).p + 1;
-                db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, nowMs);
+                db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, nextPos++, opSeq, wm, payload, nowMs);
             } else if (op.type === "U") {
                 db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, nowMs, sessionId, op.blockId);
             } else {
@@ -687,10 +703,17 @@ export function egressBlockAppend(
                     .get(sessionId, op.blockId) as { pos: number } | undefined;
                 if (p === undefined) throw new EgressBlockCorruptError(sessionId, `state apply: delete target ${op.blockId} missing`);
                 db.prepare(DELETE_BLOCK_STATE).run(sessionId, op.blockId);
-                // close the pos gap: the rows behind the deleted one shift up
-                // by one (the state view is dense by construction)
-                db.prepare("UPDATE egress_block_state SET pos = pos - 1 WHERE session_id = ? AND pos > ?").run(sessionId, p.pos);
+                firstGap = Math.min(firstGap, p.pos);
             }
+        }
+        if (removed.size === 1) {
+            db.prepare("UPDATE egress_block_state SET pos = pos - 1 WHERE session_id = ? AND pos > ?").run(sessionId, firstGap);
+        } else if (removed.size > 1 && live > firstGap) {
+            const suffix = db.prepare("SELECT block_id FROM egress_block_state WHERE session_id = ? AND pos > ? ORDER BY pos")
+                .all(sessionId, firstGap) as { block_id: string }[];
+            const move = db.prepare("UPDATE egress_block_state SET pos = ? WHERE session_id = ? AND block_id = ?");
+            let pos = firstGap;
+            for (const row of suffix) move.run(pos++, sessionId, row.block_id);
         }
         const n = db.prepare("SELECT COUNT(*) AS c FROM egress_block_state WHERE session_id = ?").get(sessionId) as { c: number };
         if (Number(n.c) !== live) {
