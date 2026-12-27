@@ -89,6 +89,42 @@ const one = 'acp_read_original_image("m00001")';
 const two = 'acp_read_original_image("m00002")';
 const second = 'acp_read_original_image("m00001", index=2)';
 
+for (const type of ["function_call_output", "custom_tool_call_output"]) {
+    test(type + " cannot consume a user slot for identical bytes", async () => {
+        for (const call_id of ["unindexed", "", undefined]) {
+            const input = [
+                { ...tool([image(red)]), type, call_id },
+                { type: "message", role: "user", content: [image(red)] },
+                { type: "message", role: "assistant", content: "seen" },
+            ];
+            const { msgs } = responsesToCoreWithToolImages({ input } as ResponsesRequestBody);
+            const ctx = fixture(msgs);
+            if (call_id) ctx.session.incomingImageIndex!.delete("m00001");
+            for (const out of [dehydrateOlderImagesResponsesItems(input, ctx), await applyImageRescaleItems(input, ctx)]) {
+                assert.ok(out[0] === input[0], "unresolved tool image must remain intact");
+                await check(out, ctx, [two], [red]);
+            }
+        }
+    });
+
+    test(type + " with reused call ids needs a unique matching image slot", async () => {
+        for (const last of [red, blue]) {
+            const input = [
+                { ...tool([image(red)]), type },
+                { ...tool([image(last)]), type },
+                { type: "message", role: "assistant", content: "seen" },
+            ];
+            const { msgs } = responsesToCoreWithToolImages({ input } as ResponsesRequestBody);
+            const ctx = fixture(msgs);
+            assert.equal(ctx.session.incomingImageIndex!.size, 2);
+            for (const out of [dehydrateOlderImagesResponsesItems(input, ctx), await applyImageRescaleItems(input, ctx)]) {
+                if (last === red) assert.ok(out === input, "ambiguous owners must retain both original images");
+                else await check(out, ctx, [one, two]);
+            }
+        }
+    });
+}
+
 test("a spill with unchanged bytes follows the current call without rebinding an older index", async () => {
     const input = (id: string) => [
         { ...tool([image(red)]), call_id: id },

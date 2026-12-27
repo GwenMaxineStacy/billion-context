@@ -60,6 +60,8 @@ export interface IndexedImage {
      *  without re-reading multi-MB spill files from disk on every request. */
     sha256?: string;
     toolCallId?: string;
+    /** An unpaired tool output must never enter the user image queue. */
+    unpairedTool?: true;
 }
 
 // Timestamps and file size can be identical across an in-place rewrite.
@@ -103,19 +105,24 @@ interface ImageSlot {
 
 /** User input_image parts split into independent refs. Tool outputs instead
  *  keep their images together under the call's ref, in inline-image order. */
-export function responsesImageLookup(index: Map<string, IndexedImage[]> | undefined, calls = new Map<string, string>()) {
+export function responsesImageLookup(index: Map<string, IndexedImage[]> | undefined) {
     const byDigest = new Map<string, ImageSlot[]>();
+    // A call id can recur. Only a unique (call, position, bytes) match
+    // proves which original to show. A folded view may omit any occurrence.
+    const byTool = new Map<string, ImageSlot | null>();
     const used = new Map<string, number>();
     for (const [ref, entries] of index ?? []) {
         if (!/^m\d{5,}$/.test(ref)) continue;
         entries.forEach((entry, i) => {
-            if (entry.toolCallId) {
-                if (!calls.has(entry.toolCallId)) calls.set(entry.toolCallId, ref);
-                return;
-            }
+            if (entry.unpairedTool) return;
             const digest = indexedDigest(entry) ?? (spillAvailable(entry) ? indexedDigest(entry) : undefined);
             if (!digest) return;
             const key = entry.mediaType + ":" + digest;
+            if (entry.toolCallId) {
+                const id = JSON.stringify([entry.toolCallId, i + 1, key]);
+                byTool.set(id, byTool.has(id) ? null : { ref, imgIndex: i + 1, entry });
+                return;
+            }
             const slots = byDigest.get(key) ?? [];
             slots.push({ ref, imgIndex: i + 1, entry });
             byDigest.set(key, slots);
@@ -123,16 +130,15 @@ export function responsesImageLookup(index: Map<string, IndexedImage[]> | undefi
     }
     for (const slots of byDigest.values()) slots.sort((a, b) => refNum(a.ref) - refNum(b.ref));
     return (mediaType: string, b64: string, ordinal: number, callId?: string): ImageSlot | undefined => {
-        const ref = callId && calls.get(callId);
-        if (ref) {
-            const entry = index?.get(ref)?.[ordinal - 1];
-            return matchesIndexedImage(entry, mediaType, b64) ? { ref, imgIndex: ordinal, entry } : undefined;
-        }
-        if (!byDigest.size) return undefined;
+        if (callId !== undefined ? !callId || !byTool.size : !byDigest.size) return undefined;
         const key = mediaType + ":" + createHash("sha256").update(b64, "base64").digest("hex");
+        if (callId !== undefined) {
+            const slot = byTool.get(JSON.stringify([callId, ordinal, key]));
+            return slot && spillAvailable(slot.entry) ? slot : undefined;
+        }
         const pos = used.get(key) ?? 0;
         const slot = byDigest.get(key)?.[pos];
-        if (!slot || (callId && slot.imgIndex !== ordinal)) return undefined;
+        if (!slot) return undefined;
         used.set(key, pos + 1);
         return spillAvailable(slot.entry) ? slot : undefined;
     };
@@ -377,6 +383,7 @@ export function buildIncomingImageIndexFromCores(
         if (!ref || ref === BLOCKED_REF || failed.has(ref)) continue;
         const imgs = messageImageBytes(m);
         if (imgs.length === 0) continue;
+        const unpairedTool = !m.toolCallId && (m.role === "tool" || m.contentType === "tool-result") ? true : undefined;
         const arr = index.get(ref) ?? [];
         for (const im of imgs) {
             const i = arr.length;
@@ -386,11 +393,13 @@ export function buildIncomingImageIndexFromCores(
                 // Responses may reuse the same message id and bytes for a
                 // different call. The on-disk spill is reusable, its owner
                 // belongs to this projection. Older indexes may still be live.
-                if (cached.toolCallId === m.toolCallId) arr.push(cached);
+                if (cached.toolCallId === m.toolCallId && cached.unpairedTool === unpairedTool) arr.push(cached);
                 else {
                     const current = { ...cached };
                     if (m.toolCallId) current.toolCallId = m.toolCallId;
                     else delete current.toolCallId;
+                    if (unpairedTool) current.unpairedTool = true;
+                    else delete current.unpairedTool;
                     arr.push(current);
                 }
                 continue;
@@ -411,6 +420,7 @@ export function buildIncomingImageIndexFromCores(
             } catch {}
             const entry: IndexedImage = { mediaType: im.mediaType, bytes, width, height, path, sha256 };
             if (m.toolCallId) entry.toolCallId = m.toolCallId;
+            else if (unpairedTool) entry.unpairedTool = true;
             putCachedSpill(cKey, entry);
             arr.push(entry);
         }

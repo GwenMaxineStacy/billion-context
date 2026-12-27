@@ -501,13 +501,7 @@ export function dehydrateOlderImagesResponsesItems(items: unknown[], ctx: Dehydr
     }
     if (lastModelIdx <= 0) return items;
 
-    const calls = new Map<string, string>();
-    for (const m of ctx.originalMessages ?? []) {
-        if (m.contentType !== "tool-result" || !m.toolCallId) continue;
-        const ref = refFor(ctx.session, m.id);
-        if (ref) calls.set(m.toolCallId, ref);
-    }
-    const lookup = responsesImageLookup(ctx.session.incomingImageIndex, calls);
+    const lookup = responsesImageLookup(ctx.session.incomingImageIndex);
     type ResolvedPart = {
         ref: string;
         refSeq: number;
@@ -527,7 +521,7 @@ export function dehydrateOlderImagesResponsesItems(items: unknown[], ctx: Dehydr
         const partsKey = it.type === "message" ? "content" : isToolOutput ? "output" : undefined;
         if (!partsKey || !Array.isArray(it[partsKey])) continue;
         const parts = it[partsKey] as unknown[];
-        const callId = isToolOutput && typeof it.call_id === "string" ? it.call_id : undefined;
+        const callId = isToolOutput ? (typeof it.call_id === "string" ? it.call_id : "") : undefined;
         let imgIndex = 0;
         let itemMap: Map<number, ResolvedPart> | undefined;
         for (let pIdx = 0; pIdx < parts.length; pIdx++) {

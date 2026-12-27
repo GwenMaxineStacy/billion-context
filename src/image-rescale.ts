@@ -837,7 +837,7 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
         const partsKey = i?.type === "message" ? "content" : i?.type === "function_call_output" || i?.type === "custom_tool_call_output" ? "output" : undefined;
         if (partsKey !== undefined && i !== undefined && Array.isArray(i[partsKey])) {
             const parts = i[partsKey] as unknown[];
-            const callId = partsKey === "output" && typeof i.call_id === "string" ? i.call_id : undefined;
+            const callId = partsKey === "output" ? (typeof i.call_id === "string" ? i.call_id : "") : undefined;
             let changed: unknown[] | undefined;
             let ordinal = 0;
             for (let index = 0; index < parts.length; index++) {
