@@ -59,6 +59,18 @@ function fixture(t: TestContext, edit?: (store: UnifiedStore) => void) {
     return { dir, index, session, migrate: () => migrateV1ToV2({ legacyIndexPath: index, targetDir: dir }) };
 }
 
+test("migration leaves a pending v1 block recoverable and excludes consumed archive metadata", t => {
+    const { dir, index, migrate } = fixture(t);
+    const opts = { archiveDir: join(dir, "archive") };
+    const writer = UnifiedStore.open(index);
+    try { assert.ok(writer.archiveBlock(sid, "b14", opts).ok); } finally { writer.close(); }
+    assert.throws(migrate, /restore archived blocks/);
+    assert.equal(existsSync(join(dir, "bili.db")), false);
+    const reopened = UnifiedStore.open(index);
+    try { assert.ok(reopened.restoreBlock(sid, "b14", opts).ok); } finally { reopened.close(); }
+    assert.equal(migrate().kvMigrated, 0);
+});
+
 test("v2 auto-migration refuses a live v1 store and succeeds after the writer closes", t => {
     const { dir, index } = fixture(t);
     const writer = UnifiedStore.open(index);

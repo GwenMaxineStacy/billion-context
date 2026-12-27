@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="530" viewBox="0 0 1200 530" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="629" viewBox="0 0 1200 629" role="img">
 <title>SQLite ownership, migration and projections</title>
-<rect width="1200" height="530" rx="20" fill="#f5f8fb"/>
+<rect width="1200" height="629" rx="20" fill="#f5f8fb"/>
 <text x="34" y="43" text-anchor="start" fill="#146967" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="700" font-size="15">BILLION CONTEXT     /     02     /     STORAGE</text>
 <text x="34" y="88" text-anchor="start" fill="#172c43" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="700" font-size="33">SQLite ownership, migration and projections</text>
 <g>
@@ -50,5 +50,17 @@
 <text x="815" y="464" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">Verify reader</text>
 <path d="M915 457h30m-8 -7l8 7 -8 7" fill="none" stroke="#814117" stroke-width="2"/>
 <text x="1045" y="464" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">Release copy</text>
+</g>
+<g>
+<rect x="32" y="516" width="1136" height="80" rx="10" fill="#ffffff" stroke="#d6dfe8"/>
+<rect x="32" y="516" width="204" height="80" rx="10" fill="#62407d"/>
+<text x="134" y="563" text-anchor="middle" fill="white" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="700" font-size="20">Archive restore</text>
+<text x="355" y="563" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">Claim log</text>
+<path d="M455 556h30m-8 -7l8 7 -8 7" fill="none" stroke="#62407d" stroke-width="2"/>
+<text x="585" y="563" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">Match owner + ID</text>
+<path d="M685 556h30m-8 -7l8 7 -8 7" fill="none" stroke="#62407d" stroke-width="2"/>
+<text x="815" y="563" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">Commit import</text>
+<path d="M915 556h30m-8 -7l8 7 -8 7" fill="none" stroke="#62407d" stroke-width="2"/>
+<text x="1045" y="563" text-anchor="middle" fill="#1d344b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-weight="500" font-size="19">Prune used rows</text>
 </g>
 </svg>

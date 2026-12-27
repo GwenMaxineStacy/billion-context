@@ -88,6 +88,30 @@ async function check(out: unknown[], ctx: Context, expected: string[], pixels = 
 const one = 'acp_read_original_image("m00001")';
 const two = 'acp_read_original_image("m00002")';
 const second = 'acp_read_original_image("m00001", index=2)';
+
+test("a spill with unchanged bytes follows the current call without rebinding an older index", async () => {
+    const input = (id: string) => [
+        { ...tool([image(red)]), call_id: id },
+        { type: "message", role: "user", content: [image(red)] },
+        { type: "message", role: "assistant", content: "seen" },
+    ];
+    const first = responsesToCoreWithToolImages({ input: input("old") } as ResponsesRequestBody);
+    const ctx = fixture(first.msgs);
+    const previous = ctx.session.incomingImageIndex!;
+    const next = responsesToCoreWithToolImages({ input: input("new") } as ResponsesRequestBody);
+    assert.equal(next.msgs[0].id, first.msgs[0].id);
+    ctx.originalMessages = next.msgs;
+    ctx.session.incomingImageIndex = buildIncomingImageIndexFromCores(next.msgs, ctx.session.state, ctx.session.id);
+    assert.equal(ctx.session.incomingImageIndex.get("m00001")![0].toolCallId, "new");
+    assert.equal(previous.get("m00001")![0].toolCallId, "old");
+    const items = patchResponsesInputWithToolImages(next, next.msgs);
+    assert.ok(Array.isArray(items));
+    await check(await applyImageRescaleItems(items, ctx), ctx, [one, two], [red, red]);
+    await check(dehydrateOlderImagesResponsesItems(items, ctx), ctx, [one, two], [red, red]);
+    const cleared = buildIncomingImageIndexFromCores([{ ...next.msgs[0], toolCallId: undefined }], ctx.session.state, ctx.session.id);
+    assert.equal(cleared.get("m00001")![0].toolCallId, undefined);
+});
+
 for (const pass of ["archive", "resize"]) {
     for (const carrier of ["message", "function_call_output", "custom_tool_call_output"]) {
         test(pass + " Responses " + carrier + " addresses each original within its own ref", async () => {

@@ -126,6 +126,8 @@ async function probeProxyHealth(origin: string): Promise<boolean> {
 export interface WatchdogDeps {
     /** Test seam: liveness probe (default: GET /__bili/health). */
     probe?: (origin: string) => Promise<boolean>;
+    /** Resolve the watched parent only when recovery actually starts. */
+    parentPid?: typeof chooseWatchdogParentPid;
     /** Test seam: bring-up (default: ensureProxyRunning). */
     ensure?: typeof ensureProxyRunning;
     /** Test seam: settings repin (default: repinClaudeManagedBaseUrl). */
@@ -166,7 +168,7 @@ export async function watchdogTick(state: MutableWatchdogState, plan: { port: nu
             port: plan.strict ? plan.port : 0,
             passthrough: false,
             debug: false,
-            parentPid: chooseWatchdogParentPid(),
+            parentPid: (deps.parentPid ?? chooseWatchdogParentPid)(),
             strictPort: plan.strict,
             lane: "claude",
         },

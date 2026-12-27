@@ -5,6 +5,7 @@ import type { BlockStatus } from "acp-kernel";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName } from "./driver.js";
 import { StorageEngine } from "./engine.js";
 import { UnifiedStore } from "./store.js";
+import { ARCHIVE_NS } from "./archive-log.js";
 import { claimV1, liveWriterPid, sameStorageDir } from "./writer-presence.js";
 import { resolveCcrContentStore } from "./ingest.js";
 import type { CcrLedgerRow } from "./slim.js";
@@ -532,6 +533,12 @@ function migrateOffline(opts: MigrateV1ToV2Options): MigrationReport {
                 .prepare("SELECT namespace, key, value_json, updated_at FROM kv_store")
                 .all() as Array<{ namespace: string; key: string; value_json: string; updated_at: number }>;
             for (const row of kvRows) {
+                // Only v1 can consume the detached JSONL payload. Do not publish
+                // a v2 database in which a pending block can never be restored.
+                if (row.namespace === ARCHIVE_NS) {
+                    if (row.key !== "owner") throw new Error("[migrate-v2] restore archived blocks or sessions before migration");
+                    continue;
+                }
                 let parsed: unknown = row.value_json;
                 try { parsed = JSON.parse(row.value_json); } catch { /* keep string */ }
                 v2.setKv(row.namespace, row.key, parsed, Number(row.updated_at ?? t0));

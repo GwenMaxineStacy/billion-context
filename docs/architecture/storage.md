@@ -13,6 +13,14 @@ Each shared SQLite handle keeps its writer claim until process exit, including h
 
 `src/storage/writer-presence.ts` · `src/storage/store.ts` · `src/storage-backup-repair.ts`
 
+## Restoring a shared archive
+
+Two databases can share a directory and use the same session and block IDs. Each v1 sweep writes its database ID and a fresh record ID into the JSONL log. SQLite commits the matching receipt in a private part of `kv_store` with the sweep. An interrupted commit can leave a complete line without a valid receipt. A separate file claim protects append, read and replacement across databases. Restore commits before cleanup. If cleanup is busy, the imported data remains live and the log can retain a consumed record.
+
+Restore the session before restoring any of its blocks. Restore pending archives before migrating to v2. Keep a matching copy of both logs with each database backup and give restored copies separate directories. A database snapshot alone excludes the external logs. Older untagged records cannot identify their database. Keep legacy logs separate and restore the last complete matching entry.
+
+`src/storage/archive-log.ts` · `src/storage/migrate-v2.ts`
+
 ## Which bytes survive
 
 A fresh schema v12 `index.db` has three core tables and five egress tables. Enabling legacy projections adds twelve tables. Enabling egressPlane adds `egress_debug`, bringing the default count to nine with the plane enabled and twenty with it disabled. The separate v2 `bili.db` schema has twelve STRICT tables. Opening an existing database preserves its tables. A session row alone cannot certify a complete transcript. Only use a verified message projection for a WS checkpoint or to release resident media. A separate verified image export can supply the original bytes.

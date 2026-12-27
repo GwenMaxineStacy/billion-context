@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
 
 /** Shared WAL protection and in-place cutover must agree through junctions. */
 export function sameStorageDir(a: string, b: string): boolean {
@@ -17,6 +17,41 @@ function alive(pid: number): boolean {
     if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
     try { process.kill(pid, 0); return true; }
     catch (err) { return (err as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
+export class ArchiveBusy extends Error {}
+
+// Publish before scanning, as for claimV1. Each contender removes only its
+// own unique name, including when two writers share a PID. Keep the claims
+// flat so an idle archive contains only its JSONL logs.
+export function claimArchive(file: string): { target: string; release: () => void } {
+    // Resolve the parent exactly once. A dangling final symlink must not
+    // create a second spelling of a log under a different claim.
+    const resolved = join(realpathSync.native(dirname(file)), basename(file));
+    const target = lstatSync(resolved, { throwIfNoEntry: false }) ? realpathSync.native(resolved) : resolved;
+    const dir = dirname(target);
+    const base = basename(target);
+    const prefix = "." + (process.platform === "win32" ? base.toLowerCase() : base) + ".claim-";
+    const name = prefix + process.pid + "-" + randomUUID();
+    const path = join(dir, name);
+    writeFileSync(path, "", { flag: "wx" });
+    const release = () => {
+        try { unlinkSync(path); } catch { /* a later scan can reap abandoned claims */ }
+    };
+    try {
+        for (const other of readdirSync(dir)) {
+            if (other === name || !other.startsWith(prefix)) continue;
+            const match = /^(\d+)-[a-f0-9-]{36}$/.exec(other.slice(prefix.length));
+            if (!match) continue;
+            const pid = Number(match[1]);
+            if (alive(pid)) throw new ArchiveBusy(`archive log busy (pid ${pid})`);
+            try { unlinkSync(join(dir, other)); } catch { /* concurrent reaper */ }
+        }
+        return { target, release };
+    } catch (error) {
+        release();
+        throw error;
+    }
 }
 
 // The compatibility .lock represents the first live process only (#8167).

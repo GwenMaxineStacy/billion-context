@@ -9,6 +9,7 @@ import { createSession } from "../src/session.ts";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { planIngest, toLegacyLike } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
+import { ARCHIVE_NS } from "../src/storage/archive-log.ts";
 
 process.env.BILI_STORAGE_UNIFIED = "full";
 
@@ -45,6 +46,127 @@ function fixture() {
 function lines(file: string): string[] {
     return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((line) => line.trim()) : [];
 }
+
+for (const kind of ["session", "block"] as const) {
+    test(`only the committed ${kind} generation can be restored, including after rollback`, () => {
+        const h = fixture();
+        const id = h.session.id;
+        const archive = () => kind === "session" ? h.store.archiveSession(id, h) : h.store.archiveBlock(id, "b1", h);
+        const restore = () => kind === "session" ? h.store.restoreArchived(id, h) : h.store.restoreBlock(id, "b1", h);
+        try {
+            h.store.setKv("archive-v1", "owner", "public");
+            const before = h.store.listKv();
+            const file = archive().exportPath!;
+            const old = lines(file)[0];
+            assert.ok(restore().ok);
+            assert.throws(() => h.db.transaction(() => {
+                assert.ok(archive().ok);
+                throw new Error("rollback after append");
+            }), /rollback after append/);
+            assert.equal(restore().ok, false);
+            assert.ok(archive().ok);
+            const current = lines(file).at(-1)!;
+            assert.equal(JSON.parse(old).archiveOwner, JSON.parse(current).archiveOwner);
+            assert.notEqual(JSON.parse(old).archiveGeneration, JSON.parse(current).archiveGeneration);
+            assert.deepEqual(h.store.listKv(), before);
+            assert.throws(() => h.store.setKv(ARCHIVE_NS, "owner", "fake"), /control characters/);
+            assert.throws(() => h.store.deleteKv(ARCHIVE_NS), /control characters/);
+            writeFileSync(file, old + "\n");
+            assert.equal(restore().ok, false);
+            writeFileSync(file, current + "\n" + old + "\n");
+            assert.ok(restore().ok);
+            assert.deepEqual(lines(file), [old], "cleanup does not consume a later append");
+            assert.equal(restore().ok, false);
+            h.store.deleteSession(id);
+            assert.deepEqual(h.store.listKv(), before);
+        } finally { h.close(); }
+    });
+
+    test(`untagged legacy ${kind} log still restores the last complete version`, () => {
+        const h = fixture();
+        const id = h.session.id;
+        try {
+            const file = (kind === "session" ? h.store.archiveSession(id, h) : h.store.archiveBlock(id, "b1", h)).exportPath!;
+            const row = JSON.parse(lines(file)[0]);
+            delete row.archiveGeneration;
+            delete row.archiveOwner;
+            h.db.prepare("DELETE FROM kv_store WHERE namespace = ?").run(ARCHIVE_NS);
+            const stale = { ...row, content: {} };
+            writeFileSync(file, JSON.stringify(stale) + "\n" + JSON.stringify(row) + "\n{");
+            assert.ok((kind === "session" ? h.store.restoreArchived(id, h) : h.store.restoreBlock(id, "b1", h)).ok);
+            assert.equal(h.store.getBlocks(id).length, 2);
+            assert.deepEqual(lines(file), []);
+        } finally { h.close(); }
+    });
+
+    test(`same ${kind} id in a shared archive directory restores only its own database`, () => {
+        const a = fixture(), b = fixture();
+        const id = a.session.id;
+        const archive = (s: UnifiedStore) => kind === "session" ? s.archiveSession(id, a) : s.archiveBlock(id, "b1", a);
+        const restore = (s: UnifiedStore) => kind === "session" ? s.restoreArchived(id, a) : s.restoreBlock(id, "b1", a);
+        try {
+            executeAcpRewrite({ blockId: "b1", summary: "Second database has a different summary." }, b.session);
+            b.store.ingestSession(planIngest(toLegacyLike(b.session)));
+            const first = a.store.getBlocks(id), second = b.store.getBlocks(id);
+            assert.notDeepEqual(first, second);
+            const file = archive(a.store).exportPath!;
+            assert.ok(archive(b.store).ok);
+            const before = lines(file);
+            assert.equal(before.length, 2);
+            assert.ok(restore(a.store).ok);
+            assert.deepEqual(a.store.getBlocks(id), first);
+            assert.deepEqual(lines(file), [before[1]]);
+            assert.equal(restore(a.store).ok, false);
+            assert.ok(restore(b.store).ok);
+            assert.deepEqual(b.store.getBlocks(id), second);
+            assert.deepEqual(lines(file), []);
+        } finally { b.close(); a.close(); }
+    });
+}
+
+test("a database fork cannot prune an earlier archive created by its source", () => {
+    const h = fixture();
+    const id = h.session.id;
+    const dest = path.join(h.dir, "fork.db");
+    try {
+        assert.ok(h.store.archiveBlock(id, "b1", h).ok);
+        assert.ok(h.store.restoreBlock(id, "b1", h).ok);
+        h.store.backupInto(dest);
+        const fork = UnifiedStore.open(dest);
+        try {
+            assert.ok(h.store.archiveBlock(id, "b1", h).ok);
+            const original = lines(h.file);
+            assert.ok(fork.archiveBlock(id, "b1", h).ok);
+            assert.ok(fork.restoreBlock(id, "b1", h).ok);
+            assert.deepEqual(lines(h.file), original);
+            assert.ok(h.store.restoreBlock(id, "b1", h).ok);
+        } finally { fork.close(); }
+    } finally { h.close(); }
+});
+
+test("stale block cleanup cannot resurrect an old summary into a session tombstone", () => {
+    const h = fixture();
+    const id = h.session.id;
+    try {
+        assert.ok(h.store.archiveBlock(id, "b1", h).ok);
+        const stale = readFileSync(h.file);
+        assert.ok(h.store.restoreBlock(id, "b1", h).ok);
+        writeFileSync(h.file, stale);
+        executeAcpRewrite({ blockId: "b1", summary: "New summary in the current archive." }, h.session);
+        h.store.ingestSession(planIngest(toLegacyLike(h.session)));
+        const current = h.store.getBlocks(id);
+        const file = h.store.archiveSession(id, h).exportPath!;
+        const dump = readFileSync(file);
+        assert.equal(h.store.restoreBlock(id, "b1", h).ok, false);
+        assert.deepEqual(h.store.getBlocks(id), []);
+        assert.deepEqual(readFileSync(h.file), stale);
+        assert.ok(h.store.restoreArchived(id, h).ok);
+        assert.deepEqual(h.store.getBlocks(id), current);
+        writeFileSync(file, dump);
+        assert.equal(h.store.restoreArchived(id, h).ok, false, "an active session cannot be restored twice");
+        assert.deepEqual(readFileSync(file), dump);
+    } finally { h.close(); }
+});
 
 test("block archive leaves no export behind when another SQLite writer holds the lock", () => {
     const h = fixture();

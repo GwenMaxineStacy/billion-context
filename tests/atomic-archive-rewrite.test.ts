@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
+import { claimArchive } from "../src/storage/writer-presence.ts";
 
 function session(id: string) {
     return planIngest({
@@ -15,6 +16,45 @@ function session(id: string) {
         lastMessagesFolded: false,
     } as unknown as LegacySessionLike);
 }
+
+test("another database cannot append between cleanup's read and replacement", (t) => {
+    const dir = fs.mkdtempSync(join(tmpdir(), "shared-archive-"));
+    const store = UnifiedStore.open(join(dir, "index.db"));
+    const other = UnifiedStore.open(join(dir, "other.db"));
+    const opts = { archiveDir: join(dir, "archive") };
+    try {
+        store.ingestSession(session("first"));
+        other.ingestSession(session("other"));
+        const file = store.archiveSession("first", opts).exportPath!;
+        const rename = fs.renameSync;
+        let attempted = false;
+        const injected = t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+            if (String(args[1]).endsWith(UnifiedStore.ARCHIVE_LOG_NAME)) {
+                attempted = true;
+                assert.throws(() => other.archiveSession("other", opts), /archive log busy/);
+            }
+            return rename(...args);
+        });
+        syncBuiltinESMExports();
+        try { assert.ok(store.restoreArchived("first", opts).ok); }
+        finally { injected.mock.restore(); syncBuiltinESMExports(); }
+        assert.ok(attempted);
+        assert.equal(other.getSessionRow("other")?.status, "active");
+        assert.equal(other.getMessages("other")[0].msgId, "m-other");
+        assert.equal(fs.readFileSync(file, "utf8"), "");
+        fs.writeFileSync(join(opts.archiveDir, "." + UnifiedStore.ARCHIVE_LOG_NAME + ".claim-2147483648-" + "a".repeat(36)), "");
+        assert.ok(other.archiveSession("other", opts).ok);
+        const { release } = claimArchive(file);
+        try { assert.throws(() => other.restoreArchived("other", opts), /archive log busy/); }
+        finally { release(); }
+        assert.ok(other.restoreArchived("other", opts).ok);
+        assert.deepEqual(fs.readdirSync(opts.archiveDir), [UnifiedStore.ARCHIVE_LOG_NAME]);
+    } finally {
+        other.close();
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
+    }
+});
 
 test("restore cleanup keeps a peer's archive committed after our restore transaction", () => {
     const dir = fs.mkdtempSync(join(tmpdir(), "restore-peer-"));

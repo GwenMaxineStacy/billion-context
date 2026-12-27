@@ -70,8 +70,12 @@ async function fixture(t: TestContext, initialReply: HealthReply) {
     const state: MutableWatchdogState = { origin, failures: 0 };
     let ensureCalls = 0;
     const deps: WatchdogDeps = {
+        // Keep the real HTTP timeout independent of Windows CIM latency.
+        // claude-native.test.ts covers host selection and wrapper fallback.
+        parentPid: () => 12345,
         ensure: async (opts) => {
             ensureCalls += 1;
+            assert.equal(opts.parentPid, 12345);
             assert.equal(opts.port, 0);
             assert.equal(opts.strictPort, false);
             assert.equal(opts.lane, "claude");

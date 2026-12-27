@@ -383,7 +383,16 @@ export function buildIncomingImageIndexFromCores(
             const cKey = spillCacheKey(sessionId, ref, i, m.id, im);
             const cached = getCachedSpill(cKey);
             if (cached) {
-                arr.push(cached);
+                // Responses may reuse the same message id and bytes for a
+                // different call. The on-disk spill is reusable, its owner
+                // belongs to this projection. Older indexes may still be live.
+                if (cached.toolCallId === m.toolCallId) arr.push(cached);
+                else {
+                    const current = { ...cached };
+                    if (m.toolCallId) current.toolCallId = m.toolCallId;
+                    else delete current.toolCallId;
+                    arr.push(current);
+                }
                 continue;
             }
             const written = writeRestoredImageWithDigest(ref, i, im, sessionId);

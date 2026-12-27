@@ -16,10 +16,11 @@
  * field, always guarded by those assertions.
  */
 
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, fstatSync, writeFileSync, appendFileSync, readFileSync, readSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync, readFileSync, readSync, existsSync, unlinkSync, statSync, openSync, closeSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
-import { claimV1, liveWriterPid, sameStorageDir } from "./writer-presence.js";
+import { ArchiveBusy, claimV1, liveWriterPid, sameStorageDir } from "./writer-presence.js";
+import { appendArchiveLine, ARCHIVE_NS, consumeArchive, forgetArchives, pruneArchive, recordArchive, selectArchive } from "./archive-log.js";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
 import { renderCoreId } from "../msgid-pin.js";
@@ -87,19 +88,6 @@ import { sqliteCorruptionDetail } from "./sqlite-errors.js";
 import { listInstances, type RegistryEntry } from "../instance.js";
 import type { MessageContentStore } from "acp-kernel";
 
-function appendArchiveLine(file: string, line: string): void {
-    const fd = openSync(file, "a+");
-    try {
-        const size = fstatSync(fd).size;
-        const last = Buffer.alloc(1);
-        if (size > 0 && readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error("Cannot verify archive line boundary");
-        appendFileSync(fd, size > 0 && last[0] !== 10 ? "\n" + line : line);
-        fsyncSync(fd);
-    } finally {
-        closeSync(fd);
-    }
-}
-
 /** #3250: run a PASSIVE wal_checkpoint every N successful ingests. The
  *  built-in autocheckpoint alone cannot guarantee reclamation in a long-lived
  *  process: while a foreign connection holds a read snapshot (dashboard /
@@ -146,24 +134,6 @@ function archiveTranscriptDigest(
     ]));
 }
 
-function rewriteArchiveLog(file: string, text: string): void {
-    const target = realpathSync(file);
-    const tmp = `${target}.${randomUUID()}.tmp`;
-    let fd: number | undefined;
-    try {
-        const mode = statSync(target).mode & 0o777;
-        fd = openSync(tmp, "wx", mode);
-        fchmodSync(fd, mode);
-        writeFileSync(fd, text);
-        fsyncSync(fd);
-        closeSync(fd);
-        fd = undefined;
-        renameSync(tmp, target);
-    } finally {
-        if (fd !== undefined) closeSync(fd);
-        try { unlinkSync(tmp); } catch { /* rename already consumed the temporary file */ }
-    }
-}
 /** #4739 test instrumentation: message rows materialized by getMessages
  *  (including content decoding + media hydration). Production code never
  *  reads this; tests assert ordinary loads stop decoding the whole
@@ -4264,6 +4234,7 @@ export class UnifiedStore {
             }
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
+            forgetArchives(this.db, sessionId);
             this.db.prepare("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
             this.clearSessionStructureCaches(sessionId);
             for (const hash of refs) this.releaseContent(hash);
@@ -4544,7 +4515,7 @@ export class UnifiedStore {
         // still reaches the log before COMMIT, so a committed sweep always
         // has its export.
         const transcriptDigest = archiveTranscriptDigest(row, messages, mediaMaps);
-        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, transcriptDigest, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, ccrEntries: ccr, sessionExt: ext, checkpoints, orphanBlocks: orphans, stateFields }) + "\n";
+        const archiveLine = JSON.stringify({ version: 1, ...recordArchive(this.db, this.dbPath, sessionId), sessionId, archivedAt: Date.now(), session: row, transcriptDigest, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, ccrEntries: ccr, sessionExt: ext, checkpoints, orphanBlocks: orphans, stateFields }) + "\n";
         // --- sweep the row bodies (refcount discipline; pinned checkpoints survive) ---
         const rel: string[] = [];
         for (const m of messages) rel.push(m.content_hash as string);
@@ -4618,32 +4589,19 @@ export class UnifiedStore {
                     ? this.db.prepare("SELECT 1 FROM sessions WHERE session_id = ? AND status = 'active'").get(sessionId)
                     : this.db.prepare("SELECT 1 FROM blocks WHERE session_id = ? AND block_id = ?").get(sessionId, blockId);
                 if (!live) return;
-                const lines = readFileSync(file, "utf8").split("\n");
-                const end = lines.lastIndexOf(restored);
-                if (end === -1) return;
-                const kept: string[] = [];
-                for (let i = 0; i < lines.length; i++) {
-                    const line = lines[i]!;
-                    if (!line.trim()) continue;
-                    try {
-                        const head = JSON.parse(line) as { sessionId?: string; blockId?: string } | null;
-                        if (i <= end && head?.sessionId === sessionId && head.blockId === blockId) continue;
-                    } catch { continue; }
-                    kept.push(line);
-                }
-                rewriteArchiveLog(file, kept.length ? kept.join("\n") + "\n" : "");
+                pruneArchive(file, restored);
             });
             return true;
         } catch (error) {
             const err = error as { code?: string; errcode?: number };
-            if (entered || !(err.code === "SQLITE_BUSY" || (err.code === "ERR_SQLITE_ERROR" && err.errcode === 5))) throw error;
+            const sqliteBusy = err.code === "SQLITE_BUSY" || (err.code === "ERR_SQLITE_ERROR" && err.errcode === 5);
+            if (!(error instanceof ArchiveBusy) && (entered || !sqliteBusy)) throw error;
             loggerLog("warn", `restore committed for ${sessionId}, archive retained because cleanup could not acquire the writer lock`);
             return false;
         }
     }
 
     private restoreSessionLocked(sessionId: string, exportPath: string): { ok: false; reason: string } | { ok: true; line: string } {
-        if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
         let dump: {
             session: ReturnType<UnifiedStore["getSessionRow"]>;
             transcriptDigest?: string;
@@ -4659,45 +4617,15 @@ export class UnifiedStore {
             orphanBlocks?: Record<string, unknown>[];
             stateFields?: Record<string, unknown>[];
         };
-        // Scan the JSONL for the session's NEWEST line (#6317: a pre-fix
-        // failed archive can leave stale lines behind; a later successful
-        // archive appends the newest dump). Skip malformed/truncated
-        // trailing lines — an archive append interrupted by a crash must not
-        // block restoring OTHER sessions). Newest first: when the log holds
-        // more than one line for this session (an archive whose sweep never
-        // committed, then a later successful one), the last line appended is
-        // the state the session was actually archived in.
-        let lineNo = -1;
-        let matchCount = 0;
-        let rawLines: string[] = [];
-        try {
-            rawLines = readFileSync(exportPath, "utf8").split("\n");
-            for (let i = rawLines.length - 1; i >= 0; i--) {
-                if (!rawLines[i].trim()) continue;
-                let candidate: unknown;
-                try {
-                    candidate = JSON.parse(rawLines[i]) as unknown;
-                } catch {
-                    continue;
-                }
-                // #6317: count ALL entries for this session. The reverse scan
-                // meets the NEWEST line first — keep that; a plain
-                // `lineNo = i` without break would end on the OLDEST.
-                if (candidate && typeof candidate === "object" && "sessionId" in candidate && candidate.sessionId === sessionId) { if (lineNo === -1) lineNo = i; matchCount += 1; }
-            }
-        } catch {
-            return { ok: false, reason: "export-corrupt" };
-        }
-        if (lineNo === -1) return { ok: false, reason: "export-missing" };
-        try {
-            dump = JSON.parse(rawLines[lineNo]) as typeof dump;
-        } catch {
-            return { ok: false, reason: "export-corrupt" };
-        }
+        const selected = selectArchive(this.db, exportPath, sessionId);
+        if (!selected.ok) return selected;
+        if (this.getSessionRow(sessionId)?.status !== "archived") return { ok: false, reason: "not-archived" };
+        dump = JSON.parse(selected.line) as typeof dump;
         if (!dump.session || dump.session.sessionId !== sessionId) return { ok: false, reason: "export-mismatch" };
-        if (matchCount > 1) {
-            loggerLog("warn", `[#6317] archive log contained ${matchCount} entries for session ${sessionId}; restoring the newest entry and removing all entries`);
+        if (selected.matches > 1) {
+            loggerLog("warn", `[#6317] archive log contained ${selected.matches} entries for session ${sessionId}; restoring the newest matching entry`);
         }
+        consumeArchive(this.db, sessionId);
         const sess: NonNullable<typeof dump.session> = dump.session;
         if (dump.transcriptDigest !== undefined && dump.transcriptDigest !== archiveTranscriptDigest(sess, dump.messages, dump.mediaMaps ?? [])) {
             throw new Error("archive transcript mismatch");
@@ -4773,7 +4701,7 @@ export class UnifiedStore {
                     dump.transcriptDigest === undefined ? null : sess.lastIngestedSeq ?? null, sess.orphansJson ?? null, sessionId,
                 );
         }
-        return { ok: true, line: rawLines[lineNo]! };
+        return selected;
     }
 
     /** #5312: full historical transcript ids for a session — live AND retired
@@ -4814,7 +4742,7 @@ export class UnifiedStore {
             if (c) content[hash] = Buffer.from(c.bytes).toString("utf8");
         }
         mkdirSync(opts.archiveDir, { recursive: true });
-        const archiveLine = JSON.stringify({ version: 1, sessionId, blockId, archivedAt: Date.now(), block: row, content }) + "\n";
+        const archiveLine = JSON.stringify({ version: 1, ...recordArchive(this.db, this.dbPath, sessionId, blockId), sessionId, blockId, archivedAt: Date.now(), block: row, content }) + "\n";
         this.db.prepare("DELETE FROM blocks WHERE session_id = ? AND block_id = ?").run(sessionId, blockId);
         this.releaseContent(row.summary_hash as string);
         if (row.one_hash !== null && row.one_hash !== undefined) this.releaseContent(row.one_hash as string);
@@ -4846,19 +4774,12 @@ export class UnifiedStore {
     }
 
     private restoreBlockLocked(sessionId: string, blockId: string, exportPath: string): { ok: false; reason: string } | { ok: true; line: string } {
-        if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
-        let rawLines: string[];
-        try { rawLines = readFileSync(exportPath, "utf8").split("\n"); } catch { return { ok: false, reason: "export-corrupt" }; }
-        let lineNo = -1;
-        for (let i = rawLines.length - 1; i >= 0; i--) {
-            if (!rawLines[i].trim()) continue;
-            let head: unknown;
-            try { head = JSON.parse(rawLines[i]) as unknown; } catch { continue; }
-            if (head && typeof head === "object" && "sessionId" in head && "blockId" in head && head.sessionId === sessionId && head.blockId === blockId) { lineNo = i; break; }
-        }
-        if (lineNo === -1) return { ok: false, reason: "not-found" };
-        let dump: { block: Record<string, unknown>; content: Record<string, string> };
-        try { dump = JSON.parse(rawLines[lineNo]) as typeof dump; } catch { return { ok: false, reason: "export-corrupt" }; }
+        const selected = selectArchive(this.db, exportPath, sessionId, blockId);
+        if (!selected.ok) return selected;
+        if (this.getSessionRow(sessionId)?.status !== "active") return { ok: false, reason: "session-not-active" };
+        const dump = JSON.parse(selected.line) as { block: Record<string, unknown>; content: Record<string, string> };
+        if (dump.block?.block_id !== blockId) return { ok: false, reason: "export-mismatch" };
+        consumeArchive(this.db, sessionId, blockId);
         {
             // Twin probe FIRST: a pre-existing live block keeps authority and we
             // must not touch content refcounts (the reviewed leak path). The FK
@@ -4867,7 +4788,7 @@ export class UnifiedStore {
             const twin = this.db.prepare(
                 "SELECT 1 AS one FROM blocks WHERE session_id = ? AND block_id = ?",
             ).get(sessionId, blockId);
-            if (twin) return { ok: true, line: rawLines[lineNo]! };
+            if (twin) return selected;
             for (const hash of [dump.block.summary_hash, dump.block.one_hash]) {
                 if (typeof hash !== "string") continue;
                 this.restoreContent(hash, dump.content[hash]);
@@ -4884,7 +4805,7 @@ export class UnifiedStore {
             );
             this.clearSessionStructureCaches(sessionId);
         }
-        return { ok: true, line: rawLines[lineNo]! };
+        return selected;
     }
 
     /** #3901/#3463: age-sweep GC. Sessions whose updated_at is older than
@@ -5157,6 +5078,9 @@ export class UnifiedStore {
             validateExtKey(namespace, "namespace");
             where.push("namespace = ?");
             args.push(namespace);
+        } else {
+            where.push("namespace != ?");
+            args.push(ARCHIVE_NS);
         }
         if (keyPrefix !== undefined && keyPrefix !== "") {
             validateExtKey(keyPrefix, "key prefix");

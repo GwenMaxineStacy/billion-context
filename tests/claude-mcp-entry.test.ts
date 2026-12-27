@@ -53,6 +53,7 @@ function tickFixture(origin: string = ORIGIN): {
     logs: string[];
     ensureCalls: Array<{ opts: LaunchOpts; deps: LauncherDeps | undefined }>;
     repinCalls: string[];
+    pidQueries: number[];
     setProbe: (ok: boolean) => void;
     setHandle: (h: FakeHandle) => void;
 } {
@@ -61,13 +62,15 @@ function tickFixture(origin: string = ORIGIN): {
     const logs: string[] = [];
     const ensureCalls: Array<{ opts: LaunchOpts; deps: LauncherDeps | undefined }> = [];
     const repinCalls: string[] = [];
+    const pidQueries: number[] = [];
     const deps: WatchdogDeps = {
+        parentPid: () => { pidQueries.push(12000 + pidQueries.length); return pidQueries.at(-1)!; },
         probe: async () => probeOk,
         ensure: async (opts, d) => { ensureCalls.push({ opts, deps: d }); return { port: 0, origin: handle.origin, attached: handle.attached, refusedWatcher: handle.refusedWatcher }; },
         repin: (o) => { repinCalls.push(o); return ["repinned"]; },
         failureLimit: 3,
     };
-    return { state: { origin, failures: 0 }, deps, logs, ensureCalls, repinCalls, setProbe: (v) => { probeOk = v; }, setHandle: (h) => { handle = h; } };
+    return { state: { origin, failures: 0 }, deps, logs, ensureCalls, repinCalls, pidQueries, setProbe: (v) => { probeOk = v; }, setHandle: (h) => { handle = h; } };
 }
 
 test("readClaudeManagedBaseUrl: extracts the repinned origin; foreign/absent → undefined", () => {
@@ -93,6 +96,7 @@ test("watchdogTick: healthy probe resets failures without touching bring-up", as
     await watchdogTick(f.state, { port: ZONE_PORT_BASE, strict: false }, f.deps, (m) => f.logs.push(m));
     assert.equal(f.state.failures, 0);
     assert.equal(f.ensureCalls.length, 0);
+    assert.deepEqual(f.pidQueries, []);
 });
 
 test("watchdogTick: below the failure limit nothing happens", async () => {
@@ -101,6 +105,7 @@ test("watchdogTick: below the failure limit nothing happens", async () => {
     await watchdogTick(f.state, { port: ZONE_PORT_BASE, strict: false }, f.deps, (m) => f.logs.push(m));
     assert.equal(f.state.failures, 2);
     assert.equal(f.ensureCalls.length, 0);
+    assert.deepEqual(f.pidQueries, []);
 });
 
 test("watchdogTick: third consecutive death respawns with hook-equivalent zone semantics", async () => {
@@ -118,7 +123,8 @@ test("watchdogTick: third consecutive death respawns with hook-equivalent zone s
     assert.equal(opts.strictPort, false);
     assert.equal(opts.passthrough, false);
     assert.equal(opts.lane, "claude");
-    assert.ok((opts.parentPid ?? 0) > 1, "watches a real parent pid");
+    assert.equal(opts.parentPid, 12000);
+    assert.deepEqual(f.pidQueries, [12000]);
     assert.equal(path.basename(String(deps.scriptPath)), "index.js", "spawns the package bin, not this entry");
     assert.equal(f.state.failures, 0, "counter resets after a bring-up attempt");
     assert.equal(f.repinCalls.length, 0, "same-origin respawn needs no repin");
@@ -203,6 +209,7 @@ test("watchdogTick: a failed bring-up keeps the counter hot — immediate retry 
     failEnsure = false;
     await watchdogTick(f.state, plan, f.deps, log);
     assert.equal(ensureAttempts.length, 2, "no second failure cycle — retries on the very next tick");
+    assert.deepEqual(f.pidQueries, [12000, 12001], "each recovery resolves its own parent");
     assert.equal(f.state.failures, 0);
 });
 

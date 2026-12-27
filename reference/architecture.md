@@ -180,6 +180,7 @@ billion-context/
 │   │   ├── stage0.ts             #   Lane-agnostic stage-0 entry: pin + R3 + stage-0 decision + assembly, shared by the openai and responses lanes (#6181)
 │   │   └── types.ts              #   Shared stage-0 types (type-only, kernel-public-types only) (#6181)
 │   ├── storage/                  # Pure-SQLite storage layer (v1 UnifiedStore + v2 12-table STRICT StorageEngine + binary CAS)
+│   │   ├── archive-log.ts        #   JSONL session and block receipts, commit matching and log cleanup
 │   │   ├── backend.ts            #   Pure-SQLite storage backend contract seam
 │   │   ├── blob-cas.ts           #   Binary Content-Addressed Storage (inline <64 KiB + external files >=64 KiB + mark-and-sweep GC)
 │   │   ├── canonical.ts          #   Shared canonicalization for storage digests (#2671)
