@@ -39,7 +39,7 @@
 
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -444,26 +444,38 @@ test("#5955 escalation pays a SHORT BUSY budget, not the graceful ladder", async
     assert.ok(escalationMs <= 6_000, `worst-case takeover staging bounded to ~6s (got ${escalationMs}ms)`);
 });
 
-test("#5955 hard kill: a pid already reaped by taskkill is silent, real failures still surface", () => {
-    // win32: taskkill /F /T reaps the tree, then the defensive direct SIGKILL
-    // finds the pid gone and used to emit "its listener may survive the
-    // cleanup (#4125)" on EVERY takeover — noise that hides real survivors.
-    const dead = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
-    assert.equal(dead.status, 0);
-    assert.equal(typeof dead.pid, "number");
+test("#5955 tree termination signals a live target only once and reports genuine failures", () => {
     const lines: string[] = [];
+    const target = process.pid + 100;
+    let direct = 0;
+    const ops = (status: number, code: string) => ({
+        win32: true,
+        tree: (pid: number) => { assert.equal(pid, target); return { status }; },
+        direct: (pid: number): never => {
+            direct++;
+            assert.equal(pid, target);
+            throw Object.assign(new Error(code), { code });
+        },
+    });
     setLogCapture((level, msg) => { lines.push(`${level}:${msg}`); });
     try {
-        hardKillProxyTree(dead.pid as number, "wedged holder");
+        hardKillProxyTree(target, "test", ops(0, "ESRCH"));
+        assert.equal(direct, 0, "a released pid may have been recycled");
+        assert.equal(lines.length, 0);
+        hardKillProxyTree(target, "test", ops(1, "ESRCH"));
+        assert.equal(direct, 1);
+        assert.equal(lines.filter(l => l.includes("taskkill")).length, 1);
+        assert.equal(lines.filter(l => l.includes("direct SIGKILL")).length, 0);
+        hardKillProxyTree(target, "test", ops(1, "EPERM"));
+        assert.equal(direct, 2);
+        assert.equal(lines.filter(l => l.includes("direct SIGKILL") && l.includes("EPERM")).length, 1);
+        hardKillProxyTree(target, "test", { ...ops(1, "ESRCH"), win32: false });
+        assert.equal(direct, 3);
+        assert.equal(lines.filter(l => l.includes("taskkill")).length, 2);
+        assert.equal(lines.filter(l => l.includes("ESRCH")).length, 0);
     } finally {
         setLogCapture(null);
     }
-    assert.equal(lines.filter((l) => l.includes("direct SIGKILL")).length, 0, "a kill that found the pid gone is not a survivor report");
-    assert.equal(
-        lines.filter((l) => l.includes("taskkill")).length,
-        process.platform === "win32" ? 1 : 0,
-        "a real hard-kill failure is still surfaced (#4125)",
-    );
 });
 
 test("#5955 full path: kill fails → the gate keeps refusing, ledger kept, retry next cycle", async () => {

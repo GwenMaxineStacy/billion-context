@@ -6521,10 +6521,16 @@ export async function ensureProxyRunning(
  *  stays as the fallback if taskkill itself fails. Failures are surfaced,
  *  never swallowed (#4125): a "killed" holder that survives keeps holding its
  *  listener, and the caller's release verification is what catches that. */
-export function hardKillProxyTree(pid: number, label: string): void {
-    if (process.platform !== "win32") {
+export function hardKillProxyTree(pid: number, label: string, ops = {
+    win32: process.platform === "win32",
+    direct: (id: number) => process.kill(id, "SIGKILL"),
+    tree: (id: number): { status: number | null; error?: Error } =>
+        spawnSync("taskkill", ["/F", "/T", "/PID", String(id)], { windowsHide: true, stdio: "ignore" }),
+}): void {
+    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
+    if (!ops.win32) {
         try {
-            process.kill(pid, "SIGKILL");
+            ops.direct(pid);
         } catch (err) {
             // ESRCH = the pid is already gone — the goal is met, not a failure.
             if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") {
@@ -6535,7 +6541,10 @@ export function hardKillProxyTree(pid: number, label: string): void {
     }
     let tkError: string | undefined;
     try {
-        const tk = spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], { windowsHide: true, stdio: "ignore" });
+        const tk = ops.tree(pid);
+        // Successful tree termination has released the PID. Never signal it
+        // a second time after Windows can assign it to another process.
+        if (tk.error === undefined && tk.status === 0) return;
         if (tk.error !== undefined) tkError = tk.error.message;
         else if (tk.status !== 0) tkError = `exit ${tk.status}`;
     } catch (err) {
@@ -6548,7 +6557,7 @@ export function hardKillProxyTree(pid: number, label: string): void {
         teeLog("warn", `bili: taskkill of ${label} ${pid} reported failure (${tkError}) — its listener may survive the cleanup (#4125)`);
     }
     try {
-        process.kill(pid, "SIGKILL");
+        ops.direct(pid);
     } catch (err) {
         // ESRCH = the tree is already gone (taskkill reaped it) — the goal is
         // met; warning there would log a false alarm on EVERY successful win32

@@ -867,7 +867,8 @@ test("resolveClaudeHostPid: live ps walk finds a spawned claude host", { timeout
         "#!/usr/bin/env node",
         `const { spawn } = require("node:child_process");`,
         `const fs = require("node:fs");`,
-        `const child = spawn("/bin/sh", ["-c", "sleep 30"], { stdio: "ignore" });`,
+        `const child = spawn("/bin/sh", ["-c", "exec sleep 30"], { stdio: "ignore" });`,
+        `process.once("SIGTERM", () => { child.kill(); process.exit(0); });`,
         `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
         `setInterval(() => {}, 1 << 30);`,
         "",
@@ -889,20 +890,7 @@ test("resolveClaudeHostPid: live ps walk finds a spawned claude host", { timeout
         assert.equal(readPsProcInfo(999_999_999), null);
     } finally {
         rmrf(dir);
-        if (claude !== null && claude.pid !== undefined && claude.pid > 1) {
-            try {
-                process.kill(claude.pid, "SIGKILL");
-            } catch {
-                // already gone (e.g. OOM-killed mid-test on a loaded box)
-            }
-        }
-        if (leafPid > 1) {
-            try {
-                process.kill(leafPid, "SIGKILL");
-            } catch {
-                // already gone
-            }
-        }
+        stopChild(claude);
     }
 });
 
@@ -1553,8 +1541,8 @@ test("hook e2e: a healthy proxy on ANOTHER port is never attached (static URL)",
     const portA = await freePort();
     const portB = await freePort([portA]);
     const instFile = path.join(xdg.state, "billion-context", "proxy-origin");
-    let pidA = 0;
-    let pidB = 0;
+    let a: HookProxy | undefined;
+    let b: HookProxy | undefined;
     try {
         // Bring up a healthy proxy on portA first — its instance file is
         // exactly what a probe would attach to (this mirrors the live host:
@@ -1562,7 +1550,7 @@ test("hook e2e: a healthy proxy on ANOTHER port is never attached (static URL)",
         const rA = await runHook(distScript, portA, xdg);
         assert.equal(rA.code, 0);
         assert.ok(await waitForPort(portA, 60_000), "proxy A up");
-        pidA = (JSON.parse(await waitForInstanceFile(instFile, 30_000)) as { pid: number }).pid;
+        a = await hookProxy(instFile, portA);
 
         // SAME state dir, DIFFERENT port: claude dials a STATIC url pinned to
         // portB — attaching to A's origin would strand every request. The
@@ -1571,20 +1559,103 @@ test("hook e2e: a healthy proxy on ANOTHER port is never attached (static URL)",
         assert.equal(rB.code, 0);
         assert.match(rB.stderr, /started at/, "spawned — not attached to A");
         assert.ok(await waitForPort(portB, 60_000), "proxy B up on its own port");
-        pidB = (JSON.parse(await waitForInstanceFile(instFile, 30_000)) as { pid: number }).pid;
-        assert.notEqual(pidB, pidA, "separate instance, not an attach");
+        b = await hookProxy(instFile, portB);
+        assert.notEqual(b.pid, a.pid, "separate instance, not an attach");
     } finally {
-        if (pidA > 0) killPid(pidA);
-        if (pidB > 0) killPid(pidB);
+        await Promise.all([stopHookProxy(a), stopHookProxy(b)]);
         await rmHome(home);
     }
 });
 
-function killPid(pid: number): void {
-    try {
-        process.kill(pid, "SIGTERM");
-    } catch {}
+type Child = ReturnType<typeof spawn>;
+
+function stopChild(child?: Child | null): void {
+    if (child && child.exitCode === null && child.signalCode === null && !child.killed) child.kill();
 }
+
+type HookProxy = { origin: string; pid: number; instanceId: string; startedAt: number };
+
+async function hookProxy(file: string, port: number): Promise<HookProxy> {
+    const deadline = Date.now() + 30_000;
+    do {
+        const inst = JSON.parse(await waitForInstanceFile(file, 30_000)) as HookProxy;
+        if (inst.origin === `http://127.0.0.1:${port}` && inst.pid > 1 && inst.instanceId && inst.startedAt) return inst;
+        // The preceding hook may still own the shared instance file.
+        await new Promise(r => setTimeout(r, 50));
+    } while (Date.now() < deadline);
+    throw new Error(`hook did not publish the expected instance on port ${port}`);
+}
+
+// The hook's detached proxy is not our ChildProcess. Verify the sandbox
+// record on a live connection, then send shutdown only on that same socket.
+// If it has exited, never signal a stale pid or reconnect to a new listener.
+async function stopHookProxy(inst: HookProxy | undefined, owners: number[] = [process.pid]): Promise<void> {
+    if (!inst) return;
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    try {
+        const read = http.get(inst.origin + "/__bili/health", { agent, signal: AbortSignal.timeout(3000) });
+        const [res] = await once(read, "response") as [http.IncomingMessage];
+        const verified = res.socket;
+        let raw = "";
+        for await (const chunk of res) raw += chunk;
+        const info = JSON.parse(raw);
+        if (info.ok !== true || info.pid !== inst.pid || info.instanceId !== inst.instanceId || info.startedAt !== inst.startedAt ||
+            !info.watchdog?.armed || !owners.includes(info.watchdog.parentPid) ||
+            !Array.isArray(info.watchdog.watchers) || info.watchdog.watchers.some((p: number) => !owners.includes(p))) {
+            throw new Error("refused to stop an unverified or shared fixture proxy");
+        }
+        const post = http.request(inst.origin + "/__bili/shutdown", {
+            agent, method: "POST", headers: { connection: "close" }, signal: AbortSignal.timeout(3000),
+        });
+        post.once("socket", socket => {
+            if (socket !== verified) post.destroy(new Error("fixture connection was replaced"));
+            else post.end();
+        });
+        const [response] = await once(post, "response") as [http.IncomingMessage];
+        response.resume();
+        assert.equal(response.statusCode, 202);
+    } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ECONNREFUSED") throw e;
+    } finally {
+        agent.destroy();
+    }
+}
+
+test("hook cleanup sends shutdown only to the verified fixture connection", async () => {
+    let shutdowns = 0;
+    const identity = { pid: 317, instanceId: "hook-fixture", startedAt: 200, ok: true };
+    let watchers = [process.pid];
+    let close = false;
+    const server = http.createServer((req, res) => {
+        if (req.url === "/__bili/shutdown") {
+            shutdowns++;
+            res.writeHead(202).end();
+            return;
+        }
+        if (close) res.setHeader("connection", "close");
+        res.end(JSON.stringify({ ...identity, watchdog: { armed: true, parentPid: process.pid, watchers } }));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+        const inst = { ...identity, origin: "http://127.0.0.1:" + (server.address() as net.AddressInfo).port };
+        for (const stale of [{ pid: 318 }, { instanceId: "old" }, { startedAt: 199 }]) {
+            await assert.rejects(stopHookProxy({ ...inst, ...stale }), /unverified/);
+        }
+        watchers = [process.pid, process.pid + 1];
+        await assert.rejects(stopHookProxy(inst), /shared/);
+        watchers = [process.pid];
+        close = true;
+        await assert.rejects(stopHookProxy(inst), /replaced/);
+        assert.equal(shutdowns, 0);
+        close = false;
+        await stopHookProxy(inst);
+        assert.equal(shutdowns, 1);
+    } finally {
+        server.close();
+        server.closeAllConnections();
+    }
+});
 
 // SIGTERM triggers the proxy's graceful session flush into <home>/state — a
 // single rmSync races the dying writer (ENOTEMPTY mid-rimraf). Retry inside
@@ -1672,33 +1743,25 @@ test("hook e2e: dist script spawns a proxy on the stable port, second run attach
     prewarmRootCA(xdg);
     const port = await freePort();
     const instanceFile = path.join(xdg.state, "billion-context", "proxy-origin");
-    let proxyPid = 0;
+    let proxy: HookProxy | undefined;
     try {
         const r1 = await runHook(distScript, port, xdg);
         assert.equal(r1.code, 0);
         assert.match(r1.stderr, /proxy started|proxy attached/);
         assert.ok(await waitForPort(port, 60_000), "proxy listening on the stable port");
-        const inst = JSON.parse(await waitForInstanceFile(instanceFile, 30_000)) as { pid: number; origin: string };
+        const inst = await hookProxy(instanceFile, port);
         assert.equal(inst.origin, `http://127.0.0.1:${port}`);
         assert.equal(typeof inst.pid, "number");
-        proxyPid = inst.pid;
+        proxy = inst;
 
         // Second hook run (claude restart): the healthy proxy is shared.
         const r2 = await runHook(distScript, port, xdg);
         assert.equal(r2.code, 0);
         assert.match(r2.stderr, /attached/);
         const inst2 = JSON.parse(fs.readFileSync(instanceFile, "utf8")) as { pid: number };
-        assert.equal(inst2.pid, proxyPid, "same proxy instance, no double spawn");
+        assert.equal(inst2.pid, proxy.pid, "same proxy instance, no double spawn");
     } finally {
-        if (proxyPid > 0) killPid(proxyPid);
-        // Belt and braces: sweep any leftover listener the attach assertions
-        // lost track of (spawned detached, watchdog = test-runner pid).
-        if (await canConnect(port)) {
-            try {
-                const inst = JSON.parse(fs.readFileSync(instanceFile, "utf8")) as { pid: number };
-                if (typeof inst.pid === "number") killPid(inst.pid);
-            } catch {}
-        }
+        await stopHookProxy(proxy);
         await rmHome(home);
     }
 });
@@ -1756,11 +1819,11 @@ test("hook e2e: watchdog tracks the claude host, not the transient sh wrapper", 
     });
     const claudePid = claudeProc.pid ?? 0;
     const instanceFile = path.join(xdg.state, "billion-context", "proxy-origin");
-    let proxyPid = 0;
+    let proxy: HookProxy | undefined;
     try {
         assert.ok(await waitForPort(port, 60_000), "proxy up behind the fake claude session");
-        const inst = JSON.parse(await waitForInstanceFile(instanceFile, 30_000)) as { pid: number; origin: string };
-        proxyPid = inst.pid;
+        const inst = await hookProxy(instanceFile, port);
+        proxy = inst;
         assert.equal(inst.origin, `http://127.0.0.1:${port}`);
 
         // The hook exits after bring-up and its transient sh parent dies with
@@ -1773,19 +1836,13 @@ test("hook e2e: watchdog tracks the claude host, not the transient sh wrapper", 
         // Session end: claude dies, the proxy must follow within a few ticks.
         // #3890 widened owner-death→exit by up to ~6s (three consecutive failed
         // probes now confirm death instead of one) — deadline re-sized to match.
-        if (claudePid > 1) killPid(claudePid);
+        stopChild(claudeProc);
         const deadline = Date.now() + 30_000;
         while (Date.now() < deadline && (await canConnect(port))) await new Promise((r) => setTimeout(r, 250));
         assert.equal(await canConnect(port), false, "proxy exits with the claude session");
     } finally {
-        if (claudePid > 1) killPid(claudePid);
-        if (proxyPid > 1) killPid(proxyPid);
-        if (await canConnect(port)) {
-            try {
-                const leftover = JSON.parse(fs.readFileSync(instanceFile, "utf8")) as { pid: number };
-                if (typeof leftover.pid === "number") killPid(leftover.pid);
-            } catch {}
-        }
+        stopChild(claudeProc);
+        await stopHookProxy(proxy, [claudePid]);
         await rmHome(home);
     }
 });
@@ -1827,8 +1884,8 @@ test("watcher route: shared proxies take watcher registrations, daemons refuse (
         NO_COLOR: "1",
         ...ZONE_ENV,
     };
-    let armed = 0;
-    let daemon = 0;
+    let armed: Child | undefined;
+    let daemon: Child | undefined;
     try {
         armed = spawnProxy(distCli, port, { ...baseEnv, BILI_PARENT_PID: String(keeperPid) });
         assert.ok(await waitForPort(port, 60_000), "armed proxy up");
@@ -1841,7 +1898,7 @@ test("watcher route: shared proxies take watcher registrations, daemons refuse (
         assert.equal((await post({})).status, 400, "empty body rejected");
         assert.equal((await post({ pid: 0 })).status, 400, "pid 0 rejected");
         assert.equal((await post({ pid: "12" })).status, 400, "string pid rejected");
-        assert.equal((await post({ pid: armed })).status, 400, "self-registration rejected");
+        assert.equal((await post({ pid: armed.pid })).status, 400, "self-registration rejected");
         const ok = await post({ pid: keeperPid });
         assert.equal(ok.status, 200, "live pid accepted");
         assert.match(JSON.stringify(await ok.json()), /"ok":true/, "ok:true body");
@@ -1860,7 +1917,7 @@ test("watcher route: shared proxies take watcher registrations, daemons refuse (
         // registration lands AFTER removal but INSIDE the 5s idle grace that
         // follows it — still exercising the cancellation of an armed pending
         // shutdown (which would otherwise fire ~11s after the death).
-        if (keeperPid > 1) killPid(keeperPid);
+        stopChild(keeper);
         await new Promise((r) => setTimeout(r, 8000));
         const late = await post({ pid: keeper2Pid });
         assert.equal(late.status, 200, "late registration within the grace window accepted");
@@ -1869,7 +1926,7 @@ test("watcher route: shared proxies take watcher registrations, daemons refuse (
 
         // LAST owner dies → armed proxy must follow (≤ a few ticks + grace).
         // #3890 widened owner-death→exit by up to ~6s (confirmation ticks).
-        if (keeper2Pid > 1) killPid(keeper2Pid);
+        stopChild(keeper2);
         const deadline = Date.now() + 30_000;
         while (Date.now() < deadline && (await canConnect(port))) await new Promise((r) => setTimeout(r, 250));
         assert.equal(await canConnect(port), false, "armed proxy exits when its watcher dies");
@@ -1888,10 +1945,10 @@ test("watcher route: shared proxies take watcher registrations, daemons refuse (
         assert.equal(daemonHealth.watchdog?.parentPid, undefined, "no owner pid");
         assert.deepEqual(daemonHealth.watchdog?.watchers, [], "refused registration joined nothing");
     } finally {
-        if (keeperPid > 1) killPid(keeperPid);
-        if (keeper2Pid > 1) killPid(keeper2Pid);
-        if (armed > 1) killPid(armed);
-        if (daemon > 1) killPid(daemon);
+        stopChild(keeper);
+        stopChild(keeper2);
+        stopChild(armed);
+        stopChild(daemon);
         await rmHome(home);
     }
 });
@@ -1929,16 +1986,15 @@ test("hook e2e: manual `bili start` on the pinned port is refused loudly with gu
     // squatter is infra, not product: re-pick and retry the whole setup a
     // bounded number of times before failing.
     let port = 0;
-    let squatter = 0;
+    let squatter: Child | undefined;
     for (let attempt = 0; ; attempt++) {
         port = await freePort();
         squatter = spawnProxy(distCli, port, baseEnv);
         if (await waitForPort(port, 60_000)) break;
-        killPid(squatter);
-        squatter = 0;
+        stopChild(squatter);
         assert.ok(attempt < 2, `squatter daemon up on the stable port (port stolen ${attempt + 1}x, #3182 TOCTOU)`);
     }
-    let claudePid = 0;
+    let host: Child | undefined;
     try {
         assert.ok(
             await waitForProxyVisible(port, instanceFile, 60_000),
@@ -1970,12 +2026,12 @@ test("hook e2e: manual `bili start` on the pinned port is refused loudly with gu
                 'setInterval(() => {}, 60000);\n',
             { mode: 0o755 },
         );
-        claudePid = spawn(claudeBin, [], {
+        host = spawn(claudeBin, [], {
             env: { ...baseEnv, BILI_CLAUDE_NATIVE_PORT: String(port), HOOK_CMD: `"${process.execPath}" "${distScript}"`, HOOK_ERRFILE: errFile, HOOK_DONE: doneFile },
             detached: true,
             stdio: "ignore",
-        }).pid ?? 0;
-        assert.ok(claudePid > 1, "fake claude spawned");
+        });
+        assert.ok((host.pid ?? 0) > 1, "fake claude spawned");
         const t0 = Date.now();
         while (!fs.existsSync(doneFile) && Date.now() - t0 < 60_000) await new Promise((r) => setTimeout(r, 250));
         assert.ok(fs.existsSync(doneFile), "hook completed");
@@ -1993,20 +2049,19 @@ test("hook e2e: manual `bili start` on the pinned port is refused loudly with gu
         assert.match(stderr, /Kill that process \(kill \d+\) or set native\.attachExternal=true/, "actionable guidance: kill or attachExternal");
         assert.match(stderr, /bring-up failed/, "fail-fast — no silent fallback onto another port");
         // User sovereignty: the refusal is non-destructive.
-        killPid(claudePid);
-        claudePid = 0;
+        stopChild(host);
         await new Promise((r) => setTimeout(r, 5_000));
         assert.ok(await canConnect(port), "the user's daemon survives untouched — operator decides its fate");
     } finally {
-        if (claudePid > 1) killPid(claudePid);
-        if (squatter > 1) killPid(squatter);
+        stopChild(host);
+        stopChild(squatter);
         await rmHome(home);
     }
 });
 
-function spawnProxy(distCli: string, port: number, env: NodeJS.ProcessEnv): number {
+function spawnProxy(distCli: string, port: number, env: NodeJS.ProcessEnv): Child {
     const child = spawn(process.execPath, [distCli, "start", "--host", "127.0.0.1", "--port", String(port)], { env, stdio: "ignore" });
-    return child.pid ?? 0;
+    return child;
 }
 
 // #7 end-to-end: two concurrent claude sessions share ONE stable-port proxy.
@@ -2049,19 +2104,19 @@ test("hook e2e: shared proxy survives the first session's exit, dies after the l
         TMP: tmp,
         BILI_FAKE_HOOK_CMD: `"${process.execPath}" '${distScript}'`,
     };
-    const spawnClaude = (): number => {
+    const spawnClaude = (): Child => {
         const proc = spawn(claudeBin, [], { env: sessionEnv, stdio: "ignore", detached: true });
-        return proc.pid ?? 0;
+        return proc;
     };
     const instanceFile = path.join(xdg.state, "billion-context", "proxy-origin");
     const claudeA = spawnClaude();
-    let proxyPid = 0;
-    let claudeB = 0;
+    let proxy: HookProxy | undefined;
+    let claudeB: Child | undefined;
     try {
         // A is guaranteed the SPAWNER: its proxy is up before B is even born.
         assert.ok(await waitForPort(port, 60_000), "proxy up behind session A");
-        const inst = JSON.parse(await waitForInstanceFile(instanceFile, 30_000)) as { pid: number; origin: string };
-        proxyPid = inst.pid;
+        const inst = await hookProxy(instanceFile, port);
+        proxy = inst;
         assert.equal(inst.origin, `http://127.0.0.1:${port}`);
 
         // Session B starts: its hook attaches to the healthy proxy and
@@ -2071,28 +2126,22 @@ test("hook e2e: shared proxy survives the first session's exit, dies after the l
 
         // A exits mid-B-session. Old watchdog: parent-gone killed the shared
         // proxy within one 2s tick. Now: B is still registered → alive.
-        if (claudeA > 1) killPid(claudeA);
+        stopChild(claudeA);
         await new Promise((r) => setTimeout(r, 6000));
         assert.ok(await canConnect(port), "proxy survives the FIRST session's exit while the second lives");
         const instMid = JSON.parse(fs.readFileSync(instanceFile, "utf8")) as { pid: number };
-        assert.equal(instMid.pid, proxyPid, "same proxy instance throughout — no respawn");
+        assert.equal(instMid.pid, proxy.pid, "same proxy instance throughout — no respawn");
 
         // Last session exits → the proxy must follow within a few ticks.
         // #3890 widened owner-death→exit by up to ~6s (confirmation ticks).
-        if (claudeB > 1) killPid(claudeB);
+        stopChild(claudeB);
         const deadline = Date.now() + 30_000;
         while (Date.now() < deadline && (await canConnect(port))) await new Promise((r) => setTimeout(r, 250));
         assert.equal(await canConnect(port), false, "proxy exits after the LAST session");
     } finally {
-        if (claudeA > 1) killPid(claudeA);
-        if (claudeB > 1) killPid(claudeB);
-        if (proxyPid > 1) killPid(proxyPid);
-        if (await canConnect(port)) {
-            try {
-                const leftover = JSON.parse(fs.readFileSync(instanceFile, "utf8")) as { pid: number };
-                if (typeof leftover.pid === "number") killPid(leftover.pid);
-            } catch {}
-        }
+        stopChild(claudeA);
+        stopChild(claudeB);
+        await stopHookProxy(proxy, [claudeA.pid ?? 0, claudeB?.pid ?? 0]);
         await rmHome(home);
     }
 });
