@@ -144,6 +144,23 @@ test("a database fork cannot prune an earlier archive created by its source", ()
     } finally { h.close(); }
 });
 
+test("matching receipts still require an archived session or a live parent for a block", () => {
+    const h = fixture();
+    const id = h.session.id;
+    try {
+        assert.ok(h.store.archiveBlock(id, "b1", h).ok);
+        assert.ok(h.store.archiveSession(id, h).ok);
+        assert.deepEqual(h.store.restoreBlock(id, "b1", h), { ok: false, reason: "session-not-active" });
+        h.db.prepare("UPDATE sessions SET status = 'active' WHERE session_id = ?").run(id);
+        assert.deepEqual(h.store.restoreArchived(id, h), { ok: false, reason: "not-archived" });
+        h.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(id);
+        assert.ok(h.store.restoreArchived(id, h).ok);
+        assert.deepEqual(h.store.getBlocks(id).map(b => b.blockId), ["b2"]);
+        assert.ok(h.store.restoreBlock(id, "b1", h).ok);
+        assert.equal(h.store.getBlocks(id).length, 2);
+    } finally { h.close(); }
+});
+
 test("stale block cleanup cannot resurrect an old summary into a session tombstone", () => {
     const h = fixture();
     const id = h.session.id;

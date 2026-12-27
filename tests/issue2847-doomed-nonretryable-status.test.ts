@@ -14,6 +14,7 @@ process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
+import { closeHttpFixtures } from "./helpers/close-http.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -120,13 +121,7 @@ async function setup(): Promise<{ ctx: Ctx; calls: Call[]; close: () => Promise<
             upstreamPort,
         },
         calls,
-        close: async () => {
-            proxy.close();
-            proxy.closeIdleConnections?.();
-            upstream.close();
-            upstream.closeIdleConnections?.();
-            await Promise.allSettled([once(proxy, "close"), once(upstream, "close")]);
-        },
+        close: () => closeHttpFixtures(proxy, upstream),
     };
 }
 

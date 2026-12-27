@@ -167,8 +167,16 @@ test("restore cannot authorize a different row order under a committed transcrip
     assert.equal(store.readTranscript("s", transcriptKey("s", plan.session.tailJson),
         () => JSON.parse(store.getMessages("s")[0]!.content).text), "first");
     assert.ok(store.archiveSession("s", opts).ok);
+    const current = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.notEqual(current.archiveGeneration, dump.archiveGeneration);
     delete dump.transcriptDigest;
     fs.writeFileSync(file, JSON.stringify(dump) + "\n");
+    assert.deepEqual(store.restoreArchived("s", opts), { ok: false, reason: "export-missing" });
+    assert.equal(store.getSessionRow("s")?.status, "archived");
+    const [first, second] = current.messages;
+    [first.seq, second.seq] = [second.seq, first.seq];
+    delete current.transcriptDigest;
+    fs.writeFileSync(file, JSON.stringify(current) + "\n");
     assert.ok(store.restoreArchived("s", opts).ok);
     assert.equal(store.readTranscript("s", transcriptKey("s", plan.session.tailJson), () => "stale"), undefined);
 });

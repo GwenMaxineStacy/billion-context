@@ -19,6 +19,7 @@ import test from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
+import { closeHttpFixtures } from "./helpers/close-http.ts";
 import { buildProxyFailureResponse } from "../src/upstream-fail.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -101,8 +102,8 @@ async function fixture(passthrough: boolean): Promise<F4601> {
         close: async () => {
             peer.terminate();
             for (const client of wss.clients) client.terminate();
-            await Promise.all([new Promise<void>(resolve => proxy.close(() => resolve())), new Promise<void>(resolve => upstream.close(() => resolve()))]);
-            wss.close();
+            try { await closeHttpFixtures(proxy, upstream); }
+            finally { wss.close(); }
         },
     };
 }

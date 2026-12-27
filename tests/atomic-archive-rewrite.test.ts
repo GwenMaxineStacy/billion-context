@@ -86,6 +86,36 @@ test("restore cleanup keeps a peer's archive committed after our restore transac
     }
 });
 
+test("busy archive log after the import commit leaves a consumed line, not a second restore", () => {
+    const dir = fs.mkdtempSync(join(tmpdir(), "log-busy-"));
+    const store = UnifiedStore.open(join(dir, "index.db"));
+    const opts = { archiveDir: join(dir, "archive") };
+    const db = (store as unknown as { db: { transaction<T>(fn: () => T): T } }).db;
+    let claim: ReturnType<typeof claimArchive> | undefined;
+    try {
+        store.ingestSession(session("busy"));
+        const file = store.archiveSession("busy", opts).exportPath!;
+        const bytes = fs.readFileSync(file);
+        const run = db.transaction.bind(db);
+        db.transaction = <T>(fn: () => T): T => {
+            const result = run(fn);
+            claim ??= claimArchive(file);
+            return result;
+        };
+        assert.deepEqual(store.restoreArchived("busy", opts), { ok: true, reason: "cleanup-busy" });
+        db.transaction = run;
+        claim!.release();
+        claim = undefined;
+        assert.equal(store.getMessages("busy")[0].msgId, "m-busy");
+        assert.deepEqual(fs.readFileSync(file), bytes);
+        assert.equal(store.restoreArchived("busy", opts).ok, false);
+    } finally {
+        claim?.release();
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
+    }
+});
+
 test("busy cleanup after commit reports successful restore and preserves the backup", () => {
     const dir = fs.mkdtempSync(join(tmpdir(), "restore-busy-"));
     const store = UnifiedStore.open(join(dir, "index.db"));
