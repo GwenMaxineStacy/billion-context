@@ -14,7 +14,7 @@ process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
-import { closeHttpFixtures } from "./helpers/close-http.ts";
+import { closeServers } from "./server-close-guard.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -121,7 +121,7 @@ async function setup(): Promise<{ ctx: Ctx; calls: Call[]; close: () => Promise<
             upstreamPort,
         },
         calls,
-        close: () => closeHttpFixtures(proxy, upstream),
+        close: () => closeServers([proxy, upstream], "#2847 forward"),
     };
 }
 
@@ -167,7 +167,7 @@ test("e2e #2847: a multi-MB doomed-shape payload is folded-then-forwarded — th
         const forwards = calls.filter((c) => !c.summary);
         assert.equal(forwards.length, 2, `seed turn + exactly one forward (calls=${JSON.stringify(calls.map((c) => ({ s: c.summary, n: c.contentChars })))})`);
     } finally {
-        await close();
-        rmrf(root);
+        try { await close(); }
+        finally { rmrf(root); }
     }
 });

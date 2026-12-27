@@ -21,7 +21,7 @@ process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
-import { closeHttpFixtures } from "./helpers/close-http.ts";
+import { closeServers } from "./server-close-guard.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -152,6 +152,6 @@ test("#2096 e2e: [window] reports the base, [headroom] reports the enforced effe
         assert.ok(headroomLines[1].includes(`effective window ${WINDOW} -> ${WINDOW - 10_000}`), `second reservation must surface, got: ${headroomLines[1]}`);
     } finally {
         setLogCapture(null);
-        await closeHttpFixtures(h.proxy, h.upstream);
+        await closeServers([h.proxy, h.upstream], "#2096 headroom");
     }
 });
