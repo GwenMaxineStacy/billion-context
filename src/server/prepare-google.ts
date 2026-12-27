@@ -129,6 +129,7 @@ export async function prepareGoogle(
     let attachedRetrievalNoteIds: string[] = [];
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
+    let renderTailStart: number | undefined;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
@@ -284,7 +285,9 @@ export async function prepareGoogle(
         // (#651 keeps reasoning-drop off this wire — Gemini validates
         // thoughtSignature — so only tokenCount + processTurn consume the
         // render view, unlike the openai/responses lanes' third consumer.)
-        let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        const snapshot = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        let renderMsgs = snapshot.view;
+        renderTailStart = snapshot.tailStart;
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
@@ -569,6 +572,8 @@ export async function prepareGoogle(
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
+        judgeBaseline = undefined;
+        renderTailStart = undefined;
     }
 
     const rebuilt: GoogleRequestBody = { ...parsed, contents: rebuiltContents, tools: toolsOut, systemInstruction };
@@ -621,7 +626,7 @@ export async function prepareGoogle(
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
+    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, renderTailStart, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

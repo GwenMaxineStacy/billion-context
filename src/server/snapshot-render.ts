@@ -631,29 +631,25 @@ export function buildAnchoredView(session: Session, tailMsgs: BiliMessage[], pro
     return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length, clientJoin: 0, prefixIds: new Set(rows.map(r => r.msgId)), prefixSigs: new Set<string>() };
 }
 
-export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {
-    // #4241: the judge reads this to know whether THIS turn's outbound prefix is
-    // server-rendered. Clear unconditionally so presence ⟺ this call rendered a
-    // live view — every early-return / degrade / shadow path leaves it unset,
-    // which is exactly when the outbound is raw client bytes (legacy I1/I2 applies).
-    delete session.metadata["snapshotRenderTailStart"];
-    if (deps.replay) return clientMsgs;
-    if (deps.pluginMode) return clientMsgs; // plugin lane: D-lane render stays off (see 7439 ruling 5 note above)
+export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): { view: BiliMessage[]; tailStart?: number } {
+    // The rendered prefix belongs to this request. Another turn can finish
+    // preparing for the same session before the first one's plugin returns.
+    if (deps.replay) return { view: clientMsgs };
+    if (deps.pluginMode) return { view: clientMsgs }; // plugin lane: D-lane render stays off (see 7439 ruling 5 note above)
     const live = featureEnabled("snapshotRender");
     const shadow = !live && shadowLaneEnabled();
-    if (!live && !shadow) return clientMsgs;
+    if (!live && !shadow) return { view: clientMsgs };
     // Pre-arm (no folded block yet) is not observable and not a degrade: skip.
-    if (!session.state.blocks.some((b) => b.active)) return clientMsgs;
+    if (!session.state.blocks.some((b) => b.active)) return { view: clientMsgs };
     const r = buildView(session, clientMsgs);
     if (live) {
-        if (!r.ok) return legacyFor(session, deps, clientMsgs, r.reason);
+        if (!r.ok) return { view: legacyFor(session, deps, clientMsgs, r.reason) };
         delete session.metadata["snapshotRenderDegradeReason"];
-        session.metadata["snapshotRenderTailStart"] = r.tailStart;
         noteRender(session, deps);
-        return r.view;
+        return { view: r.view, tailStart: r.tailStart };
     }
     noteShadow(session, deps, r, clientMsgs);
-    return clientMsgs; // shadow NEVER changes outbound bytes
+    return { view: clientMsgs }; // shadow NEVER changes outbound bytes
 }
 
 // ---------------------------------------------------------------------------

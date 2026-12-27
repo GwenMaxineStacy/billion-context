@@ -226,7 +226,7 @@ test("bug3756 replay: maybeSnapshotView end-to-end on real JS (success / #3812 l
       { id: "r2", role: "user", contentType: "text", text: "body-r2" },
       { id: "NEW", role: "user", contentType: "text", text: "tail-msg" },
     ];
-    const outA = maybeSnapshotView(sA as never, clientA, deps as never);
+    const outA = maybeSnapshotView(sA as never, clientA, deps as never).view;
     const idsA = outA.map((m) => m.id);
     assert.ok(idsA.includes("NEW"), "tail message must survive the snapshot view");
     assert.ok(idsA.includes("acp_summary_b1"), "summary carrier must be present");
@@ -240,7 +240,7 @@ test("bug3756 replay: maybeSnapshotView end-to-end on real JS (success / #3812 l
       { id: "r2", role: "user", contentType: "text", text: "body-r2" },
       { id: "NEW", role: "user", contentType: "text", text: "t" },
     ];
-    const outB = maybeSnapshotView(sB as never, clientB, deps as never);
+    const outB = maybeSnapshotView(sB as never, clientB, deps as never).view;
     assert.equal(outB, clientB, "seam-too-short must degrade to the legacy view (client bytes untouched)");
     assert.equal((sB as unknown as { metadata: Record<string, unknown> }).metadata["snapshotRenderDegradeReason"], "seam-too-short");
 
@@ -252,7 +252,7 @@ test("bug3756 replay: maybeSnapshotView end-to-end on real JS (success / #3812 l
       { id: "r2", role: "user", contentType: "text", text: "body-r2" },
       { id: "NEW", role: "user", contentType: "text", text: "t" },
     ];
-    const outC = maybeSnapshotView(sC as never, clientC, deps as never);
+    const outC = maybeSnapshotView(sC as never, clientC, deps as never).view;
     assert.equal(outC, clientC, "unanchored block must degrade to the legacy view");
     assert.equal((sC as unknown as { metadata: Record<string, unknown> }).metadata["snapshotRenderDegradeReason"], "block-unanchored");
   } finally {

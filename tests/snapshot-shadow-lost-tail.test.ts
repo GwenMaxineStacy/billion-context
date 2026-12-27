@@ -34,7 +34,7 @@ function render(blocks: { blockId: string; active: boolean; effectiveMessageIds:
     _setStoreForTest(fake as unknown as SessionStore);
     nextId++;
     const session = { id: `sess-shadow-${nextId}`, state: { blocks }, metadata: {} } as unknown as Session;
-    const view = maybeSnapshotView(session, client, { sessionId: session.id });
+    const view = maybeSnapshotView(session, client, { sessionId: session.id }).view;
     assert.equal(view, client, "shadow lane must never alter outbound bytes");
     return session;
 }
@@ -86,7 +86,7 @@ test("snapshot-shadow: a genuine server-side loss of a renderable transcript row
     _setStoreForTest(fake as unknown as SessionStore);
     nextId++;
     const session = { id: `sess-shadow-real-${nextId}`, state: { blocks: [{ blockId: "b1", active: true, effectiveMessageIds: [...covered] }] }, metadata: {} } as unknown as Session;
-    assert.equal(maybeSnapshotView(session, client, { sessionId: session.id }), client);
+    assert.equal(maybeSnapshotView(session, client, { sessionId: session.id }).view, client);
     const blob = session.metadata["snapshotShadow"] as { errors: number; lastClass: string; lastErrors?: string[] };
     // h_5 was never in the stored transcript, so the snapshot lane cannot be
     // blamed for it (the legacy path would also render only what it had).

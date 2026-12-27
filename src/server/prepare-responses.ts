@@ -148,6 +148,7 @@ export async function prepareResponses(
     let separatorSlots: SeparatorSlot[] = [];
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
+    let renderTailStart: number | undefined;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
@@ -510,25 +511,22 @@ export async function prepareResponses(
         // the session layer turns it into the 400 the client answers with a
         // full replay (lossless recovery).
         const deltaMsgs: BiliMessage[] = msgs;
-        let anchoredTailStart: number | undefined;
         let renderMsgs: BiliMessage[];
         if (wsAnchored) {
             if (cachedAnchored) {
                 delete session.metadata["snapshotRenderDegradeReason"];
-                session.metadata["snapshotRenderTailStart"] = cachedAnchored.tailStart;
-                anchoredTailStart = cachedAnchored.tailStart;
+                renderTailStart = cachedAnchored.tailStart;
                 anchoredDeltaLanded = true;
                 renderMsgs = cachedAnchored.view;
             } else {
                 const anchored = prefix!;
                 delete session.metadata["snapshotRenderDegradeReason"];
-                session.metadata["snapshotRenderTailStart"] = anchored.tailStart;
-                anchoredTailStart = anchored.tailStart;
+                renderTailStart = anchored.tailStart;
                 noteAnchoredRender(session, log);
                 renderMsgs = [...anchored.view, ...deltaMsgs];
             }
         } else {
-            renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log, replay: WS_REPLAY_REQ_PROP in req });
+            ({ view: renderMsgs, tailStart: renderTailStart } = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log, replay: WS_REPLAY_REQ_PROP in req }));
         }
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
@@ -695,7 +693,7 @@ export async function prepareResponses(
                         committedKey, deltaKey: deltaKey!,
                         view: renderMsgs,
                         prefixIds: prefixIds!,
-                        tailStart: anchoredTailStart ?? 0,
+                        tailStart: renderTailStart ?? 0,
                         tailSig: wsAnchored.tailSig,
                     });
                 }
@@ -920,8 +918,7 @@ export async function prepareResponses(
         if (Array.isArray(rebuiltInput)) {
             const hoisted = hoistTrappedToolItems(rebuiltInput);
             if (hoisted !== rebuiltInput) {
-                const tail = session.metadata["snapshotRenderTailStart"];
-                judgeBaseline = hoistedJudgeBaseline(judgeBaseline ?? originalMessages, typeof tail === "number" ? tail : 0);
+                judgeBaseline = hoistedJudgeBaseline(judgeBaseline ?? originalMessages, renderTailStart ?? 0);
             }
             rebuiltInput = mergeAdjacentConfigurationUpdates(hoisted);
         }
@@ -1124,6 +1121,8 @@ export async function prepareResponses(
         egressTurnRecorded = false;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
+        judgeBaseline = undefined;
+        renderTailStart = undefined;
     }
 
     // E2 compaction forms were already evaluated and fast-returned inside the
@@ -1263,6 +1262,7 @@ export async function prepareResponses(
         processedMessages,
         originalMessages,
         judgeBaseline,
+        renderTailStart,
         ...(responsesDevContent !== undefined ? { injectedHead: {
             role: responsesProjection?.headRole ?? "developer", content: responsesDevContent,
         } } : {}),

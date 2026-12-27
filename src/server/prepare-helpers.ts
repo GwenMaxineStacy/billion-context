@@ -82,6 +82,8 @@ export type Prepared = {
     processedMessages: CoreMessage[];
     originalMessages: CoreMessage[];
     judgeBaseline?: readonly CoreMessage[];
+    /** First client-owned message in this request's judge baseline. */
+    renderTailStart?: number;
     injectedHead?: { role: "developer" | "system"; content: string };
     separatorManifest?: SeparatorManifest;
     protocol: WireProtocol;

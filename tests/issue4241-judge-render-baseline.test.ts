@@ -21,7 +21,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { parseEgressTransformEntries } from "../src/egress-transforms.ts";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -102,7 +103,18 @@ async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
     _setStoreForTest(store);
     _resetSessionsForTest();
     setRegistryForTest({});
+    // Interleave a different preparation while this request is waiting on a
+    // plugin. Its longer prefix must never exempt this request's client tail.
+    const hook = path.join(dir, "interleave.mjs");
+    const key = "judge:" + dir;
+    const hooks = globalThis as unknown as Record<string, unknown>;
+    hooks[key] = () => {
+        const session = listSessions().find(x => x.meta.label === "s-4241");
+        if (session) session.metadata["snapshotRenderTailStart"] = 10000;
+    };
+    writeFileSync(hook, `export default { async transform() { await Promise.resolve(); globalThis[${JSON.stringify(key)}](); } };`);
     const proxy = await startServer({
+        egressTransforms: parseEgressTransformEntries([{ module: hook }]),
         port: 0,
         host: "127.0.0.1",
         upstream: "http://127.0.0.1",
@@ -138,6 +150,7 @@ async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
     try {
         await fn(h);
     } finally {
+        delete hooks[key];
         proxy.close();
         proxy.closeIdleConnections?.();
         await once(proxy, "close");
@@ -237,6 +250,7 @@ test("#4241: render turn with a host-side history edit — judge reconciles agai
             assert.ok(!joined2.includes("WORK_17_content_"), "covered middle rows suppressed");
             assert.ok(joined2.includes("TAIL_A_"), "live tail present");
             const meta = h.sessionOf(label)!.metadata;
+            assert.equal(meta["snapshotRenderTailStart"], 10000, "plugin ran between preparation and dispatch");
             const renderTurns = meta["snapshotRenderTurns"] as number | undefined;
             assert.ok(typeof renderTurns === "number" && renderTurns >= 1, "D lane active on turn 2");
 

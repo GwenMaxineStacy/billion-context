@@ -62,7 +62,7 @@ function render(blocks: BlockLike[], client: BiliMessage[], rows: BiliMessage[])
         state: { blocks },
         metadata: {},
     } as unknown as Session;
-    const view = maybeSnapshotView(session, client, { sessionId: session.id });
+    const view = maybeSnapshotView(session, client, { sessionId: session.id }).view;
     return { session, view };
 }
 

@@ -1241,10 +1241,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // #4241: on a snapshot-render turn the outbound prefix is server-rendered
         // (transcript rows + summary carriers), not the raw inbound bytes — the
         // judge must exempt that region and validate only the client tail. The
-        // boundary was recorded by prepare's maybeSnapshotView on the same session.
-        const renderTailStart = typeof prepared.session.metadata["snapshotRenderTailStart"] === "number"
-            ? (prepared.session.metadata["snapshotRenderTailStart"] as number)
-            : undefined;
+        // boundary travels with the exact view, even across asynchronous hooks.
+        const { renderTailStart } = prepared;
         // #564/#2627: defer the advisory judge until immediately after upstream
         // fetch() starts so its CPU work overlaps the upstream network RTT
         // instead of adding to pre-TTFT, while still completing deterministically
