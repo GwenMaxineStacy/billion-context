@@ -37,7 +37,7 @@ import { identityOfStoredContent, splitMediaContent, normalizeMessageForDigest }
 import { egressBlockContentsFromReplay, rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
-import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { UnifiedStore, StorageIntegrityError, transcriptKey, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
@@ -325,6 +325,18 @@ export class UnifiedShadow {
      *  the async twins route through `backend`. The sqlite path stays
      *  byte-identical to the pre-step-3 behavior. */
     private readonly sync: UnifiedStore | null;
+    // Only an exact input array can collect the receipt of its own write.
+    // The value never keeps messages or image bytes alive.
+    private readonly projections = new WeakMap<readonly CoreMessage[], string>();
+
+    committedTranscript(input: readonly CoreMessage[]): string | undefined {
+        return this.projections.get(input);
+    }
+
+    readTranscript<T>(id: string, key: string, read: () => T): T | undefined {
+        if (this.stats.disabled || this.driftedSessions.has(id)) return undefined;
+        return this.sync?.readTranscript(id, key, read);
+    }
     /** Async contract backend (mysql when sync === null; SqliteBackend
      *  wrapper is NOT constructed on the sqlite path — record()/viewFor()
      *  keep calling the raw store synchronously). */
@@ -671,6 +683,7 @@ export class UnifiedShadow {
     // Only a synchronous commit with a trustworthy projection entitles a host
     // to discard the original tail. Enqueueing alone proves no such thing.
     record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore, opts?: ShadowRecordOptions): boolean {
+        if (rawTail) this.projections.delete(rawTail.lastMessages);
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
@@ -739,14 +752,14 @@ export class UnifiedShadow {
                 !this.driftedSessions.has(legacy.id) &&
                 legacy.pluginSnapshot === undefined &&
                 this.sync.hasUnfoldedRawTail(legacy.id);
-            const deltaApplied = !wantsPreserveRawTail && !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail, preserveExistingCcr);
+            let committedTail = !wantsPreserveRawTail && !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail, preserveExistingCcr);
             if (wantsPreserveRawTail) {
                 ingestPath = "meta-only";
                 phase = "plan-ingest";
                 const plan = planIngest({ ...legacy, lastMessages: undefined, lastMessagesFolded: undefined }, preserveExistingCcr);
                 phase = "ingest-session";
                 this.sync.ingestSession(plan, undefined, { completeLog: false, preserveRawTail: true, preserveExistingCcr });
-            } else if (!deltaApplied) {
+            } else if (!committedTail) {
                 ingestPath = "full";
                 phase = "plan-ingest";
                 const plan = planIngest(legacy, preserveExistingCcr);
@@ -762,7 +775,8 @@ export class UnifiedShadow {
                 // clear on its own (the incident behind #5408 sat frozen for
                 // 8h on exactly this shape).
                 const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
-                this.sync.ingestSession(plan, undefined, { completeLog, preserveExistingCcr });
+                if (!this.sync.ingestSession(plan, undefined, { completeLog, preserveExistingCcr })) return false;
+                committedTail = plan.session.tailJson;
             }
             this.stats.ingests++;
             const ingestMs = Math.round(performance.now() - tIngestStart);
@@ -918,7 +932,11 @@ export class UnifiedShadow {
                 }
             }
             this.consecutiveFailures = 0;
-            return !this.driftedSessions.has(legacy.id);
+            if (this.driftedSessions.has(legacy.id)) return false;
+            if (hasRawTail && rawTail && committedTail && !rawTail.lastMessagesFolded && this.hasMessageProjection) {
+                this.projections.set(rawTail.lastMessages, transcriptKey(legacy.id, committedTail));
+            }
+            return true;
         } catch (err) {
             this.noteIngestFailure(err, phase, sessionId);
             return false;
@@ -926,11 +944,11 @@ export class UnifiedShadow {
     }
 
     /** #3133 delta ingest attempt for one record's legacy view — returns
-     *  true when the O(new-messages) fast path committed. Every doubt
+     *  the committed tail descriptor on success. Every doubt
      *  routes to `false` (→ the caller's full ingest); failures here must
      *  never throw into record(), whose catch counts toward disabling the
      *  shadow — a watermark hiccup is not a storage health problem. */
-    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean, preserveExistingCcr = false): boolean {
+    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean, preserveExistingCcr = false): string | false {
         if (this.sync === null) return false;
         try {
             // #3285 (2026-11-21 per-session): prime THIS session's trust
@@ -981,7 +999,7 @@ export class UnifiedShadow {
                     trustedTailSeqs: mark.tailSeqs,
                 }, { preserveExistingCcr });
                 if (applied) this.stats.deltaIngests++;
-                return applied;
+                return applied && plan.session.tailJson;
             }
             // #7474 window re-anchor: envelope (folded-render) shapes that
             // violate strict-append — the pf-window lane's sliding tail
@@ -994,7 +1012,7 @@ export class UnifiedShadow {
                 if (rp) {
                     const applied = this.sync.ingestSession(rp, undefined, { preserveExistingCcr }, { trustedTailSeqs: mark.tailSeqs });
                     if (applied) this.stats.deltaIngests++;
-                    return applied;
+                    return applied && rp.session.tailJson;
                 }
             }
             return false;
@@ -1011,9 +1029,10 @@ export class UnifiedShadow {
         legacy: LegacySessionLike,
         deltaMessages: readonly CoreMessage[],
         verifyBoundaryContent: (content: string) => boolean,
-        opts?: { preserveExistingCcr?: boolean },
+        opts: { preserveExistingCcr?: boolean; expectedTranscript: string },
     ): boolean {
-        if (this.sync === null) return false;
+        this.projections.delete(deltaMessages);
+        if (!opts?.expectedTranscript || this.sync === null || !this.hasMessageProjection || this.driftedSessions.has(legacy.id)) return false;
         try {
             this.sync.primeIngestTrust(legacy.id);
             const mark = this.sync.ingestWatermark(legacy.id);
@@ -1032,8 +1051,10 @@ export class UnifiedShadow {
                 boundaryHash: boundary.contentHash,
                 boundaryIdentity: boundary.identity,
                 trustedTailSeqs: mark.tailSeqs,
+                expectedTranscript: opts.expectedTranscript,
             }, { preserveExistingCcr });
             if (applied) {
+                this.projections.set(deltaMessages, transcriptKey(legacy.id, plan.session.tailJson));
                 this.stats.ingests++;
                 this.stats.deltaIngests++;
             }

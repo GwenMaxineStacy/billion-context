@@ -82,6 +82,7 @@ export type Prepared = {
     processedMessages: CoreMessage[];
     originalMessages: CoreMessage[];
     judgeBaseline?: readonly CoreMessage[];
+    injectedHead?: { role: "developer" | "system"; content: string };
     separatorManifest?: SeparatorManifest;
     protocol: WireProtocol;
     stream: boolean;

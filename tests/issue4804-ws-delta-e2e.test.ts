@@ -455,6 +455,100 @@ for (const anchorOnly of [false, true]) {
     });
 }
 
+for (const anchorOnly of [false, true]) {
+    for (const cause of ["same-tail", "write-rejected", "dual-write-rejected"]) {
+        test(`WS checkpoint binds the whole committed transcript (${cause}, anchorOnly=${anchorOnly})`, { timeout: 30000 }, async t => {
+            const env = process.env;
+            process.env = { ...env, BILI_WS_CHECKPOINT_BYTES: anchorOnly ? "4096" : "1048576",
+                BILI_ROLLOUT_WS_DELTA_CONTINUATION: anchorOnly ? "0" : "1",
+                BILI_STORAGE_JSON_WRITER: cause === "dual-write-rejected" ? "on" : "off",
+                BILI_ROLLOUT_EGRESS_PLANE: "0" };
+            t.after(() => { process.env = env; });
+            const f = await fixture();
+            const red = [user("red-first-" + "x".repeat(8192)), user("common-tail")];
+            const blue = [user("blue-first-" + "y".repeat(8192)), user("common-tail")];
+            try {
+                await f.probe();
+                const first = completed(await f.turn(red));
+                const store = getStore()!;
+                let response = first;
+                if (cause === "same-tail") {
+                    const other = await f.openPeer();
+                    try {
+                        await f.probe(other);
+                        completed(await f.turn(blue, other));
+                    } finally { other.terminate(); }
+                } else {
+                    // A JSON envelope can land even though its SQLite projection did not.
+                    const shadow = (store as unknown as { shadow: { record(): boolean } }).shadow;
+                    const record = shadow.record;
+                    let refused = 0;
+                    shadow.record = () => { refused++; return false; };
+                    try { response = completed(await f.turn(blue)); }
+                    finally { shadow.record = record; }
+                    assert.ok(refused > 0);
+                }
+                const before = f.rows.length;
+                const next = [user("after-checkpoint")];
+                const events = await f.continueTurn(String(response.id), next);
+                if (anchorOnly) {
+                    assert.equal(f.rows.length, before, "a stale anchor cannot dispatch");
+                    assert.equal(events.at(-1)?.status, 400);
+                    assert.equal((events.at(-1)?.error as Item)?.code, "previous_response_not_found");
+                    completed(await f.turn([...(response === first ? red : blue), ...response.output as Item[], ...next]));
+                } else {
+                    completed(events);
+                }
+                assert.equal(f.rows.length, before + 1);
+                const row = f.rows.at(-1)!;
+                assert.ok(orderedIn(row, response === first ? "red-first" : "blue-first", "common-tail",
+                    response === first ? "ok-2" : "ok-3", "after-checkpoint"));
+                assert.ok(!JSON.stringify(row.request).includes(response === first ? "blue-first" : "red-first"));
+            } finally { await f.close(); }
+        });
+    }
+}
+
+for (const resend of [false, true]) test(`WS full replay must preserve its prefix despite two common rows (client resend=${resend})`, { timeout: 30000 }, async t => {
+    const env = process.env;
+    process.env = { ...env, BILI_ROLLOUT_SNAPSHOT_RENDER: "1", BILI_ROLLOUT_EGRESS_PLANE: "0",
+        BILI_ROLLOUT_WS_DELTA_CONTINUATION: "1", BILI_WS_CHECKPOINT_BYTES: "1048576" };
+    t.after(() => { process.env = env; });
+    const f = await fixture();
+    try {
+        await f.probe();
+        const history = (color: string) => [user("older-covered"), user(color + "-first"), user("common-1"), user("common-2")];
+        const first = completed(await f.turn(history("red")));
+        if (resend) {
+            const store = getStore()!;
+            const original = store.unifiedMessageRows;
+            store.unifiedMessageRows = () => { throw new Error("read failure"); };
+            try {
+                const reply = await f.continueTurn(String(first.id), [user("after-replay")]);
+                assert.equal(reply.find(e => e.type === "error")?.status, 400);
+            } finally { store.unifiedMessageRows = original; }
+        }
+        const other = await f.openPeer();
+        try {
+            await f.probe(other);
+            completed(await f.turn(history("blue"), other));
+        } finally { other.terminate(); }
+        const session = peekSession(f.sid)!;
+        const rows = getStore().unifiedMessageIdRows(f.sid)!;
+        const covered = rows[0]!.msgId;
+        session.state.blocks.push({
+            blockId: "b1", runId: "r1", tier: 1, summary: "older-summary",
+            active: true, generation: "young", createdAt: Date.now(), survivedCount: 0,
+            directMessageIds: [covered], effectiveMessageIds: [covered], directBlockIds: [], compressedTokens: 2000,
+        });
+        if (resend) completed(await f.turn([...history("red"), ...first.output as Item[], user("after-replay")]));
+        else completed(await f.continueTurn(String(first.id), [user("after-replay")]));
+        const row = f.rows.at(-1)!;
+        assert.ok(orderedIn(row, "red-first", "common-1", "common-2", "ok-2", "after-replay"));
+        assert.ok(!JSON.stringify(row.request).includes("blue-first"));
+    } finally { await f.close(); }
+});
+
 test("a read error while rebuilding a delta never sends a prefixless request or commits a checkpoint", { timeout: 30000 }, async () => {
     const f = await fixture();
     try {

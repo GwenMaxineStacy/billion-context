@@ -207,6 +207,10 @@ test("P4.3: oversize anchor-only WS checkpoint enables multi-turn #4804 anchored
         ];
         snapshotMessages(sess, turn1Msgs);
         ss.ingestRowsNow(sess);
+        const firstKey = ss.committedTranscript(turn1Msgs);
+        assert.ok(firstKey);
+        assert.equal(ss.readTranscript(sess.id, firstKey, () => "ready"), "ready");
+        assert.equal(ss.readTranscript(sess.id + "-other", firstKey, () => "wrong session"), undefined);
         const sig1 = wsTailSignature(turn1Msgs[turn1Msgs.length - 1]!);
 
         // Simulate inter-turn foldResidentTail dropping raw tail from RAM
@@ -223,8 +227,26 @@ test("P4.3: oversize anchor-only WS checkpoint enables multi-turn #4804 anchored
             assert.deepEqual(anchoredView.view.map((m) => m.id), ["t1_u1", "t1_a1", "t1_u2", "t2_a2", "t2_u3"]);
         }
 
-        const landed = ss.ingestAnchoredDelta(sess, turn2Delta, (raw) => wsTailSignature(JSON.parse(raw) as BiliMessage) === sig1);
+        // Replace the beginning after the verified read. The last row is
+        // still valid, so a boundary-only append would splice two histories.
+        const changed = [{ ...turn1Msgs[0]!, text: "other question" }, ...turn1Msgs.slice(1)];
+        snapshotMessages(sess, changed);
+        ss.ingestRowsNow(sess);
+        const changedKey = ss.committedTranscript(changed);
+        assert.ok(changedKey && changedKey !== firstKey);
+        assert.equal(ss.readTranscript(sess.id, firstKey, () => "wrong transcript"), undefined);
+        const verify = (raw: string) => wsTailSignature(JSON.parse(raw) as BiliMessage) === sig1;
+        assert.equal(ss.ingestAnchoredDelta(sess, turn2Delta, verify, firstKey), false);
+        assert.equal(ss.committedTranscript(turn2Delta), undefined);
+        assert.equal(ss.readTranscript(sess.id, changedKey, () => "unchanged"), "unchanged");
+        sess.lastMessages = changed.slice(-1);
+        sess.lastMessagesFolded = true;
+        const landed = ss.ingestAnchoredDelta(sess, turn2Delta, verify, changedKey);
         assert.equal(landed, true, "ingestAnchoredDelta must append ONLY the 2 new rows atomically");
+        const appendedKey = ss.committedTranscript(turn2Delta);
+        assert.ok(appendedKey && appendedKey !== changedKey);
+        assert.equal(ss.readTranscript(sess.id, appendedKey, () => 1), 1);
+        assert.equal(ss.readTranscript(sess.id, changedKey, () => 2), undefined);
 
         // Turn 3 must verify sig2 against the appended SQLite transcript!
         const sig2 = wsTailSignature(turn2Delta[turn2Delta.length - 1]!);
@@ -266,7 +288,7 @@ test("P4.3: oversize anchor-only WS checkpoint enables multi-turn #4804 anchored
                     turnNo++;
                     dispatchedAnchored.push(wsAnchoredPayload(req)?.tailSig);
                     if (turnNo === 3) throw new SnapshotAnchorFallbackError("anchor-mismatch");
-                    setWsCommitTailSig(req, turnNo === 1 ? sig1 : sig2);
+                    setWsCommitTailSig(req, turnNo === 1 ? sig1 : sig2, { sessionId: sess.id, key: appendedKey });
                     res.writeHead(200, { "content-type": "text/event-stream" });
                     res.end(`data: ${JSON.stringify({ type: "response.completed", response: { id: `resp_${turnNo}`, status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: `ok-${turnNo}` }] }] } })}\n\n`);
                 },

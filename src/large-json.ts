@@ -364,6 +364,17 @@ export function parseJsonBodySafe(body: string | Buffer): unknown {
     return typeof body === "string" ? JSON.parse(body) : parseJsonBuffer(body);
 }
 
+/** A transform may replace JSON with an opaque envelope. Never substitute
+ *  an earlier parsed object for bytes that could not be decoded. */
+export function wireJsonObject(body: string | Buffer): Record<string, unknown> | null {
+    try {
+        const value = parseJsonBodySafe(body);
+        return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+    } catch {
+        return null;
+    }
+}
+
 /** Decode a string or Buffer body for diagnostics without ever converting a >512 MiB Buffer into a JS string. */
 export function decodeBodySafe(body: string | Buffer, maxBytes = SAFE_WHOLE_STRING_BYTES): string {
     if (typeof body === "string") return body;

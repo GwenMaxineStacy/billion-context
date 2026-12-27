@@ -33,7 +33,7 @@ import { warnCacheCollapse } from "../cache-warn.js";
 import { dump4xxEnabled, dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
-import { decodeBodySafe, SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
+import { decodeBodySafe, serializeBodySafe, wireJsonObject } from "../large-json.js";
 import { dumpsDir } from "../paths.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
@@ -518,7 +518,7 @@ export async function* runCompressLoop(
         // JSON variant skips the dead character-level scan.
         // #6003 phase 2: widened to Buffer because a user egress-transform may
         // replace the serialized body with an opaque envelope; every downstream
-        // consumer below accepts string|Buffer except noteForwardedBody (coerced).
+        // consumer below accepts string|Buffer.
         const rawWire = serializeBodySafe(wireObj);
         let wireBodyStr: string | Buffer = scrubLoneSurrogateEscapesOnJson(rawWire);
         let wireShedRewrote = false;
@@ -536,7 +536,13 @@ export async function* runCompressLoop(
         requestOptions.resign?.(requestOptions.headers, wireBodyStr);
         // #2131 follow-up: the message array lives under `messages` (chat),
         // `input` (Responses) or `contents` (Google) depending on wire shape.
-        const wireArr = [wireObj.messages, wireObj.input, wireObj.contents].find((v): v is unknown[] => Array.isArray(v));
+        const envelope = wireShedRewrote || wireBodyStr !== rawWire ? wireJsonObject(wireBodyStr) : wireObj;
+        // v1internal wraps the generation config and contents together.
+        // The digest still covers every byte of the outer envelope.
+        const sent = ctx.protocol === "google" && requestOptions.responseStreamTransform &&
+            envelope?.request && typeof envelope.request === "object" && !Array.isArray(envelope.request)
+            ? envelope.request as Record<string, unknown> : envelope;
+        const wireArr = [sent?.messages, sent?.input, sent?.contents].find((v): v is unknown[] => Array.isArray(v));
         // #3938 (PR-A): loop rounds 2+ have no client inbound — their I1 entry
         // ground truth is the PREVIOUS outbound. Grab it BEFORE noteForwardedBody
         // overwrites the slot; clipped/oversized bodies retain no full copy and
@@ -546,10 +552,7 @@ export async function* runCompressLoop(
         const prevSentFull = prevSent?.full ?? null;
         // #3803: generation-parameter fingerprint from the full wire object (never the capped head) —
         // a host reasoning-effort / thinking-config flip re-partitions the provider cache namespace.
-        // noteForwardedBody is a string-only forensics sink; an opaque egress
-        // envelope (Buffer) is lossy-converted — advisory pairing only, and the
-        // provenance judge below already skips when the body was rewritten.
-        noteForwardedBody(ctx.session, typeof wireBodyStr === "string" ? wireBodyStr : (wireBodyStr.length <= SAFE_WHOLE_STRING_BYTES ? wireBodyStr.toString("utf8") : ""), wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(wireObj));
+        noteForwardedBody(ctx.session, wireBodyStr, wireArr?.length ?? null, credentialFingerprint(requestOptions.headers), generationParamFp(sent));
         // #564/#2627: provenance is resolved against the array that belongs to
         // `wireBodyStr`. A rewrite makes the body opaque, so the pre-rewrite
         // `wireArr` no longer describes it; rather than map stale indexes (which

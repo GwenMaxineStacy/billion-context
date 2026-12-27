@@ -113,6 +113,7 @@ export interface JudgeVerdict {
 }
 
 interface JudgeOptions {
+  refsById?: Readonly<Record<string, string>>;
   // Carriers are few per request; a wider gap than this before the next stable
   // match reads as a rewrite, not an injection. Default 4.
   maxCarrierGap?: number;
@@ -170,7 +171,6 @@ interface JudgeOptions {
 const RESCALE_NOTE_PREFIX = "[bili][resized] ";
 const RESCALE_NOTE_LINE_RE = /(?:^|\r?\n)\[bili\]\[resized\] [^\r\n]*/g;
 const ARCHIVED_IMAGE_NOTE_PREFIX = "[bili][archived-image] ";
-const ARCHIVED_IMAGE_NOTE_LINE_RE = /(?:^|\r?\n)\[bili\]\[archived-image\] [^\r\n]*/g;
 const IMAGE_PLACEHOLDER_LINE_RE = /(?:^|\r?\n)\[image\](?=\r?\n|$)/g;
 
 function rawNormText(m: CoreMessage): string {
@@ -220,6 +220,7 @@ function isRescaleNote(m: CoreMessage): boolean {
 
 function isCarrier(m: CoreMessage): boolean {
   if (m.summaryOfBlockId !== undefined) return true;
+  if ((m as BiliMessage).originalRole) return false;
   if (isRescaleNote(m)) return true;
   const t = m.text ?? "";
   return t.startsWith(CHAIN_TAG_PREFIX) || t.includes(SUMMARY_MARKER) || isCompressToolMsg(m);
@@ -227,6 +228,7 @@ function isCarrier(m: CoreMessage): boolean {
 
 function isSummaryCarrier(m: CoreMessage): boolean {
   if (m.summaryOfBlockId !== undefined) return true;
+  if ((m as BiliMessage).originalRole) return false;
   const t = m.text ?? "";
   return t.includes(SUMMARY_MARKER) || m.id.startsWith("acp_summary") || isCompressReceipt(m);
 }
@@ -452,11 +454,15 @@ function isSanctionedLineFormStubTwin(a: CoreMessage, b: CoreMessage): boolean {
 function isArchivedImageTwin(a: CoreMessage, b: CoreMessage): boolean {
   const rawB = rawNormText(b);
   if (!rawB.includes(ARCHIVED_IMAGE_NOTE_PREFIX)) return false;
-  const strippedB = rawB
-    .replace(ARCHIVED_IMAGE_NOTE_LINE_RE, "")
-    .replace(RESCALE_NOTE_LINE_RE, "")
-    .trim();
-  const normA = normText(a);
+  // Use the same recognizer for counting and removing notes. A line
+  // beginning with the prefix alone can be part of the tool's response.
+  const withoutNotes = (text: string): string => text.split(/\r?\n/).filter(line => !ARCHIVED_IMAGE.test(line)).join("\n").trim();
+  const strippedB = withoutNotes(normText(b));
+  // sameResponsesMedia has already required all prior notes to survive
+  // verbatim, in order, in addition to the newly archived image slots.
+  const normA = a.contentType === "tool-result" && responsesToolImageParts((a as BiliMessage).rawResponsesItem)
+    ? withoutNotes(normText(a))
+    : normText(a);
   if (normA === strippedB) return true;
   const strippedA = normA.replace(IMAGE_PLACEHOLDER_LINE_RE, "").trim();
   return strippedA === strippedB;
@@ -490,9 +496,14 @@ function sameResponsesMedia(a: BiliMessage, b: BiliMessage, next?: CoreMessage):
   // When all media were archived the producer collapses the part array.
   const parts = right ?? (b.text ?? "").split(/\r?\n/).map(text => ({ type: "input_text" as const, text }));
   for (const [i, part] of parts.entries()) {
-    if (part.type === "input_text" && typeof part.text === "string" && ARCHIVED_IMAGE.test(part.text)) {
-      if (priorNotes[old] === part.text) old++;
-      else index++;
+    if (part.type === "input_text" && typeof part.text === "string") {
+      // Rebuilding the caption can coalesce several old notes into one
+      // text part while other images still occupy their own slots.
+      for (const line of part.text.split(/\r?\n/)) {
+        if (!ARCHIVED_IMAGE.test(line)) continue;
+        if (priorNotes[old] === line) old++;
+        else index++;
+      }
     } else if (part.type === "input_image") {
       const src = images[index++];
       if (!src || src.detail !== part.detail || src.file_id !== part.file_id) return false;
@@ -509,8 +520,14 @@ function sameResponsesMedia(a: BiliMessage, b: BiliMessage, next?: CoreMessage):
 // Identity is content-primary: tool-call ids are re-minted on re-projection
 // (#2821) while bytes stay identical, so a differing toolCallId never vetoes a
 // content-equal pair (order-centric, KDD#11). toolName stays a hard gate.
-function stableEqual(a: CoreMessage, b: CoreMessage, next?: CoreMessage): boolean {
+function stableEqual(a: BiliMessage, b: BiliMessage, next?: CoreMessage, refs?: JudgeOptions["refsById"]): boolean {
   if (a.role !== b.role || a.contentType !== b.contentType) return false;
+  if (a.originalRole) {
+    if (a.originalRole !== b.originalRole) return false;
+    if (a.text === b.text) return true;
+    const tag = /^\x3cacp tokens="\d+(?:\.\d)?K?" type="text"(?: time="\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")?\x3e(m\d+)\x3c\/acp\x3e\n/.exec(b.text ?? "");
+    return !!tag && tag[1] === refs?.[a.id] && b.text!.slice(tag[0].length) === a.text;
+  }
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
   if (a.contentType === "tool-result" && isCcrStoredResult(b)) return true; // #4186 G2
   if (isTruncatedTwin(a, b)) return true; // #4186 G3
@@ -715,7 +732,7 @@ export function judgeInboundOutbound(
         const anchor = exit.findIndex((x, k) => k >= j && x.contentType === e.contentType && x.toolCallId === e.toolCallId);
         if (anchor >= 0) j = anchor;
       } else if (!located && !eCarrier && suffix > j && suffix < exit.length &&
-                 stableEqual(e, exit[suffix]!, exit[suffix + 1])) {
+                 stableEqual(e, exit[suffix]!, exit[suffix + 1], opts.refsById)) {
         j = suffix;
       }
       for (let k = j; k < exit.length; k++) {
@@ -729,7 +746,7 @@ export function judgeInboundOutbound(
         // opaque rewrite that lost producer proof must not hide an UNCHANGED
         // client lookalike and report it as dropped/rewritten. Only an element
         // that fails equality may be treated as unattributable.
-        if (stableEqual(e, x, exit[k + 1])) { found = k; break; }
+        if (stableEqual(e, x, exit[k + 1], opts.refsById)) { found = k; break; }
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > cap) break;
@@ -752,6 +769,16 @@ export function judgeInboundOutbound(
       matched++;
       j = found + 1;
       located = true;
+    }
+    // An older copy in the rendered prefix is not proof that the live
+    // tail survived. The final match must exhaust the non-carrier suffix.
+    if (located) {
+      for (let k = j; k < exit.length; k++) {
+        const x = exit[k];
+        if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k)) continue;
+        violations.push({ kind: "mid-insertion", index: entry.length, detail: `unexpected element after rendered tail at outbound[${k}]: ${fp(x)}` });
+        break;
+      }
     }
     foldStart = rts! > 0 ? 0 : -1;
   } else {
@@ -784,7 +811,7 @@ export function judgeInboundOutbound(
         // unchanged client element is fidelity evidence even when producer
         // ownership of this send is unknown, so it may never be skipped into a
         // false drop/rewrite finding. Ownership is never inferred from text.
-        if (stableEqual(e, x, exit[k + 1])) { found = k; break; }
+        if (stableEqual(e, x, exit[k + 1], opts.refsById)) { found = k; break; }
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > maxGap) break;
@@ -886,6 +913,8 @@ export function judgeInboundOutbound(
 // never mutates the body or throws out. Owner design: #3842, enablement
 // decision recorded in #3938.
 interface InvariantJudgeInput {
+  refsById?: JudgeOptions["refsById"];
+  injectedHead?: { role: "developer" | "system"; content: string };
   /** Inbound cores (what the client sent) — already computed by prepare. */
   originalMessages?: readonly CoreMessage[];
   /** Outbound request body (the exact bytes forwarded) — re-parsed to core here. */
@@ -953,6 +982,27 @@ function parseExitCores(body: string | Buffer | undefined, protocol: string | un
   } catch { return null; }
 }
 
+// When folding removes the first conversation item, a former mid-history
+// developer/system message becomes a leading instruction. The normal codec
+// then omits it from .msgs. Recover just those wire slots, never instructions
+// or a copy found elsewhere. Only the first instruction can be our injection.
+function positionedHeads(parsed: Record<string, unknown>, injected: InvariantJudgeInput["injectedHead"]): BiliMessage[] {
+  const heads: BiliMessage[] = [];
+  if (!Array.isArray(parsed.input)) return heads;
+  let first = true;
+  for (const [wireIndex, item] of parsed.input.entries()) {
+    if (item?.type === "additional_tools" || item?.type === "mcp_list_tools") continue;
+    const role = item?.role;
+    if ((item.type && item.type !== "message") || (role !== "system" && role !== "developer")) break;
+    const owned = first && injected && role === injected.role && item.content === injected.content;
+    first = false;
+    if (owned) continue;
+    const [text] = responsesToCore({ input: [item] }).systemParts;
+    heads.push({ id: "head-" + wireIndex, role: "system", originalRole: role, contentType: "text", text, wireIndex, rawResponsesItem: item });
+  }
+  return heads;
+}
+
 type Sink = (v: JudgeVerdict) => void;
 // Test-only fault injector: simulates a bili defect in the exit core so the
 // wired path can be proven to detect it without depending on an unfixed bug.
@@ -1000,6 +1050,8 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
   try {
     const entry = input.originalMessages ?? [];
     let parsed = input.parsed;
+    const checkHead = input.protocol === "responses" && entry.some((m: BiliMessage) => m.originalRole !== undefined);
+    if (checkHead && parsed === undefined && input.body) parsed = parseJsonBodySafe(input.body) as Record<string, unknown>;
     if (parsed === undefined && input.separatorManifest !== undefined && input.protocol === "responses" && typeof input.body === "string") {
       parsed = JSON.parse(input.body) as Record<string, unknown>;
     }
@@ -1009,9 +1061,14 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
     const separatorProvenance = input.separatorManifest !== undefined && input.protocol === "responses" && Array.isArray(parsed?.input)
       ? separatorCoreProvenance(separatorProvenanceSet(input.separatorManifest, parsed.input, typeof input.body === "string" ? input.body : undefined), exitCores)
       : undefined;
-    const v = judgeInboundOutbound(entry, exitCores, {
+    const heads = checkHead && parsed ? positionedHeads(parsed, input.injectedHead) : [];
+    // Store separator provenance in the unmodified codec's coordinate
+    // system for the next loop; shift it only for this inbound comparison.
+    const owned = heads.length && separatorProvenance ? new Set([...separatorProvenance].map(i => i + heads.length)) : separatorProvenance;
+    const v = judgeInboundOutbound(entry, heads.length ? [...heads, ...exitCores] : exitCores, {
       renderTailStart: input.renderTailStart,
-      ...(separatorProvenance !== undefined ? { separatorProvenance } : {}),
+      refsById: input.refsById,
+      ...(owned !== undefined ? { separatorProvenance: owned } : {}),
       ...(input.separatorOwnershipUnknown === true ? { separatorOwnershipUnknown: true } : {}),
       ...(input.coveredIds !== undefined ? { coveredIds: input.coveredIds } : {}),
     });

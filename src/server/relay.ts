@@ -83,7 +83,7 @@ import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
-import { decodeBodySafe, parseJsonBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
+import { decodeBodySafe, parseJsonBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe, wireJsonObject } from "../large-json.js";
 import { registerRequestAbort, registerRequestInterrupt, unregisterRequestAbort } from "../request-abort.js";
 import { beginStreamKeepalive, installV1ResponseFramer } from "../transport/response-sink.js";
 import { googlePathKind } from "./http-io.js";
@@ -454,21 +454,22 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // egress transform, v1internal re-wrap (#3129), and final re-sign (#1884) live
     // here once — signing AFTER v1Wrap so the HMAC always covers the exact shipped
     // wire bytes.
-    const finalizeEgressWithHeaders = async (
-        variant: string | Buffer,
-    ): Promise<{ body: string | Buffer; headers: Record<string, string> }> => {
-        // Clone headers so failed retry probes / resign mutations never corrupt
-        // the outer request's header bag.
+    // Preserve the transformed inner body as a retry base. Only the transport
+    // receives the v1 envelope. Failed probes publish neither bytes nor headers.
+    let acceptedSend: { headers: Record<string, string>; bytes: string | Buffer; inner: string | Buffer } | undefined;
+    const sendRecovery = async (variant: string | Buffer) => {
         const retryHeaders = { ...headers };
         const transformed = await runEgress(variant, "retry", retryHeaders);
         const wrapped = v1Wrap(transformed);
         applyResign(retryHeaders, wrapped);
-        return { body: wrapped, headers: retryHeaders };
-    };
-    const finalizeEgress = async (variant: string | Buffer): Promise<string | Buffer> => {
-        const out = await finalizeEgressWithHeaders(variant);
-        Object.assign(headers, out.headers);
-        return out.body;
+        const result = await fetchWithTimeout(upstreamUrl, { ...init, headers: retryHeaders, body: wrapped }, undefined, clientAbort.signal);
+        if (result.response.ok) {
+            // An opaque transport envelope cannot be parsed by the tool
+            // loop. Keep its logical request separate from the bytes billed.
+            wireBody = transformed === variant || wireJsonObject(transformed) ? transformed : variant;
+            acceptedSend = { headers: retryHeaders, bytes: wrapped, inner: transformed };
+        }
+        return result;
     };
     // #1093 output-side compression: resolve through the standard three-level
     // compress cascade (global → provider); default off = byte-for-byte passthrough.
@@ -748,7 +749,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     const zedMetaForResend = prepared?.zed?.meta;
     // Inner transforms (everything BEFORE v1Wrap) — shared by overflowRefold so
     // refolded retries carry compat roles, output steering, dropFields, and CLI
-    // envelopes without double-wrapping v1internal when finalizeEgress runs.
+    // envelopes without double-wrapping v1internal when sendRecovery runs.
     const innerWireTransform = compatProtocol || (steerCfg !== null && steerCfg.enabled) || compatDropPaths.length > 0 || ccMetaForResend !== undefined || zedMetaForResend !== undefined
         ? (b: Record<string, unknown>): Record<string, unknown> => {
             let out = b;
@@ -1181,22 +1182,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // #2078: ONE parse of the outbound body for the whole seam block — and
         // skip JSON.parse completely when wireBody is still the exact payload
         // prepare already built into prepared.parsedBody.
-        let sentParsed: Record<string, unknown> | null;
-        const canReusePreparedParsed =
-            !outboundCopyRewritten &&
-            prepared.parsedBody !== undefined &&
-            ((typeof wireBody === "string" && wireBody === prepared.body) ||
-                (Buffer.isBuffer(wireBody) && wireBody === prepared.body));
-        try {
-            const p = canReusePreparedParsed
-                ? prepared.parsedBody
-                : wireTooLargeForStr
-                    ? (prepared.parsedBody ?? parseJsonBuffer(wireBody as Buffer))
-                    : JSON.parse(sentBody);
-            sentParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
-        } catch {
-            sentParsed = null;
-        }
+        const sentParsed = !outboundCopyRewritten && wireBody === prepared.body &&
+            prepared.parsedBody && typeof prepared.parsedBody === "object" && !Array.isArray(prepared.parsedBody)
+            ? prepared.parsedBody as Record<string, unknown>
+            : wireJsonObject(wireBody);
         // Publish this send, not a historical usage baseline with a fresh timestamp.
         // Preserve mitm:// route URL when resolving imageBilling / imageTokenCap
         // so per-provider MITM configs match the exact same key as noteForwardedImageFacts.
@@ -1237,7 +1226,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // #3803: the generation-parameter fingerprint rides the SAME full parse as the message count —
         // it is extracted from sentParsed (the complete object), never from the capped body head, so a
         // trailing-field flip is seen even when the body exceeds SEAM_BODY_CAP.
-        noteForwardedBody(prepared.session, sentBody, Array.isArray(sentArr) ? (sentArr as unknown[]).length : null, credentialFingerprint(headers), generationParamFp(sentParsed));
+        noteForwardedBody(prepared.session, requestBody ?? wireBody, Array.isArray(sentArr) ? (sentArr as unknown[]).length : null, credentialFingerprint(headers), generationParamFp(sentParsed));
         // #3023: the client's own resent view — the protocol conversion of the
         // inbound bytes BEFORE processTurn folded/replaced anything, captured
         // with the exact same pairing semantics so detectSeam can attribute a
@@ -1264,6 +1253,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const judgeInput = {
             parsed: withRestoredRoles(sentParsed, judgeRoleRestore),
             originalMessages: prepared.judgeBaseline ?? prepared.originalMessages,
+            injectedHead: prepared.injectedHead,
+            refsById: prepared.session.state.messageRefs.byRaw,
             body: sentBody,
             protocol: prepared.protocol,
             sessionId: prepared.session.id,
@@ -1405,20 +1396,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // facts whenever a 400-recovery hop or overflow refold replaces wireBody
     // with an upstream-accepted body so settleUsageReport pairs against the
     // exact bytes upstream actually billed.
-    const recordAcceptedWireForensics = (acceptedBody: string | Buffer): void => {
+    const recordAcceptedWireForensics = (acceptedBody: string | Buffer, { headers: sentHeaders, bytes }: NonNullable<typeof acceptedSend>): void => {
         if (!prepared?.session || prepared.sidePassthrough || req.method === "GET" || req.method === "HEAD") return;
         const acceptedStr = typeof acceptedBody === "string"
             ? acceptedBody
             : (acceptedBody.length <= SAFE_WHOLE_STRING_BYTES ? acceptedBody.toString("utf8") : "");
-        let acceptedParsed: Record<string, unknown> | null = null;
-        try {
-            const p = acceptedStr ? JSON.parse(acceptedStr) : (prepared.parsedBody ?? parseJsonBodySafe(acceptedBody));
-            acceptedParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
-        } catch {
-            acceptedParsed = null;
-        }
+        const acceptedParsed = wireJsonObject(acceptedBody);
         const acceptedArr = acceptedParsed !== null ? (acceptedParsed.messages ?? acceptedParsed.input ?? acceptedParsed.contents) : null;
-        noteForwardedBody(prepared.session, acceptedStr, Array.isArray(acceptedArr) ? acceptedArr.length : null, credentialFingerprint(headers), generationParamFp(acceptedParsed));
+        noteForwardedBody(prepared.session, bytes, Array.isArray(acceptedArr) ? acceptedArr.length : null, credentialFingerprint(sentHeaders), generationParamFp(acceptedParsed));
         const billingRouteUrl = route?.rewrittenUrl ?? upstreamUrl;
         const acceptedEst = outboundContextEstimates(prepared, acceptedStr, opts, billingRouteUrl, acceptedParsed);
         const kFactor = currentCalibrationFactor(prepared.session.stats, prepared.session.metadata?.lastModel);
@@ -1538,19 +1523,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     if (fixed.rewritten === 0) return "other";
                     let r: Awaited<ReturnType<typeof fetchWithTimeout>>;
                     try {
-                        const fin = await finalizeEgressWithHeaders(fixed.body);
-                        r = await fetchWithTimeout(upstreamUrl, { ...init, headers: fin.headers, body: fin.body }, undefined, clientAbort.signal);
+                        r = await sendRecovery(fixed.body);
                     } catch {
                         return "other"; // transport failure — keep the original 400
                     }
                     if (r.response.ok) {
                         upstreamResult.clearTimer();
-                        // #1900: the hop's bytes are now the accepted wire base —
-                        // keep wireBody tracking the last successful send so every
-                        // later same-request re-send (fake-completion hint retry)
-                        // derives from what upstream actually accepted.
-                        wireBody = fixed.body;
-                        recordAcceptedWireForensics(wireBody);
                         remember(target, fixed.rewritten);
                         upstreamResult = r;
                         return "ok";
@@ -1638,19 +1616,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (strippedPckBody !== null && !contentWall) {
                 let retried: Awaited<ReturnType<typeof fetchWithTimeout>> | null = null;
                 try {
-                    const fin = await finalizeEgressWithHeaders(strippedPckBody);
-                    retried = await fetchWithTimeout(upstreamUrl, { ...init, headers: fin.headers, body: fin.body }, undefined, clientAbort.signal);
+                    retried = await sendRecovery(strippedPckBody);
                 } catch {
                     retried = null; // transport failure — inconclusive, original 400 stands
                 }
                 if (retried !== null) {
                     if (retried.response.ok) {
                         upstreamResult.clearTimer();
-                        // The key-less bytes are the accepted wire base now — track
-                        // them like the #552/#1900 role hops do, so every later
-                        // same-request re-send derives from what upstream accepted.
-                        wireBody = strippedPckBody;
-                        recordAcceptedWireForensics(wireBody);
                         recordPckAblation({
                             origin: upstreamUrl,
                             model: pckModel,
@@ -1720,16 +1692,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         // like the other five recovery re-sends (was an inline
                         // applyResign+v1Wrap that bypassed both the Phase-1 chokepoint
                         // and the user transform pipeline). Unconfigured = byte-identical.
-                        const fin = await finalizeEgressWithHeaders(dropped.body);
-                        retried = await fetchWithTimeout(upstreamUrl, { ...init, headers: fin.headers, body: fin.body }, undefined, clientAbort.signal);
+                        retried = await sendRecovery(dropped.body);
                     } catch {
                         retried = null; // transport failure — inconclusive, original 400 stands
                     }
                     if (retried !== null) {
                         if (retried.response.ok) {
                             upstreamResult.clearTimer();
-                            wireBody = dropped.body;
-                            recordAcceptedWireForensics(wireBody);
                             rememberStrictThinkingPosture(prepared.session);
                             markDirty(prepared.session);
                             log("info", `[${prepared.session.id}] [thinking-posture] upstream rejected signature-less thinking ("${tsErrText.slice(0, 120)}") — stripped ${dropped.removed} block(s), retry accepted; dropping them proactively for this session (#5998)`);
@@ -1932,12 +1901,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 const armedWindow = overflowInfo.window ?? (s.stats.lastInputTokensSource === "overflow-arm" ? Math.floor(s.stats.lastInputTokens * 0.9) : undefined);
                 // Keep the latest complete upstream verdict if recovery cannot continue.
                 const resendOverflow = async (retryBody: string | Buffer): Promise<ContextOverflowInfo | null> => {
-                    const fin = await finalizeEgressWithHeaders(retryBody);
-                    const retried = await fetchWithTimeout(upstreamUrl, { ...init, headers: fin.headers, body: fin.body }, undefined, clientAbort.signal);
+                    const retried = await sendRecovery(retryBody);
                     upstreamResult.clearTimer();
                     clearUpstreamTimer = retried.clearTimer;
                     if (retried.response.ok) {
-                        wireBody = retryBody; // #1900: the accepted body is the next wire base
                         upstreamResult = retried;
                         return null;
                     }
@@ -2000,7 +1967,6 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                             if (rejection === null) {
                                 prepared = refolded.prepared;
                                 if (prepared?.usageAttribution) noteRefoldUsage(s, prepared.usageAttribution);
-                                recordAcceptedWireForensics(wireBody);
                                 log("info", `[${s.id}] context overflow — refolded and re-sent within the same request, upstream accepted (#1195)`);
                             }
                         }
@@ -2011,6 +1977,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 }
             }
         }
+    }
+    // The accepted refold has installed its own Prepared by this point.
+    // A cap-only resend also replaces the rejected send's ledger entry.
+    if (acceptedSend) {
+        recordAcceptedWireForensics(acceptedSend.inner, acceptedSend);
+        // All following sends inherit the accepted route, including deletions.
+        for (const key of Object.keys(headers)) if (!Object.hasOwn(acceptedSend.headers, key)) delete headers[key];
+        Object.assign(headers, acceptedSend.headers);
+        acceptedSend = undefined;
     }
     // No further overflow refold can run. Release its inbound-only state before
     // consuming a potentially long response; wireBody still owns retry/echo data.
@@ -2482,7 +2457,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (sse) {
             let reqModel: string | undefined;
             try {
-                const parsed = (prepared.parsedBody ?? parseJsonBodySafe(wireBody)) as Record<string, unknown>;
+                const parsed = (wireBody === prepared.body && prepared.parsedBody !== undefined ? prepared.parsedBody : parseJsonBodySafe(wireBody)) as Record<string, unknown>;
                 if (typeof parsed.model === "string") reqModel = parsed.model;
             } catch { /* non-JSON body: guard stays off */ }
             const rg = resolveCompress(opts.routes, upstreamUrl, reqModel, opts.compress).reasoningGuard;

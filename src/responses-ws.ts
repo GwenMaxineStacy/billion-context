@@ -14,7 +14,7 @@ import { hasCompactionTrigger } from "./codex-compact.js";
 import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
-import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, wsCommitTailSig } from "./server/snapshot-render.js";
+import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, WS_REPLAY_REQ_PROP, wsCommitAnchor, type WsAnchoredPayload } from "./server/snapshot-render.js";
 import { estimateJsonBytes, estimateJsonBytesBounded, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe, serializeJsonToBuffer } from "./large-json.js";
 import { abortRequest, interruptRequest } from "./request-abort.js";
 export { estimateJsonBytes };
@@ -227,6 +227,7 @@ function comparable(item: unknown): unknown {
 }
 
 interface Checkpoint {
+    transcript?: WsAnchoredPayload["transcript"];
     id: string;
     request: JsonObject;
     output: unknown[];
@@ -600,7 +601,7 @@ export class ResponsesWsHistory {
         return this.checkpoint;
     }
 
-    commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[]; anchorOnly?: boolean; preservedPrefix?: unknown[] }): void {
+    commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; transcript?: WsAnchoredPayload["transcript"]; continuedId?: string; tail?: unknown[]; anchorOnly?: boolean; preservedPrefix?: unknown[] }): void {
         if (!object(response) || response.status !== "completed" || typeof response.id !== "string" || !Array.isArray(response.output)) return;
         const contId = opts?.continuedId ?? (typeof request.previous_response_id === "string" ? request.previous_response_id : undefined);
         const prior = this.checkpoint;
@@ -675,6 +676,7 @@ export class ResponsesWsHistory {
                 request: metaOnly,
                 output: response.output,
                 tailSig: opts.tailSig,
+                transcript: opts.transcript,
                 anchorOnly: true,
                 ...(preservedPrefix ? { preservedPrefix } : {}),
             };
@@ -696,7 +698,7 @@ export class ResponsesWsHistory {
             chainBytes: nextChainBytes,
             chainDepth: nextChainDepth,
             ...(chained && prior ? { base: prior } : {}),
-            ...(opts?.tailSig ? { tailSig: opts.tailSig } : {}),
+            ...(opts?.tailSig ? { tailSig: opts.tailSig, transcript: opts.transcript } : {}),
             ...(opts?.tail ? { tail: [...opts.tail] } : {}),
             ...(preservedPrefix ? { preservedPrefix } : {}),
         };
@@ -1550,7 +1552,7 @@ export class ResponsesWsSession implements WsBridgeSession {
             return;
         }
         let approxBytes: number;
-        let anchoredTailSig: string | undefined;
+        let anchor: WsAnchoredPayload | undefined;
         // #4804: set ONLY on the delta short-circuit — legacy full-replay turns
         // commit flat (their body is already a complete reconstruction; chaining
         // below it would double-count history).
@@ -1575,6 +1577,15 @@ export class ResponsesWsSession implements WsBridgeSession {
             // the checkpoint's tailSig. Every miss degrades to the legacy path
             // below or the 400 the client answers with a full replay.
             const cp = this.history.current();
+            // Another connection may have replaced this session's prefix
+            // while retaining the same last message. Prefer the socket's own
+            // history if it is complete. Preparation checks again on read.
+            const currentTranscript = (): boolean => {
+                if (!cp?.transcript) return false;
+                const { sessionId, key } = cp.transcript;
+                try { return getStore().readTranscript(sessionId, key, () => true) === true; }
+                catch { return false; }
+            };
             const continuedId = typeof frame.previous_response_id === "string" ? frame.previous_response_id : undefined;
             const deltaEligible =
                 (featureEnabled("wsDeltaContinuation") || cp?.anchorOnly === true) &&
@@ -1587,13 +1598,14 @@ export class ResponsesWsSession implements WsBridgeSession {
                 Array.isArray(frame.input) &&
                 cp.tailSig !== undefined &&
                 getStore()?.unifiedReads() === true &&
+                currentTranscript() &&
                 cp.output.every((item) => object(item) && ECHOABLE_OUTPUT_ITEM_TYPES.has(String(item.type)));
             if (deltaEligible) {
                 const { type: _type, previous_response_id: _prev, ...requestFields } = frame;
                 const { generate: _priorGenerate, ...priorRequest } = cp.request;
                 const deltaInput = mergePreservedPrefixIntoDelta(cp.preservedPrefix, cp.output, frame.input as unknown[]);
                 body = { ...priorRequest, ...requestFields, input: deltaInput, stream: true };
-                anchoredTailSig = cp.tailSig;
+                anchor = { tailSig: cp.tailSig!, transcript: cp.transcript };
                 deltaContinuation = { id: continuedId!, tail: frame.input as unknown[] };
             } else {
                 if (continuedId !== undefined && (continuedId !== cp?.id || cp.anchorOnly)) {
@@ -1762,14 +1774,14 @@ export class ResponsesWsSession implements WsBridgeSession {
             })();
             return;
         }
-        this.dispatchTurn(body, approxBytes, handshakeHeaders, anchoredTailSig, deltaContinuation);
+        this.dispatchTurn(body, approxBytes, handshakeHeaders, anchor, deltaContinuation);
     }
 
     private dispatchTurn(
         body: JsonObject,
         approxBytes: number,
         handshakeHeaders: Record<string, string>,
-        anchoredTailSig?: string,
+        anchor?: WsAnchoredPayload,
         deltaContinuation?: { id: string; tail: unknown[] },
     ): void {
         const { source, peer } = this.context;
@@ -1779,8 +1791,12 @@ export class ResponsesWsSession implements WsBridgeSession {
         req.url = source.url;
         Object.assign(req.headers, handshakeHeaders);
         req.headers["content-type"] = "application/json";
-        if (anchoredTailSig !== undefined) {
-            Object.defineProperty(req, WS_ANCHORED_REQ_PROP, { value: { tailSig: anchoredTailSig }, enumerable: false });
+        if (anchor !== undefined) {
+            Object.defineProperty(req, WS_ANCHORED_REQ_PROP, { value: anchor, enumerable: false });
+        } else {
+            // Both expanded input and a full replay after a 400 (possibly
+            // on a new socket) are authoritative. A peer can share the tail.
+            Object.defineProperty(req, WS_REPLAY_REQ_PROP, { value: true, enumerable: false });
         }
         const retainForCommit = approxBytes <= this.history.maxCheckpointBytes();
         // Full-frame buffers and the lazy stream must not escape into the
@@ -1807,22 +1823,22 @@ export class ResponsesWsSession implements WsBridgeSession {
                     // Only preparation knows whether this lane can rebuild a
                     // transcript. A signature computed from raw input would
                     // also certify side requests that never wrote any rows.
-                    const stampedTailSig = getStore()?.unifiedReads?.() === true ? wsCommitTailSig(req) : undefined;
+                    const stamp = getStore()?.unifiedReads?.() === true ? wsCommitAnchor(req) : undefined;
                     if (commitBody !== undefined) {
                         this.history.commit(commitBody, res.response, {
-                            tailSig: stampedTailSig,
+                            ...stamp,
                             continuedId: deltaContinuation?.id,
                             tail: deltaContinuation?.tail,
                             preservedPrefix: dispatchPreservedPrefix,
                         });
-                    } else if (commitMetaOnly !== undefined && stampedTailSig !== undefined) {
+                    } else if (commitMetaOnly !== undefined && stamp !== undefined) {
                         // Oversize (>checkpointLimitBytes) turn: pin a ~50 KiB
                         // anchor-only checkpoint backed by the unified SQLite
                         // transcript (plus preserved `additional_tools` / leading
                         // `developer` items) instead of clearing history and
                         // forcing 400 previous_response_not_found full replays.
                         this.history.commit(commitMetaOnly, res.response, {
-                            tailSig: stampedTailSig,
+                            ...stamp,
                             anchorOnly: true,
                             preservedPrefix: dispatchPreservedPrefix,
                         });

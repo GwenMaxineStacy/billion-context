@@ -53,6 +53,8 @@ function fakeStore(rows: RawRow[]): SessionStore {
     const inWindow = (seq: number, intervals: readonly [number, number][]) => intervals.some(([a, b]) => seq >= a && seq <= b);
     const fake = {
         unifiedReads: () => true,
+        readTranscript: (sessionId: string, key: string, read: () => unknown) =>
+            sessionId === "test-session" && key === "test-commit" ? read() : undefined,
         unifiedTailSeqs: () => rows.map((r) => r.seq),
         unifiedTailViewRows: () => rows,
         unifiedMessageIdRows: () => rows.map(({ seq, msgId }) => ({ seq, msgId })),
@@ -187,6 +189,7 @@ async function readBody(req: http.IncomingMessage): Promise<Item> {
 }
 
 function makeSession(dispatch: (req: http.IncomingMessage, res: Item & StubRes) => Promise<void>, prepared = true) {
+    _setStoreForTest(fakeStore([]));
     const socket = new net.Socket();
     const sent: Item[] = [];
     const context = {
@@ -200,7 +203,7 @@ function makeSession(dispatch: (req: http.IncomingMessage, res: Item & StubRes) 
         // explicit transcript stamp. A raw relay does not issue one.
         dispatch: async (req: http.IncomingMessage, res: Item & StubRes) => {
             await dispatch(req, res);
-            if (prepared) setWsCommitTailSig(req, "test-transcript-tail");
+            if (prepared) setWsCommitTailSig(req, "test-transcript-tail", { sessionId: "test-session", key: "test-commit" });
         },
     } as unknown as WsBridgeContext;
     const session = new ResponsesWsSession(context);

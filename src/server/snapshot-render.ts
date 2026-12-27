@@ -135,6 +135,8 @@ interface ViewRow {
 }
 
 interface SnapshotRenderDeps {
+    /** A locally expanded continuation already has its own authoritative prefix. */
+    replay?: boolean;
     sessionId: string;
     /** #3812: plugin lanes bypass this engine's RENDER (no snapshot render,
      *  no degrade marker, nothing observed) — the D-lane stays off for them.
@@ -529,11 +531,13 @@ export class SnapshotAnchorFallbackError extends Error {
  *  the wsTailSignature of the LAST core message of the exact body dispatched.
  *  Same-process handoff only — never serialized, never seen by other lanes. */
 export const WS_ANCHORED_REQ_PROP = Symbol.for("bili.wsAnchored");
+export const WS_REPLAY_REQ_PROP = Symbol.for("bili.wsFullReplay");
 
-interface WsAnchoredPayload {
+export interface WsAnchoredPayload {
     /** wsTailSignature of the last converted message of the dispatched body —
      *  must equal the sig of the transcript's last row (buildAnchoredView). */
     tailSig: string;
+    transcript?: { sessionId: string; key: string };
 }
 
 export function wsAnchoredPayload(req: http.IncomingMessage): WsAnchoredPayload | undefined {
@@ -549,17 +553,20 @@ export function wsAnchoredPayload(req: http.IncomingMessage): WsAnchoredPayload 
  *  time while guaranteeing signature parity with the stored last row. */
 const WS_COMMIT_TAIL_SIG_PROP = Symbol.for("bili.wsCommitTailSig");
 
-export function setWsCommitTailSig(req: http.IncomingMessage, tailSig: string): void {
+export function clearWsCommitAnchor(req: http.IncomingMessage): void {
+    Reflect.deleteProperty(req, WS_COMMIT_TAIL_SIG_PROP);
+}
+
+export function setWsCommitTailSig(req: http.IncomingMessage, tailSig: string, transcript: NonNullable<WsAnchoredPayload["transcript"]>): void {
     Object.defineProperty(req, WS_COMMIT_TAIL_SIG_PROP, {
-        value: tailSig,
+        value: { tailSig, transcript },
         enumerable: false,
         configurable: true,
     });
 }
 
-export function wsCommitTailSig(req: http.IncomingMessage): string | undefined {
-    const v = (req as unknown as Record<symbol, unknown>)[WS_COMMIT_TAIL_SIG_PROP];
-    return typeof v === "string" && v.length > 0 ? v : undefined;
+export function wsCommitAnchor(req: http.IncomingMessage): WsAnchoredPayload | undefined {
+    return (req as unknown as Record<symbol, WsAnchoredPayload | undefined>)[WS_COMMIT_TAIL_SIG_PROP];
 }
 
 /** Per-request cache for an already-verified and persisted #4804 anchored WS
@@ -568,6 +575,8 @@ export function wsCommitTailSig(req: http.IncomingMessage): string | undefined {
  *  view instead of re-verifying against the already-appended SQLite tail and
  *  throwing SnapshotAnchorFallbackError("anchor-mismatch"). */
 interface CachedAnchoredTurn {
+    readonly committedKey: string;
+    readonly deltaKey: string;
     readonly view: BiliMessage[];
     readonly tailStart: number;
     readonly tailSig: string;
@@ -628,6 +637,7 @@ export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], d
     // live view — every early-return / degrade / shadow path leaves it unset,
     // which is exactly when the outbound is raw client bytes (legacy I1/I2 applies).
     delete session.metadata["snapshotRenderTailStart"];
+    if (deps.replay) return clientMsgs;
     if (deps.pluginMode) return clientMsgs; // plugin lane: D-lane render stays off (see 7439 ruling 5 note above)
     const live = featureEnabled("snapshotRender");
     const shadow = !live && shadowLaneEnabled();

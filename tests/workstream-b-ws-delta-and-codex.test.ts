@@ -10,7 +10,7 @@ process.env.NODE_ENV = "test";
 import { createCore, defaultConfig, defaultPrompts, type CompressionBlock, type PackSurface } from "acp-kernel";
 import { prepareResponses } from "../src/server/prepare-responses.ts";
 import { prepareAnthropic } from "../src/server/prepare-anthropic.ts";
-import { WS_ANCHORED_REQ_PROP, wsTailSignature } from "../src/server/snapshot-render.ts";
+import { WS_ANCHORED_REQ_PROP, wsTailSignature, wsCommitAnchor, type WsAnchoredPayload } from "../src/server/snapshot-render.ts";
 import { getSession, resetSessionCompression, snapshotMessages } from "../src/session.ts";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { CODEX_COMPACT_SENTINEL, mergeForgedSummaries, renderForgedSummary } from "../src/codex-compact.ts";
@@ -62,11 +62,11 @@ function minimalOpts(): ProxyOptions {
   } as unknown as ProxyOptions;
 }
 
-function makeFakeReq(headers: Record<string, string>, anchoredTailSig?: string): http.IncomingMessage {
+function makeFakeReq(headers: Record<string, string>, anchor?: WsAnchoredPayload): http.IncomingMessage {
   const req = { headers } as unknown as http.IncomingMessage;
-  if (anchoredTailSig) {
+  if (anchor) {
     Object.defineProperty(req, WS_ANCHORED_REQ_PROP, {
-      value: { tailSig: anchoredTailSig },
+      value: anchor,
       enumerable: false,
       configurable: true,
     });
@@ -144,7 +144,7 @@ test("WS-B1: 4 consecutive wsAnchored delta turns must NOT orphan-reap active bl
     await store.writeNow(session);
 
     const fpBefore = session.metadata.systemPromptFingerprint;
-    let tailSig = wsTailSignature(p0.originalMessages[p0.originalMessages.length - 1]! as never);
+    let tailSig: WsAnchoredPayload = { tailSig: wsTailSignature(p0.originalMessages[p0.originalMessages.length - 1]! as never), transcript: { sessionId: sid, key: store.committedTranscript(p0.originalMessages)! } };
 
     // Run 4 consecutive wsAnchored delta turns (ORPHAN_THRESHOLD = 3)
     for (let t = 1; t <= 4; t++) {
@@ -174,7 +174,8 @@ test("WS-B1: 4 consecutive wsAnchored delta turns must NOT orphan-reap active bl
         pDelta.originalMessages.length >= 6,
         `turn ${t}: originalMessages must be canonical full view, not 2-msg delta (got ${pDelta.originalMessages.length})`,
       );
-      tailSig = wsTailSignature(pDelta.originalMessages[pDelta.originalMessages.length - 1]! as never);
+      tailSig = wsCommitAnchor(reqDelta)!;
+      assert.ok(tailSig.transcript);
     }
 
     assert.equal(
@@ -194,6 +195,25 @@ test("WS-B1: 4 consecutive wsAnchored delta turns must NOT orphan-reap active bl
   } finally {
     cleanup();
   }
+});
+
+test("an uncommitted full re-prepare cannot inherit the first projection's WS receipt", async t => {
+  const { cleanup } = makeTmpStore();
+  try {
+    const sid = `wsb-failed-reentry-${Date.now()}`;
+    const req = makeFakeReq({ "user-agent": "codex_cli_rs/0.116.0" });
+    const session = getSession(sid);
+    const prepare = (content: string) => prepareResponses(
+      { model: "gpt-5", stream: true, input: [{ type: "message", role: "user", content }] } as never,
+      req, minimalOpts(), createCore(), defaultConfig(200_000), defaultPrompts, ({} as PackSurface), () => {},
+      session, { value: sid, source: "body-session", clientProvided: true }, false, "https://api.openai.com", 200_000, undefined, true,
+    );
+    await prepare("old");
+    assert.ok(wsCommitAnchor(req)?.transcript);
+    t.mock.method(SessionStore, "flushOrSkip", async () => ({ ok: false }));
+    await prepare("new");
+    assert.equal(wsCommitAnchor(req), undefined);
+  } finally { cleanup(); }
 });
 
 test("WS-B2: wsAnchored prepareResponses is idempotent on re-prepare (preflight / #1195 overflow refold on same req)", async () => {
@@ -235,7 +255,7 @@ test("WS-B2: wsAnchored prepareResponses is idempotent on re-prepare (preflight 
     snapshotMessages(session, p0.originalMessages);
     await store.writeNow(session);
 
-    const tailSig = wsTailSignature(p0.originalMessages[p0.originalMessages.length - 1]! as never);
+    const tailSig = { tailSig: wsTailSignature(p0.originalMessages[p0.originalMessages.length - 1]! as never), transcript: { sessionId: sid, key: store.committedTranscript(p0.originalMessages)! } };
     const reqDelta = makeFakeReq({ "user-agent": "codex_cli_rs/0.116.0" }, tailSig);
     const body = { model: "gpt-5", stream: true, input: [{ type: "message", role: "user", content: "new delta turn" }] };
 
@@ -277,6 +297,20 @@ test("WS-B2: wsAnchored prepareResponses is idempotent on re-prepare (preflight 
       true,
     );
     assert.equal(p2.originalMessages.length, 3, "re-prepare on same wsAnchored req must return canonical 3-msg view (acp_summary_b1 + recent 1 + delta), not 1-msg delta");
+    await assert.rejects(prepareResponses(
+      { ...body, input: [{ type: "message", role: "user", content: "a different delta" }] } as never,
+      reqDelta, opts, core, cfg, defaultPrompts, ({} as PackSurface), log, session,
+      { value: sid, source: "body-session", clientProvided: true }, false, "https://api.openai.com", 200_000, undefined, true,
+    ), /anchor-input-changed/);
+    // Entry on the very same request cannot bypass a competing commit.
+    const replacement = p0.originalMessages.map((m, i) => i === 0 ? { ...m, text: "another writer" } : m);
+    snapshotMessages(session, replacement);
+    await store.writeNow(session);
+    await assert.rejects(prepareResponses(
+      { ...body } as never, reqDelta, opts, core, cfg, defaultPrompts, ({} as PackSurface), log,
+      session, { value: sid, source: "body-session", clientProvided: true },
+      false, "https://api.openai.com", 200_000, undefined, true,
+    ), /anchor-transcript-changed/);
   } finally {
     cleanup();
   }
@@ -360,7 +394,7 @@ test("WS-B3c: wsAnchored delta turn keeps forgedSummaries suppressed when prior 
     snapshotMessages(session, pFull.originalMessages);
     await store.writeNow(session);
 
-    const tailSig = wsTailSignature(pFull.originalMessages[pFull.originalMessages.length - 1]! as never);
+    const tailSig = { tailSig: wsTailSignature(pFull.originalMessages[pFull.originalMessages.length - 1]! as never), transcript: { sessionId: sid, key: store.committedTranscript(pFull.originalMessages)! } };
     const pDelta = await prepareResponses(
       { model: "gpt-5", stream: true, input: [{ type: "message", role: "user", content: "next delta" }] } as never,
       makeFakeReq({ "user-agent": "codex_cli_rs/0.116.0" }, tailSig),

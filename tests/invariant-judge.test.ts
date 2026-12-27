@@ -233,6 +233,97 @@ test("default-armed wiring: violations log at warn via the tee logger; BILI_INVA
   }
 });
 
+test("Responses fold promoting a developer message to the head preserves its exact role, ref, text and order", () => {
+  const old = mk("tool", "tool-result", "old");
+  const dev = { ...mk("system", "text", "instructions"), originalRole: "developer" as const };
+  const user = mk("user", "text", "question");
+  const head = { type: "message", role: "developer", content: TAG + "\ninstructions" };
+  const q = { type: "message", role: "user", content: user.text };
+  const fold = { type: "message", role: "user", content: "[Compressed conversation section] summary" };
+  const seen: JudgeVerdict[] = [];
+  _setInvariantJudgeForTest(true, v => seen.push(v));
+  try {
+    const run = (input: unknown[], entry: CoreMessage[] = [old, dev, user], covered = true, renderTailStart?: number) => {
+      maybeRunInvariantJudge({
+        renderTailStart,
+        protocol: "responses", originalMessages: entry, coveredIds: new Set(covered ? [old.id] : []),
+        injectedHead: { role: "developer", content: "host prompt" },
+        refsById: { [dev.id]: "m00001" },
+        body: JSON.stringify({ instructions: head.content, input: [{ ...head, content: "host prompt" }, ...input] }),
+      });
+      return seen.pop()!;
+    };
+    const ok = run([head, q, fold]);
+    assert.equal(ok.ok, true, JSON.stringify(ok.violations));
+    assert.equal(ok.matched, 2);
+    assert.equal(ok.covered, 1);
+    assert.equal(run([head, head, q, fold]).ok, false, "unexplained extra head");
+    assert.equal(run([head, head, q, fold], [old, dev, dev, user]).ok, true);
+    assert.equal(run([head, { ...head, content: "insertion" }, q, fold]).ok, false);
+    assert.equal(run([head, q, fold], [old, { ...dev, text: " instructions" }, user]).ok, false);
+    assert.equal(run([q, fold]).ok, false, "top-level instructions cannot prove the missing developer");
+    assert.equal(run([{ ...head, content: TAG + "\ninstructions!" }, q, fold]).ok, false);
+    assert.equal(run([{ ...head, content: head.content.replace("m00001", "m00002") }, q, fold]).ok, false);
+    assert.equal(run([{ ...head, role: "system" }, q, fold]).ok, false);
+    assert.equal(run([head, { ...q, content: "tampered" }, fold]).ok, false);
+    assert.equal(run([head, q, fold], [old, dev, dev, user]).ok, false);
+    assert.equal(run([head, q, fold], [old, user, dev]).ok, false);
+    assert.equal(run([head, q, fold], undefined, false).ok, false);
+    assert.equal(run([head, q]).ok, false);
+    assert.equal(run([{ ...head, content: "[Compressed conversation section] changed" }, q, fold]).ok, false);
+    assert.equal(run([{ ...head, content: head.content.replace('tokens="2"', 'extra="forged"') }, q, fold]).ok, false);
+    assert.equal(run([{ ...head, content: TAG + "instructions" }, q, fold]).ok, false);
+    assert.equal(run([head, fold, { ...head, content: "changed" }], [old, dev], true, 1).ok, false);
+    assert.equal(run([head, fold], [old, dev], true, 1).ok, true);
+  } finally { _setInvariantJudgeForTest(false); }
+});
+
+test("archiving the rest of a tool's images preserves earlier notes, counts and captions", () => {
+  const note = (n: number) => `[bili][archived-image] 历史图片已归档/archived (png 256×256 ${n}KB).`;
+  const caption = "a".repeat(47);
+  const parts = [{ type: "input_text", text: caption }, { type: "input_text", text: note(1) },
+    ...Array.from({ length: 20 }, () => ({ type: "input_image", image_url: "data:image/png;base64,QQ==" }))];
+  const initial = { ...mk("tool", "tool-result", caption + "\n" + note(1)),
+    rawResponsesItem: { type: "function_call_output", output: parts } };
+  const tail = Array.from({ length: 20 }, (_, i) => note(2 + i));
+  const check = (lines: string[]) => judgeInboundOutbound([initial], [mk("tool", "tool-result", lines.join("\n"))]).ok;
+  assert.equal(check([caption, note(1), ...tail]), true);
+  assert.equal(check([caption + "!", note(1), ...tail]), false);
+  assert.equal(check([caption, note(99), ...tail]), false);
+  assert.equal(check([caption, note(1), ...tail.slice(1)]), false);
+  assert.equal(check([caption, note(1), note(1), ...tail]), false);
+});
+
+test("a tool result with a caption and previous archive note in one text part keeps its live images", () => {
+  const note = "[bili][archived-image] 历史图片已归档/archived (png 256×256 3KB).";
+  const msg = (text: string, image_url: string) => ({
+    ...mk("tool", "tool-result", text),
+    rawResponsesItem: { type: "function_call_output", output: [
+      { type: "input_text", text }, { type: "input_image", image_url },
+    ] },
+  });
+  const text = "caption\n" + note;
+  const url = "data:image/png;base64,QQ==";
+  const check = (s: string, u = url) => judgeInboundOutbound([msg(text, url)], [msg(s, u)]).ok;
+  assert.equal(check(text), true);
+  assert.equal(check("caption"), false);
+  assert.equal(check(text.replace("3KB", "2KB")), false);
+  assert.equal(check(text, url + "x"), false);
+  assert.equal(check(text + "\n[bili][archived-image] injected prose"), false);
+});
+
+test("archiving a tool's media keeps CRLF captions intact", () => {
+  const caption = "first\r\nsecond";
+  const note = "[bili][archived-image] 历史图片已归档/archived (png 256×256 3KB).";
+  const rawResponsesItem = { type: "function_call_output", output: [
+    { type: "input_text", text: caption }, { type: "input_image", image_url: "data:image/png;base64,QQ==" },
+  ] };
+  const initial = { ...mk("tool", "tool-result", caption), rawResponsesItem };
+  const check = (text: string) => judgeInboundOutbound([initial], [mk("tool", "tool-result", text + "\n" + note)]).ok;
+  assert.equal(check(caption), true);
+  assert.equal(check("first\r\nother"), false);
+});
+
 test("loop continuity judge: prev-outbound -> next-outbound append is green, mid edit is red", () => {
   const seen: JudgeVerdict[] = [];
   _setInvariantJudgeForTest(true, (v) => seen.push(v));

@@ -7,6 +7,9 @@ process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
+import { listSessions } from "../src/session.ts";
+import { generationParamFp } from "../src/cache-ledger.ts";
+import { createHash } from "node:crypto";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -178,6 +181,11 @@ test("#3280 A: round-2+ of the compress loop reads the standard shape and reache
         assert.ok(Array.isArray(inner.contents) && (inner.contents as unknown[]).length > 0, "round-2 inner carries the rebuilt contents");
         assert.equal(inner.sessionId, INNER_SESSION_ID, "round-2 rebuild preserves the inner sessionId across loop rounds");
         assert.equal(inner.request, undefined, "round-2 rebuild must not double-nest the envelope into the inner request");
+        const digest = createHash("sha256").update(calls[1].raw).digest("hex");
+        const settled = listSessions().map(s => s.transient?.settledBody).find(slot => slot?.digest === digest);
+        assert.ok(settled, "the accepted wire digest covers the outer v1 envelope");
+        assert.equal(settled.msgs, inner.contents.length);
+        assert.equal(settled.effFp, generationParamFp(inner));
 
         // Every client frame keeps the {"response":...} envelope Antigravity
         // requires — including bili's synthesized acp_status visibility marker.

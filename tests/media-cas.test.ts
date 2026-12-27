@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { planIngest, loadLegacyView, type LegacySessionLike } from "../src/storage/ingest.ts";
-import { UnifiedStore } from "../src/storage/store.ts";
+import { transcriptKey, UnifiedStore } from "../src/storage/store.ts";
 
 /**
  * #3901 / #3762 — media-level content addressing.
@@ -50,6 +50,177 @@ const mkSession = (id: string, msgs: CoreMsg[]): LegacySessionLike => ({
     pluginSnapshot: undefined,
     contentStore: undefined,
 } as unknown as LegacySessionLike);
+
+test("media CAS: a new image cannot steal a later occurrence's existing seq under the same id", t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "same-id-media-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }); });
+    const a = mkMsg("same", "A", IMG_B64);
+    const b = mkMsg("same", "B", "b".repeat(4096));
+    for (const msgs of [[a], [b, a, b], [a, b], [b, a]]) {
+        const input = planIngest(mkSession("sid", msgs));
+        assert.ok(store.ingestSession(input));
+        const bySeq = new Map(store.getMessages("sid").map(r => [r.seq, JSON.parse(r.content)]));
+        const view = store.tailSeqs("sid")!.map(seq => bySeq.get(seq));
+        assert.deepEqual(view.map(m => m.text), msgs.map(m => m.text));
+        assert.deepEqual(view, msgs);
+        assert.equal(bySeq.get(0).text, "A");
+        for (const img of new Set(msgs.map(m => m.imageBase64!))) assert.equal(store.mediaRefCount(img), 1);
+    }
+});
+
+test("archiving invalidates transcript reads and prevents reuse as an empty fork target", t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "archived-transcript-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }); });
+    const opts = { archiveDir: path.join(dir, "out") };
+    const plan = planIngest(mkSession("old", [mkMsg("x", "red")]));
+    assert.ok(store.ingestSession(plan));
+    assert.ok(store.ingestSession(planIngest(mkSession("parent", [mkMsg("x", "blue")]))));
+    const key = transcriptKey("old", plan.session.tailJson);
+    const read = () => store.readTranscript("old", key, () => "matched");
+    assert.equal(read(), "matched");
+    assert.ok(store.archiveSession("old", opts).ok);
+    assert.equal(read(), undefined);
+    assert.equal(store.ingestWatermark("old"), null);
+    assert.equal(store.tailSeqs("old"), null);
+    assert.throws(() => store.cloneSessionRows("parent", "old", 0), /archived/);
+    assert.ok(store.restoreArchived("old", opts).ok);
+    assert.equal(read(), "matched");
+    assert.equal(JSON.parse(store.getMessages("old")[0]!.content).text, "red");
+});
+
+test("archive retains same-lineage replay without letting a new fork write through a tombstone", t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "archive-lineage-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }); });
+    const opts = { archiveDir: path.join(dir, "out") };
+    assert.ok(store.ingestSession(planIngest(mkSession("p", [mkMsg("x", "source")]))));
+    assert.ok(store.cloneSessionRows("p", "c", 0));
+    assert.ok(store.archiveSession("c", opts).ok);
+    assert.equal(store.cloneSessionRows("p", "c", 0), true);
+    assert.throws(() => store.cloneSessionRows("p", "c", 1), /lineage/);
+    assert.throws(() => store.cloneSessionRows("p", "c", 0, planIngest(mkSession("c", []))), /lineage/);
+    assert.equal(store.getSessionRow("c")?.status, "archived");
+    assert.equal(store.getMessages("c").length, 0);
+    assert.ok(store.restoreArchived("c", opts).ok);
+    assert.equal(JSON.parse(store.getMessages("c")[0]!.content).text, "source");
+});
+
+test("archive reserves the snapshot before reading the transcript receipt", t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "archive-generation-"));
+    const file = path.join(dir, "index.db");
+    const store = UnifiedStore.open(file);
+    const peer = UnifiedStore.open(file);
+    t.after(() => { peer.close(); store.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }); });
+    const opts = { archiveDir: path.join(dir, "out") };
+    const db = (peer as unknown as { db: { exec(s: string): void } }).db;
+    db.exec("PRAGMA busy_timeout=0");
+    const session = (name: string) => planIngest(mkSession("race", [mkMsg("q", name), mkMsg("z", "same")]));
+    const a = session("red");
+    assert.ok(store.ingestSession(a));
+    const read = store.getSessionRow.bind(store);
+    let outcome = "no-read";
+    store.getSessionRow = id => {
+        const result = read(id);
+        if (outcome === "no-read") {
+            try {
+                db.exec("BEGIN IMMEDIATE");
+                db.exec("ROLLBACK");
+                outcome = "unprotected";
+            } catch (error) {
+                assert.match(String(error), /locked|busy/i);
+                outcome = "reserved";
+            }
+        }
+        return result;
+    };
+    assert.ok(store.archiveSession("race", opts).ok);
+    assert.equal(outcome, "reserved");
+    assert.ok(store.restoreArchived("race", opts).ok);
+    assert.equal(store.readTranscript("race", transcriptKey("race", a.session.tailJson),
+        () => JSON.parse(store.getMessages("race")[0]!.content).text), "red");
+});
+
+test("restore cannot authorize a different row order under a committed transcript", t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "archive-order-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }); });
+    const opts = { archiveDir: path.join(dir, "out") };
+    const plan = planIngest(mkSession("s", [mkMsg("a", "first"), mkMsg("b", "second"), mkMsg("z", "common")]));
+    assert.ok(store.ingestSession(plan));
+    assert.ok(store.archiveSession("s", opts).ok);
+    const file = path.join(opts.archiveDir, UnifiedStore.ARCHIVE_LOG_NAME);
+    const original = fs.readFileSync(file, "utf8");
+    const dump = JSON.parse(original);
+    const hidden = JSON.parse(original);
+    hidden.messages[0].retired_at = 123;
+    fs.writeFileSync(file, JSON.stringify(hidden) + "\n");
+    assert.throws(() => store.restoreArchived("s", opts), /archive transcript mismatch/);
+    const [a, b] = dump.messages;
+    [a.seq, b.seq] = [b.seq, a.seq];
+    fs.writeFileSync(file, JSON.stringify(dump) + "\n");
+    assert.throws(() => store.restoreArchived("s", opts), /archive transcript mismatch/);
+    assert.equal(store.getSessionRow("s")?.status, "archived");
+    fs.writeFileSync(file, original);
+    assert.ok(store.restoreArchived("s", opts).ok);
+    assert.equal(store.readTranscript("s", transcriptKey("s", plan.session.tailJson),
+        () => JSON.parse(store.getMessages("s")[0]!.content).text), "first");
+    assert.ok(store.archiveSession("s", opts).ok);
+    delete dump.transcriptDigest;
+    fs.writeFileSync(file, JSON.stringify(dump) + "\n");
+    assert.ok(store.restoreArchived("s", opts).ok);
+    assert.equal(store.readTranscript("s", transcriptKey("s", plan.session.tailJson), () => "stale"), undefined);
+});
+
+test("restore rejects changed archived image bytes before reviving an old transcript receipt", t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "archive-image-proof-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }); });
+    const opts = { archiveDir: path.join(dir, "out") };
+    const plan = planIngest(mkSession("old", [mkMsg("x", "photo", IMG_B64), mkMsg("tail", "unchanged")]));
+    assert.ok(store.ingestSession(plan));
+    const key = transcriptKey("old", plan.session.tailJson);
+    assert.ok(store.archiveSession("old", opts).ok);
+    const file = path.join(opts.archiveDir, UnifiedStore.ARCHIVE_LOG_NAME);
+    const raw = fs.readFileSync(file, "utf8");
+    assert.ok(raw.includes(IMG_B64));
+    const damaged = raw.replace(IMG_B64, "b".repeat(IMG_B64.length));
+    fs.writeFileSync(file, damaged);
+    assert.throws(() => store.restoreArchived("old", opts), /archive content mismatch/);
+    assert.equal(store.readTranscript("old", key, () => true), undefined);
+    assert.equal(store.mediaRefCount(IMG_B64), 0);
+    assert.equal(fs.readFileSync(file, "utf8"), damaged);
+    fs.writeFileSync(file, raw);
+    assert.ok(store.restoreArchived("old", opts).ok);
+    assert.equal(store.readTranscript("old", key, () => true), true);
+    assert.equal(JSON.parse(store.getMessages("old")[0]!.content).imageBase64, IMG_B64);
+});
+
+test("restore compares the bytes retained by CAS before reusing their key", t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "archive-cas-bytes-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }); });
+    const opts = { archiveDir: path.join(dir, "out") };
+    const text = "replacement-\uFFFD";
+    for (const sid of ["a", "b"]) assert.ok(store.ingestSession(planIngest(mkSession(sid, [mkMsg("x", text)]))));
+    assert.ok(store.archiveSession("a", opts).ok);
+    const db = (store as unknown as { db: { prepare(q: string): {
+        get(): { bytes: Uint8Array; hash: string }; run(data: Buffer, hash: string): unknown;
+    } } }).db;
+    const row = db.prepare("SELECT bytes, hash FROM content JOIN messages ON content_hash=hash WHERE session_id='b'").get();
+    const good = Buffer.from(row.bytes);
+    const i = good.indexOf("\uFFFD");
+    assert.ok(i >= 0);
+    const damaged = Buffer.concat([good.subarray(0, i), Buffer.from([255]), good.subarray(i + 3)]);
+    assert.equal(damaged.toString(), good.toString());
+    const write = db.prepare("UPDATE content SET bytes = ? WHERE hash = ?");
+    write.run(damaged, row.hash);
+    assert.throws(() => store.restoreArchived("a", opts), /archive content mismatch/);
+    write.run(good, row.hash);
+    assert.ok(store.restoreArchived("a", opts).ok);
+    assert.equal(JSON.parse(store.getMessages("a")[0]!.content).text, text);
+});
 
 test("media CAS: same image in two sessions stored once; round-trip verbatim; release on delete", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storage-media-cas-"));

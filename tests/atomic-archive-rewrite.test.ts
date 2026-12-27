@@ -16,6 +16,69 @@ function session(id: string) {
     } as unknown as LegacySessionLike);
 }
 
+test("restore cleanup keeps a peer's archive committed after our restore transaction", () => {
+    const dir = fs.mkdtempSync(join(tmpdir(), "restore-peer-"));
+    const store = UnifiedStore.open(join(dir, "index.db"));
+    const peer = UnifiedStore.open(join(dir, "index.db"));
+    const opts = { archiveDir: join(dir, "archive") };
+    try {
+        for (const id of ["first", "later"]) store.ingestSession(session(id));
+        assert.ok(store.archiveSession("first", opts).ok);
+        const db = (store as unknown as { db: { transaction<T>(fn: () => T): T } }).db;
+        const run = db.transaction.bind(db);
+        let archived = false;
+        db.transaction = <T>(fn: () => T): T => {
+            const result = run(fn);
+            if (!archived && peer.getSessionRow("first")?.status === "active") {
+                archived = true;
+                assert.ok(peer.archiveSession("later", opts).ok);
+            }
+            return result;
+        };
+        assert.ok(store.restoreArchived("first", opts).ok);
+        assert.ok(archived);
+        assert.ok(store.restoreArchived("later", opts).ok);
+        assert.equal(store.getMessages("later")[0].msgId, "m-later");
+    } finally {
+        peer.close();
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
+    }
+});
+
+test("busy cleanup after commit reports successful restore and preserves the backup", () => {
+    const dir = fs.mkdtempSync(join(tmpdir(), "restore-busy-"));
+    const store = UnifiedStore.open(join(dir, "index.db"));
+    const peer = UnifiedStore.open(join(dir, "index.db"));
+    const opts = { archiveDir: join(dir, "archive") };
+    const db = (store as unknown as { db: { transaction<T>(fn: () => T): T; exec(sql: string): void } }).db;
+    const other = (peer as unknown as { db: { exec(sql: string): void } }).db;
+    let locked = false;
+    try {
+        store.ingestSession(session("busy"));
+        assert.ok(store.archiveSession("busy", opts).ok);
+        db.exec("PRAGMA busy_timeout=0");
+        const run = db.transaction.bind(db);
+        db.transaction = <T>(fn: () => T): T => {
+            const result = run(fn);
+            if (!locked) {
+                other.exec("BEGIN IMMEDIATE");
+                locked = true;
+            }
+            return result;
+        };
+        assert.deepEqual(store.restoreArchived("busy", opts), { ok: true, reason: "cleanup-busy" });
+        assert.equal(peer.getSessionRow("busy")?.status, "active");
+        assert.equal(peer.getMessages("busy")[0]!.msgId, "m-busy");
+        assert.ok(fs.readFileSync(join(opts.archiveDir, UnifiedStore.ARCHIVE_LOG_NAME), "utf8").includes("busy"));
+    } finally {
+        if (locked) other.exec("ROLLBACK");
+        peer.close();
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
+    }
+});
+
 test("a partial archive cleanup write cannot destroy other archived sessions", (t) => {
     const dir = fs.mkdtempSync(join(tmpdir(), "atomic-archive-"));
     const store = UnifiedStore.open(join(dir, "index.db"));

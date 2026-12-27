@@ -852,7 +852,7 @@ export function generationParamFp(body: Record<string, unknown> | null | undefin
  *  the outbound credential fingerprint (#2131) — likewise inherited from the
  *  prior slot on a byte-identical re-note without a fresh capture. `effFp` is
  *  the generation-parameter fingerprint (#3803) — same inheritance rule. */
-export function noteForwardedBody(session: Session, body: string, msgs?: number | null, keyFp?: string, effFp?: string): void {
+export function noteForwardedBody(session: Session, body: string | Buffer, msgs?: number | null, keyFp?: string, effFp?: string): void {
     // #2868: encode to UTF-8 ONCE here — digest, capped head and retained full
     // body all consume this same buffer, so no later comparison re-encodes.
     // Caps are BYTES (the old code-unit caps overshot them up to 3× on CJK).
@@ -870,7 +870,11 @@ export function noteForwardedBody(session: Session, body: string, msgs?: number 
     // replace it without breaking settle's be decision. View-ID anchoring is
     // not available here — the send chokepoints hold the wire string, not the
     // stored canonical views (those live in the storage layer).
-    const buf = Buffer.from(body, "utf8");
+    // Oversized buffers are borrowed only during this synchronous call.
+    // Only a detached head survives. Small ones can outlive the caller, so
+    // copy them, including slices into much larger input allocations.
+    const buf = typeof body === "string" ? Buffer.from(body, "utf8")
+        : body.byteLength > BODY_FULL_CAP ? body : Buffer.from(body);
     const transient = pendingCapture(session);
     const prior = transient.sentBody;
     const sameBytes = prior !== undefined && prior.bytes === buf.byteLength && prior.full !== null && prior.full.equals(buf);

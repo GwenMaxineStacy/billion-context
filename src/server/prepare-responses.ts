@@ -1,4 +1,5 @@
 import http from "node:http";
+import { transcriptDigests } from "../storage/identity.js";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
@@ -17,7 +18,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../responses-input-norm.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { buildAnchoredView, getCachedAnchoredTurn, wsTailSignature, maybeSnapshotView, noteAnchoredRender, setCachedAnchoredTurn, setWsCommitTailSig, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
+import { buildAnchoredView, clearWsCommitAnchor, getCachedAnchoredTurn, wsTailSignature, maybeSnapshotView, noteAnchoredRender, setCachedAnchoredTurn, setWsCommitTailSig, SnapshotAnchorFallbackError, wsAnchoredPayload, WS_REPLAY_REQ_PROP } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
@@ -87,6 +88,9 @@ export async function prepareResponses(
 ): Promise<Prepared> {
     const sessionId = session.id;
     const wsAnchored = wsAnchoredPayload(req);
+    // A full re-prepare must independently prove its own projection. Only
+    // the verified anchored path reuses the same already-committed append.
+    if (!wsAnchored) clearWsCommitAnchor(req);
     // Registration or a remembered binding can select plugin mode even
     // without a handshake marker. Plugins own their complete input.
     if (wsAnchored && pluginMode) throw new SnapshotAnchorFallbackError("anchor-plugin-switch");
@@ -370,7 +374,20 @@ export async function prepareResponses(
         // alias both the historical ref and the wire layout slot. A re-prepare
         // must use the same prefix, even after the first pass saved the delta.
         const cachedAnchored = wsAnchored ? getCachedAnchoredTurn(req) : undefined;
-        const prefix = wsAnchored && !cachedAnchored ? buildAnchoredView(session, [], wsAnchored.tailSig) : undefined;
+        const receipt = wsAnchored?.transcript;
+        // Re-entry is valid only for the same delta. Hash before conversion
+        // so in-place edits also invalidate the cached canonical view.
+        const deltaKey = wsAnchored ? transcriptDigests([parsed.input]).full : undefined;
+        if (cachedAnchored && cachedAnchored.deltaKey !== deltaKey) throw new SnapshotAnchorFallbackError("anchor-input-changed");
+        if (wsAnchored && (!receipt || receipt.sessionId !== sessionId)) throw new SnapshotAnchorFallbackError("anchor-unproven");
+        // Read the pointers, coverage and bytes from one SQLite snapshot.
+        // A re-prepare must see our own append, not a third party's new tail.
+        const prefix = wsAnchored && receipt && !cachedAnchored
+            ? getStore().readTranscript(sessionId, receipt.key, () => buildAnchoredView(session, [], wsAnchored.tailSig))
+            : undefined;
+        if (wsAnchored && !prefix && (!cachedAnchored || !getStore().readTranscript(sessionId, cachedAnchored.committedKey, () => true))) {
+            throw new SnapshotAnchorFallbackError("anchor-transcript-changed");
+        }
         if (prefix && !prefix.ok) throw new SnapshotAnchorFallbackError(prefix.reason);
         const anchoredBase = cachedAnchored ?? prefix;
         const prefixIds = anchoredBase?.prefixIds;
@@ -511,7 +528,7 @@ export async function prepareResponses(
                 renderMsgs = [...anchored.view, ...deltaMsgs];
             }
         } else {
-            renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+            renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log, replay: WS_REPLAY_REQ_PROP in req });
         }
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
@@ -659,42 +676,23 @@ export async function prepareResponses(
         if (compactForm === undefined) {
             if (wsAnchored) {
                 if (!cachedAnchored) {
-                    const prevRaw = session.lastMessages;
-                    // Even an exact last-row match cannot certify an earlier
-                    // image. A spilled prefix has deliberately shed its media.
-                    // Only reuse a complete raw snapshot in transcript order.
-                    const storedIds = prefixIds!.values();
-                    const prevTailMatches =
-                        Array.isArray(prevRaw) &&
-                        prevRaw.length > 0 &&
-                        session.lastMessagesFolded !== true &&
-                        session.lastMessagesMediaSpilled !== true &&
-                        prevRaw.length === prefixIds!.size &&
-                        prevRaw.every(m => storedIds.next().value === m.id) &&
-                        wsTailSignature(prevRaw[prevRaw.length - 1] as BiliMessage) === wsAnchored.tailSig;
-                    if (prevTailMatches) {
-                        snapshotMessages(session, [...prevRaw, ...deltaMsgs]);
-                        snapFlush = await SessionStore.flushOrSkip(session);
-                    } else {
-                        const ok = getStore().ingestAnchoredDelta(session, deltaMsgs, (raw) => {
-                            try {
-                                const parsedRow = JSON.parse(raw) as BiliMessage;
-                                return wsTailSignature(parsedRow) === wsAnchored.tailSig;
-                            } catch {
-                                return false;
-                            }
-                        });
-                        if (!ok) throw new SnapshotAnchorFallbackError("anchor-delta-persist-miss");
-                        // Drop stale pre-delta session.lastMessages so a later
-                        // markDirty flush cannot overwrite SQLite with stale rows
-                        // and trigger block-unanchored fallbacks on the next turn.
-                        session.lastMessages = undefined;
-                        session.lastMessagesFolded = undefined;
-                        session.lastMessagesMediaSpilled = undefined;
-                        anchoredDeltaLanded = true;
-                        snapFlush = { ok: true, epoch: session.revisionEpoch };
-                    }
+                    // Avoid a second, unchecked full write from resident
+                    // memory. Append under the same transcript comparison
+                    // even if the previous raw array is still in flight.
+                    const ok = getStore().ingestAnchoredDelta(session, deltaMsgs, (raw) => {
+                        try { return wsTailSignature(JSON.parse(raw) as BiliMessage) === wsAnchored.tailSig; }
+                        catch { return false; }
+                    }, receipt!.key);
+                    const committedKey = ok && getStore().committedTranscript(deltaMsgs);
+                    if (!committedKey) throw new SnapshotAnchorFallbackError("anchor-delta-persist-miss");
+                    // A later metadata flush must preserve the verified append.
+                    session.lastMessages = undefined;
+                    session.lastMessagesFolded = undefined;
+                    session.lastMessagesMediaSpilled = undefined;
+                    anchoredDeltaLanded = true;
+                    snapFlush = { ok: true, epoch: session.revisionEpoch };
                     setCachedAnchoredTurn(req, {
+                        committedKey, deltaKey: deltaKey!,
                         view: renderMsgs,
                         prefixIds: prefixIds!,
                         tailStart: anchoredTailStart ?? 0,
@@ -706,7 +704,12 @@ export async function prepareResponses(
                 snapFlush = await SessionStore.flushOrSkip(session);
             }
             const lastDeltaMsg = deltaMsgs[deltaMsgs.length - 1];
-            if (lastDeltaMsg && !pluginMode) setWsCommitTailSig(req, wsTailSignature(lastDeltaMsg));
+            // A successful envelope write, a queued write or a stale disk
+            // adoption cannot stand in for this exact raw projection.
+            if (lastDeltaMsg && !pluginMode && !cachedAnchored && snapFlush?.ok) {
+                const key = getStore().committedTranscript?.(deltaMsgs);
+                if (key) setWsCommitTailSig(req, wsTailSignature(lastDeltaMsg), { sessionId, key });
+            }
         }
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
@@ -1260,6 +1263,9 @@ export async function prepareResponses(
         processedMessages,
         originalMessages,
         judgeBaseline,
+        ...(responsesDevContent !== undefined ? { injectedHead: {
+            role: responsesProjection?.headRole ?? "developer", content: responsesDevContent,
+        } } : {}),
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
         ...(injectedForgedSummaries.length > 0 ? { responsesForgedSummaries: injectedForgedSummaries } : {}),

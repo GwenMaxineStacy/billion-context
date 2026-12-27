@@ -3682,6 +3682,14 @@ export class SessionStore {
         return session.lastMessagesFolded === true || session.lastMessagesMediaSpilled === true || session.lastMessages === undefined || session.lastMessages.length === 0;
     }
 
+    committedTranscript(input: readonly CoreMessage[]): string | undefined {
+        return this.shadow?.committedTranscript(input);
+    }
+
+    readTranscript<T>(id: string, key: string, read: () => T): T | undefined {
+        return this.shadow?.readTranscript(id, key, read);
+    }
+
     /** #4804 anchored WS delta persistence: appends ONLY the newly arrived
      *  delta messages onto the verified unified transcript without overwriting
      *  tail_json with a partial delta view. Returns true when landed cleanly. */
@@ -3689,6 +3697,7 @@ export class SessionStore {
         session: Session,
         deltaMessages: readonly CoreMessage[],
         verifyBoundaryContent: (content: string) => boolean,
+        expectedTranscript: string,
     ): boolean {
         if (!this.shadow) return false;
         if (this.egressProjectionFrozen(session)) return false;
@@ -3712,7 +3721,7 @@ export class SessionStore {
                 }),
                 deltaMessages,
                 verifyBoundaryContent,
-                { preserveExistingCcr: this.shadowPreserveExistingCcr(session) },
+                { preserveExistingCcr: this.shadowPreserveExistingCcr(session), expectedTranscript },
             );
             if (ok) {
                 this.noteOwnCommit(session.id, record);

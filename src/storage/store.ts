@@ -133,6 +133,19 @@ const GC_ZERO_REF_BATCH_SIZE = 2000;
  *  the loop simply continues with the next chunk. */
 const ZERO_REF_SWEEP_CHUNK = 500;
 
+function archiveTranscriptDigest(
+    row: Pick<SessionRow, "sessionId" | "tailJson" | "lastIngestedSeq">,
+    messages: Record<string, unknown>[], media: Record<string, unknown>[],
+): string {
+    // The blob hashes alone do not detect two messages swapping sequence
+    // numbers. Bind the stored view to its rows before reviving the watermark.
+    return sha256Hex(JSON.stringify([
+        row.sessionId, row.tailJson, row.lastIngestedSeq,
+        messages.map(m => [m.seq, m.msg_id, m.content_hash, m.role, m.kind, m.ref, m.ref_num, m.retired_at ?? null]),
+        media.map(m => [m.seq, m.media_hash]),
+    ]));
+}
+
 function rewriteArchiveLog(file: string, text: string): void {
     const target = realpathSync(file);
     const tmp = `${target}.${randomUUID()}.tmp`;
@@ -159,6 +172,12 @@ export const messageRowReads = { count: 0 };
 
 import { sha256Hex } from "./hash.js";
 export { sha256Hex };
+
+/** Bind an ordered pointer list and its content proof to one session.
+ * Use the actual committed plan, never a later read that might see a peer. */
+export function transcriptKey(sessionId: string, tailJson: string): string {
+    return sha256Hex(JSON.stringify([sessionId, tailJson]));
+}
 
 export interface SessionRow {
     sessionId: string;
@@ -1767,6 +1786,7 @@ export class UnifiedStore {
             boundaryIdentity?: string;
             boundaryProbeIdentity?: string;
             trustedTailSeqs: number[];
+            expectedTranscript?: string;
         },
         opts?: { completeLog?: boolean; envelopeImport?: boolean; preserveRawTail?: boolean; preserveExistingCcr?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
@@ -1863,6 +1883,7 @@ export class UnifiedStore {
                 const saved = this.db.prepare("SELECT last_ingested_seq, tail_json FROM sessions WHERE session_id = ?")
                     .get(s.sessionId) as { last_ingested_seq: number | null; tail_json: string } | undefined;
                 if (!saved || saved.last_ingested_seq !== delta.trustedSeq) return false;
+                if (delta.expectedTranscript !== undefined && transcriptKey(s.sessionId, saved.tail_json) !== delta.expectedTranscript) return false;
                 const prior = JSON.parse(saved.tail_json) as { tailSeqs?: number[]; tailDigest?: string };
                 if (!Array.isArray(prior.tailSeqs) || prior.tailSeqs.length !== delta.trustedTailSeqs.length ||
                     !delta.trustedTailSeqs.every((n, i) => n === prior.tailSeqs![i])) return false;
@@ -1922,6 +1943,12 @@ export class UnifiedStore {
                 if (!prefixOk) return false;
                 s.tailJson = JSON.stringify({
                     ...tail,
+                    // An anchored append has no full input digest. Bind it to
+                    // its verified parent without pretending to have re-read
+                    // all the bytes required by planIngestDelta.
+                    ...(delta.expectedTranscript !== undefined ? {
+                        appendDigest: sha256Hex(JSON.stringify([delta.expectedTranscript, messages.map(m => [m.msgId, m.contentHash])])),
+                    } : {}),
                     tailSeqs: [...delta.trustedTailSeqs, ...messages.map((m) => m.seq)],
                 });
                 watermark = messages.length > 0 ? messages[messages.length - 1].seq : delta.trustedSeq;
@@ -3761,8 +3788,9 @@ export class UnifiedStore {
                     }
                 }
             }
-            // Zero-re-mint upgrade seam: if an image core transitions from legacy
-            // 3x sidecars to 1x sidecar, OR a pre-upgrade row's `messages.identity`
+            // A split media sidecar proves nothing about which occurrence
+            // owns this seq. A later item with the same id may need it.
+            // If a pre-upgrade row's `messages.identity`
             // column predates volatile wire-item metadata stripping / canonical
             // key sorting while its tamper-evident CAS content blob yields the
             // exact same normalized `ident`, reuse the unclaimed live (or retired
@@ -3771,10 +3799,8 @@ export class UnifiedStore {
             if (abs === undefined) {
                 const candidates = liveSeqByMsgId.get(m.msgId);
                 if (candidates) {
-                    const isMediaRow = Boolean(m.media && m.media.length > 0);
                     const hit = candidates.find((cand) => {
                         if (claimedSeqs.has(cand)) return false;
-                        if (isMediaRow) return true;
                         const storedHash = hashBySeq.get(cand);
                         return storedHash !== undefined && this.verifyBoundaryContentIdentity(storedHash, ident);
                     });
@@ -3931,6 +3957,15 @@ export class UnifiedStore {
         const seqs = tail.tailSeqs;
         if (!Array.isArray(seqs) || seqs.length === 0 || seqs[seqs.length - 1] !== seq) return null;
         return { seq, tailSeqs: seqs };
+    }
+
+    readTranscript<T>(sessionId: string, expected: string, read: () => T): T | undefined {
+        return this.readSnapshot(() => {
+            const row = this.db.prepare("SELECT tail_json FROM sessions WHERE session_id = ? AND status = 'active' AND last_ingested_seq IS NOT NULL")
+                .get(sessionId) as { tail_json: string } | undefined;
+            if (row && transcriptKey(sessionId, row.tail_json) === expected) return read();
+            return undefined;
+        });
     }
 
     /** #3756 snapshot render: the sessions row's tail_json view — the seq
@@ -4440,6 +4475,16 @@ export class UnifiedStore {
      *  session is a no-op returning the log path. */
 
     archiveSession(sessionId: string, opts: { archiveDir: string }): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } {
+        // A peer must not replace the transcript between reading its receipt,
+        // exporting its rows and sweeping them. Reserve before the first read.
+        const result = this.db.transaction(() => this.archiveLocked(sessionId, opts));
+        if (result.contentRowsDeleted !== undefined) {
+            loggerLog("info", `[#3901] archived ${sessionId} → ${result.exportPath} (${result.contentRowsDeleted} content rows collected)`);
+        }
+        return result;
+    }
+
+    private archiveLocked(sessionId: string, opts: { archiveDir: string }): ReturnType<UnifiedStore["archiveSession"]> {
         const row = this.getSessionRow(sessionId);
         if (!row) return { ok: false, reason: "not-found" };
         // Identity consolidation (discussions/7591): the GC age-sweep excludes
@@ -4498,36 +4543,48 @@ export class UnifiedStore {
         // and every failed attempt would add another full copy. The line
         // still reaches the log before COMMIT, so a committed sweep always
         // has its export.
-        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, ccrEntries: ccr, sessionExt: ext, checkpoints, orphanBlocks: orphans, stateFields }) + "\n";
+        const transcriptDigest = archiveTranscriptDigest(row, messages, mediaMaps);
+        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, transcriptDigest, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, ccrEntries: ccr, sessionExt: ext, checkpoints, orphanBlocks: orphans, stateFields }) + "\n";
         // --- sweep the row bodies (refcount discipline; pinned checkpoints survive) ---
-        let contentRowsDeleted = 0;
-        this.db.transaction(() => {
-            const rel: string[] = [];
-            for (const m of messages) rel.push(m.content_hash as string);
-            for (const mm of mediaMaps) rel.push(mm.media_hash as string);
-            for (const b of blocks) { rel.push(b.summary_hash as string); if (b.one_hash !== null && b.one_hash !== undefined) rel.push(b.one_hash as string); }
-            for (const e of ccr) { rel.push(e.content_hash as string); if (e.orig_hash !== null && e.orig_hash !== undefined) rel.push(e.orig_hash as string); }
-            for (const cp of checkpoints) if (cp.pinned === 0) { rel.push(cp.state_hash as string); this.db.prepare("DELETE FROM checkpoints WHERE cp_id = ?").run(cp.cp_id); }
-            this.db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM message_media WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
-            this.clearSessionStructureCaches(sessionId);
-            this.deleteEgressOps(sessionId);
-            this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
-            this.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
-            for (const hash of rel) this.releaseContent(hash);
-            // #4796 follow-up: scoped collection (see collectZeroRefIn) —
-            // the reported count is what THIS archive collected.
-            contentRowsDeleted = this.collectZeroRefIn(rel);
-            appendArchiveLine(exportPath, archiveLine);
-        });
-        loggerLog("info", `[#3901] archived ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)`);
+        const rel: string[] = [];
+        for (const m of messages) rel.push(m.content_hash as string);
+        for (const mm of mediaMaps) rel.push(mm.media_hash as string);
+        for (const b of blocks) { rel.push(b.summary_hash as string); if (b.one_hash !== null && b.one_hash !== undefined) rel.push(b.one_hash as string); }
+        for (const e of ccr) { rel.push(e.content_hash as string); if (e.orig_hash !== null && e.orig_hash !== undefined) rel.push(e.orig_hash as string); }
+        for (const cp of checkpoints) if (cp.pinned === 0) { rel.push(cp.state_hash as string); this.db.prepare("DELETE FROM checkpoints WHERE cp_id = ?").run(cp.cp_id); }
+        this.db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM message_media WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+        this.clearSessionStructureCaches(sessionId);
+        this.deleteEgressOps(sessionId);
+        this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
+        // The export holds the original pointers for restore. The
+        // tombstone no longer owns any rows to which they could refer.
+        this.db.prepare("UPDATE sessions SET status = 'archived', last_ingested_seq = NULL, tail_json = '{}' WHERE session_id = ?").run(sessionId);
+        for (const hash of rel) this.releaseContent(hash);
+        // #4796 follow-up: scoped collection (see collectZeroRefIn) —
+        // the reported count is what THIS archive collected.
+        const contentRowsDeleted = this.collectZeroRefIn(rel);
+        appendArchiveLine(exportPath, archiveLine);
         return { ok: true, exportPath, contentRowsDeleted };
+    }
+
+    private restoreContent(hash: string, body: string | null | undefined): void {
+        if (body == null) throw new Error(`archive content missing: ${hash}`);
+        // A JSONL dump is detached from the planner that computed the key.
+        // Validate the supplied bytes AND any existing row putContent would
+        // retain. Throw inside the transaction to leave the archive retryable.
+        const existing = this.db.prepare("SELECT bytes FROM content WHERE hash = ?").get(hash) as { bytes: Uint8Array } | undefined;
+        const bytes = typeof body === "string" ? Buffer.from(body, "utf8") : undefined;
+        if (!bytes || sha256Hex(bytes) !== hash || (existing && !bytes.equals(existing.bytes))) {
+            throw new Error(`archive content mismatch: ${hash}`);
+        }
+        this.putContent(bytes, hash);
     }
 
     /** #3901/#3463: byte-exact restore from an archive export. Re-puts the
@@ -4538,9 +4595,59 @@ export class UnifiedStore {
     restoreArchived(sessionId: string, opts: { archiveDir: string }): { ok: boolean; reason?: string } {
         if (!this.legacyTablesPresent) return { ok: false, reason: "legacy-tables-absent: restore requires the legacy projection" };
         const exportPath = join(opts.archiveDir, UnifiedStore.ARCHIVE_LOG_NAME);
+        const result = this.db.transaction(() => this.restoreSessionLocked(sessionId, exportPath));
+        if (!result.ok) return result;
+        if (!this.cleanupArchive(exportPath, sessionId, result.line)) return { ok: true, reason: "cleanup-busy" };
+        loggerLog("info", `[#3901] restored archived session ${sessionId} from ${exportPath}`);
+        return { ok: true };
+    }
+
+    // Cleanup must follow the data commit: a failed restore must keep its
+    // backup. Re-read under a new writer reservation so a peer's append or
+    // cleanup between the transactions cannot be lost or resurrected.
+    private cleanupArchive(file: string, sessionId: string, restored: string, blockId?: string): boolean {
+        // Only lock acquisition can fail harmlessly here. I/O faults or
+        // errors after entry retain their normal reporting behaviour.
+        let entered = false;
+        try {
+            this.db.transaction(() => {
+                entered = true;
+                // A fresh archive can be byte-identical within one clock tick.
+                // Never consume it if the peer already swept the restored row.
+                const live = blockId === undefined
+                    ? this.db.prepare("SELECT 1 FROM sessions WHERE session_id = ? AND status = 'active'").get(sessionId)
+                    : this.db.prepare("SELECT 1 FROM blocks WHERE session_id = ? AND block_id = ?").get(sessionId, blockId);
+                if (!live) return;
+                const lines = readFileSync(file, "utf8").split("\n");
+                const end = lines.lastIndexOf(restored);
+                if (end === -1) return;
+                const kept: string[] = [];
+                for (let i = 0; i < lines.length; i++) {
+                    const line = lines[i]!;
+                    if (!line.trim()) continue;
+                    try {
+                        const head = JSON.parse(line) as { sessionId?: string; blockId?: string } | null;
+                        if (i <= end && head?.sessionId === sessionId && head.blockId === blockId) continue;
+                    } catch { continue; }
+                    kept.push(line);
+                }
+                rewriteArchiveLog(file, kept.length ? kept.join("\n") + "\n" : "");
+            });
+            return true;
+        } catch (error) {
+            const err = error as { code?: string; errcode?: number };
+            if (entered || !(err.code === "SQLITE_BUSY" || (err.code === "ERR_SQLITE_ERROR" && err.errcode === 5))) throw error;
+            loggerLog("warn", `restore committed for ${sessionId}, archive retained because cleanup could not acquire the writer lock`);
+            return false;
+        }
+    }
+
+    private restoreSessionLocked(sessionId: string, exportPath: string): { ok: false; reason: string } | { ok: true; line: string } {
         if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
         let dump: {
             session: ReturnType<UnifiedStore["getSessionRow"]>;
+            transcriptDigest?: string;
+            mediaMaps?: Record<string, unknown>[];
             content: Record<string, string>;
             messages: Record<string, unknown>[];
             blocks: Record<string, unknown>[];
@@ -4592,7 +4699,10 @@ export class UnifiedStore {
             loggerLog("warn", `[#6317] archive log contained ${matchCount} entries for session ${sessionId}; restoring the newest entry and removing all entries`);
         }
         const sess: NonNullable<typeof dump.session> = dump.session;
-        this.db.transaction(() => {
+        if (dump.transcriptDigest !== undefined && dump.transcriptDigest !== archiveTranscriptDigest(sess, dump.messages, dump.mediaMaps ?? [])) {
+            throw new Error("archive transcript mismatch");
+        }
+        {
             const references = new Map<string, number>();
             const addRef = (hash: unknown): void => {
                 if (typeof hash === "string") references.set(hash, (references.get(hash) ?? 0) + 1);
@@ -4614,8 +4724,7 @@ export class UnifiedStore {
             }
             for (const [hash, count] of references) {
                 const body = dump.content[hash] ?? this.getContent(hash);
-                if (body === null || body === undefined) throw new Error(`archive content missing: ${hash}`);
-                this.putContent(body, hash);
+                this.restoreContent(hash, body);
                 if (count > 1) this.db.prepare("UPDATE content SET refcount = refcount + ? WHERE hash = ?").run(count - 1, hash);
             }
             const insMsg = this.db.prepare("INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
@@ -4659,29 +4768,12 @@ export class UnifiedStore {
                     sess.title ?? null, sess.hostTitle ?? null, sess.namespace ?? "proxy", sess.origin ?? null,
                     sess.createdAt, sess.updatedAt, sess.nextBlockId, sess.nextRunId,
                     sess.metaJson, sess.statsJson, sess.metadataJson, sess.kstateJson, sess.tailJson, sess.ccrJson ?? null,
-                    sess.lastIngestedSeq ?? null, sess.orphansJson ?? null, sessionId,
+                    // A legacy archive can restore the rows, but it never
+                    // proved their order. Require a fresh ingest before reuse.
+                    dump.transcriptDigest === undefined ? null : sess.lastIngestedSeq ?? null, sess.orphansJson ?? null, sessionId,
                 );
-        });
-        // Drop the restored session's line(s) from the JSONL. #6317: a
-        // pre-fix failed archive can leave more than one line; restore now
-        // already used the newest match and removes all matches, warning when
-        // stale lines were present so the loss pattern is diagnosable.
-        const kept: string[] = [];
-        let ownLines = 0;
-        for (const l of rawLines) {
-            if (!l.trim()) continue;
-            try {
-                const head = JSON.parse(l) as { sessionId?: string };
-                if (head.sessionId === sessionId) {
-                    if (++ownLines === 2) loggerLog("warn", `[storage] archive log holds more than one line for session ${sessionId}: the newest was restored, older ones are dropped`);
-                    continue;
-                }
-            } catch { continue; }
-            kept.push(l);
         }
-        rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
-        loggerLog("info", `[#3901] restored archived session ${sessionId} from ${exportPath} (line removed from the archive log)`);
-        return { ok: true };
+        return { ok: true, line: rawLines[lineNo]! };
     }
 
     /** #5312: full historical transcript ids for a session — live AND retired
@@ -4705,6 +4797,10 @@ export class UnifiedStore {
      *  no-ops with reason 'not-found'. */
     archiveBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } {
         if (!this.legacyTablesPresent) return { ok: false, reason: "legacy-tables-absent: archive requires the legacy projection" };
+        return this.db.transaction(() => this.archiveBlockLocked(sessionId, blockId, opts));
+    }
+
+    private archiveBlockLocked(sessionId: string, blockId: string, opts: { archiveDir: string }): ReturnType<UnifiedStore["archiveBlock"]> {
         const row = this.db.prepare(
             "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes, start_msgid, end_msgid FROM blocks WHERE session_id = ? AND block_id = ?",
         ).get(sessionId, blockId) as Record<string, unknown> | undefined;
@@ -4719,16 +4815,13 @@ export class UnifiedStore {
         }
         mkdirSync(opts.archiveDir, { recursive: true });
         const archiveLine = JSON.stringify({ version: 1, sessionId, blockId, archivedAt: Date.now(), block: row, content }) + "\n";
-        let contentRowsDeleted = 0;
-        this.db.transaction(() => {
-            this.db.prepare("DELETE FROM blocks WHERE session_id = ? AND block_id = ?").run(sessionId, blockId);
-            this.releaseContent(row.summary_hash as string);
-            if (row.one_hash !== null && row.one_hash !== undefined) this.releaseContent(row.one_hash as string);
-            contentRowsDeleted = this.collectZeroRefIn(wanted);
-            this.clearSessionStructureCaches(sessionId);
-            // Publish only after the sweep, while append failures can still roll it back.
-            appendArchiveLine(exportPath, archiveLine);
-        });
+        this.db.prepare("DELETE FROM blocks WHERE session_id = ? AND block_id = ?").run(sessionId, blockId);
+        this.releaseContent(row.summary_hash as string);
+        if (row.one_hash !== null && row.one_hash !== undefined) this.releaseContent(row.one_hash as string);
+        const contentRowsDeleted = this.collectZeroRefIn(wanted);
+        this.clearSessionStructureCaches(sessionId);
+        // Publish only after the sweep, while append failures can still roll it back.
+        appendArchiveLine(exportPath, archiveLine);
         loggerLog("info", `[#5312] archived block ${blockId} from ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)`);
         return { ok: true, exportPath, contentRowsDeleted };
     }
@@ -4745,6 +4838,14 @@ export class UnifiedStore {
     restoreBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; reason?: string } {
         if (!this.legacyTablesPresent) return { ok: false, reason: "legacy-tables-absent: restore requires the legacy projection" };
         const exportPath = join(opts.archiveDir, UnifiedStore.BLOCK_ARCHIVE_LOG_NAME);
+        const result = this.db.transaction(() => this.restoreBlockLocked(sessionId, blockId, exportPath));
+        if (!result.ok) return result;
+        if (!this.cleanupArchive(exportPath, sessionId, result.line, blockId)) return { ok: true, reason: "cleanup-busy" };
+        loggerLog("info", `[#5312] restored block ${blockId} into ${sessionId} from ${exportPath}`);
+        return { ok: true };
+    }
+
+    private restoreBlockLocked(sessionId: string, blockId: string, exportPath: string): { ok: false; reason: string } | { ok: true; line: string } {
         if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
         let rawLines: string[];
         try { rawLines = readFileSync(exportPath, "utf8").split("\n"); } catch { return { ok: false, reason: "export-corrupt" }; }
@@ -4758,7 +4859,7 @@ export class UnifiedStore {
         if (lineNo === -1) return { ok: false, reason: "not-found" };
         let dump: { block: Record<string, unknown>; content: Record<string, string> };
         try { dump = JSON.parse(rawLines[lineNo]) as typeof dump; } catch { return { ok: false, reason: "export-corrupt" }; }
-        this.db.transaction(() => {
+        {
             // Twin probe FIRST: a pre-existing live block keeps authority and we
             // must not touch content refcounts (the reviewed leak path). The FK
             // blocks→content is why the conflict-free path still puts content
@@ -4766,12 +4867,10 @@ export class UnifiedStore {
             const twin = this.db.prepare(
                 "SELECT 1 AS one FROM blocks WHERE session_id = ? AND block_id = ?",
             ).get(sessionId, blockId);
-            if (twin) return;
+            if (twin) return { ok: true, line: rawLines[lineNo]! };
             for (const hash of [dump.block.summary_hash, dump.block.one_hash]) {
                 if (typeof hash !== "string") continue;
-                const body = dump.content[hash];
-                if (body === undefined) throw new Error(`archive content missing: ${hash}`);
-                this.putContent(body, hash);
+                this.restoreContent(hash, dump.content[hash]);
             }
             this.db.prepare(
                 `INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes, start_msgid, end_msgid)
@@ -4784,19 +4883,8 @@ export class UnifiedStore {
                 reviveArchivedBlob(dump.block.summary_bytes), (dump.block.start_msgid as string | null) ?? null, (dump.block.end_msgid as string | null) ?? null,
             );
             this.clearSessionStructureCaches(sessionId);
-        });
-        const kept: string[] = [];
-        for (const l of rawLines) {
-            if (!l.trim()) continue;
-            try {
-                const head = JSON.parse(l) as { sessionId?: string; blockId?: string };
-                if (head.sessionId === sessionId && head.blockId === blockId) continue;
-            } catch { continue; }
-            kept.push(l);
         }
-        rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
-        loggerLog("info", `[#5312] restored block ${blockId} into ${sessionId} from ${exportPath}`);
-        return { ok: true };
+        return { ok: true, line: rawLines[lineNo]! };
     }
 
     /** #3901/#3463: age-sweep GC. Sessions whose updated_at is older than
@@ -5718,6 +5806,12 @@ export class UnifiedStore {
         if (parentId === childId) throw new Error("cloneSessionRows: conflicting fork lineage (child equals parent)");
         return this.db.transaction(() => {
             const existing = this.getSessionRow(childId);
+            if (existing?.status === "archived") {
+                // The archived lineage proves a completed clone. Replaying
+                // that exact clone must never re-materialize its swept rows.
+                if (!initial && existing.parentSessionId === parentId && existing.forkPointSeq === throughSeq) return true;
+                throw new Error("cloneSessionRows: conflicting fork lineage (child archived)");
+            }
             if (initial && existing !== null) throw new Error("cloneSessionRows: conflicting fork lineage (child already exists)");
             const parent = this.getSessionRow(parentId);
             if (parent === null) {
