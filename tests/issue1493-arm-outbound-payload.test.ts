@@ -260,6 +260,8 @@ test("#1498-F2: transform-failure fallback arms at the RAW view, not wire overhe
         const r2 = await fetch(url, { method: "POST", headers, body });
         assert.equal(r2.status, 500, "relay 5xx passes through on the fallback turn");
         await r2.text();
+        assert.deepEqual(JSON.parse(relay.received.at(-1)!.toString("utf8")).messages, history,
+            "the relay received the original messages after the transform failed");
 
         const s2 = listSessions().find((x) => x.id === s1!.id);
         assert.equal(s2?.stats.lastInputTokensSource, "estimate", "armed baseline is tagged as an estimate");

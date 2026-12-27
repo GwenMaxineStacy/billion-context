@@ -20,6 +20,7 @@ test("native E2E reads only the spawned artifact's session directory", (t) => {
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const stamp = path.join(dir, "build-info.json");
     const data = path.join(dir, "xdg-data");
+    assert.equal(builtSessionsDir(data, dir), path.join(data, "billion-context-dev", "sessions"));
     for (const [channel, name] of [["main", "billion-context"], ["dev", "billion-context-dev"], ["ci.42", "billion-context-ci.42"]] as const) {
         fs.writeFileSync(stamp, JSON.stringify({ channel }));
         assert.equal(builtSessionsDir(data, dir), path.join(data, name, "sessions"));

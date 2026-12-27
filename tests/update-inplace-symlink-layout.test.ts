@@ -21,8 +21,13 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as tar from "tar";
+import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { supportsFileSymlink } from "./platform-capabilities.ts";
 
 const { installViaTarball, readDiskVersion } = await import("../src/update.ts");
+const fileLinks = process.platform !== "win32" || supportsFileSymlink();
+const layout = fileLinks ? "relative .bin symlink" : "Windows .bin shim (file symlinks unavailable)";
 
 function integrityField(buf: Buffer, alg = "sha512"): string {
     return `${alg}-${createHash(alg).update(buf).digest("base64")}`;
@@ -43,19 +48,22 @@ function writeNpmInstall(dir: string, version: string): void {
     mkdirSync(path.join(dir, "node_modules", "mime"), { recursive: true });
     writeFileSync(path.join(dir, "node_modules", "mime", "cli.js"), "// dep\n");
     mkdirSync(path.join(dir, "node_modules", ".bin"), { recursive: true });
-    symlinkSync("../mime/cli.js", path.join(dir, "node_modules", ".bin", "mime"));
+    const bin = path.join(dir, "node_modules", ".bin", "mime");
+    if (fileLinks) symlinkSync("../mime/cli.js", bin);
+    else writeFileSync(bin + ".cmd", '@node "%~dp0..\\mime\\cli.js" %*\r\n');
 }
 
-function makeTgz(root: string, version: string): Buffer {
+function makeTgz(root: string, version: string, broken = false): Buffer {
     const src = path.join(root, "pkg", "package");
     rmSync(path.join(root, "pkg"), { recursive: true, force: true });
     writeNpmInstall(src, version);
+    if (broken) writeFileSync(path.join(src, "dist", "index.js"), 'throw new Error("broken npm entry");\n');
     const tgzPath = path.join(root, `pkg-${version}.tgz`);
     tar.c({ cwd: path.join(root, "pkg"), file: tgzPath, gzip: true, sync: true }, ["package"]);
     return readFileSync(tgzPath);
 }
 
-test("in-place update over an npm-layout install with a relative .bin symlink succeeds twice in a row (gate Lane X regression)", { timeout: 60_000 }, async (t) => {
+test(`in-place update over an npm-layout install with a ${layout} succeeds twice in a row (gate Lane X regression)`, { timeout: 60_000 }, async (t) => {
     const root = mkdtempSync(path.join(tmpdir(), "bc-inplace-symlink-"));
     const prevXdg = process.env.XDG_CACHE_HOME;
     const originalFetch = globalThis.fetch;
@@ -88,7 +96,7 @@ test("in-place update over an npm-layout install with a relative .bin symlink su
     assert.equal(readFileSync(path.join(installDir, "dist", "index.js"), "utf8"), "export const loaded = '3.0.0';\n");
 });
 
-test("corrupt artifact rolls back to the previous npm-layout copy (merge-copy backup path)", { timeout: 60_000 }, async (t) => {
+test(`reject a mismatched version and roll back a broken entry via merge-copy (${layout})`, { timeout: 60_000 }, async (t) => {
     const root = mkdtempSync(path.join(tmpdir(), "bc-inplace-rollback-"));
     const prevXdg = process.env.XDG_CACHE_HOME;
     const originalFetch = globalThis.fetch;
@@ -102,13 +110,39 @@ test("corrupt artifact rolls back to the previous npm-layout copy (merge-copy ba
     writeNpmInstall(installDir, "1.0.0");
     process.env.XDG_CACHE_HOME = path.join(root, "cache");
 
-    // version string in the tarball disagrees with the one being installed
-    // -> post-install verification must fail and restore 1.0.0.
+    // Version mismatch is rejected before the old install is touched.
     const bad = makeTgz(root, "0.9.9");
     globalThis.fetch = (() => Promise.resolve(new Response(bad))) as unknown as typeof fetch;
     const r = await installViaTarball("2.0.0", "https://registry.test/bad.tgz", installDir, integrityField(bad));
     assert.equal(r.ok, false, "version-drift artifact must be rejected");
     assert.match(r.error ?? "", /version|ROLLBACK/i);
+    assert.equal(await readDiskVersion(installDir), "1.0.0");
+
+    // Force just the atomic rename to fail. A matching version that throws
+    // at boot now exercises the real backup, copy and rollback.
+    const rename = fsp.rename;
+    let attempted = false;
+    fsp.rename = async (from, to) => {
+        if (from === installDir && String(to).startsWith(installDir + ".update-bak-")) {
+            attempted = true;
+            throw Object.assign(new Error("busy installation"), { code: "EBUSY" });
+        }
+        return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    try {
+        const broken = makeTgz(root, "2.0.0", true);
+        globalThis.fetch = (async () => new Response(broken)) as typeof fetch;
+        const failed = await installViaTarball("2.0.0", "https://registry.test/boot.tgz", installDir,
+            integrityField(broken), undefined, undefined, process.env, { bootSmoke: true });
+        assert.equal(attempted, true);
+        assert.equal(failed.ok, false);
+        assert.match(failed.error ?? "", /broken npm entry/);
+        assert.doesNotMatch(failed.error ?? "", /ROLLBACK FAILED/);
+    } finally {
+        fsp.rename = rename;
+        syncBuiltinESMExports();
+    }
     assert.equal(await readDiskVersion(installDir), "1.0.0", "the previous working copy must be back");
     assert.equal(readFileSync(path.join(installDir, "dist", "index.js"), "utf8"), "export const loaded = '1.0.0';\n");
 });

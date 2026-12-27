@@ -19,7 +19,7 @@
 
 import { execFileSync } from "node:child_process";
 import { safePrefix } from "./text-safe.js";
-import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -93,12 +93,20 @@ function findInstalledPkg(prefix: string): { dir: string; manifest: Record<strin
  * stderr). The npm-cli.js next to the running node binary sidesteps shims,
  * PATH and cmd wrapping entirely, and keeps spec args out of any shell.
  */
-function resolveNpmExec(): { file: string; argsPrefix: string[] } {
-    if (process.platform === "win32") {
-        const cliJs = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-        if (existsSync(cliJs)) return { file: process.execPath, argsPrefix: [cliJs] };
+export function resolveNpmExec(platform = process.platform, node = process.execPath, search = process.env.PATH ?? ""): { file: string; argsPrefix: string[] } {
+    if (platform !== "win32") return { file: "npm", argsPrefix: [] };
+    const isFile = (file: string) => {
+        try { return statSync(file).isFile(); } catch { return false; }
+    };
+    const bundled = path.dirname(node);
+    // A standalone node.exe can use a separate npm installation. Only trust
+    // absolute PATH entries with a real shim and its matching JS entry.
+    for (const dir of [bundled, ...search.split(";").map(p => p.trim().replace(/^"(.*)"$/, "$1"))]) {
+        if (!path.isAbsolute(dir) || (dir !== bundled && !isFile(path.join(dir, "npm.cmd")))) continue;
+        const cli = path.join(dir, "node_modules", "npm", "bin", "npm-cli.js");
+        if (isFile(cli)) return { file: node, argsPrefix: [cli] };
     }
-    return { file: process.platform === "win32" ? "npm.cmd" : "npm", argsPrefix: [] };
+    throw new Error("npm-cli.js was not found beside Node or a Windows npm.cmd on PATH");
 }
 
 export function installPackFromNpm(spec: string, options: PackInstallOptions = {}): InstalledPack {
@@ -108,17 +116,16 @@ export function installPackFromNpm(spec: string, options: PackInstallOptions = {
 
     const tmp = mkdtempSync(path.join(os.tmpdir(), "bili-pack-"));
     try {
-        let stderr = "";
+        const npmExec = resolveNpmExec();
         try {
-            const npmExec = resolveNpmExec();
             execFileSync(npmExec.file, [
                 ...npmExec.argsPrefix,
-                "install", "--prefix", tmp, "--save", "--save-prod", "--no-audit", "--no-fund", trimmed,
-            ], { timeout: NPM_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] });
+                "install", "--prefix", tmp, "--save", "--save-prod", "--no-audit", "--no-fund", "--", trimmed,
+            ], { timeout: NPM_TIMEOUT_MS, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
         } catch (error) {
-            const err = error as { stderr?: unknown; message?: string };
-            stderr = typeof err.stderr === "string" ? err.stderr : "";
-            if (/ENOENT/.test(String(err.message))) throw new Error("npm was not found on PATH");
+            const err = error as { stderr?: unknown; code?: string };
+            const stderr = typeof err.stderr === "string" ? err.stderr : err.code ?? "";
+            if (err.code === "ENOENT") throw new Error("npm was not found on PATH");
             const tailLines = stderr.trim().split("\n");
             // text-safe family gate: no raw negative slice literals; head-keep,
             // surrogate-safe via safePrefix (#816/#1615 discipline).

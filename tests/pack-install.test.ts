@@ -6,11 +6,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { configDir } from "../src/paths.js";
-import { installPackFromNpm, removePackFile, packDirFor, PACK_ENTRY_FILE } from "../src/pack-install.js";
+import { installPackFromNpm, removePackFile, packDirFor, PACK_ENTRY_FILE, resolveNpmExec } from "../src/pack-install.js";
 import { listResolvedPacks } from "../src/compress-settings.js";
 
 function fixturePkg(withEntry: boolean, entry?: unknown): string {
@@ -21,6 +21,30 @@ function fixturePkg(withEntry: boolean, entry?: unknown): string {
 }
 
 const userPacksDir = path.join(configDir(), "packs");
+
+test("Windows standalone Node resolves the matching npm JS entry without a shell", t => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "pack resolver-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const node = path.join(root, "standalone", "node.exe");
+    const npm = path.join(root, "npm & tools");
+    const installCli = (dir: string) => {
+        const cli = path.join(dir, "node_modules", "npm", "bin", "npm-cli.js");
+        mkdirSync(path.dirname(cli), { recursive: true });
+        writeFileSync(cli, "process.stdout.write(process.argv[2])");
+        return cli;
+    };
+    const cli = installCli(npm);
+    writeFileSync(path.join(root, "npm.cmd"), "");
+    const search = `;${root};.;"${npm}"`;
+    assert.throws(() => resolveNpmExec("win32", node, search), /npm-cli\.js/);
+    writeFileSync(path.join(npm, "npm.cmd"), "");
+    const found = resolveNpmExec("win32", node, search);
+    assert.deepEqual(found, { file: node, argsPrefix: [cli] });
+    const spec = "a & b %query% $(test)";
+    assert.equal(execFileSync(process.execPath, [...found.argsPrefix, spec], { encoding: "utf8" }), spec);
+    const bundled = installCli(path.dirname(node));
+    assert.deepEqual(resolveNpmExec("win32", node, search).argsPrefix, [bundled]);
+});
 
 test("install from a local package dir lands a resolvable user pack", () => {
     const fixture = fixturePkg(true, { name: "zz-fixture-pack", version: "1.0.0", promptSections: { philosophy: "fixture" } });
@@ -91,11 +115,9 @@ for (const dependencyIsPack of [false, true]) {
             const future = new Date(Date.now() + 60_000);
             fs.utimesSync(path.join(__dirname, "..", "zz-pack-helper"), future, future);
         `);
-        const npm = process.platform === "win32"
-            ? path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")
-            : undefined;
-        execFileSync(npm ? process.execPath : "npm", [
-            ...(npm ? [npm] : []), "pack", requested, "--pack-destination", requested, "--ignore-scripts",
+        const npm = resolveNpmExec();
+        execFileSync(npm.file, [
+            ...npm.argsPrefix, "pack", requested, "--pack-destination", requested, "--ignore-scripts",
         ], { stdio: "pipe", timeout: 30_000 });
         const tarball = path.join(requested, "zz-requested-package-1.0.0.tgz");
         const installed = installPackFromNpm(tarball);

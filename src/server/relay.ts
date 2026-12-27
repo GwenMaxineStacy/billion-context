@@ -1254,7 +1254,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             parsed: withRestoredRoles(sentParsed, judgeRoleRestore),
             originalMessages: prepared.judgeBaseline ?? prepared.originalMessages,
             injectedHead: prepared.injectedHead,
-            refsById: prepared.session.state.messageRefs.byRaw,
+            // A failed transform may have no ref table. Judging the fallback
+            // must never become a prerequisite for sending it.
+            refsById: prepared.session.state.messageRefs?.byRaw,
             body: sentBody,
             protocol: prepared.protocol,
             sessionId: prepared.session.id,

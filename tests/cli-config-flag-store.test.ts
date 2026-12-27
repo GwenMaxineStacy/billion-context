@@ -34,7 +34,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readdirSync 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
-import { dataDirName } from "../src/paths.js";
+import { builtSessionsDir } from "./e2e/crossplat.js";
 
 const ROOT = mkdtempSync(path.join(tmpdir(), "bili-cli-cflag-"));
 const CONFIG_DIR = path.join(ROOT, "config", "billion-context"); // configDir() appends "billion-context"
@@ -101,7 +101,7 @@ function cli(args: string[], timeoutMs = 120_000): Promise<{ code: number | null
 // #8167: the default data root is channel-suffixed under local builds; the
 // child (dist) resolves the same channel stamp this process sees (an
 // unstamped tsup build and `npm run build` both default to "dev").
-const defaultStoreDb = () => path.join(DATA_DIR, dataDirName(), "sessions", "index.db");
+const defaultStoreDb = () => path.join(builtSessionsDir(DATA_DIR, path.dirname(ENTRY)), "index.db");
 const relocatedDb = () => path.join(RELOCATED, "index.db");
 
 test("-c <name> sessions ls serves the config's sessions.dir, not the default store (#7858)", async () => {

@@ -9,16 +9,21 @@ import { bodyMightCarryImages } from "../src/image-restore.ts";
 import { getSession } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 
-async function makeOpaqueNoisePng(w: number, h: number): Promise<string> {
+async function makeOpaqueNoisePng(w: number, h: number, grain = false): Promise<string> {
     const img = new Jimp({ width: w, height: h, color: 0x336699ff });
     const data = img.bitmap.data;
+    // Smooth gradients can now be re-encoded losslessly by the native path.
+    // Small deterministic grain keeps the lossy branch under test as well.
+    let seed = 1;
+    const mask = grain ? 3 : 0;
     // Deterministic smooth gradient + texture mimicking a 3D Blender/game render (large PNG, small JPEG)
     for (let y = 0; y < h; y++) {
         for (let x = 0; x < w; x++) {
             const idx = (y * w + x) * 4;
-            data[idx] = (x * 3 + y) & 255;
-            data[idx + 1] = ((x ^ y) + (y >> 1)) & 255;
-            data[idx + 2] = (128 + Math.round(80 * Math.sin((x + y) / 25))) & 255;
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            data[idx] = (x * 3 + y + ((seed >>> 24) & mask)) & 255;
+            data[idx + 1] = ((x ^ y) + (y >> 1) + ((seed >>> 16) & mask)) & 255;
+            data[idx + 2] = (128 + Math.round(80 * Math.sin((x + y) / 25)) + ((seed >>> 8) & mask)) & 255;
             data[idx + 3] = 255; // 100% opaque
         }
     }
@@ -125,6 +130,31 @@ test("P2.2: Responses multi-image split stores 1x media (no O(K^2)) and coreToRe
     assert.equal(singleOut[0].content.length, 1, "single image core must emit only its own image, never resurrecting folded siblings");
 });
 
+test("a smooth screenshot keeps a lossless result pixel-exact when the encoder selects PNG", async () => {
+    clearRescaleEncodeCache();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    const session = getSession("smooth-native-or-js");
+    const source = Buffer.from(await makeOpaqueNoisePng(1600, 900), "base64");
+    const url = "data:image/png;base64," + source.toString("base64");
+    const items = [{ type: "custom_tool_call_output", call_id: "smooth",
+        output: [{ type: "input_image", image_url: url }] }];
+    const result = await applyImageRescaleItems(items, {
+        session, sessionId: session.id, maxDim: 1600, toolArmed: false, log: () => {},
+    }) as typeof items;
+    const [mime, payload] = result[0].output[0].image_url.split(",");
+    const out = Buffer.from(payload, "base64");
+    assert.ok(out.length < source.length * 0.5);
+    const decoded = await Jimp.read(out);
+    assert.deepEqual([decoded.width, decoded.height], [1600, 900]);
+    if (mime === "data:image/png;base64") {
+        assert.equal(out.readUInt32BE(), 0x89504e47);
+        assert.ok(decoded.bitmap.data.equals((await Jimp.read(source)).bitmap.data));
+    } else {
+        assert.equal(mime, "data:image/jpeg;base64");
+        assert.equal(out.readUInt16BE(), 0xffd8);
+    }
+});
+
 test("P2.3: image-heavy turns fold cleanly (effectiveMessageChars/Tokens) without double-counting images in countMessageTokens", async () => {
     const pngB64 = await makeOpaqueNoisePng(1200, 676);
     const body = {
@@ -196,7 +226,7 @@ test("P2.5: opaque <=1600px PNG screenshots transcode to JPEG with r.mime in bot
     clearRescaleEncodeCache();
     _setStoreForTest(new SessionStore({ enabled: false }));
     const sess = getSession("p25-rescale-test");
-    const opaquePngB64 = await makeOpaqueNoisePng(1600, 900);
+    const opaquePngB64 = await makeOpaqueNoisePng(1600, 900, true);
     const origBytes = Buffer.from(opaquePngB64, "base64").length;
     assert.ok(origBytes > 100 * 1024, `expected >100 KiB opaque PNG fixture, got ${origBytes}`);
 
@@ -215,6 +245,7 @@ test("P2.5: opaque <=1600px PNG screenshots transcode to JPEG with r.mime in bot
     const imgPart = rescaledItems[0].output.find((p) => p.type === "input_image")!;
     assert.ok(typeof imgPart.image_url === "string" && imgPart.image_url.startsWith("data:image/jpeg;base64,"), `expected opaque PNG transcoded to data:image/jpeg;base64,..., got ${imgPart.image_url?.slice(0, 40)}`);
     const newB64 = imgPart.image_url.slice("data:image/jpeg;base64,".length);
+    assert.equal(Buffer.from(newB64, "base64").readUInt16BE(), 0xffd8);
     const newBytes = Buffer.from(newB64, "base64").length;
     console.log(`[P2.5-MEASURE] 1600x900 opaque PNG ${origBytes}B -> JPEG ${newBytes}B (${((1 - newBytes / origBytes) * 100).toFixed(1)}% shrink)`);
     assert.ok(newBytes < origBytes * 0.5, `expected >=50% shrink on opaque 1600x900 PNG, got ${newBytes}/${origBytes}`);

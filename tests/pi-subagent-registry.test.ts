@@ -224,9 +224,18 @@ test("#2185: symlinked entry path is canonicalized to its realpath target", () =
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-sar-"));
     const sid = uniqueSid();
     try {
-        const real = tempEntryFile(dir);
-        const link = path.join(dir, "link-entry.js");
-        fs.symlinkSync(real, link);
+        const target = path.join(dir, "target");
+        fs.mkdirSync(target);
+        const real = tempEntryFile(target);
+        let link = path.join(dir, "link-entry.js");
+        try { fs.symlinkSync(real, link); }
+        catch (err) {
+            if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+            const alias = path.join(dir, "alias");
+            fs.symlinkSync(target, alias, "junction");
+            link = path.join(alias, path.basename(real));
+        }
+        assert.notEqual(link, real);
         const state: SubagentSelfRegState = {};
         assert.equal(selfRegisterForSession(state, opts({ sessionId: sid, filePath: link })), "registered");
         const snap = registry()!.bySession.get(sid) as readonly Readonly<{ path: string }>[];

@@ -20,6 +20,8 @@ export const IS_WIN = process.platform === "win32";
  *  a tsx test always selects dev, even when the child is a main build. */
 export function builtSessionsDir(dataHome: string, distDir = path.resolve(import.meta.dirname, "../../dist")): string {
     const stamp = path.join(distDir, "build-info.json");
+    // Direct tsup runs can produce an unstamped development artifact.
+    if (!fs.existsSync(stamp)) return path.join(dataHome, "billion-context-dev", "sessions");
     const { channel } = JSON.parse(fs.readFileSync(stamp, "utf8")) as { channel?: unknown };
     if (typeof channel !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(channel)) {
         throw new Error(`Invalid data channel in ${stamp}`);
