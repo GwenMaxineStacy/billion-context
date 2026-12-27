@@ -404,6 +404,55 @@ for (const lane of ["late-registration", "side", "compact"] as const) {
     });
 }
 
+for (const anchorOnly of [false, true]) {
+    test(`local compact cannot certify input absent from the transcript (anchorOnly=${anchorOnly})`, { timeout: 30000 }, async t => {
+        const env = {
+            BILI_CODEX_COMPACT: "intercept",
+            BILI_WS_CHECKPOINT_BYTES: anchorOnly ? "4096" : "1048576",
+            BILI_ROLLOUT_WS_DELTA_CONTINUATION: anchorOnly ? "0" : "1",
+        };
+        for (const [key, value] of Object.entries(env)) {
+            const old = process.env[key];
+            t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+            process.env[key] = value;
+        }
+        const f = await fixture();
+        try {
+            await f.probe();
+            const base = [user("covered-" + "x".repeat(8192)), user("prior-question")];
+            const first = completed(await f.turn(base));
+            const session = peekSession(f.sid)!;
+            const rows = getStore().unifiedMessageIdRows(f.sid)!;
+            assert.equal(rows.length, 2);
+            // A real covered row matters: an unanchored block disables the
+            // transcript shortcut and masks the loss under test.
+            const covered = rows[0]!.msgId;
+            session.state.blocks.push({
+                blockId: "b1", runId: "r1", tier: 1, summary: "earlier-summary",
+                active: true, generation: "young", createdAt: Date.now(), survivedCount: 0,
+                directMessageIds: [covered], effectiveMessageIds: [covered], directBlockIds: [], compressedTokens: 2000,
+            });
+            const tail = [user("new-during-compact"), { type: "compaction_trigger" }];
+            const forged = completed(await f.continueTurn(String(first.id), tail));
+            assert.match(String(forged.id), /^resp_bili/);
+            assert.equal(f.rows.length, 2, "the compact was local");
+            const next = [user("after-compact")];
+            const events = await f.continueTurn(String(forged.id), next);
+            if (anchorOnly) {
+                assert.equal(events.at(-1)?.status, 400);
+                assert.equal((events.at(-1)?.error as Item)?.code, "previous_response_not_found");
+                assert.equal(f.rows.length, 2, "no partial request reached the provider");
+                completed(await f.turn([...base, ...first.output as Item[], tail[0]!, ...forged.output as Item[], ...next]));
+            } else {
+                completed(events);
+            }
+            assert.equal(f.rows.length, 3);
+            assert.ok(orderedIn(f.rows[2]!, "prior-question", "ok-2", "new-during-compact", "after-compact"));
+            assert.ok(JSON.stringify(f.rows[2]!.request).includes("earlier-summary"));
+        } finally { await f.close(); }
+    });
+}
+
 test("a read error while rebuilding a delta never sends a prefixless request or commits a checkpoint", { timeout: 30000 }, async () => {
     const f = await fixture();
     try {

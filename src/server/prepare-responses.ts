@@ -17,7 +17,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../responses-input-norm.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { buildAnchoredView, getCachedAnchoredTurn, wsTailSignature, maybeSnapshotView, noteAnchoredRender, setCachedAnchoredTurn, setWsCommitTailSig, SnapshotAnchorFallbackError, transcriptTailSig, wsAnchoredPayload } from "./snapshot-render.js";
+import { buildAnchoredView, getCachedAnchoredTurn, wsTailSignature, maybeSnapshotView, noteAnchoredRender, setCachedAnchoredTurn, setWsCommitTailSig, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
@@ -248,8 +248,9 @@ export async function prepareResponses(
                 kind: "trigger" as const,
                 ...buildTriggerForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream),
             };
-            const tailSig = transcriptTailSig(session);
-            if (tailSig && !pluginMode) setWsCommitTailSig(req, tailSig);
+            // Like the slow compact path, this local reply did not ingest the
+            // previous output or the trigger's new input. Only the retained
+            // WS history can replay those items. Never stamp an older row.
             log("info", `[${sessionId}] codex compact intercepted (trigger form fast-path); forged ${stream ? "SSE" : "JSON"} with ${summaries.length} block summary(s), upstream not contacted`);
             return {
                 body: "",
