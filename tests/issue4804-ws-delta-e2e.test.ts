@@ -449,6 +449,8 @@ for (const anchorOnly of [false, true]) {
             assert.equal(f.rows.length, 3);
             assert.ok(orderedIn(f.rows[2]!, "prior-question", "ok-2", "new-during-compact", "after-compact"));
             assert.ok(JSON.stringify(f.rows[2]!.request).includes("earlier-summary"));
+            const items = f.rows[2]!.request.input as Item[];
+            assert.ok(!items.some(item => item.type === "compaction_trigger"), "never replay a consumed trigger mid-history");
         } finally { await f.close(); }
     });
 }

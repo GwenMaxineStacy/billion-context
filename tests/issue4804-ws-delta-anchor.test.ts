@@ -133,6 +133,23 @@ test("#4804 history: chained commits let expand() reconstruct across levels", ()
     assert.deepEqual(full.input, [...inA, ...outA, ...inB, { type: "message", role: "user", content: "c" }]);
 });
 
+test("only the current request can contribute a terminal compaction trigger", () => {
+    const h = new ResponsesWsHistory();
+    const trigger = { type: "compaction_trigger" };
+    const past = userItem("the text compaction_trigger is content");
+    const receipt = { type: "compaction", id: "fc_bili_test", encrypted_content: "bili:acp:summary" };
+    const output = assistantOut("done");
+    h.commit({ input: [past, trigger] }, completedTurn("a", [receipt]));
+    const tail = [userItem("next"), trigger];
+    h.commit({ input: [receipt, ...tail] }, completedTurn("b", [output]), { continuedId: "a", tail });
+    const frame = { previous_response_id: "b", input: [userItem("again"), trigger] };
+    for (let i = 0; i < 2; i++) {
+        assert.deepEqual(h.expand(frame).input, [past, receipt, tail[0], output, ...frame.input]);
+    }
+    assert.equal(tail.length, 2);
+    assert.equal(frame.input.length, 2);
+});
+
 test("#4804 history: a non-continuing commit replaces the chain (flat)", () => {
     const h = new ResponsesWsHistory();
     h.commit({ model: "m", input: [1] }, { id: "ra", status: "completed", output: [] });

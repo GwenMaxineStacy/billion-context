@@ -10,6 +10,7 @@ import { WebSocket as UpstreamWebSocket, type Dispatcher } from "undici";
 import WebSocket from "ws";
 import { fetchWithTimeout, hasInternalSideCallHeader, stripInternalSideCallHeader, type FetchOptions } from "./fetch-util.js";
 import { inspectContextOverflow } from "./util.js";
+import { hasCompactionTrigger } from "./codex-compact.js";
 import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
@@ -549,7 +550,13 @@ export class ResponsesWsHistory {
             for (let i = levels.length - 1; i >= 0; i--) {
                 const level = levels[i];
                 const added = i === levels.length - 1 ? level.request.input : level.tail;
-                if (Array.isArray(added)) for (const item of added) input.push(item);
+                // A terminal trigger controls only its own turn (#280).
+                // Replay that turn's messages and output, never its consumed
+                // action. Leave the new frame and the stored arrays untouched.
+                if (Array.isArray(added)) {
+                    const end = hasCompactionTrigger(added) ? added.length - 1 : added.length;
+                    for (let j = 0; j < end; j++) input.push(added[j]);
+                }
                 for (const item of level.output) input.push(item);
             }
             const { prefix, body } = splitLeadingHead(input);
