@@ -35,6 +35,7 @@ import {
   projectUnit,
 } from "../src/unit-projection.js";
 import { defaultConfig } from "../src/config.js";
+import { computeIntegrityWithdrawals } from "../src/turn-integrity.js";
 import type {
   CompressibleRange,
   CompressionBlock,
@@ -154,6 +155,51 @@ function shapeOf(
 }
 
 describe("#5337 — shared per-pass derivations across screened units", () => {
+  it("visits only turns and exchanges touched by a sparse fold", () => {
+    const { state, messages, config } = buildSession(1_000);
+    for (let i = 4; i < messages.length; i += 10) {
+      messages[i]!.toolCallId = messages[i - 1]!.toolCallId;
+    }
+    const pre = buildProjectionShared(messages, state, config).integrityPre;
+    let reads = 0;
+    function count<T>(a: T[]): T[] {
+      return new Proxy(a, { get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      } });
+    }
+    pre.groups = count(pre.groups);
+    pre.callMessages = count(pre.callMessages);
+    const result = computeIntegrityWithdrawals(messages, new Set(["r992", "c993"]), pre);
+    assert.deepEqual([...result.withdrawn], ["c993", "o994", "r992"]);
+    assert.equal(result.splitPairCount, 1);
+    assert.equal(result.splitTurnCount, 1);
+    assert.ok(reads < 10, `one split exchange and its turn read ${reads} rows`);
+  });
+
+  it("keeps full-scan order and counts for every fold and visibility mask of small exchanges", () => {
+    const { state, messages, config } = buildSession(20);
+    const core = (i: number, id: string) => ({ ...messages[i]!, id, toolCallId: "same" });
+    const r = messages[2]!, c = core(3, "c"), x = core(4, "x");
+    for (const source of [
+      [r, c, x, core(4, "echo")],
+      [r, c, core(3, "overlap"), x],
+      [r, c, x, messages[12]!, core(3, "second"), core(4, "y")],
+    ]) {
+      const pre = buildProjectionShared(source, state, config).integrityPre;
+      const ids = source.map(m => m.id).reverse();
+      const sets = Array.from({ length: 1 << ids.length }, (_, mask) =>
+        new Set(ids.filter((_, i) => mask & (1 << i))));
+      for (const folded of sets) for (const invisible of sets) {
+        const full = computeIntegrityWithdrawals(source, folded, undefined, invisible);
+        const sparse = computeIntegrityWithdrawals(source, folded, pre, invisible);
+        assert.deepEqual([...sparse.withdrawn], [...full.withdrawn]);
+        assert.equal(sparse.splitTurnCount, full.splitTurnCount);
+        assert.equal(sparse.splitPairCount, full.splitPairCount);
+      }
+    }
+  });
+
   it("projectUnit with/without ProjectionShared yields identical judgments", () => {
     const { state, messages, config, protectedRefs } = buildSession(300);
     const coverage = collectCoverage(state);

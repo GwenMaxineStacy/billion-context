@@ -136,10 +136,67 @@ export interface IntegrityPre {
   resultIdByCallId: Map<string, string>;
   resultIdsByCallId: Map<string, string[]>;
   groups: string[][];
+  screening?: ScreeningIndex;
+}
+
+interface ScreeningIndex {
+  turnsByReasoning: Map<string, number[]>;
+  callsByExchange: Map<string, number[]>;
+  exchangesByResult: Map<string, string[]>;
+}
+
+function appendIndex<T>(map: Map<string, T[]>, id: string, value: T): void {
+  const values = map.get(id);
+  if (values) values.push(value);
+  else map.set(id, [value]);
+}
+
+function indexScreening(pre: IntegrityPre): ScreeningIndex {
+  const turnsByReasoning = new Map<string, number[]>();
+  const callsByExchange = new Map<string, number[]>();
+  const exchangesByResult = new Map<string, string[]>();
+  pre.groups.forEach((group, pos) => {
+    for (const id of group) {
+      if (pre.reasoningIds.has(id)) appendIndex(turnsByReasoning, id, pos);
+    }
+  });
+  pre.callMessages.forEach((call, pos) => {
+    const key = pre.callIdByMessageId.get(call.id);
+    if (key !== undefined) appendIndex(callsByExchange, key, pos);
+  });
+  for (const [key, ids] of pre.resultIdsByCallId) {
+    for (const id of ids) appendIndex(exchangesByResult, id, key);
+  }
+  return { turnsByReasoning, callsByExchange, exchangesByResult };
+}
+
+// remaining only shrinks. INV1 needs a folded reasoning id and INV2 needs
+// at least one folded endpoint. Other groups can never become candidates,
+// even after a withdrawal. Retain complete groups, re-echoes, ambiguous
+// calls and the original scan order on every fixed-point pass.
+function screeningCandidates(pre: IntegrityPre, index: ScreeningIndex, folded: ReadonlySet<string>) {
+  const turns = new Set<number>();
+  const keys = new Set<string>();
+  for (const id of folded) {
+    for (const pos of index.turnsByReasoning.get(id) ?? []) turns.add(pos);
+    const key = pre.callIdByMessageId.get(id);
+    if (key !== undefined) keys.add(key);
+    for (const resultKey of index.exchangesByResult.get(id) ?? []) keys.add(resultKey);
+  }
+  const calls: number[] = [];
+  for (const key of keys) {
+    for (const pos of index.callsByExchange.get(key) ?? []) calls.push(pos);
+  }
+  const ascending = (a: number, b: number) => a - b;
+  return { turns: [...turns].sort(ascending), calls: calls.sort(ascending) };
 }
 
 /** One-pass build of {@link IntegrityPre} for a message array. */
-export function buildIntegrityPre(messages: CoreMessage[], exchanges = new ToolExchanges(messages)): IntegrityPre {
+export function buildIntegrityPre(
+  messages: CoreMessage[],
+  exchanges = new ToolExchanges(messages),
+  forScreening = false,
+): IntegrityPre {
   const reasoningIds = new Set<string>();
   const callIds = new Set<string>();
   const callMessages: CoreMessage[] = [];
@@ -168,7 +225,7 @@ export function buildIntegrityPre(messages: CoreMessage[], exchanges = new ToolE
       ids.push(m.id);
     }
   }
-  return {
+  const pre: IntegrityPre = {
     reasoningIds,
     callIds,
     callMessages,
@@ -177,6 +234,8 @@ export function buildIntegrityPre(messages: CoreMessage[], exchanges = new ToolE
     resultIdsByCallId,
     groups: computeTurnGroups(messages, exchanges),
   };
+  if (forScreening) pre.screening = indexScreening(pre);
+  return pre;
 }
 
 /**
@@ -226,11 +285,19 @@ export function computeIntegrityWithdrawals(
   const callIdByMessageId = built.callIdByMessageId;
   const resultIdsByCallId = built.resultIdsByCallId;
   const groups = built.groups;
+  // A large merge already covers most of the transcript. Avoid sorting a
+  // dense candidate list when the original sequential scan costs less.
+  const candidates = built.screening && foldedIds.size < messages.length / 2
+    ? screeningCandidates(built, built.screening, foldedIds)
+    : undefined;
+  const turns = candidates?.turns;
+  const calls = candidates?.calls;
   let changed = true;
   while (changed) {
     changed = false;
 
-    for (let g = 0; g < groups.length; g++) {
+    for (let i = 0; i < (turns?.length ?? groups.length); i++) {
+      const g = turns?.[i] ?? i;
       if (handledTurns.has(g)) continue;
       const group = groups[g]!;
       const foldHasReasoning = group.some(
@@ -252,7 +319,8 @@ export function computeIntegrityWithdrawals(
       changed = true;
     }
 
-    for (const m of built.callMessages) {
+    for (let i = 0; i < (calls?.length ?? built.callMessages.length); i++) {
+      const m = built.callMessages[calls?.[i] ?? i]!;
       const callId = callIdByMessageId.get(m.id);
       if (callId === undefined || handledPairs.has(callId)) continue;
       // Coverage is not "kept": if the tool-call itself is already hidden by an

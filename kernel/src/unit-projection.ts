@@ -985,7 +985,7 @@ export function buildProjectionShared(
     pairByCallId: buildPairMap(messages, exchanges),
     toolPairExtremes: buildToolPairExtremes(messages, exchanges),
     anchorMessage: lastUserAnchor(messages, coveredMessageIds(state), config),
-    integrityPre: buildIntegrityPre(messages, exchanges),
+    integrityPre: buildIntegrityPre(messages, exchanges, true),
     blockSpans: buildBlockIndexSpans(state, byId),
   };
 }
