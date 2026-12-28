@@ -25,15 +25,14 @@ import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } fro
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING, isCodexHost } from "../codex-compact.js";
-import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, RULE_TOOL_OPENAI, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, retrieveToolsFor } from "../compress-tool.js";
-import { absorbJudgeBaseline, absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
+import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, RULE_TOOL_OPENAI, absorbToolsFor, blockOpsTools, retrieveToolsFor } from "../compress-tool.js";
+import { absorbJudgeBaseline, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
-import { buildBlockOpsSystemPrompt } from "acp-kernel";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, dropRetrievals, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { externalSummaryEnabled } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
-import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
+import { detectGenerationBoundary } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../core-estimate.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -51,7 +50,7 @@ import { applyImageRescalePass } from "../image-rescale.js";
 import { refreshIncomingImageIndexFromCores } from "../image-restore.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
-import { injectOpenaiTool, injectTool } from "./inject.js";
+import { injectOpenaiTool } from "./inject.js";
 import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { reconcileDshCheckpoint, reconcilePostTurnCompaction, reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./compaction-lifecycle.js";
 import { evaluateNudgePolicy } from "./nudge-policy.js";
@@ -67,9 +66,9 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, requiresAuthorityTransform, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
-import { buildStandingCompressPrompt, buildTagsOnlyStandingPrompt, recordOutboundTurnMetrics, resolveTurnNudge } from "./turn-prep-engine.js";
+import { recordOutboundTurnMetrics, resolveTurnNudge, stageCompressionSurface } from "./turn-prep-engine.js";
 
 export async function prepareOpenai(
     parsed: OpenAIRequestBody,
@@ -153,6 +152,9 @@ export async function prepareOpenai(
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let renderTailStart: number | undefined;
+    let historyRebuilt = false;
+    let compressInjected = false;
+    let transformFailed = false;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
@@ -374,6 +376,7 @@ export async function prepareOpenai(
             convBound: session.metadata["egressAuthority"] === true ? (typeof session.metadata["pluginAgent"] === "string" && session.metadata["pluginAgent"] !== "") : undefined,
             log,
         });
+        egressArmed = egressAuthorityArmed({ session, pluginMode, pinned: s0.pinned !== null, sideRequest: isTitleGen });
         s0PinMode = s0.pinMode;
         if (s0.pinned !== null) {
             msgs = s0.pinned;
@@ -428,8 +431,6 @@ export async function prepareOpenai(
         // is on: a healthy log swap makes the client's degraded bytes inert
         // (existing rows keep their ledger ids), and the I-gate 400s a
         // content remint instead of recording it.
-        egressArmed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: isTitleGen })
-            || (pluginMode && egressPlaneGateOn() && session.metadata["egressAuthority"] === true);
         if (egressArmed) {
             // The single shared authority seam (egress-lane-io): latch,
             // recover, hard-fail, bootstrap / swap / legacy — one code path
@@ -490,7 +491,28 @@ export async function prepareOpenai(
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject;
         const rulesActive = rulesEnabled(config) && shouldInject;
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
+        const compression = stageCompressionSurface({
+            prompts, surface, visibilityMarkers,
+            mcpDialectNote: laneDecisions.mcpDialect,
+            blockOpsActive,
+            prompt: laneDecisions.compressSurfaceOn ? "standing" : !isTitleGen && renderStrategy !== "none" ? "tags" : "none",
+            includeToolNotes: true,
+            clientTools: parsed.tools,
+            buildTools: injectTools ? () => {
+                const ccrOn = ccrEnabled(session);
+                return injectOpenaiTool(parsed.tools, [
+                    ...(absorbActive ? [absorbTools.openai] : []),
+                    ...(rulesActive ? [RULE_TOOL_OPENAI] : []),
+                    ...(ccrOn ? [retrieveToolsFor(retrieveToolName(session)).openai] : []),
+                    ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []),
+                    ...(blockOpsActive ? blockOps.openai : []),
+                ], surface?.toolPrompts, ccrOn, externalSummaryEnabled(config));
+            } : undefined,
+            config: ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined }),
+            requireSuccess: requiresAuthorityTransform(session, pluginMode, egressArmed, envRaw),
+            sessionId, log,
+        });
+        const { loopConfig } = compression;
         // #2432: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly,
         // and manual /compact / idle-session paths have no ALS attribution so
@@ -584,7 +606,7 @@ export async function prepareOpenai(
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
-        if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
+        if (nudgeHeldAfterReject || !compression.ready) restoreNudgeStamps(session, nudgeStampsBefore);
         adoptContentStore(session, turn.contentStore);
         // In-request ledger flush: the transcript up to THIS user message is
         // durable before the model call (#3397 durability-before-render) and
@@ -618,7 +640,7 @@ export async function prepareOpenai(
         storeEffectiveBlockOps(session, loopConfig);
         storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
-        judgeBaseline = absorbJudgeBaseline(judgeBaseline, originalMessages, turn.messages, session.state, loopConfig);
+        ({ judgeBaseline, renderTailStart } = absorbJudgeBaseline(judgeBaseline, originalMessages, turn.messages, session.state, loopConfig, renderTailStart));
         turn.messages = attachSubagentSessions(turn.messages, session);
         if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
         nudge = turn.nudge;
@@ -643,7 +665,7 @@ export async function prepareOpenai(
             loopConfig,
             tokenCount,
             injectNudge: opts.compress.injectNudge,
-            compressSurfaceOn: laneDecisions.compressSurfaceOn,
+            compressSurfaceOn: compression.ready && laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
             nudgeHeldAfterReject,
             decide,
@@ -679,7 +701,7 @@ export async function prepareOpenai(
         }
         // Rolling old-image dehydration (outbound copies only; originals stay
         // indexed on disk for lossless acp_read_original_image restore).
-        const toolArmedForImages = imageRescaleToolArmed(session);
+        const toolArmedForImages = compression.ready && imageRescaleToolArmed(session);
         if (originalMessages.length > 0 && imageRetentionMaxImages() > 0) {
             session.incomingImageIndex = refreshIncomingImageIndexFromCores(originalMessages, session.state, sessionId, session.incomingImageIndex);
         }
@@ -695,30 +717,10 @@ export async function prepareOpenai(
         // used to follow this line is computed FIRST (moved up) because the
         // op-log recording stores the outbound system text and the rebuild
         // replaces the conversation elements below.
-        const sysParts: string[] = [];
-        if (openaiSystemText) sysParts.push(openaiSystemText);
-        let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) {
-            sysParts.push(buildStandingCompressPrompt({
-                prompts,
-                surface,
-                config,
-                visibilityMarkers,
-                mcpDialectNote: laneDecisions.mcpDialect,
-                blockOpsActive,
-                protocolKind: "function",
-            }));
-            acpStandingPushed = true;
-        } else if (!isTitleGen && !knobRenderNone()) {
-            // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
-            const tagsOnly = buildTagsOnlyStandingPrompt(prompts, surface, "function");
-            if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
-        }
-        // #4305: standing generation-boundary note — rides the ACP standing block,
-        // byte-stable once detected; never on a view that carries no ACP surface.
-        if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
-        if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
-        if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt("function"));
+        const clientParts = openaiSystemText ? [openaiSystemText] : [];
+        const committed = compression.commit(willInjectNudge, hasPrompt =>
+            hasPrompt && detectGenerationBoundary(session, processedMessages, log));
+        const sysParts = [...clientParts, ...committed.parts];
         openaiOutboundSystem = sysParts.join("\n\n");
         if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied)) {
             const st = getStore().egressOpLogStore();
@@ -762,6 +764,7 @@ export async function prepareOpenai(
             rebuiltMessages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(egressMessages, (m) => isRenderedSummaryMessage(m))));
         }
         legacyCoreElements = rebuiltMessages;
+        historyRebuilt = true;
         egressRecordSource = egressMessages;
 
         // ONLY the static compress prompt goes into the system message — the
@@ -775,11 +778,7 @@ export async function prepareOpenai(
         if (sysNotes.length > 0) {
             rebuiltMessages = [...rebuiltMessages, ...sysNotes.map((text) => ({ role: "user" as const, content: text }))];
         }
-        // #532: openaiOutboundSystem was captured above (seg 4b moved it up so
-        // the op-log recording stores the outbound system text).
-        if (injectTools) {
-            toolsOut = injectOpenaiTool(parsed.tools, [...(absorbActive ? [absorbTools.openai] : []), ...(rulesActive ? [RULE_TOOL_OPENAI] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).openai] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOpsActive ? blockOps.openai : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
-        }
+        ({ tools: toolsOut, compressInjected, willInjectNudge } = committed);
         // Nudge as a separate trailing user message (cache-friendly). Injected
         // in BOTH modes (#451): plugin agents supply the ACP tools but have no
         // nudge channel of their own, so this proxy-side nudge is the proactive
@@ -847,11 +846,17 @@ export async function prepareOpenai(
         // #8098: a server-side egress invariant fault is a loud 500 — the
         // generic forward below would serve the client's bytes on a regression.
         if (err instanceof EgressInvariantFaultError) throw err;
-        log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
-        if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
-        processedMessages = [];
-        judgeBaseline = undefined;
-        renderTailStart = undefined;
+        // The caller may supply only a delta. A failed transform cannot
+        // serve those bytes as a complete conversation or acknowledge it.
+        if (requiresAuthorityTransform(session, pluginMode, egressArmed, envRaw)) throw err;
+        transformFailed = true;
+        log("warn", `[${sessionId}] kernel transform failed, forwarding ${historyRebuilt ? "rebuilt" : "original"} history: ${String(err)}`);
+        if (!historyRebuilt) {
+            if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
+            processedMessages = [];
+            judgeBaseline = undefined;
+            renderTailStart = undefined;
+        }
     }
 
     // #762: repair the strict-echo rejection class BEFORE the sentinel sees
@@ -951,7 +956,7 @@ export async function prepareOpenai(
     // empty flow records the client view ONCE — that is the cold start, not
     // "untrusted bytes advancing the flow" (there is no flow to advance
     // against; from turn 2 the armed gate is fully enforced again).
-    if (!isTitleGen && egressPlaneGateOn() && recordedEgressView === undefined && !(egressArmed && !egressSwapApplied && !egressBootstrap)) {
+    if (!transformFailed && !isTitleGen && egressPlaneGateOn() && recordedEgressView === undefined && !(egressArmed && !egressSwapApplied && !egressBootstrap)) {
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
@@ -1026,7 +1031,7 @@ export async function prepareOpenai(
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, renderTailStart, protocol: "openai", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, renderTailStart, protocol: "openai", stream, compressInjected, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }
 
 /** Append the ephemeral nudge to a Gemini `contents` array. Gemini is

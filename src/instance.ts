@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { claimOwnerAlive, publicationReleased, publishExclusiveSync, releasePublication, removeFileIfUnchanged, writeAllSync } from "./write-all.js";
 import os from "node:os";
 import path from "node:path";
 import { resolveZonePortBase } from "./config.js";
@@ -82,6 +83,8 @@ export function readProxyInstanceFile(file?: string): ProxyInstanceFile | { orig
                     modelWindows: windows,
                     modelMaxOutputs: Object.keys(maxOutputs).length > 0 ? maxOutputs : undefined,
                     launchToken: typeof parsed.launchToken === "string" ? parsed.launchToken : undefined,
+                    ...(Number.isFinite(parsed.portReleasedAt) ? { portReleasedAt: parsed.portReleasedAt } : {}),
+                    ...(typeof parsed.sessionsDir === "string" && parsed.sessionsDir ? { sessionsDir: parsed.sessionsDir } : {}),
                     lane: typeof parsed.lane === "string" && parsed.lane !== "" ? parsed.lane : undefined,
                     codeFingerprint: typeof parsed.codeFingerprint === "string" && parsed.codeFingerprint !== "" ? parsed.codeFingerprint : undefined,
                 };
@@ -396,7 +399,7 @@ export function atomicWriteJson(obj: unknown, filePath: string): void {
     let descriptor: number | undefined;
     try {
         descriptor = fs.openSync(tempPath, "wx", 0o644);
-        fs.writeSync(descriptor, JSON.stringify(obj) + "\n", null, "utf8");
+        writeAllSync(descriptor, JSON.stringify(obj) + "\n");
         fs.fsyncSync(descriptor);
         fs.closeSync(descriptor);
         descriptor = undefined;
@@ -433,9 +436,9 @@ export function clearProxyInstanceFile(instanceId: string, file?: string): void 
 /** Cross-process starting marker (#707): while a launcher sits between spawn
  *  and healthy, no instance record exists yet, so concurrent launches see
  *  nothing to attach to and double-spawn — two writers over one sessions dir.
- *  The starter claims this file with O_EXCL before spawning; concurrent
+ *  The starter claims this file exclusively before spawning; concurrent
  *  callers find it and wait for the bring-up instead of spawning their own. */
-export interface ProxyStartingMarker {
+interface ProxyStartingMarker {
     token: string;
     pid: number;
     host: string;
@@ -450,18 +453,12 @@ export function startingMarkerPath(): string {
     return path.join(stateDir(), "proxy-starting");
 }
 
-export function readStartingMarker(file?: string): ProxyStartingMarker | undefined {
-    let raw: string;
-    try {
-        raw = fs.readFileSync(file ?? startingMarkerPath(), "utf8");
-    } catch {
-        return undefined;
-    }
+function parseStartingMarker(raw: string): ProxyStartingMarker | undefined {
     try {
         const parsed = JSON.parse(raw) as Partial<ProxyStartingMarker>;
         if (typeof parsed.token !== "string" || parsed.token === "") return undefined;
-        if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return undefined;
-        if (typeof parsed.startedAt !== "number") return undefined;
+        if (typeof parsed.pid !== "number" || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0 || parsed.pid > 0x7fffffff) return undefined;
+        if (typeof parsed.startedAt !== "number" || !Number.isFinite(parsed.startedAt)) return undefined;
         return {
             token: parsed.token,
             pid: parsed.pid,
@@ -475,27 +472,55 @@ export function readStartingMarker(file?: string): ProxyStartingMarker | undefin
     }
 }
 
-/** Claim the marker atomically across processes (O_EXCL create — a rename-based
- *  write would leave the same race at the marker level). Returns false when a
- *  claimant already holds it or the state dir is unwritable; coordination then
- *  degrades to the pre-#707 behavior instead of failing the launch. */
+export function readStartingMarker(file = startingMarkerPath()): ProxyStartingMarker | undefined {
+    try { return parseStartingMarker(fs.readFileSync(file, "utf8")); }
+    catch { return undefined; }
+}
+
+/** The age limit applies only to incomplete legacy publications. A live
+ * starter may be paused for longer than the entire wait budget. */
+export function inspectStartingMarker(ttlMs: number, file = startingMarkerPath()):
+    | { kind: "missing" | "pending" }
+    | { kind: "stale"; raw: string }
+    | { kind: "published"; marker: ProxyStartingMarker } {
+    try {
+        const raw = fs.readFileSync(file, "utf8");
+        const marker = parseStartingMarker(raw);
+        if (marker) return claimOwnerAlive(marker.pid) && !publicationReleased(file, raw)
+            ? { kind: "published", marker } : { kind: "stale", raw };
+        try {
+            const pid = JSON.parse(raw)?.pid;
+            if (claimOwnerAlive(pid)) return { kind: "pending" };
+        } catch { /* incomplete legacy publication */ }
+        const text = raw.trimStart();
+        // Only an empty file or an unfinished object can become a marker by
+        // appending bytes. A malformed opener cannot be repaired that way.
+        const possible = text === "" || (text.startsWith("{") &&
+            (text.slice(1).trimStart() === "" || text.slice(1).trimStart().startsWith('"')));
+        if (possible && Date.now() - fs.statSync(file).mtimeMs <= ttlMs) return { kind: "pending" };
+        return { kind: "stale", raw };
+    } catch (error) {
+        return { kind: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "pending" };
+    }
+}
+
+/** Only remove the exact stale publication rechecked under the mutation claim. */
+export function reclaimStartingMarker(raw: string, ttlMs: number, file = startingMarkerPath()): boolean {
+    try {
+        return removeFileIfUnchanged(file, raw, () => {
+            const current = inspectStartingMarker(ttlMs, file);
+            return current.kind === "stale" && current.raw === raw;
+        });
+    } catch { return false; }
+}
+
+/** The lane lease is still required even when this global claim succeeds. */
 export function claimStartingMarker(marker: ProxyStartingMarker, file?: string): boolean {
     const filePath = file ?? startingMarkerPath();
-    let descriptor: number | undefined;
     try {
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
-        descriptor = fs.openSync(filePath, "wx", 0o644);
-        fs.writeSync(descriptor, JSON.stringify(marker) + "\n", null, "utf8");
-        fs.fsyncSync(descriptor);
-        fs.closeSync(descriptor);
-        descriptor = undefined;
-        return true;
+        return publishExclusiveSync(filePath, JSON.stringify(marker) + "\n", 0o644);
     } catch {
-        if (descriptor !== undefined) {
-            try {
-                fs.closeSync(descriptor);
-            } catch {}
-        }
         return false;
     }
 }
@@ -504,16 +529,10 @@ export function claimStartingMarker(marker: ProxyStartingMarker, file?: string):
  *  have taken it over). Mirrors clearProxyInstanceFile. */
 export function clearStartingMarker(token: string, file?: string): void {
     const filePath = file ?? startingMarkerPath();
-    const current = readStartingMarker(filePath);
-    if (current && current.token === token) {
-        try {
-            fs.unlinkSync(filePath);
-        } catch {}
-    }
+    releasePublication(filePath, raw => parseStartingMarker(raw)?.token === token);
 }
 
-/** Unconditional best-effort removal — used only on markers the caller has
- *  already verified stale (dead owner / expired). */
+/** Unconditional removal for explicit cleanup, never for launcher arbitration. */
 export function removeStartingMarker(file?: string): void {
     try {
         fs.unlinkSync(file ?? startingMarkerPath());
@@ -523,13 +542,7 @@ export function removeStartingMarker(file?: string): void {
 /** pid liveness (kill-0). EPERM means the process exists but is owned by
  *  another user — still alive. */
 export function isPidAlive(pid: number): boolean {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (err) {
-        return (err as NodeJS.ErrnoException).code === "EPERM";
-    }
+    return claimOwnerAlive(pid);
 }
 
 export interface PidProbe {

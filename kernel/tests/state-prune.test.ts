@@ -367,6 +367,50 @@ test("processTurn tolerates id-less host-shaped messages (pre-#233 lenience, #42
 // at the very tail riding AFTER the user's newest question. The insertion
 // point is the renovation zone (messages every upcoming turn rewrites
 // anyway), so cache is unharmed, and the model answers the question first.
+test("an unresolved anchor precedes a split user wire without stranding later anchors", () => {
+  const state = createInitialState();
+  state.blocks.push(
+    makeBlock({ blockId: "b1", effectiveMessageIds: ["absent"] }),
+    makeBlock({ blockId: "b2", effectiveMessageIds: ["a"] }),
+  );
+  for (const first of [true, false]) {
+    const before = first ? [] : [msg("early")];
+    const messages = [
+      ...before, { ...msg("u0"), wireIndex: 3 }, { ...msg("u1"), wireIndex: 3 },
+      msg("a", "assistant"), msg("b", "assistant"),
+    ];
+    const firstPass = prune(messages, state);
+    assert.deepEqual(firstPass.map(m => m.id), [
+      ...before.map(m => m.id), "acp_summary_b1", "u0", "u1", "acp_summary_b2", "b",
+    ]);
+    assert.deepEqual(prune(firstPass, state).map(m => m.id), firstPass.map(m => m.id));
+  }
+});
+
+test("a raw anchor that returns still protects the opening user pin on replay", () => {
+  const state = createInitialState();
+  state.blocks.push(makeBlock({ blockId: "b1", effectiveMessageIds: ["u0"] }));
+  const q = msg("q");
+  const orphan = prune([q], state);
+  assert.deepEqual(prune(orphan, state).map(m => m.id), ["acp_summary_b1", "q"]);
+  const restored = [orphan[0]!, msg("u0"), q];
+  assert.deepEqual(prune(restored, state).map(m => m.id), ["u0", "acp_summary_b1", "q"]);
+});
+
+test("handoff cannot insert into a pinned run at the cost of all following summaries", () => {
+  const state = createInitialState();
+  state.blocks.push(
+    makeBlock({ blockId: "b1", effectiveMessageIds: ["u1"] }),
+    makeBlock({ blockId: "b2", effectiveMessageIds: ["a"] }),
+  );
+  const messages = [
+    { ...msg("u0"), wireIndex: 1 }, { ...msg("u1"), wireIndex: 1 },
+    msg("a", "assistant"), msg("b", "assistant"),
+  ];
+  assert.deepEqual(prune(messages, state, { headSummaryAnchors: true }).map(m => m.id),
+    ["acp_summary_b1", "u0", "u1", "acp_summary_b2", "b"]);
+});
+
 test("#3640: unresolved anchor parks BEFORE the newest user message, never at the tail", () => {
   const state = createInitialState();
   state.blocks.push(

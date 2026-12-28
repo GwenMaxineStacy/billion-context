@@ -51,6 +51,54 @@ async function fixture(replies: Array<Item | Item[]>) {
 }
 
 for (const stream of [true, false]) {
+    test("WS upstream never retains raw content after completion (stream=" + stream + ")", async () => {
+        const f = await fixture([completed("resp_one"), completed("resp_two"), completed("resp_three")]);
+        try {
+            const secret = "private-body-".repeat(8192);
+            const settings = { instructions: "private-settings", stream, model: "model" };
+            const begin = [user("head"), user(secret), user("end")];
+            await f.turn({ ...settings, input: begin });
+            // A single upstream proof is sufficient. Client expand() still needs its original bodies.
+            const stored = JSON.stringify((f.transport as unknown as { history: unknown }).history);
+            assert.ok(stored.includes("resp_one"));
+            assert.ok(stored.length < 1024, "retained " + stored.length + " bytes");
+            assert.doesNotMatch(stored, /private-/);
+            const replay = [begin[0], { content: secret, status: "completed", role: "user" }, begin[2], ...output, user("next")];
+            await f.turn({ ...settings, stream_options: { include_usage: true }, input: replay });
+            assert.equal(JSON.parse(f.rows[1]).previous_response_id, "resp_one");
+            assert.deepEqual(JSON.parse(f.rows[1]).input, [user("next")]);
+            const changed = [...replay, ...output, user("last")];
+            changed[1] = user(secret.slice(1));
+            await f.turn({ ...settings, input: changed });
+            assert.equal(JSON.parse(f.rows[2]).previous_response_id, undefined);
+            assert.deepEqual(JSON.parse(f.rows[2]).input, changed);
+        } finally { await f.close(); }
+    });
+}
+
+test("WS upstream keeps the completed checkpoint budget even for a compact proof", async () => {
+    const previous = process.env.BILI_WS_CHECKPOINT_BYTES;
+    try {
+        const limit = 65536;
+        process.env.BILI_WS_CHECKPOINT_BYTES = String(limit);
+        for (const delta of [0, 1]) {
+            const f = await fixture([completed("resp_limit"), completed("resp_again")]);
+            try {
+                const request = { model: "m", input: [user("")] };
+                const base = Buffer.byteLength(JSON.stringify(request)) + Buffer.byteLength(JSON.stringify(output));
+                request.input = [user("a".repeat(limit + delta - base))];
+                await f.turn(request);
+                await f.turn({ ...request, input: [...request.input, ...output, user("again")] });
+                assert.equal(JSON.parse(f.rows[1]).previous_response_id, delta ? undefined : "resp_limit");
+            } finally { await f.close(); }
+        }
+    } finally {
+        if (previous === undefined) delete process.env.BILI_WS_CHECKPOINT_BYTES;
+        else process.env.BILI_WS_CHECKPOINT_BYTES = previous;
+    }
+});
+
+for (const stream of [true, false]) {
     test(`WS cache diagnostics: zero and missing usage remain distinct (stream=${stream})`, { timeout: 10000 }, async () => {
         const cases = [
             { fields: { usage: { input_tokens: 2048, output_tokens: 5, input_tokens_details: { cached_tokens: 0 } } }, usage: true, details: true, present: true, cached: 0 },
@@ -126,6 +174,27 @@ test("WS cache diagnostics: fingerprints describe exact egress, deltas and recon
         for (const secret of ["private-prompt", "private-instructions", "private-changed-instructions", "private-tool", "private-cache-key", "private-auth-key", "private-query-key", "private-session-header", "private-reasoning", "resp_first"]) assert.ok(!f.logs.join("\n").includes(secret), secret);
     } finally { await f.close(); }
 });
+
+for (const typed of [true, false]) {
+    test("a full resend discards the rejected attempt's output (typed=" + typed + ")", async () => {
+        const rejection = { ...(typed ? { type: "error" } : {}), status: 400, error: { code: "previous_response_not_found", message: "missing" } };
+        const f = await fixture([completed("seed"), [
+            { type: "response.output_item.done", output_index: 0, item: { id: "stale", type: "message", role: "assistant", content: "stale" } },
+            rejection,
+        ], completed("recovered"), completed("final")]);
+        try {
+            const input = [user("seed")];
+            const turn = (input: Item[]) => f.turn({ model: "test-model", input, stream: false });
+            await turn(input);
+            const second = [...input, ...output, user("next")];
+            assert.deepEqual(JSON.parse(await turn(second)).output, output);
+            await turn([...second, ...output, user("final")]);
+            assert.equal(JSON.parse(f.rows[1]).previous_response_id, "seed");
+            assert.equal(JSON.parse(f.rows[2]).previous_response_id, undefined);
+            assert.equal(JSON.parse(f.rows[3]).previous_response_id, "recovered");
+        } finally { await f.close(); }
+    });
+}
 
 test("WS cache diagnostics: continuation recovery correlates terminal usage with the actual resend", { timeout: 10000 }, async () => {
     const rejection = { type: "error", status: 400, error: { code: "previous_response_not_found", message: "private-error-message" } };

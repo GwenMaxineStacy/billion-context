@@ -15,6 +15,87 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { ENCRYPT_MAGIC } from "../src/encrypt.ts";
 import { SessionStore } from "../src/persist.ts";
 import { createSession } from "../src/session.ts";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { atomicWriteJson, claimStartingMarker } from "../src/instance.ts";
+
+test("short writes finish JSON in bytes and a stalled write cannot replace the old record", (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-short-json-"));
+    const file = path.join(dir, "record.json");
+    const write = fs.writeSync;
+    let stall = false, attempts = 0;
+    const stub = t.mock.method(fs, "writeSync", (fd: number, input: string | Buffer, offset: number, length: number) => {
+        if (++attempts > 100) throw new Error("non-progressing write loop");
+        if (stall && attempts > 1) return 0;
+        const b = typeof input === "string" ? Buffer.from(input) : input;
+        return write(fd, b, offset ?? 0, Math.min(5, typeof length === "number" ? length : b.length));
+    });
+    try {
+        const value = { id: "中🌐文" };
+        atomicWriteJson(value, file);
+        assert.equal(readFileSync(file, "utf8"), JSON.stringify(value) + "\n");
+        const marker = { token: "短写", host: "h", port: 9, pid: process.pid, startedAt: 10 };
+        const start = path.join(dir, "start.json");
+        assert.equal(claimStartingMarker(marker, start), true);
+        assert.deepEqual(JSON.parse(readFileSync(start, "utf8")), marker);
+        stall = true;
+        attempts = 0;
+        assert.throws(() => atomicWriteJson({ replacement: true }, file), /no progress/i);
+        assert.equal(attempts, 2);
+        assert.equal(readFileSync(file, "utf8"), JSON.stringify(value) + "\n");
+        assert.equal(fs.readdirSync(dir).some(f => f.endsWith(".tmp")), false);
+        const another = path.join(dir, "another.json");
+        attempts = 0;
+        assert.equal(claimStartingMarker(marker, another), false);
+        assert.equal(existsSync(another), false, "no partial claim after interrupted write");
+        assert.equal(fs.readdirSync(dir).some(f => f.endsWith(".tmp")), false);
+        stall = false;
+        assert.equal(claimStartingMarker(marker, another), true);
+        assert.deepEqual(JSON.parse(readFileSync(another, "utf8")), marker);
+    } finally {
+        stub.mock.restore();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("external blob publication aborts immediately on zero progress, including missing-file repair", (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-short-cas-"));
+    const engine = StorageEngine.open(dir);
+    const bytes = randomBytes(INLINE_BLOB_THRESHOLD_BYTES + 11);
+    const write = fs.writeSync;
+    let attempts = 0, stall = true;
+    const stub = t.mock.method(fs, "writeSync", (fd: number, buf: Buffer, off: number, len: number) => {
+        if (++attempts > 3) throw new Error("non-progressing write loop");
+        if (off === 0) return write(fd, buf, off, 3);
+        return stall ? 0 : write(fd, buf, off, len);
+    });
+    syncBuiltinESMExports();
+    try {
+        const stalled = () => {
+            attempts = 0;
+            assert.throws(() => engine.blobs.put(bytes), /no progress/i);
+            assert.equal(attempts, 2);
+            assert.equal(fs.readdirSync(engine.blobsDir, { recursive: true }).some(f => f.includes(".tmp.")), false);
+        };
+        stalled();
+        assert.equal(engine.db.prepare("SELECT hash FROM blobs").all().length, 0);
+        attempts = 0;
+        stall = false;
+        const hash = engine.blobs.put(bytes);
+        const file = engine.resolveBlobPath(hash);
+        assert.ok(file);
+        assert.deepEqual(readFileSync(file), bytes);
+        rmSync(file);
+        stall = true;
+        stalled();
+        assert.equal(existsSync(file), false);
+    } finally {
+        stub.mock.restore();
+        syncBuiltinESMExports();
+        engine.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
 
 test("Wave 3A: SQLite v2 schema creates all 12 STRICT tables and all 7 FK child indexes on blobs(hash)", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "bili-w3-schema-"));

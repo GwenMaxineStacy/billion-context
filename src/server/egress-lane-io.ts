@@ -132,18 +132,24 @@ interface EgressAuthorityOutcome {
     recordCore: BiliMessage[] | null;
 }
 
-/** #7574: the ONE arming rule of the authority seam. The server log may
- * replace the conversation only when (a) the plane is on for this install,
+/** #7574: a session first arms when (a) the plane is on for this install,
  * (b) the request is a plugin-lane turn, (c) that lane's msgid pin
  * succeeded (ids are stable, so "same id = same row" holds) and (d) the
  * request is not a side request (title generation and the other small
  * utility calls share the session's history but are not the conversation).
- * The OpenAI lane always used this rule; the anthropic / responses /
+ * A latched plugin session stays armed while the plane is on, even if the pin fails.
+ * Historically the anthropic / responses /
  * google lanes armed on (a) alone, so an unpinned turn or a plain-proxy
  * session could have its conversation replaced by the log. A turn that is
  * not armed is still recorded (the log doubles as the pin ledger). */
-export function egressAuthorityArmed(input: { pluginMode: boolean; pinned: boolean; sideRequest: boolean }): boolean {
-    return egressPlaneGateOn() && input.pluginMode && input.pinned && !input.sideRequest;
+export function egressAuthorityArmed(input: { pluginMode: boolean; pinned: boolean; sideRequest: boolean; session?: Session }): boolean {
+    return egressPlaneGateOn() && input.pluginMode
+        && ((input.pinned && !input.sideRequest) || input.session?.metadata["egressAuthority"] === true);
+}
+
+// The first successful pin precedes the latch. A prior latch still protects early failures even during rollout rollback.
+export function requiresAuthorityTransform(session: Session, pluginMode: boolean, armed: boolean, envRaw: unknown): boolean {
+    return envRaw !== undefined || armed || (pluginMode && session.metadata["egressAuthority"] === true);
 }
 
 /** The side-request signal the seam understands on every wire: an output

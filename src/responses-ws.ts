@@ -15,6 +15,7 @@ import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, WS_REPLAY_REQ_PROP, wsCommitAnchor, type WsAnchoredPayload } from "./server/snapshot-render.js";
+import { inSyncPhase } from "./event-loop-watchdog.js";
 import { estimateJsonBytes, estimateJsonBytesBounded, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe, serializeJsonToBuffer } from "./large-json.js";
 import { abortRequest, interruptRequest } from "./request-abort.js";
 export { estimateJsonBytes };
@@ -259,11 +260,7 @@ interface Checkpoint {
      *  Codex never loses its `input[0]` tool catalog or `input[1]` developer
      *  system prompt when continuing past the 128 MiB checkpoint cap. */
     preservedPrefix?: unknown[];
-    /** Lazily cached canonical non-input fields hash & per-item baseline hashes
-     *  for O(N) continuation() matching without re-canonicalizing the prior
-     *  request+output on every turn. */
-    cachedPriorFieldsHash?: string;
-    cachedBaselineHashes?: string[];
+    proof?: ContinuationProof;
 }
 
 function headDirectiveKey(item: unknown): string | undefined {
@@ -512,6 +509,74 @@ function attachWsPreParsedBody(req: http.IncomingMessage, parsed: JsonObject, by
     };
 }
 
+interface ContinuationProof {
+    id: string;
+    count: number;
+    fieldsHash: string;
+    prefixHash: string;
+}
+
+// Hash a single canonical array, including delimiters between items. Keeping
+// just the ordered prefix avoids retaining media, tool payloads or an array
+// of digests proportional to the number of items on an idle upstream socket.
+function orderedPrefixHash(input: unknown[], count: number, output?: unknown[]): string {
+    const hash = createHash("sha256").update("[");
+    for (let i = 0; i < count; i++) {
+        if (i) hash.update(",");
+        updateCanonicalHash(hash, comparable(i < input.length ? input[i] : output![i - input.length]));
+    }
+    return hash.update("]").digest("hex");
+}
+
+function continuationProof(id: string, request: JsonObject, output: unknown[]): ContinuationProof | undefined {
+    const { input, ...fields } = request;
+    if (!Array.isArray(input)) return undefined;
+    const count = input.length + output.length;
+    return { id, count, fieldsHash: canonicalHash(fields), prefixHash: orderedPrefixHash(input, count, output) };
+}
+
+function continueFrom(request: JsonObject, prior?: ContinuationProof): JsonObject {
+    if (!prior || !Array.isArray(request.input) || request.input.length <= prior.count) return request;
+    const { input, ...fields } = request;
+    if (canonicalHash(fields) !== prior.fieldsHash || orderedPrefixHash(input, prior.count) !== prior.prefixHash) return request;
+    return { ...fields, input: input.slice(prior.count), previous_response_id: prior.id };
+}
+
+// Only the downstream session reconstructs input via expand(). The upstream
+// has the complete current body for a rejected delta, including during retry.
+class UpstreamContinuation {
+    private prior?: ContinuationProof;
+    private readonly limit = resolveWsCheckpointLimitBytes(limitsReceiveBytes());
+
+    constructor(private readonly log: DiagnosticLog) {}
+
+    continuation(request: JsonObject): JsonObject {
+        return continueFrom(request, this.prior);
+    }
+
+    clear(): void {
+        this.prior = undefined;
+    }
+
+    commit(request: JsonObject, response: unknown): void {
+        this.clear();
+        if (!object(response) || response.status !== "completed" || typeof response.id !== "string" || !Array.isArray(response.output)) return;
+        // Keep the existing admission cap. Don't hash oversize transcripts.
+        const bytes = estimateJsonBytesBounded(request, this.limit + 1) + estimateJsonBytesBounded(response.output, this.limit + 1);
+        if (bytes > this.limit) {
+            this.log("warn", `ws checkpoint dropped reason=missing_tail_sig limitBytes=${this.limit}`);
+            return;
+        }
+        try {
+            this.prior = continuationProof(response.id, request, response.output);
+        } catch {
+            // The provider already completed this turn. A failed proof means
+            // the next send must carry its full input.
+            this.log("warn", "ws checkpoint dropped reason=unavailable_prefix_proof");
+        }
+    }
+}
+
 export class ResponsesWsHistory {
     private checkpoint?: Checkpoint;
     private readonly checkpointLimitBytes: number;
@@ -573,28 +638,9 @@ export class ResponsesWsHistory {
 
     continuation(request: JsonObject): JsonObject {
         const prior = this.checkpoint;
-        if (!prior || !Array.isArray(request.input) || !Array.isArray(prior.request.input)) return request;
-        const { input: _input, ...fields } = request;
-        const items = request.input;
-        const baselineLen = prior.request.input.length + prior.output.length;
-        if (items.length <= baselineLen) return request;
-        if (prior.cachedPriorFieldsHash === undefined) {
-            const { input: _priorInput, ...priorFields } = prior.request;
-            prior.cachedPriorFieldsHash = canonicalHash(priorFields);
-        }
-        if (canonicalHash(fields) !== prior.cachedPriorFieldsHash) return request;
-        if (prior.cachedBaselineHashes === undefined) {
-            const hashes: string[] = new Array(baselineLen);
-            let k = 0;
-            for (const item of prior.request.input) hashes[k++] = canonicalHash(comparable(item));
-            for (const item of prior.output) hashes[k++] = canonicalHash(comparable(item));
-            prior.cachedBaselineHashes = hashes;
-        }
-        const hashes = prior.cachedBaselineHashes;
-        for (let i = 0; i < baselineLen; i++) {
-            if (hashes[i] !== canonicalHash(comparable(items[i]))) return request;
-        }
-        return { ...fields, input: items.slice(baselineLen), previous_response_id: prior.id };
+        if (!prior) return request;
+        prior.proof ??= continuationProof(prior.id, prior.request, prior.output);
+        return continueFrom(request, prior.proof);
     }
 
     current(): Checkpoint | undefined {
@@ -737,13 +783,13 @@ export class ResponsesWsUpstream {
     private connectionGeneration = 0;
     private sendSequence = 0;
     private key?: string;
-    private readonly history: ResponsesWsHistory;
+    private readonly history: UpstreamContinuation;
     private active?: { fail: (error: Error, reason?: string) => void };
     private activeResponseId?: string;
     private controlFrameSent = false;
 
     constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false) {
-        this.history = new ResponsesWsHistory(undefined, log);
+        this.history = new UpstreamContinuation(log);
     }
 
     private resetHistory(reason: string): void {
@@ -930,13 +976,13 @@ export class ResponsesWsUpstream {
             return this.egressHttp(url, options, body, egressTransportFields);
         }
         if (this.active) throw new Error("Responses WebSocket exchange already active");
-        const request = this.history.continuation(body);
+        const request = inSyncPhase("ws-continuation", () => this.history.continuation(body));
         const connection = this.connectionGeneration;
         const { input: _diagnosticInput, ...settings } = body;
         const settingsHash = canonicalHash({ ...settings, ...egressTransportFields });
         this.log("debug", `upstream request mode=${request.previous_response_id === undefined ? "full" : "delta"}`);
         return new Promise<Response>((resolve, reject) => {
-            const output = new ResponsesWsOutput();
+            let output = new ResponsesWsOutput();
             let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
             let settled = false;
             let ended = false;
@@ -1049,6 +1095,18 @@ export class ResponsesWsUpstream {
                 fail(new DOMException("Aborted", "AbortError"), "request-abort");
                 this.close("request-abort");
             };
+            const resendFull = (): void => {
+                retryFull = false;
+                receivedEvents = 0;
+                preamble.length = 0;
+                // A rejected delta may already have produced done items. The
+                // provider need not send response.created for the new attempt.
+                output = new ResponsesWsOutput();
+                this.activeResponseId = undefined;
+                this.resetHistory("continuation-rejected");
+                this.log("debug", "upstream retry reason=continuation-rejected action=resend-full");
+                sendCreate(body);
+            };
             const message = (event: { data: unknown }): void => {
                 if (ended) return;
                 try {
@@ -1057,12 +1115,7 @@ export class ResponsesWsUpstream {
                     const bare = untypedErrorEnvelope(frame);
                     if (bare && !settled) {
                         if (retryFull && continuationRejected(bare.error, bare.frame.status)) {
-                            retryFull = false;
-                            receivedEvents = 0;
-                            preamble.length = 0;
-                            this.resetHistory("continuation-rejected");
-                            this.log("debug", "upstream retry reason=continuation-rejected action=resend-full");
-                            sendCreate(body);
+                            resendFull();
                             return;
                         }
                         clean();
@@ -1118,12 +1171,7 @@ export class ResponsesWsUpstream {
                             return;
                         }
                         if (retryFull && continuationRejected(error, frame.status)) {
-                            retryFull = false;
-                            receivedEvents = 0;
-                            preamble.length = 0;
-                            this.resetHistory("continuation-rejected");
-                            this.log("debug", "upstream retry reason=continuation-rejected action=resend-full");
-                            sendCreate(body);
+                            resendFull();
                             return;
                         }
                         clean();
@@ -1137,9 +1185,8 @@ export class ResponsesWsUpstream {
                     if (stream !== true) {
                         if (frame.type === "response.completed" || frame.type === "response.failed" || frame.type === "response.incomplete") {
                             cleanAndRetireTainted();
-                            if (completed) this.history.clear();
-                            else this.resetHistory(frame.type);
-                            if (this.socket !== undefined && completed) this.history.commit(body, completed);
+                            if (!completed) this.resetHistory(frame.type);
+                            if (this.socket !== undefined && completed) inSyncPhase("ws-continuation", () => this.history.commit(body, completed));
                             if (frame.type === "response.failed" && inspectContextOverflow(400, event.data).isOverflow) {
                                 this.log("warn", "upstream overflow phase=non-stream status=400 (surfacing for #1195 refold)");
                                 resolve(new Response(event.data, { status: 400, headers: { "content-type": "application/json", "x-bili-ws-failed-frame": "1" } }));
@@ -1170,9 +1217,8 @@ export class ResponsesWsUpstream {
                     if (retained > 2 * streamBackpressureCap) throw new Error("Responses WebSocket upstream buffer limit exceeded");
                     if (frame.type === "response.completed" || frame.type === "response.failed" || frame.type === "response.incomplete" || frame.type === "error") {
                         cleanAndRetireTainted();
-                        if (completed) this.history.clear();
-                        else this.resetHistory(String(frame.type));
-                        if (this.socket !== undefined && completed) this.history.commit(body, completed);
+                        if (!completed) this.resetHistory(String(frame.type));
+                        if (this.socket !== undefined && completed) inSyncPhase("ws-continuation", () => this.history.commit(body, completed));
                         controller?.close();
                     }
                 } catch (error) {
@@ -1479,7 +1525,7 @@ export class ResponsesWsSession implements WsBridgeSession {
         let largeFrameType: string | undefined;
         if (data.length <= 64 * 1024) {
             try {
-                preParsedFrame = parseJsonBuffer(data);
+                preParsedFrame = inSyncPhase("ws-json", () => parseJsonBuffer(data));
                 hasPreParsedFrame = true;
             } catch {
                 // Fall through to standard busy / JSON error handling below.
@@ -1558,7 +1604,7 @@ export class ResponsesWsSession implements WsBridgeSession {
         // below it would double-count history).
         let deltaContinuation: { id: string; tail: unknown[] } | undefined;
         try {
-            const rawFrame: unknown = hasPreParsedFrame ? preParsedFrame : parseJsonBuffer(data);
+            const rawFrame: unknown = hasPreParsedFrame ? preParsedFrame : inSyncPhase("ws-json", () => parseJsonBuffer(data));
             if (!object(rawFrame) || rawFrame.type !== "response.create") {
                 refuse("invalid_request", `expected a response.create frame, got ${describeEventType(rawFrame)}`, 400);
                 return;

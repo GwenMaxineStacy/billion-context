@@ -32,7 +32,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { BLOCKED_REF } from "acp-kernel";
 import { parseDataUrl, type BiliMessage } from "acp-kernel/wire";
-import { indexedDigest, matchesIndexedImage, responsesImageLookup, spillAvailable } from "./image-restore.js";
+import { indexedDigest, matchesIndexedImage, partiallyArchivedOutput, responsesImageLookup, spillAvailable } from "./image-restore.js";
 import { decodeImageDims } from "./image-tokens.js";
 import { imageRescaleEnabled, imageRescaleMaxDim } from "./knobs.js";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
@@ -791,52 +791,59 @@ export async function refForItemBytes(session: Session, mediaType: string, b64: 
     return matched;
 }
 
+// Consume even text-only outputs. Reused transport ids identify occurrences
+// in wire order. Overlapping calls cannot safely disambiguate an original.
+export function originalImageCarriers(items: unknown[]): Set<number> {
+    const pending = new Map<string, { count: number; original: boolean }>();
+    const carriers = new Set<number>();
+    for (let pos = 0; pos < items.length; pos++) {
+        const item = asPart(items[pos]);
+        if (!item) continue;
+        if (item.type === "message" && Array.isArray(item.content) && item.content.some(part => {
+            const p = asPart(part);
+            return p?.type === "input_text" && typeof p.text === "string" && p.text.startsWith("[bili] 原图");
+        })) carriers.add(pos);
+        if (typeof item.call_id !== "string") continue;
+        const key = (item.type === "custom_tool_call" || item.type === "custom_tool_call_output" ? "c" : "f") + item.call_id;
+        if (item.type === "function_call" || item.type === "custom_tool_call") {
+            const group = pending.get(key) ?? { count: 0, original: false };
+            group.count++;
+            group.original ||= item.name === READ_ORIGINAL_IMAGE_TOOL_NAME;
+            pending.set(key, group);
+        } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+            const group = pending.get(key);
+            if (!group) continue;
+            if (group.original) carriers.add(pos);
+            if (--group.count === 0) pending.delete(key);
+        }
+    }
+    return carriers;
+}
+
 /** Egress pass for the responses steady path (see module header). No-op
  *  (same array) when disabled or nothing qualifies. */
 export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx): Promise<unknown[]> {
     if (!imageRescaleEnabled()) return items;
-    // call_id → tool name, for the structural exemption on tool outputs.
     // A fresh, unreferenced conversation supports size-only notes. Once refs
     // exist, an absent index can mean a failed spill, so preserve the input.
     const lookup = ctx.toolArmed && (ctx.session.incomingImageIndex || Object.keys(ctx.session.state.messageRefs.byRaw).length)
-        ? responsesImageLookup(ctx.session.incomingImageIndex)
+        ? responsesImageLookup(ctx.session.incomingImageIndex, items)
         : undefined;
-    const nameByCallId = new Map<string, string>();
-    for (const item of items) {
-        const i = asPart(item);
-        if ((i?.type === "function_call" || i?.type === "custom_tool_call") && typeof i.call_id === "string" && typeof i.name === "string") {
-            nameByCallId.set(i.call_id, i.name);
-        }
-    }
+    const originals = originalImageCarriers(items);
     // Keep occurrence counters and image lookups in wire order. Each copy
     // below is made lazily, so even mixed histories skip text-only allocations.
     let out: unknown[] | undefined;
     for (let pos = 0; pos < items.length; pos++) {
         const item = items[pos];
         const i = asPart(item);
-        // Structural loop guard, item form: an output answering a
-        // acp_read_original_image call carries the original image by design.
-        if (i && (i.type === "function_call_output" || i.type === "custom_tool_call_output")
-            && typeof i.call_id === "string"
-            && nameByCallId.get(i.call_id) === READ_ORIGINAL_IMAGE_TOOL_NAME) {
-            continue;
-        }
-        // Loop carrier message for acp_read_original_image: the original image
-        // rides an ephemeral user message (no call_id); exempt it structurally
-        // by its text marker so a re-request never shrinks the original again.
-        if (i?.type === "message" && Array.isArray(i.content)
-            && i.content.some((part) => {
-                const p = asPart(part);
-                return p?.type === "input_text" && typeof p.text === "string" && p.text.startsWith("[bili] 原图");
-            })) {
-            continue;
-        }
+        if (originals.has(pos)) continue;
         // Image-bearing shapes on the Responses wire: user/message items
         // (content array) and tool outputs (output array — see
         // responsesToolImageParts, which models both).
         const partsKey = i?.type === "message" ? "content" : i?.type === "function_call_output" || i?.type === "custom_tool_call_output" ? "output" : undefined;
         if (partsKey !== undefined && i !== undefined && Array.isArray(i[partsKey])) {
             const parts = i[partsKey] as unknown[];
+            if (partsKey === "output" && partiallyArchivedOutput(parts)) continue;
             const callId = partsKey === "output" ? (typeof i.call_id === "string" ? i.call_id : "") : undefined;
             let changed: unknown[] | undefined;
             let ordinal = 0;

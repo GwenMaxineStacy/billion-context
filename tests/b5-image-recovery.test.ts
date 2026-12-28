@@ -125,6 +125,61 @@ for (const type of ["function_call_output", "custom_tool_call_output"]) {
     });
 }
 
+for (const type of ["function_call_output", "custom_tool_call_output"]) {
+    test(type + " retains ambiguous second images across dehydration and resizing", async () => {
+        const input = [
+            { ...tool([image(red), image(blue)]), type },
+            { ...tool([image(blue), image(blue)]), type },
+            { type: "message", role: "assistant", content: "seen" },
+        ];
+        const { msgs } = responsesToCoreWithToolImages({ input } as ResponsesRequestBody);
+        const ctx = fixture(msgs);
+        const dehydrated = dehydrateOlderImagesResponsesItems(input, ctx);
+        await check(dehydrated, ctx, [one, two]);
+        const out = await applyImageRescaleItems(dehydrated, ctx);
+        assert.equal(notes(out).length, 2, "a retained second image has not become the first");
+        await check(out, ctx, [one, two]);
+        const replay = JSON.parse(JSON.stringify(out));
+        const next = dehydrateOlderImagesResponsesItems(replay, ctx);
+        assert.equal(notes(next).length, 2);
+        assert.equal(notes(await applyImageRescaleItems(next, ctx)).length, 2);
+    });
+
+    test(type + " duplicate visible tool images with a missing index cannot both claim one original", async () => {
+        const input = [
+            { ...tool([image(red)]), type },
+            { ...tool([image(red)]), type },
+            { type: "message", role: "assistant", content: "seen" },
+        ];
+        const { msgs } = responsesToCoreWithToolImages({ input } as ResponsesRequestBody);
+        for (const missing of ["m00001", "m00002"]) {
+            const ctx = fixture(msgs);
+            ctx.session.incomingImageIndex!.delete(missing);
+            for (const out of [dehydrateOlderImagesResponsesItems(input, ctx), await applyImageRescaleItems(input, ctx)]) {
+                assert.equal(notes(out).length, 0, "the only indexed slot cannot prove either owner");
+            }
+        }
+    });
+}
+
+for (const type of ["function_call", "custom_tool_call"]) {
+    test(type + " original-image exemption belongs to one exchange even when a call id recurs", async () => {
+        for (const first of [true, false]) {
+            const call = (original: boolean) => ({ type, name: original ? "acp_read_original_image" : "other", call_id: "shot", arguments: "{}", input: "" });
+            const output = (data: string) => ({ ...tool([image(data)]), type: type + "_output" });
+            const input = [call(first), output(red), call(!first), output(blue), { type: "message", role: "assistant", content: "seen" }];
+            const { msgs } = responsesToCoreWithToolImages({ input } as ResponsesRequestBody);
+            const ctx = fixture(msgs);
+            for (const out of [dehydrateOlderImagesResponsesItems(input, ctx), await applyImageRescaleItems(input, ctx)]) {
+                const at = first ? 1 : 3;
+                assert.ok(out[at] === input[at], "original response remains byte-identical");
+                assert.equal(notes(out).length, 1);
+                await check(out, ctx, [first ? 'acp_read_original_image("m00004")' : two], [first ? blue : red]);
+            }
+        }
+    });
+}
+
 test("a spill with unchanged bytes follows the current call without rebinding an older index", async () => {
     const input = (id: string) => [
         { ...tool([image(red)]), call_id: id },

@@ -36,6 +36,7 @@ import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactIntercepts, codexCompactMode, codexNativeCompactTakeover, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { takeWsPreParsedBody } from "../responses-ws.js";
+import { inSyncPhase } from "../event-loop-watchdog.js";
 import { bodiesEqual, decodeBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import { classifyCompactionRequest } from "./compaction-lifecycle.js";
 import { emitPreflightError } from "../stream-error.js";
@@ -863,13 +864,13 @@ async function handleRequest(
             parsed = wsPreParsed.parsed;
         } else if (bodyBuffer.length > SAFE_WHOLE_STRING_BYTES) {
             try {
-                parsed = parseJsonBuffer(bodyBuffer);
+                parsed = inSyncPhase("http-json", () => parseJsonBuffer(bodyBuffer));
             } catch {
                 parsed = null;
             }
         } else {
             try {
-                parsed = JSON.parse(bodyBuffer.toString("utf8"));
+                parsed = inSyncPhase("http-json", () => JSON.parse(bodyBuffer.toString("utf8")));
             } catch {
                 parsed = null;
             }
@@ -3457,11 +3458,11 @@ async function handleRequest(
                             // #4804 anchored WS delta carries only new tail items; preserve
                             // previously indexed historical images and merge any new ones.
                             if (bodyMayCarryImages) {
-                                session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
+                                session.incomingImageIndex = inSyncPhase("image-index", () => refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex));
                             }
                         } else {
                             session.incomingImageIndex = bodyMayCarryImages
-                                ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
+                                ? inSyncPhase("image-index", () => buildIncomingImageIndex(parsed, protocol, session.state, session.id))
                                 : new Map<string, IndexedImage[]>();
                         }
                         if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
@@ -3625,9 +3626,9 @@ async function handleRequest(
                     // images than the first prepare. Only newly covered
                     // parts with a verified export can be discharged.
                     if (!countTokens && !responsesCompact && protocol && !p.codexForge && bodyMayCarryImages) {
-                        session.incomingImageIndex = Array.isArray(p.originalMessages) && p.originalMessages.length > 0
+                        session.incomingImageIndex = inSyncPhase("image-index", () => Array.isArray(p.originalMessages) && p.originalMessages.length > 0
                             ? refreshIncomingImageIndexFromCores(p.originalMessages, session.state, session.id, session.incomingImageIndex)
-                            : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
+                            : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex));
                         releaseFoldedResponseImages(p, parsed);
                     }
                     return p;

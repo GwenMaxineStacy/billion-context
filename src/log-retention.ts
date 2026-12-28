@@ -35,17 +35,15 @@
  */
 import {
     chmodSync,
-    closeSync,
     mkdirSync,
-    openSync,
     readdirSync,
     renameSync,
     rmdirSync,
     statSync,
     unlinkSync,
-    writeSync,
 } from "node:fs";
 import path from "node:path";
+import { publishExclusiveSync } from "./write-all.js";
 import { computeCoverage, formatBytes, type LogCoverage } from "./log-retention-coverage.js";
 
 /** Re-exported so callers owning a generation list need one import. No runtime
@@ -387,13 +385,9 @@ export function logCoverage(
  *  the true start of a log's history is knowable. An existing file belongs to
  *  another writer and is left completely alone. */
 export function stampNewLog(file: string, line: string): void {
-    let fd: number | undefined;
     try {
-        fd = openSync(file, "wx", LOG_FILE_MODE);
-        writeSync(fd, line);
+        publishExclusiveSync(file, line, LOG_FILE_MODE);
     } catch {
         // Already owned by our logger or another instance: never fight for it.
-    } finally {
-        if (fd !== undefined) { try { closeSync(fd); } catch { /* already closed */ } }
     }
 }

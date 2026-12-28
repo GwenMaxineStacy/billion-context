@@ -5,6 +5,19 @@
 ![統合ストレージモジュール](./assets/storage.en.svg)
 (ビットマップフォールバック: [storage.en.png](./assets/storage.en.png))
 
+## SQLite の書き込み登録、履歴の世代、独立した複製
+
+v1 SQLite だけに保存する場合、原文のコミット後に常駐ビューから画像を外せます。対応する Responses 画像の使用量はヘッダー、長さ、パディングから復元します。メタデータの保存時は書き込みトランザクション内で履歴の世代と順序を確認します。複製の作成時は原文を順に読み、各メディアのダイジェストを検証します。
+
+```mermaid
+flowchart LR
+    A[SQLite] -->|media header| B[Resident view]
+    B -->|ordered transcript key| C{Current?}
+    C -->|yes| D[Save metadata]
+    C -->|no| E[Reject stale save]
+    A -->|ordered rows| F[Verify media] --> G[Replica]
+```
+
 ## 書き込み権
 
 v1 を書き込み用に開くたびに `index.db.opens` に個別登録してから保守中か確認します。最初のプロセスは互換用の `index.db.lock` も保持します。最初のプロセスが終了しても他の書き込み元は残り得ます。オフライン修復と移行の前には、この登録方式を知らない旧プロセスも停止してください。

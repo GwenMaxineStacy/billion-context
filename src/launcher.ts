@@ -30,6 +30,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { publishExclusiveSync } from "./write-all.js";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -50,13 +51,12 @@ import {
     isProxyInstanceFile,
     lanePreferredPort,
     readProxyInstanceFile,
-    readStartingMarker,
-    removeStartingMarker,
+    inspectStartingMarker,
+    reclaimStartingMarker,
     sessionsDirsDiffer,
     SPAWN_FINGERPRINT_ENV,
     writeZonePort,
     type ProxyInstanceFile,
-    type ProxyStartingMarker,
 } from "./instance.js";
 import { dataDirName, sessionsDir, stateDir } from "./paths.js";
 import { TWIN_ADOPT_EXIT_CODE } from "./listen-policy.js";
@@ -228,10 +228,7 @@ export const SPAWN_BUDGET_MS = SPAWN_WAIT_MS + SLOW_START_GRACE_MS;
 // budget (~SPAWN_BUDGET_MS) caps the whole bring-up.
 const PREDECESSOR_DRAIN_GRACE_MS = envMillis(process.env, "BILI_PREDECESSOR_DRAIN_GRACE_MS", 10_000);
 const PROBE_TIMEOUT_MS = 1500;
-// #707/#2187: max age of a starting marker still treated as an in-progress
-// bring-up. A well-behaved starter resolves within SPAWN_BUDGET_MS (a live
-// child may take the whole budget); the slack covers slow disks and client
-// teardown before it clears the marker.
+// Retention for incomplete legacy writes only. A live starter never ages out.
 const STARTING_MARKER_TTL_MS = SPAWN_BUDGET_MS + 30_000;
 // #1903: budget for the post-exit re-discovery below. A spawned child dying
 // before becoming healthy is evidence the port it wanted is HELD — but our
@@ -334,6 +331,8 @@ export interface LauncherDeps {
     resolveAttachUrl?: () => string | undefined;
     readInstanceFile?: () => ProxyInstanceFile | { origin: string } | undefined;
     spawnImpl?: SpawnFn;
+    /** Override the lease protocol for deterministic contention tests. */
+    acquireSpawnLease?: typeof acquireSpawnLease;
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
     /** #519 native mode: the proxy entry script to spawn. The launcher
@@ -387,7 +386,7 @@ export interface LauncherDeps {
      *  lane'd fake launch never touches the developer's real zone record. */
     zonePreferredPort?: (lane: string) => number;
     writeZonePort?: (lane: string, port: number) => void;
-    /** #2954: registry view behind the post-spawn pid fallback (default:
+    /** Registry view for discovery and the #2954 post-spawn pid fallback (default:
      *  discoverLiveInstances, instance.ts). Tests inject a fake so the
      *  clobbered-proxy-origin scenario never touches the real state dir. */
     listRegistryInstances?: () => ProxyInstanceFile[];
@@ -398,15 +397,11 @@ export interface LauncherDeps {
     /** #3654: registry view behind serving-twin adoption after exit code 3
      *  (default: discoverLiveInstances, instance.ts). */
     listAdoptCandidates?: () => ProxyInstanceFile[];
-    /** #5955: graceful termination REQUEST for an escalated wedged holder —
-     *  POSIX SIGTERM (a saturated-but-yielding loop can still drain); win32
-     *  has no graceful node signal, so the default no-ops and the caller goes
-     *  straight to the hard kill. Tests inject a recorder. */
+    /** #5955: tests inject recorders. Native signals require a live child
+     *  handle owned by this launcher. A registry PID alone never qualifies. */
     signalWedgedHolder?: (pid: number) => void;
-    /** #5955: unconditional hard-kill of an escalated wedged holder (POSIX
-     *  SIGKILL / win32 taskkill /F /T tree-kill, mirroring killAbandonedChild).
-     *  Tests inject a recorder so no real pid is ever touched. */
-    killWedgedHolder?: (pid: number) => void;
+    /** #5955: hard-kill seam for the same ownership boundary. */
+    killWedgedHolder?: (pid: number, sameHolder: () => Promise<boolean>) => void | Promise<void>;
     /** #7156: pid-liveness check behind the pre-spawn second-writer gate
      *  (default: isPidAlive, the kill(0) existence probe from instance.ts).
      *  Tests inject a scripted world so a mocked predecessor can actually
@@ -418,6 +413,7 @@ export interface LauncherDeps {
     /** #5955: process birth-stamp lookup for PID-reuse detection in the ledger
      *  key (default: processBirthStamp — /proc on linux, ps/powershell elsewhere). */
     processBirthStamp?: (pid: number) => Promise<string | undefined>;
+    listenerPid?: (origin: string, port: number) => number | undefined;
 }
 
 /** `pi-test` injects `--no-extensions` so the billion-context-pi client extension doesn't double-compress alongside the proxy. */
@@ -3373,14 +3369,10 @@ function prepareCodexSessionSlot(codexHome: string): string {
     // .bili-conflict. Seed the real home atomically so every slot links
     // ONE canonical identity file.
     try {
-        const fd = fs.openSync(path.join(codexHome, "installation_id"), fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-        try {
-            fs.writeSync(fd, randomUUID());
-        } finally {
-            fs.closeSync(fd);
-        }
+        publishExclusiveSync(path.join(codexHome, "installation_id"), randomUUID(), 0o600);
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        releaseOverlayLease();
+        throw err;
     }
     return overlay;
 }
@@ -4179,11 +4171,6 @@ export async function registerWatcherDefault(origin: string, pid: number): Promi
     }
 }
 
-/** #707: the marker's owner must still be plausibly mid-bring-up — alive AND
- *  young. A crashed starter leaves a dead-owner marker; a hung one ages out. */
-function isStartingMarkerActive(marker: ProxyStartingMarker, nowMs: number): boolean {
-    return isPidAlive(marker.pid) && nowMs - marker.startedAt < STARTING_MARKER_TTL_MS;
-}
 
 function modelMapChannel(passed: Record<string, number> | undefined): string | undefined {
     return passed && Object.keys(passed).length > 0 ? JSON.stringify(passed) : undefined;
@@ -4274,30 +4261,37 @@ function healthIdentityMismatch(inst: ProxyInstanceFile, health: HealthInfo): st
     return undefined;
 }
 
-/** #1232: every healthy live instance — not just the last writer of the
- *  single proxy-origin file. With per-lane proxies (#1225/#1231) that file
- *  points at whichever instance registered LAST, which may be another
- *  client's, so the attach decision unions the file view with the
- *  multi-instance registry (every instance self-registers on startup) and
- *  health-probes each candidate in parallel. */
+type ProbedInstance = { inst: ProxyInstanceFile; health: HealthInfo | undefined };
+interface Discovery {
+    probed: ProbedInstance[];
+    draining: ProxyInstanceFile[];
+    attachable?: ProxyInstanceFile;
+}
+
+/** The registry wins over proxy-origin. A live writer can cease to be an
+ * attach candidate without ceasing to own its final flush (#4982/#7156). */
 async function probeLiveInstances(
     readInstance: () => ProxyInstanceFile | { origin: string } | undefined,
+    listRegistry: () => ProxyInstanceFile[],
     fetchHealthInfo: (origin: string) => Promise<HealthInfo | undefined>,
-    diag?: (msg: string) => void,
-    isConnectable: (origin: string) => Promise<boolean> = tcpConnectable,
-    draining?: ProxyInstanceFile[],
-): Promise<Array<{ inst: ProxyInstanceFile; health: HealthInfo | undefined }>> {
+    diag: (msg: string) => void,
+    isConnectable: (origin: string) => Promise<boolean>,
+    onRejected?: (inst: ProxyInstanceFile, reason: string) => void,
+    requireTcp = false,
+): Promise<Discovery> {
+    const draining: ProxyInstanceFile[] = [];
     const seen = new Map<string, ProxyInstanceFile>();
     const inst = readInstance();
     if (isProxyInstanceFile(inst)) seen.set(inst.instanceId || inst.origin, inst);
-    for (const live of discoverLiveInstances()) seen.set(live.instanceId || live.origin, live);
+    for (const live of listRegistry()) seen.set(live.instanceId || live.origin, live);
     const checked = await Promise.all(
         [...seen.values()].map(async (c): Promise<{ inst: ProxyInstanceFile; health: HealthInfo | undefined } | undefined> => {
             if (!isPidAlive(c.pid)) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): owner process gone`); return undefined; }
             // #4982: let the registry override proxy-origin before excluding
             // released sockets. #7156 still needs their draining writer pids.
             if (c.portReleasedAt !== undefined) {
-                draining?.push(c);
+                onRejected?.(c, "port-released");
+                draining.push(c);
                 return undefined;
             }
             const health = await fetchHealthInfo(c.origin);
@@ -4317,17 +4311,25 @@ async function probeLiveInstances(
                     diag?.(`native-attach: keep ${c.origin} (pid ${c.pid}): health probe failed but TCP connect succeeded — instance is BUSY (event loop saturated), not dead (#3654/#4811)`);
                     return { inst: c, health: undefined };
                 }
+                onRejected?.(c, health === undefined ? "tcp-unreachable" : "health-not-ok");
+                draining.push(c);
                 diag?.(health === undefined
                     ? `native-attach: drop ${c.origin} (pid ${c.pid}): health probe failed`
                     : `native-attach: drop ${c.origin} (pid ${c.pid}): health probe answered but reports not-ok`);
                 return undefined;
             }
-            const mismatch = healthIdentityMismatch(c, health);
-            if (mismatch) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): ${mismatch}`); return undefined; }
+            const mismatch = healthIdentityMismatch(c, health)
+                ?? (requireTcp && !await isConnectable(c.origin) ? "tcp-unreachable" : undefined);
+            if (mismatch) {
+                onRejected?.(c, mismatch);
+                diag(`native-attach: drop ${c.origin} (pid ${c.pid}): ${mismatch}`);
+                draining.push(c);
+                return undefined;
+            }
             return { inst: c, health };
         }),
     );
-    return checked.filter((c): c is { inst: ProxyInstanceFile; health: HealthInfo | undefined } => c !== undefined);
+    return { probed: checked.filter((c): c is ProbedInstance => c !== undefined), draining };
 }
 
 /** #1335: the attach gate — a listener may be attached to only when its
@@ -4495,41 +4497,32 @@ function pickAttachable(
     return best;
 }
 
-/** #707: wait for another launcher's in-flight bring-up to produce a live
- *  instance. Bounded by SPAWN_BUDGET_MS — the starter's own live-child wait
- *  has the same envelope (#2187); bailing earlier would double-spawn against
- *  a still-starting child; breaks early when the starting marker disappears
- *  (starter gave up / crashed). The final probe closes the
- *  deadline-boundary sliver: the starter's own poll window ends ~now, and its
- *  success path clears the marker — indistinguishable from a failure bail
- *  without one last look. */
-async function waitForStarterInstance(
-    readInstance: () => ProxyInstanceFile | { origin: string } | undefined,
-    fetchHealthInfo: (origin: string) => Promise<HealthInfo | undefined>,
-    now: () => number,
-    sleepImpl: (ms: number) => Promise<void>,
+function instanceDiscovery(
     opts: LaunchOptions,
+    deps: LauncherDeps,
     codeFingerprint: string | undefined,
-    attachExternal: boolean,
-    attachPolicy: "own-lane" | "global-fallback",
-    attachUrl: string | undefined,
-    refusedLog: Set<string>,
-    diag?: (msg: string) => void,
-    foreignLanes: readonly string[] = [],
-    isConnectable: (origin: string) => Promise<boolean> = tcpConnectable,
-): Promise<ProxyInstanceFile | undefined> {
-    const deadline = now() + SPAWN_BUDGET_MS;
-    const probe = async (): Promise<ProxyInstanceFile | undefined> =>
-        pickAttachable(await probeLiveInstances(readInstance, fetchHealthInfo, diag, isConnectable), opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, diag, foreignLanes);
-    let inst: ProxyInstanceFile | undefined;
-    while (now() < deadline) {
-        await sleepImpl(HEALTH_POLL_INTERVAL_MS);
-        inst = await probe();
-        if (inst) break;
-        const still = readStartingMarker();
-        if (!still || !isStartingMarkerActive(still, now())) break;
-    }
-    return inst ?? (await probe());
+    diag: (msg: string) => void,
+) {
+    const attachExternal = (deps.resolveAttachExternal ?? resolveNativeAttachExternal)();
+    const foreignLanes = (deps.attachLanePriority ?? resolveNativeAttachLanePriority)();
+    const attachPolicy = (deps.resolveAttachPolicy ?? resolveNativeAttachPolicy)();
+    const attachUrl = (deps.resolveAttachUrl ?? resolveNativeAttachUrl)();
+    const refusedLog = new Set<string>();
+    const select = (peers: ProbedInstance[], onRejected?: (inst: ProxyInstanceFile, reason: string) => void) =>
+        pickAttachable(peers, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, diag, foreignLanes, onRejected);
+    const discover = async (onRejected?: (inst: ProxyInstanceFile, reason: string) => void, twin?: ProxyInstanceFile): Promise<Discovery> => {
+        const view = await probeLiveInstances(
+            twin ? () => twin : deps.readInstanceFile ?? readProxyInstanceFile,
+            twin ? () => [] : deps.listRegistryInstances ?? discoverLiveInstances,
+            deps.fetchHealthInfo ?? fetchHealthInfoDefault,
+            diag,
+            deps.isConnectable ?? tcpConnectable,
+            onRejected,
+            twin !== undefined,
+        );
+        return { ...view, attachable: select(view.probed, onRejected) };
+    };
+    return { discover, attachUrl, attachExternal, foreignLanes };
 }
 
 /** #3200: default sink for attach-decision diagnostics (#1623). Normal
@@ -4558,15 +4551,8 @@ export async function findLiveAttachableInstance(
     opts: LaunchOptions,
     deps: LauncherDeps = {},
 ): Promise<ProxyInstanceFile | undefined> {
-    const fetchHealthInfo = deps.fetchHealthInfo ?? fetchHealthInfoDefault;
-    const readInstance = deps.readInstanceFile ?? readProxyInstanceFile;
-    const attachExternal = (deps.resolveAttachExternal ?? resolveNativeAttachExternal)();
-    const attachPolicy = (deps.resolveAttachPolicy ?? resolveNativeAttachPolicy)();
-    const attachUrl = (deps.resolveAttachUrl ?? resolveNativeAttachUrl)();
-    const foreignLanes = (deps.attachLanePriority ?? resolveNativeAttachLanePriority)();
-    const attachDiag = deps.attachDiag ?? defaultAttachDiag(opts.debug);
-    const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps.isConnectable ?? tcpConnectable);
-    return pickAttachable(probed, opts, entryScriptFingerprint(deps.scriptPath ?? process.argv[1]), attachExternal, attachPolicy, attachUrl, new Set(), attachDiag, foreignLanes);
+    const decision = instanceDiscovery(opts, deps, entryScriptFingerprint(deps.scriptPath ?? process.argv[1]), deps.attachDiag ?? defaultAttachDiag(opts.debug));
+    return (await decision.discover()).attachable;
 }
 
 export function findFreePort(preferred: number, host = LAUNCHER_DEFAULT_HOST): Promise<number> {
@@ -5017,7 +5003,7 @@ export async function requestInstanceShutdown(origin: string, timeoutMs: number 
  *  preference resolver is stateful/sticky (#1660) and must not be touched on
  *  bring-ups where nothing rotates. */
 async function rotateStalePredecessor(
-    probed: Array<{ inst: ProxyInstanceFile; health: HealthInfo | undefined }>,
+    probed: ProbedInstance[],
     resolveTargetPort: () => number | undefined,
     opts: LaunchOptions,
     foreignLanes: readonly string[],
@@ -5205,6 +5191,39 @@ async function waitForListenerClose(
     }
 }
 
+// Both queries emit PID and socket name, lsof also emits the file descriptor. A wildcard or multiple listeners
+// cannot identify which socket accepted the connection.
+export function parseListenerPid(records: string, endpoint: string): number | undefined {
+    const lines = records.trimEnd().split(/\r?\n/);
+    if (lines.length === 3 && /^f\d+$/.test(lines[1])) lines.splice(1, 1);
+    if (lines.length !== 2 || lines[1] !== "n" + endpoint || !/^p[1-9]\d*$/.test(lines[0])) return undefined;
+    const pid = Number(lines[0].slice(1));
+    return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
+}
+
+function systemListenerPid(origin: string, port: number): number | undefined {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+    const url = new URL(origin);
+    if (url.protocol !== "http:" || Number(url.port || 80) !== port) return undefined;
+    const address = url.hostname.replace(/^\[|\]$/g, "");
+    if (!net.isIP(address) || address === "0.0.0.0" || address === "::") return undefined;
+    const opts = { encoding: "utf8", timeout: 3000, windowsHide: true, maxBuffer: 65536 } as const;
+    let result;
+    if (process.platform === "win32") {
+        const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+        result = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-Command",
+            `$ErrorActionPreference='Stop'; Get-NetTCPConnection -State Listen -LocalPort ${port} | ForEach-Object {` +
+            ` $ip=$_.LocalAddress; if ($ip.Contains(':')) { $ip='['+$ip+']' }; 'p'+$_.OwningProcess; 'n'+$ip+':'+$_.LocalPort }`,
+        ], opts);
+    } else {
+        const lsof = ["/usr/sbin/lsof", "/usr/bin/lsof", "/bin/lsof"].find(file => fs.existsSync(file));
+        if (!lsof) return undefined;
+        result = spawnSync(lsof, ["-nP", "-a", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpfn"], opts);
+    }
+    if (result.error || result.status !== 0 || result.stderr || !result.stdout) return undefined;
+    return parseListenerPid(result.stdout, `${url.hostname}:${port}`);
+}
+
 /** #5955: bounded-patience forced takeover of the one decision-table cell
  *  every other surface skips (see the block comment above). No-op unless a
  *  candidate exists AND its ledger says the patience window elapsed. On any
@@ -5219,12 +5238,13 @@ async function resolveWedgedSameLaneHolder(
     codeFingerprint: string | undefined,
     ledgerPath: string,
     birthStamp: (pid: number) => Promise<string | undefined>,
+    listenerPid: (origin: string, port: number) => number | undefined,
     now: () => number,
     sleep: (ms: number) => Promise<void>,
     requestShutdown: (origin: string, timeoutMs?: number) => Promise<boolean>,
     isConnectable: (origin: string) => Promise<boolean>,
     signalHolder: (pid: number) => void,
-    hardKillHolder: (pid: number) => void,
+    hardKillHolder: (pid: number, sameHolder: () => Promise<boolean>) => void | Promise<void>,
     diag: (msg: string) => void,
 ): Promise<void> {
     // #7156: no attach-mode exemption — see rotateStalePredecessor above.
@@ -5276,21 +5296,42 @@ async function resolveWedgedSameLaneHolder(
             persist();
             continue;
         }
-        const msg = `native-attach: forcing takeover of wedged same-lane proxy ${c.inst.origin} (pid ${c.inst.pid}): BUSY (TCP alive, health silent) for ${Math.round((now() - entry.firstBusyAt) / 1000)}s across ${entry.observations} bring-up cycles while holding port ${targetPort} with foreign bytes — requesting graceful shutdown, then terminating (#5955)`;
+        const msg = `native-attach: forcing takeover of wedged same-lane proxy ${c.inst.origin} (pid ${c.inst.pid}): BUSY (TCP alive, health silent) for ${Math.round((now() - entry.firstBusyAt) / 1000)}s across ${entry.observations} bring-up cycles while holding port ${targetPort} with foreign bytes — requesting shutdown and checking ownership before escalation (#5955)`;
         console.error(msg);
         teeLog("warn", msg);
         const t0 = now();
         await requestShutdown(c.inst.origin, WEDGED_SHUTDOWN_BUDGET_MS);
         let released = await waitForListenerClose(c.inst.origin, isConnectable, now, sleep, WEDGED_POST_SHUTDOWN_WAIT_MS);
         let killedHard = false;
-        if (!released) {
+        // Any wait can release the original PID. If its birth stamp cannot
+        // be verified, let the second-writer gate handle the live listener.
+        const maySignal = async (): Promise<boolean> => {
+            if (!stamp || await birthStamp(c.inst.pid) !== stamp) {
+                teeLog("warn", "bili: cannot verify wedged holder pid " + c.inst.pid + " — skipping signal");
+                return false;
+            }
+            // A Windows birth probe can outlast a graceful listener shutdown.
+            // Never interrupt the drain merely because its process is alive.
+            released = !await isConnectable(c.inst.origin);
+            if (released) return false;
+            // Sample the OS listener table last, including on a failed taskkill retry.
+            try {
+                const owner = listenerPid(c.inst.origin, targetPort);
+                if (owner !== undefined && owner === c.inst.pid) return true;
+            } catch {
+                // Missing tools and access failures provide no ownership evidence.
+            }
+            teeLog("warn", `bili: cannot verify pid ${c.inst.pid} owns listener on port ${targetPort} — skipping signal`);
+            return false;
+        };
+        if (!released && await maySignal()) {
             signalHolder(c.inst.pid);
             released = await waitForListenerClose(c.inst.origin, isConnectable, now, sleep, WEDGED_TERM_GRACE_MS);
-        }
-        if (!released) {
-            hardKillHolder(c.inst.pid);
-            killedHard = true;
-            released = await waitForListenerClose(c.inst.origin, isConnectable, now, sleep, WEDGED_POST_KILL_WAIT_MS);
+            if (!released && await maySignal()) {
+                await hardKillHolder(c.inst.pid, maySignal);
+                killedHard = true;
+                released = await waitForListenerClose(c.inst.origin, isConnectable, now, sleep, WEDGED_POST_KILL_WAIT_MS);
+            }
         }
         if (released) {
             if (killedHard) {
@@ -5307,7 +5348,7 @@ async function resolveWedgedSameLaneHolder(
         } else {
             // Keep the ledger entry: the occupant survived every stage; the next
             // bring-up cycle retries the escalation instead of starting over.
-            const failed = `native-attach: FAILED to release port ${targetPort} from wedged holder pid ${c.inst.pid} — the #7156 second-writer gate refuses to spawn behind a live wedged holder, so this bring-up fails instead of drifting a second writer; the takeover ladder retries on the next bring-up (#5955). Stop the holder now to unblock: kill ${c.inst.pid}`;
+            const failed = `native-attach: FAILED to release port ${targetPort} from wedged holder pid ${c.inst.pid} — the #7156 second-writer gate refuses to spawn behind a live wedged holder, so this bring-up fails instead of drifting a second writer; the takeover ladder retries on the next bring-up (#5955). Verify the current listener before stopping it.`;
             console.error(failed);
             teeLog("warn", failed);
         }
@@ -5364,7 +5405,7 @@ async function resolveWedgedSameLaneHolder(
  *    process dead (listener either way)       → gone: spawn.
  */
 async function quiesceSameLanePredecessor(
-    probed: Array<{ inst: ProxyInstanceFile; health: HealthInfo | undefined }>,
+    { probed, draining }: Discovery,
     resolveTargetPort: () => number | undefined,
     lane: string | undefined,
     fetchHealthInfoNoReuse: (origin: string) => Promise<HealthInfo | undefined>,
@@ -5378,18 +5419,16 @@ async function quiesceSameLanePredecessor(
     // bring-up where nothing gate-relevant is alive at all. #7675: no-lane
     // instances (manual `bili start`) are gate-relevant too — they hold the
     // shared sessions dir just like any same-lane writer.
-    if (!probed.some((c) => c.inst.lane === lane || c.inst.lane === undefined)) return;
+    const relevant = (inst: ProxyInstanceFile) => (inst.lane === lane || inst.lane === undefined)
+        && !(inst.sessionsDir !== undefined && sessionsDirsDiffer(sessionsDir(), inst.sessionsDir));
+    const writers = [...probed.map(({ inst }) => inst), ...draining].filter(relevant);
+    if (writers.length === 0) return;
     const targetPort = resolveTargetPort();
     if (targetPort === undefined) return;
-    const survivors = probed.filter(
-        (c) => (c.inst.lane === lane || c.inst.lane === undefined)
-            && c.inst.port === targetPort
-            && isPidAlive(c.inst.pid),
-    );
-    if (survivors.length === 0) return;
-    for (const s of survivors) {
-        if (!isPidAlive(s.inst.pid)) continue; // raced to death between the filter and now
-        const listening = s.inst.portReleasedAt === undefined && await isConnectable(s.inst.origin);
+    const deadline = now() + PREDECESSOR_DRAIN_GRACE_MS;
+    for (const inst of writers) {
+        if (inst.port !== targetPort || !isPidAlive(inst.pid)) continue;
+        const listening = !draining.includes(inst) && await isConnectable(inst.origin);
         if (listening) {
             // #7675: a manual `bili start` daemon (no lane) on this launch's
             // target port was previously invisible to the gate — the lane
@@ -5397,27 +5436,26 @@ async function quiesceSameLanePredecessor(
             // shared sessions dir. A no-lane holder is not attachable and not
             // wedge-takeover-eligible (it is the user's own process), so the
             // only honest outcome is an actionable refusal.
-            if (s.inst.lane !== lane) {
+            if (inst.lane !== lane) {
                 throw new Error(
-                    `bili: refusing to spawn a second writer — the target port ${targetPort} is held by a running bili proxy (pid ${s.inst.pid}, ${s.inst.origin}, no lane declared). A lane daemon spawning over the same shared sessions dir doubles the WAL writers and has corrupted indexes before (#7156); laddering to +1 would do that silently. Give the daemon its own port zone (start it with -p / a different BILI_PORT_ZONE) or stop it: kill ${s.inst.pid}`,
+                    `bili: refusing to spawn a second writer — the target port ${targetPort} is held by a running bili proxy (pid ${inst.pid}, ${inst.origin}, no lane declared). A lane daemon spawning over the same shared sessions dir doubles the WAL writers and has corrupted indexes before (#7156); laddering to +1 would do that silently. Give the daemon its own port zone (start it with -p / a different BILI_PORT_ZONE) or stop it: kill ${inst.pid}`,
                 );
             }
-            const healthy = await fetchHealthInfoNoReuse(s.inst.origin);
-            if (healthy !== undefined) continue; // healthy peer — allow (see above)
+            const healthy = await fetchHealthInfoNoReuse(inst.origin);
+            if (healthy?.ok && !healthIdentityMismatch(inst, healthy)) continue;
             throw new Error(
-                `bili: refusing to spawn a second same-lane writer — predecessor pid ${s.inst.pid} on port ${targetPort} is still serving but answers no health probe (wedged). Opening a second writer over the shared session store behind a stale-view peer is the #7156 corruption shape: its frames can land where a concurrent checkpoint reclaimed them. It is on the wedge-takeover watch — the forced takeover (shutdown → SIGTERM → SIGKILL) fires automatically after the patience window, and the lane comes up then. Stop it now to unblock immediately: kill ${s.inst.pid}`,
+                `bili: refusing to spawn a second same-lane writer — predecessor pid ${inst.pid} on port ${targetPort} is still serving but answers no health probe (wedged). Opening a second writer over the shared session store behind a stale-view peer is the #7156 corruption shape: its frames can land where a concurrent checkpoint reclaimed them. It is on the wedge-takeover watch. Escalation requires verified process ownership after the patience window. Verify the current listener before stopping it.`,
             );
         }
         // Listener closed: a graceful drain (final session flush) may still be
         // writing index.db. Wait for the process to actually EXIT — the port
         // being free is not the safety condition (#5167).
-        const deadline = now() + PREDECESSOR_DRAIN_GRACE_MS;
-        while (isPidAlive(s.inst.pid) && now() < deadline) {
+        while (isPidAlive(inst.pid) && now() < deadline) {
             await sleep(500);
         }
-        if (isPidAlive(s.inst.pid)) {
+        if (isPidAlive(inst.pid)) {
             throw new Error(
-                `bili: refusing to spawn a second writer — predecessor pid ${s.inst.pid} (port ${targetPort})${s.inst.lane === lane ? "" : ", no lane declared"} closed its listener but is still draining after ${PREDECESSOR_DRAIN_GRACE_MS}ms; its final flush still writes the shared session store, so a new writer would corrupt the index (#7156). It exits on its own — retry the launch in a moment, or stop it now: kill ${s.inst.pid}`,
+                `bili: refusing to spawn a second writer — predecessor pid ${inst.pid} (port ${targetPort})${inst.lane === lane ? "" : ", no lane declared"} closed its listener but is still draining after ${PREDECESSOR_DRAIN_GRACE_MS}ms; its final flush still writes the shared session store, so a new writer would corrupt the index (#7156). It exits on its own — retry the launch in a moment, or stop it now: kill ${inst.pid}`,
             );
         }
     }
@@ -5679,22 +5717,10 @@ export async function ensureProxyRunning(
     const now = deps.now ?? Date.now;
     const sleepImpl = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     const registerWatcher = deps.registerWatcher ?? registerWatcherDefault;
-    // #1335: attach-gate escape hatch, resolved once per bring-up (env > file >
-    // false). One knob for every lane — explicit user-directed attaches (kimi/dsh
-    // BILLION_CONTEXT_ATTACH / preset BILLION_CONTEXT_PROXY) never pass through
-    // this discovery path at all, so they are exempt by construction.
-    const attachExternal = (deps.resolveAttachExternal ?? resolveNativeAttachExternal)();
-    // #2905: ordered cross-lane attach fallbacks, resolved once per bring-up
-    // (file only; default [] = own lane → user zone → spawn).
-    const foreignLanes = (deps.attachLanePriority ?? resolveNativeAttachLanePriority)();
-    // #2877: discovery policy + optional explicit target, resolved once per
-    // bring-up like the gate above.
-    const attachPolicy = (deps.resolveAttachPolicy ?? resolveNativeAttachPolicy)();
-    const attachUrl = (deps.resolveAttachUrl ?? resolveNativeAttachUrl)();
-    // Refusal log dedup: pickAttachable runs again on every starter-poll tick,
-    // so each refused origin is announced exactly once per bring-up.
-    const refusedLog = new Set<string>();
     const attachDiag = deps.attachDiag ?? defaultAttachDiag(opts.debug);
+    const script = deps.scriptPath ?? process.argv[1];
+    const codeFingerprint = entryScriptFingerprint(script);
+    const { discover, attachExternal, attachUrl, foreignLanes } = instanceDiscovery(opts, deps, codeFingerprint, attachDiag);
     // Same expression as the spawn path's BILI_PARENT_PID: one owner-pid
     // semantic for spawned AND attached proxies (#1190).
     const watchPid = opts.parentPid ?? process.pid;
@@ -5747,19 +5773,8 @@ export async function ensureProxyRunning(
         }
         return handle;
     };
-    const script = deps.scriptPath ?? process.argv[1];
-    const codeFingerprint = entryScriptFingerprint(script);
-
-    // #394/#417: a healthy proxy with a compatible config is SHARED, not
-    // doubled — two concurrent launches of the same client would otherwise
-    // spawn two writers over one sessions dir. #1225 tightens "compatible":
-    // same code AND same declared lane, not just same config shape. #1232:
-    // candidates come from every live registry entry, not only the last
-    // writer of the single proxy-origin file (that pointer can belong to
-    // another client's per-lane proxy).
-    const draining: ProxyInstanceFile[] = [];
-    const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps?.isConnectable ?? tcpConnectable, draining);
-    const existing = pickAttachable(probed, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes);
+    const initial = await discover();
+    const { probed, attachable: existing } = initial;
     if (existing) {
         // strictPort (#964) is enforced inside pickAttachable: the client
         // dials a STATIC url — attaching to a healthy proxy on a DIFFERENT
@@ -5830,6 +5845,7 @@ export async function ensureProxyRunning(
             codeFingerprint,
             deps?.wedgedLedgerPath?.() ?? wedgedLedgerFilePath(),
             deps?.processBirthStamp ?? ((pid: number) => processBirthStamp(pid)),
+            deps?.listenerPid ?? systemListenerPid,
             now,
             sleepImpl,
             deps?.requestInstanceShutdown ?? requestInstanceShutdown,
@@ -5839,12 +5855,13 @@ export async function ensureProxyRunning(
             attachDiag,
         );
     }
-    if (!attachExternal && opts.strictPort) {
+    const checkPinnedPort = (view: Discovery): void => {
+        if (attachExternal || !opts.strictPort) return;
         // #1335: the only compatible listener is an unarmed one squatting OUR
         // pinned port — self-managed fallback is impossible here (we cannot
         // bind that port either). Fail fast with an actionable error instead
         // of burning SPAWN_WAIT_MS into a confusing EADDRINUSE.
-        const squatter = probed.find((c) => c.inst.port === opts.port && instanceCompatible(c.inst, opts, codeFingerprint, foreignLanes) === undefined);
+        const squatter = view.probed.find((c) => c.inst.port === opts.port && instanceCompatible(c.inst, opts, codeFingerprint, foreignLanes) === undefined);
         if (squatter) {
             throw new Error(
                 `bili: port ${opts.port} is held by a lifecycle-less bili proxy at ${squatter.inst.origin} (pid ${squatter.inst.pid}) — ` +
@@ -5852,57 +5869,39 @@ export async function ensureProxyRunning(
                     `Kill that process (kill ${squatter.inst.pid}) or set native.attachExternal=true / BILI_NATIVE_ATTACH_EXTERNAL=1 to attach to it anyway.`,
             );
         }
-    }
+    };
+    checkPinnedPort(initial);
 
-    // #707: cross-process startup window — another launcher may be mid-bring-up
-    // right now (its child hasn't bound yet, so no instance record exists and
-    // the attach above saw nothing). Wait for ITS instance instead of spawning
-    // a second writer over the same sessions dir. In-process dedup is separate
-    // (singleFlight, #706); this is the cross-process half.
-    const waitForOtherStarter = async (): Promise<ProxyHandle | undefined> => {
-        // #3404: same host-safe channel as attachTo above — normal startup
-        // progress, not user-actionable.
-        attachDiag("bili: another bili launch is bringing up a proxy — waiting for it instead of spawning a second");
-        const waited = await waitForStarterInstance(readInstance, fetchHealthInfo, now, sleepImpl, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes, deps?.isConnectable ?? tcpConnectable);
-        if (waited) {
-            return attachTo(waited);
+    // A starter owns the global slot until it clears it or dies. A foreign
+    // declared lane may proceed, but still competes for its own lane lease.
+    const arbitrationDeadline = now() + SPAWN_BUDGET_MS;
+    const markerState = () => {
+        const state = inspectStartingMarker(STARTING_MARKER_TTL_MS);
+        if (state.kind === "published" && opts.lane && state.marker.lane && state.marker.lane !== opts.lane) {
+            return { kind: "foreign" } as const;
         }
-        // starter failed/timed out (or incompatible config) — caller falls
-        // through and spawns itself, as before
+        return state;
+    };
+    let announced = false;
+    const waitForPeer = async (reason: string): Promise<ProxyHandle | undefined> => {
+        if (!announced) {
+            attachDiag("bili: another bili launch is bringing up a proxy — waiting for it instead of spawning a second");
+            announced = true;
+        }
+        const remaining = arbitrationDeadline - now();
+        if (remaining > 0) await sleepImpl(Math.min(HEALTH_POLL_INTERVAL_MS, remaining));
+        const peer = (await discover()).attachable;
+        if (peer) return attachTo(peer);
+        if (now() >= arbitrationDeadline) throw new Error(`bili: ${reason} after ${SPAWN_BUDGET_MS}ms`);
         return undefined;
     };
-    // #1225: an in-flight starter of a DIFFERENT declared lane can never
-    // produce an instance we may attach to — waiting would only stall this
-    // launch behind its SPAWN_BUDGET_MS window. Undeclared lanes wildcard.
-    const starterLaneMatches = (m: ProxyStartingMarker): boolean =>
-        opts.lane === undefined || m.lane === undefined || m.lane === opts.lane;
-    const marker = readStartingMarker();
-    if (marker) {
-        if (!isStartingMarkerActive(marker, now())) {
-            removeStartingMarker();
-        } else if (starterLaneMatches(marker)) {
-            const attached = await waitForOtherStarter();
-            if (attached) return attached;
-        }
+    const markerBusy = (kind: string) => kind === "pending" ? "starting marker still unreadable" : "starting marker still busy";
+    for (;;) {
+        const { kind } = markerState();
+        if (kind !== "pending" && kind !== "published") break;
+        const peer = await waitForPeer(markerBusy(kind));
+        if (peer) return peer;
     }
-
-    // #7156 fix 1 (owner 2026-11-20): the last gate before the spawn ladder —
-    // never open a second SAME-LANE writer behind a live predecessor (wedged
-    // or draining). Every alternative above (attach, cross-lane fallback,
-    // stale rotation, wedge takeover, the #707 other-starter wait) has been
-    // exhausted; whatever spawns here opens the shared sessions dir. Healthy
-    // same-lane peers are unaffected — normal dual-writer topology (#5082)
-    // keeps working; the gate only stops the two corruption shapes.
-    await quiesceSameLanePredecessor(
-        [...probed, ...draining.map((inst) => ({ inst, health: undefined }))],
-        resolveTargetPort,
-        opts.lane,
-        deps?.fetchHealthInfoNoReuse ?? fetchHealthInfo,
-        deps?.isConnectable ?? tcpConnectable,
-        deps?.isPidAlive ?? isPidAlive,
-        now,
-        sleepImpl,
-    );
 
     // #8002: the last gate before the spawn ladder — hosts without real child
     // processes (e.g. the iOS dsh runtime's child_process simulation layer)
@@ -5949,66 +5948,47 @@ export async function ensureProxyRunning(
     };
     if (!script) throw new Error("bili: cannot resolve launcher script path");
     const logPath = path.join(os.tmpdir(), `bili-proxy-${port}.log`);
-    rotatePortLogIfNeeded(logPath);
-    // #707: publish the starting marker BEFORE spawning so concurrent launches
-    // wait for this bring-up instead of double-spawning. The O_EXCL claim is
-    // the cross-process arbiter: the read above is only a fast path, so a
-    // loser of the claim must re-check and wait instead of spawning blindly.
-    // Cleared on every terminal path below; a hard crash leaves a stale marker
-    // that the dead-owner/TTL check treats as inert.
-    const claimMarker = (): boolean =>
-        claimStartingMarker({ token: launchToken, pid: process.pid, host: opts.host, port, startedAt: now(), lane: opts.lane });
-    let claimed = claimMarker();
-    if (!claimed) {
-        const holder = readStartingMarker();
-        if (holder && isStartingMarkerActive(holder, now())) {
-            if (starterLaneMatches(holder)) {
-                // Lost the read→claim race to a live starter — honor its bring-up.
-                const attached = await waitForOtherStarter();
-                if (attached) return attached;
-                claimed = claimMarker();
-            }
-            // #1225: live but a DIFFERENT lane — spawn without coordinating,
-            // and leave its marker ALONE: removing it would break THAT
-            // starter's coordination with its own same-lane launches.
-        } else {
-            // Stale or unreadable (crash mid-write): safe to remove — while any
-            // marker file exists, O_EXCL bars a newer claimant, so we cannot
-            // clobber a live coordinator. Retry once to take the slot.
-            removeStartingMarker();
-            claimed = claimMarker();
-        }
-        // Still unclaimed (unwritable state dir, or lost the retry race):
-        // degrade to pre-#707 behavior — spawn without coordinating.
-    }
-    const tryAcquireLease = (): ReturnType<typeof acquireSpawnLease> => {
-        if (deps.spawnImpl !== undefined) return null;
-        try {
-            return acquireSpawnLease(stateDir(), opts.lane ?? "default");
-        } catch {
-            // #707: degrade cleanly when stateDir() is unwritable or hits transient EBUSY/EPERM.
-            return null;
-        }
-    };
-    let spawnLease = tryAcquireLease();
-    if (deps.spawnImpl === undefined && spawnLease === null) {
-        // Another live same-lane claimant holds the spawn lease; wait briefly
-        // for it to finish bringing up the proxy before falling through.
-        const attached = await waitForOtherStarter();
-        if (attached) {
-            if (claimed) clearStartingMarker(launchToken);
-            return attached;
-        }
-        spawnLease = tryAcquireLease();
-    }
+    const lane = opts.lane ?? "default";
+    const acquire = deps.acquireSpawnLease ?? acquireSpawnLease;
+    let claimed = false;
+    let spawnLease: ReturnType<typeof acquireSpawnLease> = null;
     let spawnLogOffset = 0;
     try {
+        // All retries, including a lost stale-reclaim race, go through the
+        // same bounded arbitration. Never infer ownership from a failed claim.
+        for (;;) {
+            const state = markerState();
+            let waiting = markerBusy(state.kind);
+            if (state.kind === "stale") reclaimStartingMarker(state.raw, STARTING_MARKER_TTL_MS);
+            if (state.kind === "missing" || state.kind === "stale") {
+                claimed = claimStartingMarker({ token: launchToken, pid: process.pid, host: opts.host, port, startedAt: now(), lane: opts.lane });
+            }
+            if (claimed || state.kind === "foreign") {
+                spawnLease = acquire(stateDir(), lane);
+                if (spawnLease) break;
+                waiting = `spawn lease still busy for lane ${lane}`;
+            }
+            const peer = await waitForPeer(waiting);
+            if (peer) return peer;
+        }
+
+        // A release can publish a peer between *any* two attempts. Refresh
+        // both attach and writer evidence after winning, even on try one.
+        const current = await discover();
+        if (current.attachable) return await attachTo(current.attachable);
+        checkPinnedPort(current);
+        await quiesceSameLanePredecessor(
+            current, () => port, opts.lane, deps.fetchHealthInfoNoReuse ?? deps.fetchHealthInfo
+                ?? ((origin: string) => fetchHealthInfoDefault(origin, { noKeepAlive: true })),
+            deps.isConnectable ?? tcpConnectable, deps.isPidAlive ?? isPidAlive, now, sleepImpl,
+        );
+        rotatePortLogIfNeeded(logPath);
         let child: SpawnChild;
         // #3383: resolve once per attempt and name it in every failure below —
         // "child exited (code 0)" without the runtime path forced users to
         // guess WHICH program was actually spawned.
         const runtime = deps.nodeRuntime ?? resolveNodeRuntime();
-        // Open logFd inside try (after waitForOtherStarter / lease acquisition)
+        // Open logFd only after arbitration and the writer check
         // so early returns or lease failures never leak an OS file descriptor.
         const logFd = fs.openSync(logPath, "a");
         // #4811: where THIS spawn's output begins. The port log is append-only and
@@ -6020,6 +6000,12 @@ export async function ensureProxyRunning(
         try {
             const modelWindows = modelMapChannel(opts.modelWindows);
             const modelMaxOutputs = modelMapChannel(opts.modelMaxOutputs);
+            const state = markerState();
+            if (!spawnLease.isCurrent()) throw new Error("bili: lost spawn lease before launch");
+            if (claimed ? state.kind !== "published" || state.marker.token !== launchToken
+                : state.kind !== "foreign" && state.kind !== "missing") {
+                throw new Error("bili: starting marker changed before launch");
+            }
             child = spawnImpl(
                 runtime,
                 [script, ...proxyStartArgs({ ...opts, port })],
@@ -6072,13 +6058,19 @@ export async function ensureProxyRunning(
         // #1753: announce a healthy-but-foreign responder on the preferred port
         // at most once — silence would hide exactly the misroute this fix closes.
         let squatterAnnounced = false;
+        if (deps.spawnImpl === undefined && child.pid > 1) nativeProxyChildren.set(child.pid, child);
+        const forgetChild = () => {
+            if (nativeProxyChildren.get(child.pid) === child) nativeProxyChildren.delete(child.pid);
+        };
         child.on?.("exit", (...rest: unknown[]) => {
+            forgetChild();
             childExit = {
                 code: typeof rest[0] === "number" ? rest[0] : null,
                 signal: typeof rest[1] === "string" ? rest[1] : null,
             };
         });
         child.on?.("error", (...rest: unknown[]) => {
+            forgetChild();
             childError = rest[0];
         });
         // #3116: every failure message below points at logPath, but that file is
@@ -6280,7 +6272,7 @@ export async function ensureProxyRunning(
             }
             await sleepImpl(HEALTH_POLL_INTERVAL_MS);
             const inst = readInstance();
-            if (isProxyInstanceFile(inst) && inst.launchToken === launchToken) {
+            if (isProxyInstanceFile(inst) && inst.launchToken === launchToken && inst.portReleasedAt === undefined) {
                 if (await probeHealth(inst.origin, fetchImpl)) {
                     // #1660: settle the lane's sticky record on the port the
                     // child actually bound (preferred or laddered) so every
@@ -6352,32 +6344,13 @@ export async function ensureProxyRunning(
         // still answers TCP (pid reuse), then ride it through the normal attach
         // path (watcher + heartbeat included).
         const adoptServingTwin = async (): Promise<ProxyHandle | undefined> => {
-            const candidates = (deps.listAdoptCandidates ?? discoverLiveInstances)()
+            const candidates = (deps.listAdoptCandidates ?? listRegistry)()
                 .filter((inst) => opts.lane !== undefined && inst.lane === opts.lane && isPidAlive(inst.pid))
                 .sort((a, b) => Number(b.port === port) - Number(a.port === port) || b.startedAt - a.startedAt);
             for (const inst of candidates) {
-                if (inst.portReleasedAt !== undefined) {
-                    rememberRejection(inst, "port-released");
-                    continue;
-                }
-                if (opts.strictPort && inst.port !== opts.port) {
-                    rememberRejection(inst, "port-mismatch");
-                    continue;
-                }
-                const health = await fetchHealthInfo(inst.origin);
-                if (health !== undefined) {
-                    const reason = health.ok ? healthIdentityMismatch(inst, health) : "health-not-ok";
-                    if (reason) {
-                        rememberRejection(inst, reason);
-                        continue;
-                    }
-                }
-                if (!(await (deps.isConnectable ?? tcpConnectable)(inst.origin))) {
-                    rememberRejection(inst, "tcp-unreachable");
-                    continue;
-                }
-                if (!pickAttachable([{ inst, health }], opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes, rememberRejection)) continue;
-                const adoptedNewerVersion = inst.codeFingerprint !== codeFingerprint ? health?.version : undefined;
+                const view = await discover(rememberRejection, inst);
+                if (!view.attachable) continue;
+                const adoptedNewerVersion = inst.codeFingerprint !== codeFingerprint ? view.probed[0]?.health?.version : undefined;
                 attachDiag(adoptedNewerVersion !== undefined
                     ? `bili: adopting serving twin ${inst.origin} (pid ${inst.pid}) — reports v${adoptedNewerVersion}, strictly NEWER than this lane's v${VERSION}: the older generation yields so this spawn rides the newer build instead of deadlocking behind it (#4125)`
                     : `bili: adopting serving twin ${inst.origin} (pid ${inst.pid}) — the spawned child lost the #3044 duplicate race to it; requests ride the existing instance (#3654)`);
@@ -6392,8 +6365,7 @@ export async function ensureProxyRunning(
             const rediscoveryDeadline = now() + POST_EXIT_REDISCOVERY_MS;
             while (now() < rediscoveryDeadline) {
                 await sleepImpl(HEALTH_POLL_INTERVAL_MS);
-                const probedAgain = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps.isConnectable ?? tcpConnectable);
-                const late = pickAttachable(probedAgain, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes, rememberRejection);
+                const late = (await discover(rememberRejection)).attachable;
                 if (late) {
                     // #3404: successful-attach announcement on the recovery
                     // path — same class as attachTo, host-safe channel.
@@ -6481,7 +6453,7 @@ export async function ensureProxyRunning(
         // after the kill turns "bound but hung" into a misleading
         // ECONNREFUSED.
         const diagnosis = await diagnosePort(true);
-        if (diagnosis.selfHealthy) {
+        if (!childExit && childError === undefined && diagnosis.selfHealthy) {
             // Rung 1: the preferred port answers healthy with OUR child's pid —
             // the same identity proof the stale-record fallback trusts per-poll,
             // reached here because clobbered records starved it for the budget.
@@ -6496,16 +6468,17 @@ export async function ensureProxyRunning(
         const bound = childLogBoundOrigin();
         if (bound) {
             const info = await fetchHealthInfo(bound.origin);
-            if (info?.ok && info.pid === child.pid) {
+            if (!childExit && childError === undefined && info?.ok && info.pid === child.pid) {
                 settleZonePort(bound.port);
                 startOwnerHeartbeat(bound.origin, watchPid);
                 attachDiag(`bili: adopting our own healthy child (pid ${child.pid}) at ${bound.origin} after ${SPAWN_BUDGET_MS}ms — it bound ${bound.port} per its own listen line and answers health under our pid; keeping it instead of killing (#4994)`);
                 return { origin: bound.origin, port: bound.port, child, logPath };
             }
         }
-        killAbandonedChild(child);
+        // The child may have exited during either asynchronous probe.
+        if (!childExit && childError === undefined) await killAbandonedChild(child, deps.spawnImpl === undefined);
         console.error(
-            `bili: killed spawned proxy (pid ${child.pid ?? "?"}) after ${SPAWN_BUDGET_MS}ms without health — ${diagnosis.text} (log: ${logPath}${logTail()})`,
+            `bili: finished cleanup of spawned proxy (pid ${child.pid ?? "?"}) after ${SPAWN_BUDGET_MS}ms without health — ${diagnosis.text} (log: ${logPath}${logTail()})`,
         );
         throw new Error(`bili: proxy did not become healthy within ${SPAWN_BUDGET_MS}ms — ${diagnosis.text} (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
     } finally {
@@ -6514,20 +6487,28 @@ export async function ensureProxyRunning(
     }
 }
 
-/** #2260(A)/#5955: unconditional platform-native hard-kill of a proxy process
+// Birth stamps narrow PID reuse, but do not prove that a registry entry
+// belongs to this launcher. Only real, still-owned children can receive OS signals.
+const nativeProxyChildren = new Map<number, SpawnChild>();
+
+/** #2260(A)/#5955: platform-native hard-kill of an owned proxy process
  *  BY PID, all platforms. Win32 uses taskkill /F /T because TerminateProcess
  *  on the direct pid alone leaks descendants (a detached child that spawned
  *  its own helpers, e.g. self-update npm runs, survives); the direct SIGKILL
  *  stays as the fallback if taskkill itself fails. Failures are surfaced,
  *  never swallowed (#4125): a "killed" holder that survives keeps holding its
  *  listener, and the caller's release verification is what catches that. */
-export function hardKillProxyTree(pid: number, label: string, ops = {
+const nativeKillOps = {
     win32: process.platform === "win32",
     direct: (id: number) => process.kill(id, "SIGKILL"),
     tree: (id: number): { status: number | null; error?: Error } =>
         spawnSync("taskkill", ["/F", "/T", "/PID", String(id)], { windowsHide: true, stdio: "ignore" }),
-}): void {
+};
+
+export async function hardKillProxyTree(pid: number, label: string, ops = nativeKillOps, sameHolder?: () => Promise<boolean>): Promise<void> {
     if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
+    const child = nativeProxyChildren.get(pid);
+    if (ops === nativeKillOps && !child) return;
     if (!ops.win32) {
         try {
             ops.direct(pid);
@@ -6550,12 +6531,13 @@ export function hardKillProxyTree(pid: number, label: string, ops = {
     } catch (err) {
         tkError = err instanceof Error ? err.message : String(err);
     }
-    // #4125: a failed taskkill must not vanish silently — surface it; a non-
-    // zero exit can also mean the pid already left (harmless — the direct
-    // kill below still runs).
     if (tkError !== undefined) {
         teeLog("warn", `bili: taskkill of ${label} ${pid} reported failure (${tkError}) — its listener may survive the cleanup (#4125)`);
     }
+    // Failure can also mean the process exited. An owned child has a
+    // separate handle for fallback, a foreign PID needs a fresh proof.
+    if (!sameHolder || !await sameHolder()) return;
+    if (ops === nativeKillOps && nativeProxyChildren.get(pid) !== child) return;
     try {
         ops.direct(pid);
     } catch (err) {
@@ -6575,14 +6557,14 @@ export function hardKillProxyTree(pid: number, label: string, ops = {
 function signalWedgedHolderDefault(pid: number): void {
     if (process.platform === "win32") return;
     try {
-        process.kill(pid, "SIGTERM");
+        nativeProxyChildren.get(pid)?.kill?.("SIGTERM");
     } catch {
         /* already gone */
     }
 }
 
-function killWedgedHolderDefault(pid: number): void {
-    hardKillProxyTree(pid, "wedged holder");
+function killWedgedHolderDefault(pid: number, sameHolder: () => Promise<boolean>): Promise<void> {
+    return hardKillProxyTree(pid, "wedged holder", undefined, sameHolder);
 }
 
 /** #2260(A)/#2187: unconditional hard-kill of a spawned-but-abandoned proxy
@@ -6595,18 +6577,19 @@ function killWedgedHolderDefault(pid: number): void {
  *  holds no sessions; SIGKILL loses nothing and reaches even a hung event
  *  loop (SIGTERM would wait for a stuck loop to drain). Stale instance
  *  records left behind are inert by the dead-pid checks in discovery. */
-function killAbandonedChild(child: SpawnChild | undefined): void {
-    if (!child || child.pid === undefined || child.pid <= 0) return;
-    if (process.platform !== "win32") {
-        try {
-            process.kill(-child.pid, "SIGKILL");
-        } catch {
-            /* group already gone */
+async function killAbandonedChild(child: SpawnChild, native: boolean): Promise<void> {
+    if (!Number.isSafeInteger(child.pid) || child.pid <= 1 || child.pid === process.pid) return;
+    // A custom spawner owns only the returned handle, never the system
+    // process group or Windows tree with a possibly synthetic PID.
+    if (native) {
+        if (nativeProxyChildren.get(child.pid) !== child) return;
+        if (process.platform === "win32") {
+            await hardKillProxyTree(child.pid, "abandoned proxy");
+            if (nativeProxyChildren.get(child.pid) !== child) return;
+        } else {
+            try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone or no detached group */ }
         }
     }
-    hardKillProxyTree(child.pid, "abandoned proxy");
-    // The ChildProcess handle needs its own SIGKILL to close stdio and mark the
-    // handle dead — the pid-level kills above do not do that (#2260/#2187).
     try {
         child.kill?.("SIGKILL");
     } catch {
@@ -6624,7 +6607,7 @@ export function stopProxy(handle: ProxyHandle): void {
         // themselves once this process exits (≤2s later).
         return;
     }
-    if (child.pid > 0) {
+    if (child.pid > 1 && nativeProxyChildren.get(child.pid) === child) {
         try {
             process.kill(-child.pid);
         } catch {

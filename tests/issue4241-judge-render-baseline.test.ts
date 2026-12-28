@@ -165,11 +165,11 @@ async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
 
 type Msg = { role: string; content: string };
 
-async function turn(h: Harness, messages: unknown[], label: string, history: Msg[] | null): Promise<{ status: number; body: string; idx: number }> {
+async function turn(h: Harness, messages: unknown[], label: string, history: Msg[] | null, lateFault = false): Promise<{ status: number; body: string; idx: number }> {
     const r = await fetch(h.openaiUrl, {
         method: "POST",
         headers: { "content-type": "application/json", "x-acp-session": label },
-        body: JSON.stringify({ model: "gpt-test", messages, stream: true }),
+        body: JSON.stringify({ model: "gpt-test", messages, stream: true, ...(lateFault ? { tools: {} } : {}) }),
     });
     const body = await r.text();
     await settleRows(h, label);
@@ -216,7 +216,7 @@ function textOf(m: { role: string; content: unknown }): string {
     return typeof m.content === "string" ? m.content : JSON.stringify(m.content);
 }
 
-test("#4241: render turn with a host-side history edit — judge reconciles against the rendered baseline, stays clean, teeth intact", async () => {
+for (const lateFault of [false, true]) test("#4241: render turn checks the real tail " + (lateFault ? "after tool injection throws" : "on success"), async () => {
     process.env.BILI_ROLLOUT_SNAPSHOT_RENDER = "100";
     const verdicts: JudgeVerdict[] = [];
     _setInvariantJudgeForTest(true, (v) => verdicts.push(v));
@@ -239,7 +239,7 @@ test("#4241: render turn with a host-side history edit — judge reconciles agai
             edited[2] = { role: "user", content: `Message 2 rewritten by the host re-stamp. ` + `EDIT_2_`.repeat(88) };
             const full2 = [...edited, { role: "user", content: "Message 46 tail question. " + "TAIL_A_".repeat(80) }];
             verdicts.length = 0;
-            const r2 = await turn(h, full2, label, null);
+            const r2 = await turn(h, full2, label, null, lateFault);
             assert.equal(r2.status, 200, r2.body);
 
             const out2 = sent(h.bodies, r2.idx);
@@ -274,7 +274,7 @@ test("#4241: render turn with a host-side history edit — judge reconciles agai
             // (or on an appended nudge) and the teeth would never fire.
             _setInvariantJudgeFaultForTest((exitCores: CoreMessage[]) => exitCores.filter((c) => !String((c as { text?: string; content?: unknown }).text ?? (c as { content?: unknown }).content ?? "").includes("TAIL_B_")));
             verdicts.length = 0;
-            const r3 = await turn(h, [...full2, { role: "user", content: "And one more. " + "TAIL_B_".repeat(80) }], label, null);
+            const r3 = await turn(h, [...full2, { role: "user", content: "And one more. " + "TAIL_B_".repeat(80) }], label, null, lateFault);
             assert.equal(r3.status, 200, r3.body);
             _setInvariantJudgeFaultForTest(null);
             const main3 = verdicts.filter((v) => v.lane === "main");

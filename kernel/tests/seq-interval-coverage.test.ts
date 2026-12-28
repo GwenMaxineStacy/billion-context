@@ -215,3 +215,50 @@ test("S11: interval merging is exact — adjacent union recorded, hole not", () 
   assert.equal(bridge!.startSeq, undefined, "hole between segments ⇒ no bounds");
   assert.equal(bridge!.endSeq, undefined);
 });
+
+function intervalFixture(bounds: number[][]) {
+  const { state, messages } = stampedHistory();
+  const sample = fold(
+    createCore(), state, messages, "m00007", "m00020",
+    "The folded interval has no surviving anchor id after this host re-stamped the history. Retain the summary near the original wire position.",
+  ).state.blocks[0]!;
+  assert.ok(sample.active);
+  state.blocks = bounds.map(([startSeq, endSeq], i) => ({
+    ...sample, blockId: "b" + (i + 1), startSeq, endSeq,
+    directMessageIds: ["old" + i], effectiveMessageIds: ["old" + i],
+  }));
+  return state;
+}
+
+test("re-stamped anchors use the first wire crossing even when stamps decrease", () => {
+  const messages = [1, 9, 2, 5, 3].map((seq) => stampMsg("n" + seq, seq));
+  assert.deepEqual(
+    prune(messages, intervalFixture([[5, 5]])).map(m => m.id),
+    ["n1", "acp_summary_b1", "n9", "n2", "n3"],
+  );
+});
+
+test("prune preserves exact holes, nested intervals, integer stamps and stable ties", () => {
+  const state = intervalFixture([[5, 6], [1, 10], [12, 20], [0, 0], [20, 22]]);
+  const messages = [1, NaN, 11, 9, 5.5, 0, 13, 8, 20, 23].map((seq, i) => stampMsg("n" + i, seq));
+  assert.deepEqual(
+    prune(messages, state, { injectSummaries: false }).map(m => m.id),
+    ["n0", "n1", "n2", "n4", "n9"],
+  );
+});
+
+test("missing anchor ids do not cause a fresh history scan per summary", () => {
+  const state = intervalFixture(Array.from({ length: 32 }, (_, i) => [65 + 2 * i, 65 + 2 * i]));
+  let reads = 0;
+  const messages = Array.from({ length: 64 }, (_, i) => ({
+    ...stampMsg("n" + i, i + 1),
+    get ledgerSeq() { reads++; return i + 1; },
+  }));
+  const pruned = prune(messages, state);
+  assert.deepEqual(pruned.map(m => m.id), [
+    ...messages.slice(0, -1).map(m => m.id),
+    ...state.blocks.map(b => "acp_summary_" + b.blockId),
+    "n63",
+  ]);
+  assert.ok(reads <= 2 * messages.length, `read ledgerSeq ${reads} times`);
+});

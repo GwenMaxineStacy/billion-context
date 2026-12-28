@@ -18,6 +18,7 @@
 // died without it (crash/kill) where the pid probe may be blind.
 
 import fs from "node:fs";
+import { writeAllSync } from "./write-all.js";
 import path from "node:path";
 import { isPidAlive } from "./instance.js";
 
@@ -116,7 +117,7 @@ function durableAtomicWrite(file: string, text: string): void {
     try {
         const fd = fs.openSync(tmp, "w");
         try {
-            fs.writeSync(fd, text);
+            writeAllSync(fd, text);
             fs.fsyncSync(fd);
         } finally {
             fs.closeSync(fd);

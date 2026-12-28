@@ -10,7 +10,8 @@
 // script (same posture as the guard in claude-native-bootstrap.ts).
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { main } from "./cli.js";
+import { installSupervisorChannel, isSupervisedStandalone, notifySupervisor } from "./event-loop-watchdog.js";
+import { SUPERVISED_CHILD, isConfigurationError, isStandaloneStart, superviseStandalone } from "./standalone-watchdog.js";
 import { startupFailureHints, warnIfLowIntegrityRuntime } from "./integrity-label.ts";
 
 function invokedAsScript(): boolean {
@@ -30,14 +31,31 @@ function invokedAsScript(): boolean {
     return self === invoked;
 }
 
-if (invokedAsScript()) {
+async function runCli(): Promise<void> {
+    if (process.argv[2] === SUPERVISED_CHILD && process.send) {
+        process.argv.splice(2, 1);
+        installSupervisorChannel();
+    } else if (process.platform === "win32" && !process.send && isStandaloneStart(process.argv.slice(2), process.env)) {
+        process.exitCode = await superviseStandalone(process.argv[1]!, process.argv.slice(2));
+        return;
+    }
+    // Keep CLI initialization inside the watched process. A native failure
+    // during module loading must not bring down the owner as well.
+    const { main } = await import("./cli.js");
     // #5154: probe the runtime's NTFS integrity label once, before any
     // startup write can die on it — fire-and-forget, never gates startup.
     warnIfLowIntegrityRuntime();
-    main().catch((err) => {
+    await main();
+}
+
+if (invokedAsScript()) {
+    runCli().catch(async (err) => {
+        const configuration = isSupervisedStandalone() && isConfigurationError(err);
+        if (configuration) await notifySupervisor("config-error");
         console.error("bili: failed to start:", err);
         const hints = startupFailureHints(err);
         if (hints !== undefined) console.error(hints);
-        process.exit(1);
+        // Older owners recognize status 2 but ignore the config-error event.
+        process.exit(configuration ? 2 : 1);
     });
 }

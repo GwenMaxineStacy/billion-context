@@ -70,7 +70,8 @@ billion-context/
 │   ├── responses-system-sections.ts #   Single source of truth for the Responses-wire developer-section join: steady prepare + proxy-loop round-2 rebuild share one separator (#6922/#6944)
 │   ├── instance.ts               # Live-instance registry record in the proxy-origin file (#394/#403/#417)
 │   ├── port-owner.ts             # Post-bind port-ownership verification + pointer-clobber guard (#2941) + EADDRINUSE holder diagnostics (#4762)
-│   ├── event-loop-watchdog.ts    # Worker-thread event-loop wedge detector: self-exit after 5 min of continuous main-loop silence (#4762)
+│   ├── event-loop-watchdog.ts    # Main-loop heartbeats, synchronous phase diagnostics and managed-lane deadlines
+│   ├── standalone-watchdog.ts    # Windows standalone parent, child readiness, backoff, shutdown and replacement
 │   ├── paths.ts                  # XDG paths (config/cache/state) + relocation env vars
 │   ├── logger.ts                 # Tee logger: state-dir file + stderr
 │   ├── kernel-warn-channel.ts    # Kernel diagnostic sink per lane: inline → bili.log, server → tee logger (#7791)
@@ -235,6 +236,7 @@ billion-context/
 │   ├── upstream-alerts.ts        # Upstream connection alert table (#1682)
 │   ├── upstream-fail.ts          # Upstream transport failure taxonomy (#1263)
 │   ├── error-dump.ts             # Rejected-body dump (diagnostics.dump4xx / BILI_DUMP_4XX)
+│   ├── write-all.ts              # Complete short writes, publish exclusively and serialize file mutations
 │   ├── ws-bridge.ts              # Generic WebSocket bridge shell
 │   ├── responses-ws.ts           # Codex/OpenCode Responses-over-WebSocket codec (#1844)
 │   ├── zed-wire.ts               # Zed cloud wire: {thread_id, provider_request} envelope codec + thread_id identity

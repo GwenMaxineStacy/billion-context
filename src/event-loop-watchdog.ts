@@ -10,7 +10,9 @@
  * with EADDRINUSE — the zombie squats the port until someone kills it by hand
  * (the #4762 incident: 7 respawn failures over 10 minutes on Windows).
  *
- * Mechanism: a worker thread has its OWN event loop, so it keeps running while
+ * The bare Windows CLI sends heartbeats to its owning process. The owner
+ * waits for child exit before restarting and enforces a separate ready deadline.
+ * Other managed launches use a worker thread with its own event loop, so it keeps running while
  * the main thread spins. The main thread posts a heartbeat every 5 s; the
  * worker measures the gap and, after SOFT_WARN_MS of continuous silence, logs
  * a warning; after HARD_TIMEOUT_MS it writes a forensic line and kills the
@@ -49,6 +51,27 @@ const WATCHDOG_CHECK_INTERVAL_MS = 5_000;
 export const WATCHDOG_SOFT_WARN_MS = 30_000;
 export const WATCHDOG_HARD_TIMEOUT_MS = 5 * 60_000;
 
+// One JS thread executes exactly one synchronous stack at a time. All
+// watchdogs on this thread see the same innermost operation, including one
+// that began AFTER the last heartbeat. Never publish payloads or identifiers.
+// The low byte selects the operation. The other bits hold monotonic ms.
+const SYNC_PHASES = ["unknown", "http-json", "ws-json", "image-index", "responses-project", "fold-reconcile", "process-turn",
+    "storage-record", "storage-plan", "storage-write", "storage-verify", "ws-continuation"] as const;
+let syncPhase: BigInt64Array | undefined;
+
+export function inSyncPhase<T>(name: typeof SYNC_PHASES[number], run: () => T): T {
+    if (!syncPhase) return run();
+    const value = (process.hrtime.bigint() / 1_000_000n) * 256n + BigInt(SYNC_PHASES.indexOf(name));
+    const previous = Atomics.exchange(syncPhase, 0, value);
+    try {
+        return run();
+    } finally {
+        // A thrown error, nested invocation, or returned promise never
+        // attributes a later request to this operation.
+        Atomics.store(syncPhase, 0, previous);
+    }
+}
+
 type WatchdogVerdict = "ok" | "warn" | "trip";
 
 /** Pure gap→verdict mapping — the worker's tick logic, unit-testable without
@@ -83,6 +106,8 @@ interface ArmEventLoopWatchdogOptions {
     spawnWorker?: (code: string, opts: WorkerOptions) => Worker;
     /** Called (report mode) when the worker trips. */
     onTrip?: (gapMs: number) => void;
+    /** Report-mode test seam. The worker has armed its timer. */
+    onReady?: () => void;
     /** Called once when the worker fails to spawn or dies early. */
     onSpawnFailure?: (err: unknown) => void;
     /** Test seam: pin the TTY verdict so both directions of the stderr gate
@@ -92,12 +117,14 @@ interface ArmEventLoopWatchdogOptions {
 
 interface WatchdogInitMsg {
     type: "init";
+    slot: typeof syncPhase;
+    names: typeof SYNC_PHASES;
     logFile: string | null;
     version: string;
     softWarnMs: number;
     hardTimeoutMs: number;
     checkIntervalMs: number;
-    fatalMode: "exit" | "report";
+    fatalMode: "exit" | "report" | "observe";
     stderrTty: boolean;
 }
 interface WatchdogBeatMsg {
@@ -122,7 +149,16 @@ const WORKER_CODE = [
     "let softWarnMs = 0;",
     "let hardTimeoutMs = 0;",
     "let fatalMode = \"exit\";",
-    "let lastBeat = Date.now();",
+    "let slot, names;",
+    "function diagnostic() {",
+    "  try {",
+    "    const packed = slot ? Atomics.load(slot, 0) : 0n;",
+    "    const name = names[Number(packed & 255n)] ?? \"unknown\";",
+    "    const elapsed = packed ? \" phaseMs=\" + (process.hrtime.bigint() / 1000000n - (packed >> 8n)) : \"\";",
+    "    return \" pid=\" + process.pid + \" sync=\" + name + elapsed + \" rssMiB=\" + Math.round(process.memoryUsage.rss() / 1048576);",
+    "  } catch { return \"\"; }",
+    "}",
+    "let lastBeat = performance.now();",
     "let warned = false;",
     "let tripped = false;",
     "let timer = null;",
@@ -150,14 +186,22 @@ const WORKER_CODE = [
     "}",
     "",
     "function tick() {",
-    "  const gap = Date.now() - lastBeat;",
+    "  const gap = Math.floor(performance.now() - lastBeat);",
     "  const v = verdict(gap);",
+    "  if (fatalMode === \"observe\") {",
+    "    if (v === \"warn\" || (v === \"trip\" && !tripped)) {",
+    "      warned = true;",
+    "      tripped = v === \"trip\";",
+    "      line(\"warn\", \"[event-loop-watchdog] supervised stall \" + fmt(gap) + diagnostic());",
+    "    }",
+    "    return;",
+    "  }",
     "  if (v === \"warn\") {",
     "    warned = true;",
-    "    line(\"warn\", \"[event-loop-watchdog] main event loop silent for \" + fmt(gap) + \" (soft threshold \" + fmt(softWarnMs) + \") — self-exit after \" + fmt(hardTimeoutMs) + \" of continuous block (#4762)\");",
+    "    line(\"warn\", \"[event-loop-watchdog] main event loop silent for \" + fmt(gap) + \" (soft threshold \" + fmt(softWarnMs) + \") — self-exit after \" + fmt(hardTimeoutMs) + \" of continuous block (#4762)\" + diagnostic());",
     "  } else if (v === \"trip\" && !tripped) {",
     "    tripped = true;",
-    "    line(\"error\", \"[event-loop-watchdog] FATAL: main event loop silent for \" + fmt(gap) + \" (hard threshold \" + fmt(hardTimeoutMs) + \") — exiting so the spawner can respawn onto the freed port (#4762)\");",
+    "    line(\"error\", \"[event-loop-watchdog] FATAL: main event loop silent for \" + fmt(gap) + \" (hard threshold \" + fmt(hardTimeoutMs) + \") — exiting so the spawner can respawn onto the freed port (#4762)\" + diagnostic());",
     "    try { parentPort.postMessage({ type: \"trip\", gapMs: gap }); } catch (e) {}",
     "    if (fatalMode === \"exit\") killWholeProcess();",
     "  }",
@@ -168,29 +212,129 @@ const WORKER_CODE = [
     "  if (m.type === \"init\") {",
     "    logFile = typeof m.logFile === \"string\" ? m.logFile : null;",
     "    emitStderr = (logFile === null) || m.stderrTty === true;",
+    "    slot = m.slot; names = m.names;",
     "    version = String(m.version ?? \"\");",
     "    softWarnMs = Number(m.softWarnMs) || 0;",
     "    hardTimeoutMs = Number(m.hardTimeoutMs) || 0;",
-    "    fatalMode = m.fatalMode === \"report\" ? \"report\" : \"exit\";",
-    "    lastBeat = Date.now();",
+    "    fatalMode = m.fatalMode;",
+    "    lastBeat = performance.now();",
     "    warned = false;",
     "    tripped = false;",
     "    if (timer === null) timer = setInterval(tick, Math.max(10, Number(m.checkIntervalMs) || 5000));",
+    "    if (fatalMode === \"report\") parentPort.postMessage({ type: \"ready\" });",
     "  } else if (m.type === \"beat\") {",
-    "    lastBeat = Date.now();",
+    "    lastBeat = performance.now();",
     "    warned = false;",
     "    tripped = false;",
     "  }",
     "});",
 ].join("\n");
 
+// Only index.ts can opt in, after validating the private argv marker and IPC.
+let supervised = false;
+let stopping = false;
+
+export function isSupervisedStandalone(): boolean {
+    return supervised;
+}
+
+export function supervisorStopping(): boolean {
+    return stopping;
+}
+
+export function installSupervisorChannel(): void {
+    if (supervised || !process.send) return;
+    supervised = true;
+    const stop = () => {
+        if (stopping) return;
+        stopping = true;
+        if (!process.emit("SIGTERM", "SIGTERM")) process.exit(0);
+    };
+    process.on("message", message => {
+        if (message && typeof message === "object" && "type" in message && message.type === "stop") stop();
+    });
+    process.once("disconnect", stop);
+    // Keep the supervised CLI reachable even between close and re-listen.
+    process.channel?.ref();
+    if (!process.connected) stop();
+}
+
+export function notifySupervisor(type: "ready" | "rebinding" | "stopping" | "config-error" | "bind-error"): Promise<void> {
+    if (!supervised) return Promise.resolve();
+    if (stopping && type !== "stopping") return Promise.resolve();
+    if (type === "stopping" || type === "config-error" || type === "bind-error") stopping = true;
+    if (!process.connected) return Promise.resolve();
+    return new Promise(resolve => {
+        try { process.send!({ type }, () => resolve()); }
+        catch { resolve(); } // channel closed concurrently
+    });
+}
+
+export type UpgradeCommand = "upgrade-probe" | "upgrade-spawn" | "upgrade-status" | "upgrade-cancel" | "upgrade-commit";
+type UpgradeReply = { ok: boolean; pid?: number; ready?: boolean };
+
+// The owner always chooses the entry, arguments and process handle. No PID
+// or executable supplied by an IPC peer is used to create or kill a child.
+export function requestSupervisorUpgrade(command: UpgradeCommand): Promise<UpgradeReply> {
+    if (!supervised || stopping || !process.connected) return Promise.resolve({ ok: false });
+    return new Promise(resolve => {
+        // Only the read-only probe may time out locally. A late response
+        // to a transfer cannot safely be interpreted as a failed commit.
+        const probe = command === "upgrade-probe" ? setTimeout(() => fail(), 2000) : undefined;
+        const finish = (result: UpgradeReply) => {
+            clearTimeout(probe);
+            process.removeListener("message", receive);
+            process.removeListener("disconnect", fail);
+            resolve(result);
+        };
+        const fail = () => finish({ ok: false });
+        const receive = (message: unknown) => {
+            if (!message || typeof message !== "object" || !("type" in message)) return;
+            if (message.type === "stop") return fail();
+            if (message.type !== "upgrade-result" || !("command" in message) || message.command !== command) return;
+            finish({
+                ok: "ok" in message && message.ok === true,
+                pid: "pid" in message && typeof message.pid === "number" ? message.pid : undefined,
+                ready: "ready" in message && message.ready === true,
+            });
+        };
+        process.on("message", receive);
+        process.once("disconnect", fail);
+        try { process.send!({ type: command }, err => { if (err) fail(); }); }
+        catch { fail(); }
+    });
+}
+
 export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): EventLoopWatchdogHandle | undefined {
+    const heartbeatMs = opts.heartbeatMs ?? WATCHDOG_HEARTBEAT_MS;
+    if (supervised) {
+        const beat = () => {
+            if (!process.connected) return;
+            try {
+                process.send?.({ type: "beat", logFile: opts.logFile, version: opts.version,
+                    rssMiB: Math.round(process.memoryUsage.rss() / 1048576) }, () => {});
+            } catch { /* disconnect drives shutdown */ }
+        };
+        // A process boundary gives the owner restart authority, but also
+        // hides which JS operation blocked. Only the colocated worker can
+        // sample the current stack marker while the IPC producer is stuck.
+        const observer = armLoopMonitor(opts, "observe");
+        beat();
+        const timer = setInterval(beat, heartbeatMs);
+        timer.unref();
+        return { stop() { clearInterval(timer); observer?.stop(); } };
+    }
+    return armLoopMonitor(opts, opts.fatalMode ?? "exit");
+}
+
+function armLoopMonitor(opts: ArmEventLoopWatchdogOptions, fatalMode: WatchdogInitMsg["fatalMode"]): EventLoopWatchdogHandle | undefined {
     const heartbeatMs = opts.heartbeatMs ?? WATCHDOG_HEARTBEAT_MS;
     const softWarnMs = opts.softWarnMs ?? WATCHDOG_SOFT_WARN_MS;
     const hardTimeoutMs = opts.hardTimeoutMs ?? WATCHDOG_HARD_TIMEOUT_MS;
     const checkIntervalMs = opts.checkIntervalMs ?? WATCHDOG_CHECK_INTERVAL_MS;
-    const fatalMode: "exit" | "report" = opts.fatalMode ?? "exit";
 
+    // Diagnostics are optional, even where Worker is supported.
+    try { syncPhase ??= new BigInt64Array(new SharedArrayBuffer(8)); } catch { /* continue without a phase */ }
     let worker: Worker;
     try {
         const spawn = opts.spawnWorker ?? ((code: string, o: WorkerOptions) => new Worker(code, { ...o, eval: true }));
@@ -216,7 +360,8 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
     beatTimer.unref();
 
     worker.on("message", (msg: unknown) => {
-        const m = msg as Partial<WatchdogTripMsg>;
+        const m = msg as Partial<WatchdogTripMsg> | { type: "ready" };
+        if (m?.type === "ready") { opts.onReady?.(); return; }
         if (m && m.type === "trip" && typeof m.gapMs === "number") opts.onTrip?.(m.gapMs);
     });
     // An unhandled 'error' on a Worker THROWS — swallow it: a dead watchdog
@@ -231,6 +376,8 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
     try {
         worker.postMessage({
             type: "init",
+            slot: syncPhase,
+            names: SYNC_PHASES,
             logFile: opts.logFile ?? null,
             version: opts.version ?? "",
             softWarnMs,

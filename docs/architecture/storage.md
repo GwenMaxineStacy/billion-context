@@ -5,6 +5,19 @@
 ![Unified storage module](./assets/storage.en.svg)
 (bitmap fallback: [storage.en.png](./assets/storage.en.png))
 
+## SQLite writer claims, transcript versions and self-contained replicas
+
+When the v1 SQLite index is the sole writer, a resident view can discard inline images after the raw rows commit. On reload, supported Responses items need only the image header, payload length and padding to reproduce the size estimate. A metadata save checks the ordered transcript under the writer lock. A replica reads the original rows in order and verifies each media digest before export.
+
+```mermaid
+flowchart LR
+    A[SQLite] -->|media header| B[Resident view]
+    B -->|ordered transcript key| C{Current?}
+    C -->|yes| D[Save metadata]
+    C -->|no| E[Reject stale save]
+    A -->|ordered rows| F[Verify media] --> G[Replica]
+```
+
 ## Who can write
 
 Every writable v1 open publishes a unique claim in `index.db.opens` before it checks for maintenance. The first process also holds the compatibility file `index.db.lock`. Other writers can outlive it. An offline repair or migration must exclude every participating writer. Stop older processes too, since they may only know the compatibility file.

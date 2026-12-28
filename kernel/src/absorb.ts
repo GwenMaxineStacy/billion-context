@@ -1,4 +1,4 @@
-import { ExchangeIds } from "./tool-pairs.js";
+import { ExchangeIds, ToolExchanges } from "./tool-pairs.js";
 import { hasGoogleSignature } from "./wire/bili-message.js";
 import { rawForRef, refForRaw, BLOCKED_REF } from "./refs.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
@@ -131,6 +131,38 @@ function absorbRefusal(
   ) || (latest && isMessageLatestProtected(msg, latest))) return "is a protected tool result";
 }
 
+// Resolve both endpoints in THIS view. A durable record is a claim, not
+// permission to hide an arbitrary message later carrying either id.
+function absorbPairs(messages: readonly CoreMessage[], exchanges: ToolExchanges) {
+  const positions = new Map<string, number>();
+  for (let i = 0; i < messages.length; i++) {
+    const id = messages[i]!.id;
+    positions.set(id, positions.has(id) ? -1 : i);
+  }
+  function pairedCall(result: CoreMessage): CoreMessage | undefined {
+    if (!result.id || result.role !== "tool" || result.contentType !== "tool-result" ||
+        !result.toolCallId || hasGoogleSignature(result)) return;
+    const call = exchanges.callFor(result);
+    // Standalone kernel hosts may use role "tool" for both endpoints (#3939).
+    if (!call?.id || call.toolCallId !== result.toolCallId || (call.role !== "assistant" && call.role !== "tool") ||
+        exchanges.repeatedResults.has(exchanges.key(result)) || hasGoogleSignature(call)) return;
+    const start = positions.get(call.id) ?? -1;
+    const end = positions.get(result.id) ?? -1;
+    if (start >= 0 && end > start) return call;
+  }
+  function matches(record: AbsorbRecord): boolean {
+    const result = messages[positions.get(record.resultMessageId) ?? -1];
+    return !!result && !!record.callMessageId && record.toolCallId === result.toolCallId &&
+      pairedCall(result)?.id === record.callMessageId;
+  }
+  // When a prior call is outside this window, the nearest call with a
+  // recycled toolCallId cannot prove that the old pairing was wrong.
+  function unresolved(record: AbsorbRecord): boolean {
+    return !!record.callMessageId && (positions.get(record.callMessageId) ?? -1) < 0;
+  }
+  return { pairedCall, matches, unresolved };
+}
+
 /** Drop tool-call + tool-result pairs recorded in state.absorbed. Both halves
  *  go together so the provider-visible conversation stays structurally valid;
  *  prune's orphan stripping cleans up any straddling leftovers. */
@@ -140,12 +172,14 @@ export function hideAbsorbedMessages(
 ): CoreMessage[] {
   const records = state.absorbed ?? [];
   if (records.length === 0) return messages;
+  const pairs = absorbPairs(messages, new ToolExchanges(messages));
   const hidden = new Set<string>();
   for (const record of records) {
-    if (record.callMessageId) hidden.add(record.callMessageId);
-    if (record.resultMessageId) hidden.add(record.resultMessageId);
+    if (!pairs.matches(record)) continue;
+    hidden.add(record.callMessageId);
+    hidden.add(record.resultMessageId);
   }
-  return messages.filter((msg) => !hidden.has(msg.id));
+  return hidden.size ? messages.filter((msg) => !hidden.has(msg.id)) : messages;
 }
 
 export interface AppendAbsorbPromptsResult {
@@ -176,15 +210,12 @@ export function appendAbsorbPrompts(
     return { messages, promptedCount: 0 };
   }
 
-  const absorbedIds = new Set<string>();
-  for (const record of state.absorbed ?? []) {
-    if (record.resultMessageId) absorbedIds.add(record.resultMessageId);
-  }
-
   let promptedCount = 0;
   const latest = collectLatestProtected(messages, config);
   const failedCompressCallIds = collectFailedCompressCallIds(messages, config);
   const protectedCallIds = collectProtectedToolCallIds(messages, config, failedCompressCallIds);
+  const pairs = absorbPairs(messages, failedCompressCallIds.exchanges);
+  const absorbedIds = new Set((state.absorbed ?? []).filter(r => pairs.matches(r) || pairs.unresolved(r)).map(r => r.resultMessageId));
   const out = messages.map((msg) => {
     if (
       !isAbsorbCandidate(
@@ -196,7 +227,7 @@ export function appendAbsorbPrompts(
       )
     )
       return msg;
-    if (absorbedIds.has(msg.id)) return msg;
+    if (absorbedIds.has(msg.id) || !pairs.pairedCall(msg)) return msg;
     const text = msg.text ?? "";
     if (text.includes(ABSORB_PROMPT_MARKER)) return msg;
     const tokens = countTokens(text);
@@ -312,18 +343,19 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
       resultText: `absorb failed: ref ${input.ref} does not exist in this session (it may be hidden, already compressed, or stale).`,
     };
   }
-  const existing = (input.state.absorbed ?? []).find(
-    (record) => record.resultMessageId === rawId,
-  );
-  if (existing) {
-    return {
-      state: input.state,
-      ok: true,
-      resultText: `already absorbed (${input.ref}) — no change.`,
-    };
-  }
   const target = input.messages.find((m) => m.id === rawId);
+  const records = input.state.absorbed ?? [];
+  const prior = records.find((record) => record.resultMessageId === rawId);
+  const unchanged = () => ({
+    state: input.state,
+    ok: true,
+    resultText: `already absorbed (${input.ref}) — no change.`,
+  });
   if (!target) {
+    // A replay can omit both endpoints after a successful hide. A partial
+    // exchange is never sufficient evidence to hide its remaining half.
+    if (prior?.callMessageId && prior.callMessageId !== rawId && prior.toolCallId &&
+        !input.messages.some(m => m.id === prior.callMessageId)) return unchanged();
     return {
       state: input.state,
       ok: false,
@@ -338,6 +370,11 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
     };
   }
   const failed = collectFailedCompressCallIds(input.messages, input.config);
+  const pairs = absorbPairs(input.messages, failed.exchanges);
+  if (prior && records.some(r => r.resultMessageId === rawId && pairs.matches(r))) return unchanged();
+  if (prior && records.some(r => r.resultMessageId === rawId && pairs.unresolved(r))) {
+    return { state: input.state, ok: false, resultText: `absorb failed: ${input.ref} has no unique, unsigned tool-call pair.` };
+  }
   const refusal = absorbRefusal(
     target, input.config, collectLatestProtected(input.messages, input.config),
     collectProtectedToolCallIds(input.messages, input.config, failed), failed,
@@ -345,13 +382,16 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
   if (refusal || !target.toolCallId) {
     return { state: input.state, ok: false, resultText: `absorb failed: ${input.ref} ${refusal}.` };
   }
-  const call = failed.exchanges.callFor(target);
+  const call = pairs.pairedCall(target);
+  if (!call) {
+    return { state: input.state, ok: false, resultText: `absorb failed: ${input.ref} has no unique, unsigned tool-call pair.` };
+  }
   const tokens = countTokens(target.text ?? "");
   const summaryTokens = countTokens(summary);
 
   const record: AbsorbRecord = {
     toolCallId: target.toolCallId,
-    callMessageId: call?.id ?? "",
+    callMessageId: call.id,
     resultMessageId: target.id,
     ...(input.absorbCallId ? { absorbCallId: input.absorbCallId } : {}),
     summary,
@@ -360,8 +400,10 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
   };
   const state: CompressionState = {
     ...input.state,
-    absorbed: [...(input.state.absorbed ?? []), record],
-    stats: {
+    // The result already contributed its credit. Repair the stale pairing
+    // in place without publishing a second credit to the host.
+    absorbed: [...(prior ? records.filter(r => r.resultMessageId !== rawId) : records), record],
+    stats: prior ? input.state.stats : {
       ...input.state.stats,
       absorbedTokens: (input.state.stats.absorbedTokens ?? 0) + tokens,
     },

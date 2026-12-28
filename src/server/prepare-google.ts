@@ -24,15 +24,14 @@ import { getStore } from "../persist.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { serializeBodySafe } from "../large-json.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
-import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, RULE_TOOL_GOOGLE, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, retrieveToolsFor } from "../compress-tool.js";
-import { absorbJudgeBaseline, absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
+import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, RULE_TOOL_GOOGLE, absorbToolsFor, blockOpsTools, retrieveToolsFor } from "../compress-tool.js";
+import { absorbJudgeBaseline, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
-import { buildBlockOpsSystemPrompt } from "acp-kernel";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, dropRetrievals, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { externalSummaryEnabled } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
-import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
+import { detectGenerationBoundary } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
@@ -44,13 +43,13 @@ import { refreshIncomingImageIndexFromCores } from "../image-restore.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
 import { estimateCoreMessages } from "../core-estimate.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
-import { injectGoogleTool, injectTool } from "./inject.js";
+import { injectGoogleTool } from "./inject.js";
 import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { reconcileDshCheckpoint, reconcilePostTurnCompaction, reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./compaction-lifecycle.js";
 import { evaluateNudgePolicy } from "./nudge-policy.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { egressAuthorityArmed, requiresAuthorityTransform, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "../storage/egress-record.js";
-import { buildStandingCompressPrompt, buildTagsOnlyStandingPrompt, recordOutboundTurnMetrics, resolveTurnNudge } from "./turn-prep-engine.js";
+import { recordOutboundTurnMetrics, resolveTurnNudge, stageCompressionSurface } from "./turn-prep-engine.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
     const last = contents[contents.length - 1];
@@ -130,6 +129,9 @@ export async function prepareGoogle(
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let renderTailStart: number | undefined;
+    let historyRebuilt = false;
+    let egressArmed = false;
+    let compressInjected = false;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
@@ -277,6 +279,7 @@ export async function prepareGoogle(
                 log("info", `[${sessionId}] [msgid] google-wire biliMsgIds present but pluginLaneServerHistory rollout is off for this install — field stripped, ids not pinned (#6525)`);
             }
         }
+        egressArmed = egressAuthorityArmed({ session, pluginMode, pinned: msgidPinned, sideRequest: isTitleGen });
         // #3756 snapshot render: the outbound prefix renders from the unified
         // transcript (server-authoritative, fold-time ids — immune to identity
         // re-mints #3752); only the live tail keeps the client's bytes.
@@ -311,7 +314,28 @@ export async function prepareGoogle(
         // ever injected into messages), so unlike absorb it needs no loop-
         // config stripping — only tool availability matters.
         const rulesActive = rulesEnabled(config) && shouldInject;
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
+        const compression = stageCompressionSurface({
+            prompts, surface, visibilityMarkers,
+            mcpDialectNote: laneDecisions.mcpDialect,
+            blockOpsActive,
+            prompt: laneDecisions.compressSurfaceOn ? "standing" : !isTitleGen && renderStrategy !== "none" ? "tags" : "none",
+            includeToolNotes: true,
+            clientTools: parsed.tools,
+            buildTools: injectTools ? () => {
+                const ccrOn = ccrEnabled(session);
+                return injectGoogleTool(parsed.tools, [
+                    ...(absorbActive ? [absorbTools.google] : []),
+                    ...(rulesActive ? [RULE_TOOL_GOOGLE] : []),
+                    ...(ccrOn ? [retrieveToolsFor(retrieveToolName(session)).google] : []),
+                    ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []),
+                    ...(blockOpsActive ? blockOps.google : []),
+                ], surface?.toolPrompts, ccrOn, externalSummaryEnabled(config));
+            } : undefined,
+            config: ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined }),
+            requireSuccess: requiresAuthorityTransform(session, pluginMode, egressArmed, envRaw),
+            sessionId, log,
+        });
+        const { loopConfig } = compression;
         // #2432/#2658: same post-landing recovery as the openai/responses/
         // anthropic lanes — dsh desktop's native compaction can land without
         // transiting bili (direct-bypass / future gate mismatch); first notice =
@@ -367,7 +391,7 @@ export async function prepareGoogle(
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
-        if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
+        if (nudgeHeldAfterReject || !compression.ready) restoreNudgeStamps(session, nudgeStampsBefore);
         adoptContentStore(session, turn.contentStore);
         snapshotMessages(session, originalMessages);
         snapFlush = await SessionStore.flushOrSkip(session);
@@ -381,7 +405,7 @@ export async function prepareGoogle(
         storeEffectiveBlockOps(session, loopConfig);
         storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
-        judgeBaseline = absorbJudgeBaseline(judgeBaseline, originalMessages, turn.messages, session.state, loopConfig);
+        ({ judgeBaseline, renderTailStart } = absorbJudgeBaseline(judgeBaseline, originalMessages, turn.messages, session.state, loopConfig, renderTailStart));
         turn.messages = attachSubagentSessions(turn.messages, session);
         if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
         nudge = turn.nudge;
@@ -398,7 +422,7 @@ export async function prepareGoogle(
             loopConfig,
             tokenCount,
             injectNudge: opts.compress.injectNudge,
-            compressSurfaceOn: laneDecisions.compressSurfaceOn,
+            compressSurfaceOn: compression.ready && laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
             nudgeHeldAfterReject,
             decide,
@@ -432,7 +456,7 @@ export async function prepareGoogle(
         }
         // Rolling old-image dehydration (outbound copies only; originals stay
         // indexed on disk for lossless acp_read_original_image restore).
-        const toolArmedForImages = imageRescaleToolArmed(session);
+        const toolArmedForImages = compression.ready && imageRescaleToolArmed(session);
         if (originalMessages.length > 0 && imageRetentionMaxImages() > 0) {
             session.incomingImageIndex = refreshIncomingImageIndexFromCores(originalMessages, session.state, sessionId, session.incomingImageIndex);
         }
@@ -446,46 +470,23 @@ export async function prepareGoogle(
         // lane's OUTBOUND system.
         const laneCoreForRecord = egressMessages;
         rebuiltContents = coreToGoogle(egressMessages, { model });
+        historyRebuilt = true;
 
         // ONLY the static compress prompt joins the client's system text — the
         // system instruction is the prefix-cache anchor and must stay
         // byte-stable across turns. The per-turn nudge is appended to the
         // trailing user content below (see prepareOpenai for the rationale).
-        const sysParts: string[] = [];
-        if (googleClientSystem) sysParts.push(googleClientSystem);
-        // Same triple-wrap as every other wire (anthropic/responses/openai) and
-        // as the folded re-request view (below): the notes are byte-stable
-        // constants, so the system anchor stays identical across normal turns
-        // and round-2 re-requests — skipping them here would fork the prefix
-        // at every fold and collapse the upstream cache hit.
-        let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) {
-            sysParts.push(buildStandingCompressPrompt({
-                prompts,
-                surface,
-                config,
-                visibilityMarkers,
-                mcpDialectNote: laneDecisions.mcpDialect,
-                blockOpsActive,
-                protocolKind: "function",
-            }));
-            acpStandingPushed = true;
-        } else if (!isTitleGen && renderStrategy !== "none") {
-            // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
-            const tagsOnly = buildTagsOnlyStandingPrompt(prompts, surface, "function");
-            if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
-        }
-        // #4305: standing generation-boundary note — rides the ACP standing block,
-        // byte-stable once detected; never on a view that carries no ACP surface.
-        if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
-        if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
-        if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt("function"));
+        const clientParts = googleClientSystem ? [googleClientSystem] : [];
+        const committed = compression.commit(willInjectNudge, hasPrompt =>
+            hasPrompt && detectGenerationBoundary(session, processedMessages, log));
+        const sysParts = [...clientParts, ...committed.parts];
         googleOutboundSystem = sysParts.join("\n\n");
-        // Untouched when nothing was added beyond the client's own text: the
-        // original `systemInstruction` object then rides through byte-identical
-        // instead of being re-serialized into a new shape.
-        const extraSystemParts = sysParts.slice(googleClientSystem ? 1 : 0);
-        systemInstruction = extraSystemParts.length > 0 ? { parts: sysParts.map((text) => ({ text })) } : parsed.systemInstruction;
+        // Preserve a verbatim client instruction unless we appended sections
+        // or the anchor replaced a newer system with the frozen client head.
+        systemInstruction = sysParts.length === clientParts.length && googleClientSystem === systemText
+            ? parsed.systemInstruction
+            : { parts: sysParts.map((text) => ({ text })) };
+        ({ tools: toolsOut, compressInjected, willInjectNudge } = committed);
         // #7398 all-lanes (ruling 7439-4/5): the single shared authority
         // seam (egress-lane-io), POST-kernel: the swapped core becomes the
         // outbound rebuild and the recorded bytes. Unreadable flow → hard
@@ -498,8 +499,7 @@ export async function prepareGoogle(
             if (st) {
                 // #8098: session-latch arming (KDD#25) — once latched, degraded
                 // turns stay gated (see the identical note in prepare-openai).
-                const armed = egressAuthorityArmed({ pluginMode, pinned: msgidPinned, sideRequest: isTitleGen })
-                    || (pluginMode && session.metadata["egressAuthority"] === true);
+                const armed = egressArmed;
                 // The reject check sits AFTER processTurn here (the openai
                 // lane has it pre-kernel, prepare-openai.ts:384): the decision
                 // does not depend on the turn content, but the record needs
@@ -514,9 +514,6 @@ export async function prepareGoogle(
                     rebuiltContents = coreToGoogle(served, { model });
                 }
             }
-        }
-        if (injectTools) {
-            toolsOut = injectGoogleTool(parsed.tools, [...(absorbActive ? [absorbTools.google] : []), ...(rulesActive ? [RULE_TOOL_GOOGLE] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).google] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []), ...(blockOpsActive ? blockOps.google : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
         }
         if (sysNotes.length > 0) {
             rebuiltContents = appendGoogleNudge(rebuiltContents, sysNotes.join("\n\n---\n\n"), model);
@@ -569,11 +566,16 @@ export async function prepareGoogle(
         if (err instanceof EgressAuthorityRejectError) throw err;
         if (err instanceof EgressInvariantFaultError) throw err;
         egressTurnRecorded = false;
-        log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
-        if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
-        processedMessages = [];
-        judgeBaseline = undefined;
-        renderTailStart = undefined;
+        // The caller may supply only a delta. A failed transform cannot
+        // serve those bytes as a complete conversation or acknowledge it.
+        if (requiresAuthorityTransform(session, pluginMode, egressArmed, envRaw)) throw err;
+        log("warn", `[${sessionId}] kernel transform failed, forwarding ${historyRebuilt ? "rebuilt" : "original"} history: ${String(err)}`);
+        if (!historyRebuilt) {
+            if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
+            processedMessages = [];
+            judgeBaseline = undefined;
+            renderTailStart = undefined;
+        }
     }
 
     const rebuilt: GoogleRequestBody = { ...parsed, contents: rebuiltContents, tools: toolsOut, systemInstruction };
@@ -626,7 +628,7 @@ export async function prepareGoogle(
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, renderTailStart, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
+    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, renderTailStart, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

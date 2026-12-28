@@ -62,6 +62,9 @@ export interface LegacySessionLike {
     blockContents: Map<string, { one: BlockView | null; full: BlockView }>;
     lastMessages?: CoreMessage[];
     lastMessagesFolded?: boolean;
+    /** Resident reads only. Never persisted or used as a raw transcript. */
+    lastMessagesMediaSpilled?: boolean;
+    residentTranscript?: string;
     pluginSnapshot?: CoreMessage[];
     /** #3301: external-converter import payload — original message
      *  decompositions interned BEFORE the snapshot/tail so their rows get the
@@ -924,8 +927,14 @@ export class LegacyViewBuilder {
         appendBlockContents(this.blockContents, rows);
     }
 
-    addMessages(rows: LegacyViewRows["messages"]): void {
-        for (const m of rows) this.messagesBySeq.set(m.seq, JSON.parse(m.content) as CoreMessage);
+    /** A plugin snapshot may alias a tail row and always owns exact bytes.
+     * A folded snapshot has no independent raw transcript to project from. */
+    get hasIndependentRawTail(): boolean {
+        return !this.tail.tailFolded && !!this.tail.tailSeqs?.length && this.tail.pluginSnapshotSeqs == null;
+    }
+
+    addMessages(rows: LegacyViewRows["messages"], decode?: (content: string) => CoreMessage): void {
+        for (const m of rows) this.messagesBySeq.set(m.seq, decode ? decode(m.content) : JSON.parse(m.content) as CoreMessage);
     }
 
     /** #6785 step 6: the ccr_entries ledger (CAS content) that backs a slim

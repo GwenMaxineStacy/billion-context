@@ -1,4 +1,5 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { writeAllSync } from "../write-all.js";
 import path from "node:path";
 import { decryptBytes, encryptBytes } from "../encrypt.js";
 import type { SqliteDatabase } from "./driver.js";
@@ -298,15 +299,17 @@ export class BlobCasStore {
         const dir = path.dirname(absPath);
         mkdirSync(dir, { recursive: true });
         const tmp = `${absPath}.tmp.${process.pid}.${Date.now()}`;
-        const fd = openSync(tmp, "w", 0o600);
+        const fd = openSync(tmp, "wx", 0o600);
         try {
-            let off = 0;
-            while (off < bytes.length) {
-                off += writeSync(fd, bytes, off, bytes.length - off);
+            try {
+                writeAllSync(fd, bytes);
+                fsyncSync(fd);
+            } finally {
+                closeSync(fd);
             }
-            fsyncSync(fd);
-        } finally {
-            closeSync(fd);
+        } catch (err) {
+            try { rmSync(tmp, { force: true }); } catch { /* preserve original error */ }
+            throw err;
         }
         try {
             renameSync(tmp, absPath);

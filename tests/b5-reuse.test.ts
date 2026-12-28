@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { stampNewLog } from "../src/log-retention.js";
+import { publishExclusiveSync } from "../src/write-all.js";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { entryScriptFingerprint, type ProxyInstanceFile } from "../src/instance.js";
-import { ensureProxyRunning, findLiveAttachableInstance, type LauncherDeps } from "../src/launcher.js";
+import { claimStartingMarker, clearStartingMarker, inspectStartingMarker, reclaimStartingMarker, entryScriptFingerprint, readStartingMarker, startingMarkerPath, type ProxyInstanceFile } from "../src/instance.js";
+import { acquireSpawnLease } from "../src/supervisor/proxy-lease.js";
+import { ensureProxyRunning, findLiveAttachableInstance, prepareCodexHome, releaseOverlayLease, type LauncherDeps } from "../src/launcher.js";
 import { parseLauncherModelMaxOutputs, parseLauncherModelWindows } from "../src/server/context-window.js";
 
 const scriptPath = fileURLToPath(import.meta.url);
@@ -25,35 +30,26 @@ const outputs = { "qwen3.8-27b": 8192 };
 
 function fixture(t: TestContext) {
     const original = process.env;
+    const scratch = fs.mkdtempSync(path.join(tmpdir(), "bili-reuse-"));
     process.env = {
         ...original, BILI_MITM: "0", ACP_PASSTHROUGH: "0",
+        XDG_STATE_HOME: scratch, XDG_CONFIG_HOME: scratch, XDG_DATA_HOME: scratch,
+        TMP: scratch, TEMP: scratch, TMPDIR: scratch,
         BILI_LAUNCHER_MODEL_WINDOWS: JSON.stringify(windows),
         BILI_LAUNCHER_MODEL_MAX_OUTPUTS: JSON.stringify(outputs),
     };
-    t.after(() => { process.env = original; });
+    t.after(() => { process.env = original; fs.rmSync(scratch, { recursive: true, force: true }); });
     let registry: ProxyInstanceFile[] = [];
     let spawned: NodeJS.ProcessEnv | undefined;
     let time = 0;
     const watched: string[] = [];
     const diag: string[] = [];
-    // Keep the registry, starting marker and child stdio entirely in memory.
-    t.mock.method(fs, "readFileSync", (file: fs.PathLike) => {
-        if (String(file).endsWith("instances.json")) return JSON.stringify({ instances: registry });
-        throw new Error("absent");
-    });
-    t.mock.method(fs, "readdirSync", () => []);
-    t.mock.method(fs, "statSync", () => { throw new Error("absent"); });
-    t.mock.method(fs, "mkdirSync", () => undefined);
-    t.mock.method(fs, "openSync", () => 10001);
-    t.mock.method(fs, "fstatSync", () => ({ size: 0 }));
-    t.mock.method(fs, "writeSync", () => 0);
-    t.mock.method(fs, "fsyncSync", () => undefined);
-    t.mock.method(fs, "closeSync", () => undefined);
+    // Real isolated files for cross-launch ownership, simulated registry and child.
     const deps: LauncherDeps = {
         scriptPath, nodeRuntime: process.execPath,
         resolveAttachExternal: () => false, resolveAttachPolicy: () => "own-lane",
         resolveAttachUrl: () => undefined, attachLanePriority: () => [],
-        readInstanceFile: () => undefined, listRegistryInstances: () => [],
+        readInstanceFile: () => undefined, listRegistryInstances: () => registry,
         listAdoptCandidates: () => [twin],
         fetchImpl: async () => ({ ok: false }), fetchDetailImpl: async () => ({ ok: true }),
         fetchHealthInfo: async () => healthy, isConnectable: async () => true,
@@ -112,12 +108,193 @@ for (const maps of cases) {
     });
 }
 
+test("a failed identity write releases its slot and leaves no truncated UUID or log", t => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "bili-id-test-"));
+    const home = path.join(dir, "code");
+    fs.mkdirSync(home);
+    t.after(() => { releaseOverlayLease(); fs.rmSync(dir, { recursive: true, force: true }); });
+    const real = fs.writeSync;
+    const stub = t.mock.method(fs, "writeSync", (fd: number, bytes: Buffer, offset: number) => {
+        if (Buffer.isBuffer(bytes)) {
+            if (offset === 0) return real(fd, bytes, offset, 3);
+            throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+        }
+        throw new Error("unexpected write");
+    });
+    const prepare = () => prepareCodexHome({ codexHome: home, sharedSqlite: true, origin: twin.origin, caPath: "ca", manageRouting: false });
+    assert.throws(prepare, /no space/);
+    assert.equal(fs.existsSync(home + "-bili-s1/.bili-launch.lock"), false);
+    assert.deepEqual(fs.readdirSync(home), []);
+    const log = path.join(dir, "start.log");
+    stampNewLog(log, "initial log line");
+    assert.equal(fs.existsSync(log), false);
+    stub.mock.restore();
+    assert.equal(prepare(), home + "-bili-s1");
+    assert.match(fs.readFileSync(path.join(home, "installation_id"), "utf8"), /^[0-9a-f-]{36}$/);
+});
+
+test("exclusive publication never replaces a racing creator, including without hard links", t => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "bili-publish-"));
+    t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+    const link = fs.linkSync;
+    t.mock.method(fs, "copyFileSync", () => assert.fail("copy exposes an unfinished publication"));
+    for (const fallback of [false, true]) {
+        for (const rival of [true, false]) {
+            const name = path.join(dir, "owner-" + fallback + "-" + rival);
+            const stub = t.mock.method(fs, "linkSync", (a: string, b: string) => {
+                assert.equal(fs.readFileSync(a, "utf8"), "one");
+                assert.equal(fs.existsSync(b), false);
+                if (rival) fs.writeFileSync(b, "two", { flag: "wx" });
+                if (fallback) throw Object.assign(new Error("unavailable"), { code: "ENOTSUP" });
+                return link(a, b);
+            });
+            assert.equal(publishExclusiveSync(name, "one", 0o600), !rival);
+            assert.equal(stub.mock.callCount(), 1);
+            stub.mock.restore();
+            assert.equal(fs.readFileSync(name, "utf8"), rival ? "two" : "one");
+        }
+    }
+    assert.equal(fs.readdirSync(dir).length, 4);
+});
+
+test("live host retries a failed lease unlink and a failed mutation guard unlink", t => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "bili-release-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const lease = acquireSpawnLease(dir, "pi");
+    assert.ok(lease);
+    const unlink = fs.unlinkSync;
+    let leaseFailures = 1;
+    let guardFailures = 3;
+    t.mock.method(fs, "unlinkSync", (file: string) => {
+        if (file === lease.lockPath && leaseFailures > 0) leaseFailures--;
+        else if (file.includes(".claim-") && guardFailures > 0) guardFailures--;
+        else return unlink(file);
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    });
+    lease.release();
+    assert.equal(leaseFailures + guardFailures, 0);
+    const next = acquireSpawnLease(dir, "pi");
+    assert.ok(next);
+    lease.release();
+    assert.ok(next.isCurrent());
+    next.release();
+    assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("contended release authorizes only the exact lease and starting marker", t => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "bili-contended-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const lease = acquireSpawnLease(dir, "pi");
+    assert.ok(lease);
+    const marker = path.join(dir, "proxy-starting");
+    assert.ok(claimStartingMarker({ token: "mine", pid: process.pid, host: "localhost", port: 1, startedAt: 1 }, marker));
+    const guards = [marker, lease.lockPath].map(file =>
+        path.join(dir, "." + path.basename(file) + ".claim-" + process.pid + "-00000000-0000-0000-0000-000000000000"));
+    for (const guard of guards) fs.writeFileSync(guard, "");
+    clearStartingMarker("mine", marker);
+    lease.release();
+    assert.ok(fs.existsSync(marker) && fs.existsSync(lease.lockPath));
+    assert.equal(acquireSpawnLease(dir, "pi"), null);
+    for (const guard of guards) fs.unlinkSync(guard);
+    const state = inspectStartingMarker(0, marker);
+    assert.ok(state.kind === "stale");
+    assert.ok(reclaimStartingMarker(state.raw, 0, marker));
+    const original = fs.readFileSync(lease.lockPath, "utf8");
+    fs.writeFileSync(lease.lockPath, JSON.stringify({ ...JSON.parse(original), token: "successor" }));
+    assert.equal(acquireSpawnLease(dir, "pi"), null);
+    fs.writeFileSync(lease.lockPath, original);
+    const next = acquireSpawnLease(dir, "pi");
+    assert.ok(next);
+    next.release();
+    assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("a linkless publisher exposes only complete bytes and excludes a racing publisher", t => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "bili-rename-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "spawn-lease-pi.lock");
+    const rename = fs.renameSync;
+    const payload = JSON.stringify({ lane: "pi", pid: process.pid, token: "one" });
+    t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error("unsupported"), { code: "EPERM" }); });
+    const publication = t.mock.method(fs, "renameSync", (tmp: string, dest: string) => {
+        assert.equal(dest, file);
+        assert.equal(fs.existsSync(dest), false);
+        assert.equal(fs.readFileSync(tmp, "utf8"), payload);
+        assert.equal(acquireSpawnLease(dir, "pi"), null, "reentrant contender must not publish");
+        assert.equal(fs.existsSync(dest), false);
+        rename(tmp, dest);
+    });
+    assert.ok(publishExclusiveSync(file, payload, 0o600));
+    assert.equal(publication.mock.callCount(), 1);
+    assert.equal(fs.readFileSync(file, "utf8"), payload);
+    assert.deepEqual(fs.readdirSync(dir), [path.basename(file)]);
+});
+
 const explicit = { ...opts, modelWindows: windows, modelMaxOutputs: outputs };
 const peer = { ...twin, modelWindows: windows, modelMaxOutputs: outputs };
 const newer = { ...healthy, version: "9999.0.0" };
 const drift = { ...peer, codeFingerprint: "different" };
 const otherPort = { ...peer, port: 18791, origin: "http://127.0.0.1:18791" };
 const released = { ...peer, portReleasedAt: 0 };
+
+for (const retry of [false, true]) {
+    for (const kind of ["released", "busy", "manual", "unreachable", "mismatched", "not-ok", "attachable"] as const) {
+        test(`lease ${retry ? "retry" : "first claim"} rechecks ${kind} peer before spawn`, async t => {
+            const { deps, publish, childEnv, watched } = fixture(t);
+            let attempts = 0;
+            deps.acquireSpawnLease = (dir, lane) => {
+                assert.ok(readStartingMarker(), "owns the global slot before checking the lane");
+                if (++attempts === 1 && retry) return null;
+                const lease = acquireSpawnLease(dir, lane);
+                assert.ok(lease);
+                // A healthy, incompatible writer must not mask its draining neighbor.
+                const allowed = { ...drift, instanceId: "first", origin: "http://localhost:18790" };
+                const candidate = kind === "released" ? released : kind === "manual" ? { ...drift, lane: undefined }
+                    : kind === "busy" ? drift : peer;
+                publish([allowed, candidate]);
+                return lease;
+            };
+            deps.fetchHealthInfo = async origin => {
+                if (origin !== peer.origin) return { ...healthy, instanceId: "first" };
+                if (kind === "busy" || kind === "unreachable") return undefined;
+                if (kind === "mismatched") return { ...healthy, pid: peer.pid + 1 };
+                return { ...healthy, ok: kind !== "not-ok" };
+            };
+            deps.isConnectable = async origin => origin !== peer.origin || kind !== "unreachable";
+            const launch = ensureProxyRunning(explicit, deps);
+            if (kind === "attachable") {
+                assert.equal((await launch).attached, true);
+                assert.deepEqual(watched, [peer.origin]);
+            } else {
+                await assert.rejects(launch, kind === "manual" ? /no lane declared/ : kind === "busy" ? /wedged/ : /still draining/);
+                assert.deepEqual(watched, []);
+            }
+            assert.equal(attempts, retry ? 2 : 1);
+            assert.equal(childEnv(), undefined);
+            assert.equal(readStartingMarker(), undefined);
+            assert.ok(!fs.readdirSync(path.dirname(startingMarkerPath())).some(name => name.endsWith(".lock")));
+        });
+    }
+}
+
+test("a lease replaced during discovery prevents spawn and cleanup preserves the successor", async t => {
+    const { deps, childEnv } = fixture(t);
+    let file = "";
+    deps.acquireSpawnLease = (dir, lane) => {
+        const lease = acquireSpawnLease(dir, lane);
+        assert.ok(lease);
+        file = lease.lockPath;
+        return lease;
+    };
+    deps.listRegistryInstances = () => {
+        if (file) fs.writeFileSync(file, JSON.stringify({ token: "successor", pid: process.pid }));
+        return [];
+    };
+    await assert.rejects(ensureProxyRunning(explicit, deps), /lost spawn lease/);
+    assert.equal(childEnv(), undefined);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).token, "successor");
+    assert.equal(readStartingMarker(), undefined);
+});
 
 for (const [name, candidate, health, connected] of [
     ["released", released, undefined, true],

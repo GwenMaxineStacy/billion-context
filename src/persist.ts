@@ -47,9 +47,9 @@ import { SessionRepository } from "./storage/session-repository.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
-import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
+import { sha256Hex, TranscriptMediaError, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
-import { hasLargeMediaSidecars, stripLargeMediaSidecars } from "./image-note.js";
+import { hasLargeMediaSidecars, projectSplitImages, stripLargeMediaSidecars } from "./image-note.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
 import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
 
@@ -1878,7 +1878,7 @@ export class SessionStore {
         return this.v2Repo ?? null;
     }
 
-    loadSync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Session | null {
+    loadSync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }, target: "complete" | "resident" = "complete"): Session | null {
         if (!this.enabled) return null;
         // #4788 D2: retire any durable-revision stamp belonging to a PREVIOUS
         // object generation of this id — a fresh cold load re-proves its own
@@ -1953,7 +1953,7 @@ export class SessionStore {
                     return drifted;
                 }
             }
-            const unified = this.loadUnified(id);
+            const unified = this.loadUnified(id, target);
             if (unified) {
                 // #7474/#7577: an egress-on session's `sessions` stats columns
                 // are deliberately frozen (the op log is the authority), so
@@ -2049,8 +2049,8 @@ export class SessionStore {
      *  synchronous per save while DB writes ride the coalesced record queue,
      *  so an existing envelope is never older than the DB in single-writer
      *  deployments. Null when neither copy exists. */
-    async loadAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Promise<Session | null> {
-        const sync = this.loadSync(id, meta);
+    async loadAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }, target: "complete" | "resident" = "complete"): Promise<Session | null> {
+        const sync = this.loadSync(id, meta, target);
         if (sync) return sync;
         const shadow = this.shadow;
         if (!shadow || !shadow.readsUnified || !shadow.isAsyncBackend) return null;
@@ -2067,6 +2067,12 @@ export class SessionStore {
     private afterLoad(id: string, view: LegacySessionLike): Session {
         const record = viewToRecord(view);
         const session = buildSession(record);
+        session.residentTranscript = view.residentTranscript;
+        session.transcriptBase = this.shadow?.transcriptBase(view);
+        if (view.lastMessagesMediaSpilled && session.lastMessages) {
+            session.lastMessagesMediaSpilled = true;
+            this.ingestedRawTailRef.add(session.lastMessages);
+        }
         // #4788 D2: a cold load IS a disk proof of this live revision.
         this.noteDurable(id, session.revisionEpoch);
         if (hasNegativePersistedTokens(record)) {
@@ -2205,8 +2211,9 @@ export class SessionStore {
     }
 
     /** Unified-first view load (full mode). Null on miss. */
-    private loadUnified(id: string): LegacySessionLike | null {
-        return this.shadow ? this.shadow.viewFor(id) : null;
+    private loadUnified(id: string, target: "complete" | "resident" = "complete"): LegacySessionLike | null {
+        const project = target === "resident" && this.writerOffActive() ? projectStoredMedia : undefined;
+        return this.shadow?.viewFor(id, project) ?? null;
     }
 
     /** Restore only the dropped fields, with the same source preference as loadSync.
@@ -3025,7 +3032,7 @@ export class SessionStore {
                 this.forkBaseCut.add(session.id);
                 return;
             }
-            const record = this.buildRecordForSave(session);
+            const record = await this.buildCheckpointRecord(session, this.shadow);
             const activeBlockIds = session.state.blocks
                 .filter((b) => (b as { active?: boolean }).active !== false)
                 .map((b) => b.blockId)
@@ -3047,6 +3054,22 @@ export class SessionStore {
         }
     }
 
+    private async buildCheckpointRecord(session: Session, shadow: UnifiedShadow): Promise<PersistedSession> {
+        const record = this.buildRecordForSave(session);
+        // An export owns a full transcript. Never use the persistence budget
+        // to choose its messages, even if the live turn contains no media.
+        if (session.residentTranscript) {
+            const view = await shadow.checkpointView(session.id, session.residentTranscript);
+            if (!view?.lastMessages || view.lastMessagesFolded) throw new Error("[storage] missing checkpoint transcript");
+            record.messages = view.lastMessages;
+            record.messagesFolded = false;
+        } else if (session.lastMessages && !session.lastMessagesFolded && !session.lastMessagesMediaSpilled) {
+            record.messages = session.lastMessages;
+            record.messagesFolded = false;
+        }
+        return record;
+    }
+
     async createReplica(sessionId: string, opts: { label?: string; pinned?: boolean; kind?: "auto" | "manual" | "replica" | "fork_base"; resident?: Session } = {}): Promise<CheckpointRow> {
         const shadow = this.liveShadow();
         // #7439 P2: egress-on sessions have a frozen messages projection —
@@ -3055,9 +3078,10 @@ export class SessionStore {
         // (same pattern as maybeCutForkBaseAsync).
         let record: PersistedSession;
         if (opts.resident) {
-            record = this.buildRecordForSave(opts.resident);
+            if (opts.resident.id !== sessionId) throw new Error("[storage] checkpoint session mismatch");
+            record = await this.buildCheckpointRecord(opts.resident, shadow);
         } else {
-            const view = await shadow.viewForAsync(sessionId);
+            const view = await shadow.checkpointView(sessionId);
             if (!view) throw new Error(`[storage] session ${sessionId} is not in the unified index (unknown, or never persisted under this mode)`);
             record = viewToRecord(view);
         }
@@ -3440,19 +3464,25 @@ export class SessionStore {
         const shadow = this.shadow;
         if (!shadow || this.egressProjectionFrozen(session)) return false;
         const payload = disk ? undefined : session.decompositionLog;
-        const tail = disk || session.lastMessagesFolded || session.lastMessagesMediaSpilled ? undefined : session.lastMessages;
+        const tail = disk || session.lastMessagesFolded || session.lastMessagesMediaSpilled || session.residentTranscript ? undefined : session.lastMessages;
         const liveCcr = disk ? undefined : this.shadowLiveCcr(session);
         const landed = shadow.record(
             payload === undefined ? record : { ...record, decompositionLog: payload },
             tail?.length ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded } : undefined,
             liveCcr,
             disk ? undefined : {
+                residentTranscript: session.residentTranscript,
+                transcriptBase: session.transcriptBase,
+                indexOnly: this.writerOffActive(),
                 preserveStoredRawTail: this.shadowPreserveStoredRawTail(session),
                 preserveExistingCcr: liveCcr === undefined && this.shadowPreserveExistingCcr(session),
             },
         );
         if (landed) {
-            if (tail?.length && shadow.hasMessageProjection) this.ingestedRawTailRef.add(tail);
+            if (tail?.length && shadow.hasMessageProjection) {
+                this.ingestedRawTailRef.add(tail);
+                session.transcriptBase = shadow.committedTranscript(tail);
+            }
             if (payload !== undefined) session.decompositionLog = undefined;
             return true;
         }
@@ -3583,8 +3613,13 @@ export class SessionStore {
         // the envelope tail is a bounded snapshot of THIS session's live tail
         // (or was skipped by a full-mode writer), so the in-memory copy is
         // never older than what the disk copy carries.
-        session.lastMessages = fresh.lastMessages ?? session.lastMessages;
-        session.lastMessagesFolded = fresh.lastMessages !== undefined ? fresh.lastMessagesFolded : session.lastMessagesFolded;
+        if (fresh.lastMessages !== undefined) {
+            session.lastMessages = fresh.lastMessages;
+            session.lastMessagesFolded = fresh.lastMessagesFolded;
+            session.lastMessagesMediaSpilled = fresh.lastMessagesMediaSpilled;
+            session.residentTranscript = fresh.residentTranscript;
+            session.transcriptBase = fresh.transcriptBase;
+        }
         session.pluginSnapshot = fresh.pluginSnapshot;
         session.decompositionLog = fresh.decompositionLog ?? session.decompositionLog;
         session.lastSeen = fresh.lastSeen;
@@ -3679,7 +3714,7 @@ export class SessionStore {
     /** Local saves with no raw tail in hand (resident tail folded, media-spilled,
      *  or absent) must not overwrite the unfolded raw tail already stored in the index. */
     private shadowPreserveStoredRawTail(session: Session): boolean {
-        return session.lastMessagesFolded === true || session.lastMessagesMediaSpilled === true || session.lastMessages === undefined || session.lastMessages.length === 0;
+        return !!session.residentTranscript || session.lastMessagesFolded === true || session.lastMessagesMediaSpilled === true || session.lastMessages === undefined || session.lastMessages.length === 0;
     }
 
     committedTranscript(input: readonly CoreMessage[]): string | undefined {
@@ -3724,6 +3759,8 @@ export class SessionStore {
                 { preserveExistingCcr: this.shadowPreserveExistingCcr(session), expectedTranscript },
             );
             if (ok) {
+                session.residentTranscript = this.shadow.committedTranscript(deltaMessages);
+                session.transcriptBase = session.residentTranscript;
                 this.noteOwnCommit(session.id, record);
                 this.armDurabilitySkip(session, record);
             }
@@ -3773,7 +3810,7 @@ export class SessionStore {
                 this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
                 return;
             }
-            const tail = session.lastMessagesFolded !== true && session.lastMessagesMediaSpilled !== true ? session.lastMessages : undefined;
+            const tail = !this.shadowPreserveStoredRawTail(session) ? session.lastMessages : undefined;
             if (!this.recordProjection(session, record, false)) return;
             if (tail && tail.length > 0) {
                 // Pure-SQLite mode: raw messages + CAS media blobs are durable
@@ -3786,10 +3823,13 @@ export class SessionStore {
                     this.writerOffActive() &&
                     this.shadow.readsUnified &&
                     this.shadow.hasMessageProjection &&
+                    !record.pluginSnapshot &&
+                    this.shadow.committedTranscript(tail) &&
                     !this.shadow.stats.disabled &&
                     hasLargeMediaSidecars(tail)
                 ) {
                     const stripped = stripResidentMediaSidecars(tail);
+                    session.residentTranscript = this.shadow.committedTranscript(tail);
                     session.lastMessages = stripped;
                     session.lastMessagesMediaSpilled = true;
                     this.ingestedRawTailRef.add(stripped);
@@ -4415,8 +4455,12 @@ export class SessionStore {
     private foldResidentTail(session: Session): void {
         if (session.inFlight > 0) return;
         if (this.egressProjectionFrozen(session)) return;
+        // Retained plugin snapshots and the raw tail share the sequence
+        // namespace. Saving one requires remapping both from their originals.
+        if (session.pluginSnapshot && (session.metadata.publicForkReceipt !== undefined || session.metadata.publicSnapshotRetained === true)) return;
         const raw = session.lastMessages;
         if (!raw || raw.length === 0) return;
+        session.residentTranscript ??= this.shadow?.committedTranscript(raw);
         const folded = boundedFoldedSnapshot(session);
         session.lastMessages = folded ? stripResidentMediaSidecars(folded) : folded;
         session.lastMessagesFolded = true;
@@ -5508,6 +5552,22 @@ function boundedFoldedSnapshot(session: Session): CoreMessage[] | undefined {
         if (start > 0) view = view.slice(start);
     }
     return view;
+}
+
+function projectStoredMedia(stored: CoreMessage, read: Parameters<typeof projectSplitImages>[1], hydrate: () => CoreMessage): CoreMessage {
+    const projected = projectSplitImages(stored, read);
+    if (projected) return projected;
+    try {
+        return stripLargeMediaSidecars([hydrate()])[0]!;
+    } catch (err) {
+        // A truncated CAS value can look like a legitimate small image.
+        // Keep a dependent view without pixels. Export must recheck the source.
+        if (err instanceof TranscriptMediaError) {
+            const unavailable = projectSplitImages(stored, read, true);
+            if (unavailable) return unavailable;
+        }
+        throw err;
+    }
 }
 
 function stripResidentMediaSidecars(messages: CoreMessage[]): CoreMessage[] {

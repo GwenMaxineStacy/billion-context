@@ -302,7 +302,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/__bili/health":
             RECORDED["health"].append(1)
             mode = os.environ.get("BC_HEALTH_WATCHDOG", "armed")
-            if mode == "absent":
+            if SCENARIO == "spawn-clobber" and mod._state.get("child"):
+                self._send({"ok": True, "pid": mod._state["child"].pid, "instanceId": "drv-spawn"})
+            elif mode == "absent":
                 self._send({"ok": True})
             else:
                 self._send({"ok": True, "watchdog": {"armed": mode == "armed", "watchers": []}})
@@ -1091,6 +1093,109 @@ elif SCENARIO == "origin-death":
     out["death_tools"] = sorted(ctx.tools.keys())
     out["death_register_calls"] = sum(ctx.reg_counts.values())
     out["death_warnings"] = [w for w in WARNINGS if "is gone" in w]
+elif SCENARIO == "release-recovery":
+    from unittest.mock import patch
+    path = mod._lease_path()
+    assert mod._claim_spawn_lease("first")
+    unlink = mod.Path.unlink
+    failures = {path.name: 1, "guard": 3}
+    def flaky(file, *args, **kwargs):
+        key = "guard" if ".claim-" in file.name else file.name
+        if failures.get(key, 0):
+            failures[key] -= 1
+            raise PermissionError("busy")
+        return unlink(file, *args, **kwargs)
+    with patch.object(mod.Path, "unlink", flaky):
+        mod._release_claim(path, "first")
+    assert not any(failures.values())
+    assert mod._claim_spawn_lease("second")
+    assert mod.claim_starting_marker("second", 4321, "hermes")
+    for target in (path, mod._marker_path()):
+        with mod._mutation_claim(target):
+            mod._release_claim(target, "second")
+            assert target.exists()
+    assert mod.remove_stale_marker()
+    assert mod._claim_spawn_lease("third")
+    mod._release_claim(path, "second")
+    assert not mod._claim_spawn_lease("fourth")
+    out["lease_left"] = json.loads(path.read_bytes())["token"]
+    mod._release_claim(path, "third")
+elif SCENARIO == "spawn-reused-pid":
+    install_sidecar(False)
+    mod.pick_port = lambda: 4321
+    mod.resolve_attach_external = lambda: False
+    class Child:
+        pid = 4242
+        def poll(self):
+            return None
+        def terminate(self):
+            pass
+    def spawn(*args):
+        # Only an old registration exists. Another healthy proxy owns its address.
+        write_registry("old", dict(inst_rec(False, token=None, instance_id="old"), pid=Child.pid))
+        return Child()
+    mod._spawn_child = spawn
+    def responder(url, timeout):
+        if url.endswith("/health"):
+            RECORDED["health"].append(1)
+            return {"ok": True, "pid": 7777, "instanceId": "old"}
+        return {"version": "healthy"}
+    mod.http_get_json = responder
+    class SpawnClock:
+        now = 0.0
+        def monotonic(self):
+            return self.now
+        def time(self):
+            return 10000.0
+        def sleep(self, seconds):
+            self.now += seconds
+    mod.time = SpawnClock()
+    out["found"] = mod.ensure_origin(mod.load_sidecar(), deadline=1.0)
+    out["spawn_mode"] = mod._state.get("mode")
+elif SCENARIO.startswith("lease-"):
+    install_sidecar(False)
+    sidecar = mod.load_sidecar()
+    mod.pick_port = lambda: 4321
+    mod.resolve_attach_external = lambda: False
+    mod.register_watcher = lambda origin: RECORDED["watcher"].append(origin)
+    mod._spawn_child = lambda *args: out.update(spawn_attempted=True)
+    class Clock:
+        now = 0.0
+        def time(self):
+            return 10000.0
+        def monotonic(self):
+            return self.now
+        def sleep(self, seconds):
+            self.now += seconds
+    mod.time = Clock()
+    assert mod.claim_starting_marker("peer", 4321, "hermes" if SCENARIO == "lease-old-marker" else "dsh")
+    mod._marker_path().write_text(json.dumps(dict(mod._read_marker(), startedAt=1)))
+    if SCENARIO == "lease-old-owner":
+        mod._lease_path().write_text(json.dumps({"token": "peer", "pid": os.getpid(), "acquiredAt": 1}))
+    claim = mod._claim_spawn_lease
+    out["claims"] = 0
+    def acquire(token):
+        out["claims"] += 1
+        if SCENARIO == "lease-retry" and out["claims"] == 1:
+            return False
+        if not claim(token):
+            return False
+        write_origin(inst_rec(False))
+        if SCENARIO == "lease-drain":
+            write_registry("drv-1", dict(inst_rec(False), portReleasedAt=0))
+        return True
+    mod._claim_spawn_lease = acquire
+    out["probes"] = []
+    def probe(url, timeout):
+        out["probes"].append(timeout)
+        if SCENARIO == "lease-deadline":
+            mod.time.now = 1.0
+        return {"ok": True, "watchdog": {"armed": True}, "version": "test"}
+    mod.http_get_json = probe
+    out["found"] = mod.ensure_origin(sidecar, deadline=1.0)
+    out["peer_kept"] = (mod._read_marker() or {}).get("token") == "peer"
+    out["lease_left"] = (json.loads(mod._lease_path().read_bytes()).get("token")
+                         if mod._lease_path().exists() else None)
 elif SCENARIO == "marker-foreign":
     # #1225/#4644: our own claims declare the lane; a live FOREIGN-lane starter neither blocks us
     # nor gets its marker removed (we spawn our own proxy beside it).
@@ -1128,7 +1233,7 @@ elif SCENARIO == "marker-foreign":
         out["spawn_proof"] = None
     m = mod._read_marker()
     out["foreign_marker_kept"] = bool(m and m.get("token") == "foreign-token" and m.get("lane") == "dsh")
-elif SCENARIO == "marker-same-lane":
+elif SCENARIO in ("marker-same-lane", "marker-finishing", "marker-pending", "marker-expired"):
     # #1225/#4644: a SAME-lane starter is honored — we wait for its instance instead of
     # double-spawning, and its marker stays untouched. The instance appears mid-wait
     # (discovery runs once up front, so pre-writing it would bypass the marker path).
@@ -1141,19 +1246,38 @@ elif SCENARIO == "marker-same-lane":
         json.dump({"proxyScript": script, "nodePath": os.environ["BC_NODE"]}, f)
     sd = os.path.join(os.environ["XDG_STATE_HOME"], "billion-context")
     os.makedirs(sd, exist_ok=True)
-    with open(os.path.join(sd, "proxy-starting"), "w") as f:
-        json.dump({"token": "starter-token", "pid": os.getpid(), "host": "127.0.0.1", "port": 4321,
-                   "startedAt": int(__import__("time").time() * 1000), "lane": "hermes"}, f)
+    marker_path = os.path.join(sd, "proxy-starting")
+    def finish_marker():
+        with open(marker_path, "w") as f:
+            json.dump({"token": "starter-token", "pid": os.getpid(), "host": "127.0.0.1", "port": 4321,
+                       "startedAt": int(__import__("time").time() * 1000), "lane": "hermes"}, f)
+    if SCENARIO == "marker-same-lane":
+        finish_marker()
+    else:
+        with open(marker_path, "w") as f:
+            f.write('{"token":')
+        if SCENARIO == "marker-expired":
+            os.utime(marker_path, (1, 1))
     def publish_later():
         __import__("time").sleep(0.6)
+        if SCENARIO == "marker-finishing":
+            finish_marker()
         rec = {"origin": ORIGIN, "pid": os.getpid(), "instanceId": "drv-starter",
                "codeFingerprint": hashlib.sha256(proof_bytes).hexdigest(), "host": "127.0.0.1",
                "passthrough": False, "mitmDomains": [], "modelWindows": {}, "startedAt": 1,
                "lane": "hermes", "launchToken": "tok"}
         with open(os.path.join(sd, "proxy-origin"), "w") as f:
             json.dump(rec, f)
-    threading.Thread(target=publish_later, daemon=True).start()
-    mod.BOOTSTRAP_BUDGET_S = 8.0
+    if SCENARIO in ("marker-same-lane", "marker-finishing"):
+        threading.Thread(target=publish_later, daemon=True).start()
+    mod.BOOTSTRAP_RETRY_BACKOFF_S = ()
+    mod.BOOTSTRAP_BUDGET_S = 0.9 if SCENARIO in ("marker-pending", "marker-expired") else 8.0
+    if SCENARIO != "marker-same-lane":
+        # Probe the spawn decision itself, even if the fixture child exits
+        # before publishing anything. No actual child is needed in these cases.
+        def record_spawn(*args):
+            out["spawn_attempted"] = True
+        mod._spawn_child = record_spawn
     mod.register(ctx)
     ready = mod._state.get("ready_event")
     if ready is not None:
@@ -1162,6 +1286,7 @@ elif SCENARIO == "marker-same-lane":
     out["env_same_lane"] = os.environ.get("HTTPS_PROXY")
     m = mod._read_marker()
     out["starter_marker_kept"] = bool(m and m.get("token") == "starter-token")
+    out["partial_kept"] = os.path.exists(marker_path) and open(marker_path).read() == '{"token":'
     out["same_lane_spawned"] = os.path.exists(os.path.join(sd, "spawn-proof.json"))
 elif SCENARIO == "spawn-clobber":
     # #4656: the global proxy-origin file is last-writer-wins machine-wide. A concurrent
@@ -1272,6 +1397,13 @@ print(json.dumps(out))
 `;
 
 interface DriverOut {
+    claims?: number;
+    probes?: number[];
+    found?: string | null;
+    peer_kept?: boolean;
+    lease_left?: string | null;
+    spawn_attempted?: boolean;
+    partial_kept?: boolean;
     scenario: string;
     origin: string;
     pid: number;
@@ -1764,12 +1896,25 @@ describe("python plugin runtime (subprocess)", () => {
         assert.equal(out!.env_https_proxy, null, "dummy sidecar never serves — inert");
     });
 
-    // #4656: the shared proxy-origin pointer is last-writer-wins machine-wide. When a concurrent
-    // bring-up clobbers it AFTER our child registers, a loop that only trusts that pointer's
-    // launchToken starves for the whole budget and SIGKILLs our healthy child -> the host goes
-    // inert (model traffic direct). The fix finds OUR child by pid in the per-instance registry
-    // (no launcher token there, cannot be clobbered) and adopts its origin. Positive regression:
-    // on the pre-fix code this scenario times out and stays inert (tools_registered empty).
+    test("live Hermes host recovers failed and contended releases without deleting its successor", t => {
+        if (!PY) return t.skip("requires Python");
+        const { out, err } = runDriver("release-recovery");
+        assert.ok(out, err);
+        assert.equal(out.lease_left, "third");
+        assert.equal(out.marker_left, false);
+    });
+
+    test("spawn rejects a healthy foreign responder at a recycled child PID's stale origin", t => {
+        if (!PY) return t.skip("requires Python");
+        const { out, err } = runDriver("spawn-reused-pid");
+        assert.ok(out, err);
+        assert.ok((out.health_probes ?? 0) > 0);
+        assert.equal(out.found, null);
+        assert.notEqual(out.spawn_mode, "spawn");
+        assert.equal(out.marker_left, false);
+    });
+
+    // #4656: a clobbered shared pointer still permits adoption via a verified registry candidate.
     test("spawn: survives a concurrent clobber of the shared proxy-origin; adopts own child via registry (#4656)", () => {
         if (!PY) {
             console.warn("skip: no python3/python interpreter on this machine (hermes requires Python 3.11+)");
@@ -1987,6 +2132,38 @@ describe("python plugin runtime (subprocess)", () => {
         assert.equal(out!.foreign_marker_kept, true, "the foreign starter's marker stays intact");
         assert.equal(out!.state_after_foreign, "failed");
     });
+
+    test("starting marker: respect a partial publication until it finishes or expires", t => {
+        if (!PY) return t.skip("requires Python");
+        for (const scenario of ["marker-finishing", "marker-pending", "marker-expired"]) {
+            const { out, err } = runDriver(scenario);
+            assert.ok(out, err);
+            assert.equal(Boolean(out.spawn_attempted), scenario === "marker-expired", scenario);
+            assert.equal(out.partial_kept, scenario === "marker-pending", scenario);
+            if (scenario === "marker-finishing") {
+                assert.equal(out.mode_same_lane, "attach");
+                assert.equal(out.starter_marker_kept, true);
+            }
+        }
+    });
+
+    for (const scenario of ["foreign", "retry", "drain", "deadline", "old-marker", "old-owner"]) {
+        test("Hermes startup lease rechecks ownership and discovery: " + scenario, t => {
+            if (!PY) return t.skip("requires Python");
+            const { out, err } = runDriver("lease-" + scenario);
+            assert.ok(out, err);
+            const attach = scenario === "foreign" || scenario === "retry";
+            assert.equal(out.found, attach ? out.origin : null);
+            assert.equal(out.watcher_calls.length, attach ? 1 : 0);
+            assert.equal(Boolean(out.spawn_attempted), false);
+            assert.equal(out.peer_kept, true);
+            assert.equal(out.lease_left, scenario === "old-owner" ? "peer" : null);
+            if (scenario === "retry") assert.equal(out.claims, 2);
+            if (scenario === "old-marker") assert.equal(out.claims, 0);
+            assert.equal(out.probes?.length, attach ? 2 : scenario === "deadline" ? 1 : 0);
+            assert.ok(out.probes?.every(ms => ms > 0 && ms <= 1));
+        });
+    }
 
     test("starting marker: a same-lane starter is honored — wait + attach, no double-spawn, marker untouched", () => {
         if (!PY) return;

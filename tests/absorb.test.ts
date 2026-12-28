@@ -15,6 +15,7 @@ import {
 } from "acp-kernel";
 import {
     applyAbsorbView,
+    absorbJudgeBaseline,
     absorbEnabled,
     absorbToolName,
     effectiveAbsorbConfig,
@@ -174,6 +175,27 @@ test("applyAbsorbView: hides recorded pairs even after the feature is disabled",
     const hidden = applyAbsorbView(turn.messages, session.state, defaultConfig(200000), 100_000);
     assert.deepEqual(hidden.map((m) => m.id), ["u1"], "both halves of the absorbed pair are hidden");
     assert.ok(!hidden.some((m) => (m.text ?? "").includes("[ACP absorb]")));
+});
+
+test("the judge projects only complete hidden pairs and keeps the first live tail message", () => {
+    const { turn, config, refFor } = makeTurn();
+    const session = makeSession();
+    session.state = turn.state;
+    const messages = freshMsgs();
+    executeAbsorb({ ref: refFor("t-res"), summary: "build passed" }, "ac", config.absorb!, { messages, config, session, log() {} });
+    const disabled = { ...config, absorb: { ...config.absorb!, enabled: false } };
+    const tail: CoreMessage = { id: "tail", role: "user", contentType: "text", text: "newest" };
+    const entry = [...messages, tail];
+    const visible = applyAbsorbView(entry, session.state, disabled, 0);
+    assert.deepEqual(visible, [entry[0], tail]);
+    for (const baseline of [undefined, entry]) {
+        const result = absorbJudgeBaseline(baseline, entry, [entry[0]!], session.state, disabled, 3);
+        assert.deepEqual(result.judgeBaseline, visible, "unrelated missing text stays in the baseline");
+        assert.equal(result.renderTailStart, 1);
+        const partial = absorbJudgeBaseline(baseline, entry, [entry[1]!], session.state, disabled, 3);
+        assert.equal(partial.judgeBaseline, baseline);
+        assert.equal(partial.renderTailStart, 3);
+    }
 });
 
 test("mergeCompress: absorb sub-fields merge deepest-wins like other nested fields", () => {

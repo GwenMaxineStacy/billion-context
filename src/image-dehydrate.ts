@@ -25,14 +25,14 @@
 import { BLOCKED_REF, type CoreMessage } from "acp-kernel";
 import { parseDataUrl, type BiliMessage } from "acp-kernel/wire";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
-import { matchesOriginalImageReceipt } from "./image-rescale.js";
-import { matchesIndexedImage, responsesImageLookup, type IndexedImage } from "./image-restore.js";
+import { matchesOriginalImageReceipt, originalImageCarriers } from "./image-rescale.js";
+import { ARCHIVED_IMAGE_NOTE_PREFIX, matchesIndexedImage, partiallyArchivedOutput, responsesImageLookup, type IndexedImage } from "./image-restore.js";
 import { decodeImageDims } from "./image-tokens.js";
 import { imageRetentionMaxImages } from "./knobs.js";
 import type { Logger } from "./logger.js";
 import { markDirty, type Session } from "./session.js";
 
-export const ARCHIVED_IMAGE_NOTE_PREFIX = "[bili][archived-image] ";
+export { ARCHIVED_IMAGE_NOTE_PREFIX };
 
 const REF_NUM_RE = /^m(\d{5,})$/;
 
@@ -458,27 +458,6 @@ export function dehydrateOlderImagesCore(messages: BiliMessage[], ctx: Dehydrate
     return out;
 }
 
-function isExemptOriginalImageCarrierItem(item: Part, nameByCallId: Map<string, string>): boolean {
-    if (
-        (item.type === "function_call_output" || item.type === "custom_tool_call_output") &&
-        typeof item.call_id === "string" &&
-        nameByCallId.get(item.call_id) === READ_ORIGINAL_IMAGE_TOOL_NAME
-    ) {
-        return true;
-    }
-    if (
-        item.type === "message" &&
-        Array.isArray(item.content) &&
-        item.content.some((part) => {
-            const p = asPart(part);
-            return p?.type === "input_text" && typeof p.text === "string" && p.text.startsWith("[bili] 原图");
-        })
-    ) {
-        return true;
-    }
-    return false;
-}
-
 /** Egress dehydration pass over Responses API wire items (used in
  *  `prepare-responses.ts` and `compress-loop-responses.ts` BEFORE
  *  `applyImageRescaleItems`). Preserves 1-to-1 CoreMessage bijection with
@@ -490,18 +469,15 @@ export function dehydrateOlderImagesResponsesItems(items: unknown[], ctx: Dehydr
     if (maxImages <= 0 || items.length === 0) return items;
 
     let lastModelIdx = -1;
-    const nameByCallId = new Map<string, string>();
+    const originals = originalImageCarriers(items);
     for (let i = 0; i < items.length; i++) {
         const it = asPart(items[i]);
         if (!it) continue;
-        if ((it.type === "function_call" || it.type === "custom_tool_call") && typeof it.call_id === "string" && typeof it.name === "string") {
-            nameByCallId.set(it.call_id, it.name);
-        }
         if (isModelTurnResponsesItem(it)) lastModelIdx = i;
     }
     if (lastModelIdx <= 0) return items;
 
-    const lookup = responsesImageLookup(ctx.session.incomingImageIndex);
+    const lookup = responsesImageLookup(ctx.session.incomingImageIndex, items);
     type ResolvedPart = {
         ref: string;
         refSeq: number;
@@ -516,11 +492,12 @@ export function dehydrateOlderImagesResponsesItems(items: unknown[], ctx: Dehydr
 
     for (let i = 0; i < lastModelIdx; i++) {
         const it = asPart(items[i]);
-        if (!it || isExemptOriginalImageCarrierItem(it, nameByCallId)) continue;
+        if (!it || originals.has(i)) continue;
         const isToolOutput = it.type === "function_call_output" || it.type === "custom_tool_call_output";
         const partsKey = it.type === "message" ? "content" : isToolOutput ? "output" : undefined;
         if (!partsKey || !Array.isArray(it[partsKey])) continue;
         const parts = it[partsKey] as unknown[];
+        if (isToolOutput && partiallyArchivedOutput(parts)) continue;
         const callId = isToolOutput ? (typeof it.call_id === "string" ? it.call_id : "") : undefined;
         let imgIndex = 0;
         let itemMap: Map<number, ResolvedPart> | undefined;

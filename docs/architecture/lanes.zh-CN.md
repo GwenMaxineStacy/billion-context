@@ -5,6 +5,24 @@
 ![宿主车道模块](./assets/lanes.zh-CN.svg)
 （位图备选：[lanes.zh-CN.png](./assets/lanes.zh-CN.png)）
 
+## 宿主身份与 Windows 代理进程监督
+
+Windows 独立入口由常驻父进程监督。父进程通过自己创建的子进程句柄跟踪每次启动。代理就绪后，心跳才可续期。启动和端口重新绑定各自计时。主动关闭时父进程也退出。由启动器管理的实例仍遵循启动器原有的生命周期。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Starting
+    Starting --> Ready
+    Ready --> Rebinding
+    Rebinding --> Ready
+    Starting --> Backoff: crash or timeout
+    Rebinding --> Backoff: crash or timeout
+    Ready --> Backoff: crash or timeout
+    Backoff --> Starting
+    Ready --> [*]: shutdown
+    Starting --> [*]: invalid configuration
+```
+
 ## 职责
 
 对每个请求回答三个问题：谁把它带进来（哪个宿主、哪个插件）、它属于什么身份（会话、persona、消息）、它走哪条处理车道。`src/agent/` 是跑在**宿主进程内**的按宿主插件代码；服务端的 `lane-decisions.ts` 是单一裁决器。

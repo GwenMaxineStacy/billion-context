@@ -1,3 +1,4 @@
+import { inSyncPhase } from "../event-loop-watchdog.js";
 /**
  * Unified storage store (#2671 Phase 1).
  *
@@ -148,6 +149,8 @@ export { sha256Hex };
 export function transcriptKey(sessionId: string, tailJson: string): string {
     return sha256Hex(JSON.stringify([sessionId, tailJson]));
 }
+
+export class TranscriptMediaError extends Error {}
 
 export interface SessionRow {
     sessionId: string;
@@ -432,6 +435,12 @@ export interface GcPlan {
     zeroRefRows: number;
     zeroRefBytes: number;
     pageSize: number;
+}
+
+export interface TranscriptWriteGuard {
+    /** The SQLite writer cannot consult a newer envelope before overwriting. */
+    indexOnly?: boolean;
+    expectedTranscript?: string;
 }
 
 export interface IngestSessionInput {
@@ -1758,7 +1767,7 @@ export class UnifiedStore {
             trustedTailSeqs: number[];
             expectedTranscript?: string;
         },
-        opts?: { completeLog?: boolean; envelopeImport?: boolean; preserveRawTail?: boolean; preserveExistingCcr?: boolean },
+        opts?: TranscriptWriteGuard & { completeLog?: boolean; envelopeImport?: boolean; preserveRawTail?: boolean; preserveExistingCcr?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
@@ -1778,9 +1787,21 @@ export class UnifiedStore {
             // tables only; the legacy projection is simply absent for these
             // sessions (their history is not projected anywhere else —
             // non-armed sessions have no egress op log either).
-            return this.ingestCoreSessionOnly(s, input, opts);
+            return inSyncPhase("storage-write", () => this.ingestCoreSessionOnly(s, input, opts));
         }
         const runIngest = (): boolean => this.db.transaction((): boolean => {
+            // A peer can commit after the planning read. Arbitrate once,
+            // before any remap or content release, including full fallback.
+            if (opts?.indexOnly || opts?.expectedTranscript) {
+                const prior = this.db.prepare(`SELECT next_block_id, json_extract(stats_json,'$.requests') AS requests,
+                    CASE WHEN ? THEN tail_json END AS tail FROM sessions WHERE session_id=?`)
+                    .get(opts.expectedTranscript ? 1 : 0, s.sessionId) as { next_block_id: number; requests: number | null; tail: string | null } | undefined;
+                if (opts.expectedTranscript && (!prior?.tail || transcriptKey(s.sessionId, prior.tail) !== opts.expectedTranscript)) return false;
+                if (opts.indexOnly && prior && prior.requests !== null) {
+                    const requests = Number(JSON.parse(s.statsJson).requests ?? 0);
+                    if (requests < prior.requests || (requests === prior.requests && s.nextBlockId < prior.next_block_id)) return false;
+                }
+            }
             let messages: MessageRow[] = [];
             let watermark: number | null = null;
             let existingLiveSeqs: Set<number> | null = null;
@@ -1929,6 +1950,14 @@ export class UnifiedStore {
                         .prepare("SELECT tail_json, last_ingested_seq FROM sessions WHERE session_id = ?")
                         .get(s.sessionId) as { tail_json?: string | null; last_ingested_seq?: number | null } | undefined;
                     if (existingRow?.tail_json) {
+                        if (opts.expectedTranscript !== undefined) {
+                            // Validate pointers under the same writer lock as the metadata.
+                            // Repeated occurrences are legal, retired or missing rows are not.
+                            const missing = this.db.prepare(`SELECT 1 FROM json_each(?, '$.tailSeqs') t
+                                LEFT JOIN messages m ON m.session_id=? AND m.seq=t.value AND m.retired_at IS NULL
+                                WHERE t.type != 'integer' OR m.seq IS NULL LIMIT 1`).get(existingRow.tail_json, s.sessionId);
+                            if (missing) return false;
+                        }
                         try {
                             const existingTail = JSON.parse(existingRow.tail_json) as { tailSeqs?: unknown; tailFolded?: unknown };
                             const incomingTail = JSON.parse(s.tailJson) as { tailSeqs?: unknown; tailFolded?: unknown; pluginSnapshotSeqs?: unknown };
@@ -1945,9 +1974,12 @@ export class UnifiedStore {
                                 preservedRawTail = true;
                             }
                         } catch {
-                            // Unparseable tail_json → fall through to full remap.
+                            // No proof that the raw transcript is still available.
                         }
                     }
+                    // A metadata-only plan contains no replacement messages.
+                    // Never turn a failed preservation into an empty remap.
+                    if (!preservedRawTail) return false;
                 }
                 if (!preservedRawTail) {
                 const full = this.remapPlanToAbsolute(input);
@@ -2832,7 +2864,7 @@ export class UnifiedStore {
         });
         let ok = false;
         try {
-            ok = runIngest();
+            ok = inSyncPhase("storage-write", runIngest);
         } finally {
             // A throw rolls the transaction back: clear ALL per-session caches
             // mutated inside the transaction so the next save cannot skip writes.
@@ -6032,8 +6064,32 @@ export class UnifiedStore {
      *  parse/stringify so the result is byte-identical to the pre-split
      *  serialization. A missing CAS row (corruption / manual surgery) falls
      *  back to the split form rather than throwing — visible, not silent. */
-    private hydrateMedia(content: string): string {
+    hydrateMedia(content: string): string {
         return UnifiedStore.hydrateMediaContent(content, (hash) => this.getContent(hash));
+    }
+
+    /** Length, padding and the container header suffice for a resident
+     * projection. Bytes is a BLOB, so SQLite counts bytes rather than text. */
+    mediaHeader(hash: string, limit: number): { length: number; prefix: string; suffix: string } | undefined {
+        const row = this.db.prepare(`SELECT length(bytes) AS size, substr(bytes, 1, ?) AS prefix,
+            substr(bytes, -2) AS suffix FROM content WHERE hash = ?`).get(limit, hash) as
+            { size: number; prefix: Uint8Array; suffix: Uint8Array } | undefined;
+        if (!row) return undefined;
+        return { length: row.size, prefix: Buffer.from(row.prefix).toString(), suffix: Buffer.from(row.suffix).toString() };
+    }
+
+    /** A cold load can itself become a checkpoint source. Validate the
+     * split row before projection and every payload we actually materialize. */
+    verifyTranscriptRow(content: string, hash: string): void {
+        if (sha256Hex(content) !== hash) throw new Error("[storage] corrupt transcript row");
+    }
+
+    hydrateVerifiedMedia(content: string): string {
+        return UnifiedStore.hydrateMediaContent(content, key => {
+            const bytes = this.getContent(key);
+            if (!bytes || sha256Hex(bytes) !== key) throw new TranscriptMediaError("[storage] missing or corrupt transcript media");
+            return bytes;
+        }, true);
     }
 
     static hydrateMediaContent(content: string, getContent: (hash: string) => string | null, strict = false): string {

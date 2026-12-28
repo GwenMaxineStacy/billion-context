@@ -650,7 +650,11 @@ async function fetchVerifiedTarball(url: string, expectedSha512Base64: string, t
             if (done) break;
             if (value) {
                 hash.update(value);
-                await out.write(value);
+                for (let offset = 0; offset < value.length;) {
+                    const { bytesWritten } = await out.write(value, offset, value.length - offset);
+                    if (bytesWritten <= 0) throw new Error("Engine tarball write made no progress");
+                    offset += bytesWritten;
+                }
             }
         }
     } finally {
@@ -660,7 +664,13 @@ async function fetchVerifiedTarball(url: string, expectedSha512Base64: string, t
     if (digest !== expectedSha512Base64) {
         throw new Error(`sha512 mismatch (got ${digest.slice(0, 16)}..., pinned ${expectedSha512Base64.slice(0, 16)}...) — quarantining download`);
     }
-    return await fsp.readFile(tmpTgz);
+    // Extract the same buffer we verified, even if the temporary file
+    // differed from the response. A bad copy must fail inside this mirror.
+    const downloaded = await fsp.readFile(tmpTgz);
+    if (createHash("sha512").update(downloaded).digest("base64") !== expectedSha512Base64) {
+        throw new Error("sha512 mismatch reading downloaded engine tarball");
+    }
+    return downloaded;
 }
 
 // ---------------------------------------------------------------------------
@@ -722,6 +732,7 @@ async function extractTgzEntries(tgz: Buffer, resolveDest: (name: string) => str
         const name = pendingName ?? cstr(header.subarray(0, 100));
         pendingName = null;
         off += 512;
+        if (size + pad512(size) > data.length - off) throw new Error("truncated tar entry");
         const payload = data.subarray(off, off + size);
         // Skip the payload AND its 512-byte padding — advancing only the padding
         // desynchronizes every later header (caught by the hermetic fixture suite).
@@ -760,9 +771,11 @@ function cstr(buf: Buffer): string {
 }
 
 function parseOctal(field: Buffer): number {
-    const digits = field.toString("ascii").replace(/[^\d]/g, "").slice(0, 11);
-    const n = digits.length > 0 ? parseInt(digits, 8) : 0;
-    return Number.isFinite(n) ? n : 0;
+    // Decode bytes without the high-bit masking performed by "ascii".
+    // Never reinterpret malformed fields as smaller sizes or empty files.
+    const match = /^ *([0-7]+)[\0 ]*$/.exec(field.toString("latin1"));
+    if (!match) throw new Error("invalid tar size");
+    return Number.parseInt(match[1]!, 8);
 }
 
 function pad512(n: number): number {

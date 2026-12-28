@@ -801,6 +801,35 @@ test("extractor: missing required prebuilt for the target fails loud", async () 
     }
 });
 
+test("extractor rejects invalid octal sizes and truncated payloads before writing", async () => {
+    const dest = fs.mkdtempSync(path.join(os.tmpdir(), "bili-boot-size-"));
+    try {
+        const header = (size: number) => ustarHeader("package/package.json", size, 0x30);
+        for (const malformed of ["00000000008", "0000x000001", "01 002", "0000000000\xB1"]) {
+            const h = header(1);
+            h.fill(0, 124, 136);
+            h.write(malformed, 124, "latin1");
+            await assert.rejects(extractTgzToDir(gzipSync(Buffer.concat([h, Buffer.alloc(512)])), dest, platformTargetKey()), /invalid tar size/);
+        }
+        for (const [size, available] of [[513, 512], [1, 1], [512, 511]] as const) {
+            const tgz = gzipSync(Buffer.concat([header(size), Buffer.alloc(available)]));
+            await assert.rejects(extractTgzToDir(tgz, dest, platformTargetKey()), /truncated tar entry/);
+        }
+        assert.equal(fs.existsSync(path.join(dest, "package.json")), false);
+        for (const size of [0, 511, 512, 513]) {
+            const tgz = buildTgz([
+                { name: "package/package.json", content: "{}" },
+                { name: "package/lib/index.js", content: Buffer.alloc(size, 120) },
+                { name: `package/prebuilds/${platformTargetKey()}.node`, content: "ok" },
+            ]);
+            await extractTgzToDir(tgz, dest, platformTargetKey());
+            assert.equal(fs.statSync(path.join(dest, "lib/index.js")).size, size);
+        }
+    } finally {
+        rmrf(dest);
+    }
+});
+
 test("extractor: path traversal is rejected", async () => {
     const dest = fs.mkdtempSync(path.join(os.tmpdir(), "bili-boot-extract-"));
     try {
@@ -868,6 +897,61 @@ test("platformTargetKey: musl detection mirrors binding.js (glibc presence decid
 // ---------------------------------------------------------------------------
 // Multi-mirror engine download (#3338 directive 2) + Node upgrade hint (directive 3)
 // ---------------------------------------------------------------------------
+
+for (const fault of ["short", "stall", "different", "both"] as const) {
+    test("mirror verification uses exactly the bytes passed to extraction: " + fault, async t => {
+        const cachePrev = isolateCache();
+        try {
+            resetAllSeams();
+            const tgz = fakePackageTgz();
+            setEngineBootstrapSpecForTests({ version: "13.0.3", sha512Base64: sha512B64(tgz), minNodeMajor: 20 });
+            setSqliteProbeOverridesForTests({ builtin: false, host: false });
+            setEngineMirrorsForTests(["https://one.invalid", "https://two.invalid"]);
+            let requests = 0;
+            t.mock.method(globalThis, "fetch", async () => {
+                requests++;
+                return new Response(new Uint8Array(tgz));
+            });
+            const originalOpen = fs.promises.open;
+            let writes = 0;
+            t.mock.method(fs.promises, "open", async (...args: Parameters<typeof originalOpen>) => {
+                const file = await originalOpen(...args);
+                if (!path.basename(String(args[0])).startsWith(".dl-")) return file;
+                const write = file.write.bind(file);
+                t.mock.method(file, "write", async (input: Uint8Array, offset = 0, length = input.length - offset) => {
+                    if (++writes > 5) throw new Error("write loop made too many attempts");
+                    const part = input.subarray(offset, offset + length);
+                    if (requests === 1 && fault === "short" && writes === 1) return write(part.subarray(0, 7));
+                    if (requests === 1 && fault === "stall") return { bytesWritten: 0, buffer: input };
+                    if ((requests === 1 && fault === "different") || fault === "both") {
+                        // Change only gzip mtime. Extraction would succeed on the wrong bytes.
+                        const changed = Buffer.from(part);
+                        changed[4] = changed[4]! ^ 1;
+                        return write(changed);
+                    }
+                    return write(part);
+                });
+                return file;
+            });
+            const out = await ensureSqliteEngine({ env: { ...UNIFIED_ENV } });
+            const dir = path.join(cachePrev, "billion-context", "sqlite");
+            assert.equal(out.status, fault === "both" ? "failed" : "downloaded", JSON.stringify(out));
+            assert.equal(requests, fault === "short" ? 1 : 2);
+            assert.equal(writes, 2);
+            assert.equal(fs.existsSync(path.join(dir, "better-sqlite3-13.0.3")), fault !== "both");
+            assert.equal(fs.readdirSync(dir).some(name => name.startsWith(".dl-")), false);
+            if (fault === "both") {
+                assert.match(out.detail ?? "", /sha512 mismatch/);
+                assert.ok(fs.existsSync(path.join(dir, ".bootstrap-failed.json")));
+            }
+        } finally {
+            t.mock.restoreAll();
+            resetAllSeams();
+            restoreCache(cachePrev);
+            rmrf(cachePrev);
+        }
+    });
+}
 
 test("mirror fallback: a failing first mirror falls to the next and the bootstrap succeeds (#3338)", async () => {
     const cachePrev = isolateCache();

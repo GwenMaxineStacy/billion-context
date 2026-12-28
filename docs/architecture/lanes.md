@@ -5,6 +5,24 @@
 ![Host lanes module](./assets/lanes.en.svg)
 (bitmap fallback: [lanes.en.png](./assets/lanes.en.png))
 
+## Host identity and Windows proxy supervision
+
+On Windows, the standalone entry point keeps the supervisor alive across proxy crashes. It tracks each child it started by its process handle. Heartbeats renew the running deadline only after readiness. Startup and rebinding have their own deadlines. An explicit shutdown ends supervision. The launcher still owns its own managed lanes.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Starting
+    Starting --> Ready
+    Ready --> Rebinding
+    Rebinding --> Ready
+    Starting --> Backoff: crash or timeout
+    Rebinding --> Backoff: crash or timeout
+    Ready --> Backoff: crash or timeout
+    Backoff --> Starting
+    Ready --> [*]: shutdown
+    Starting --> [*]: invalid configuration
+```
+
 ## Responsibility
 
 This module answers three questions per request: who carried it in (which host, which plugin), which identity it belongs to (session, persona, messages), and which processing lane it takes. `src/agent/` holds the per-host plugin code that runs INSIDE the host process; `lane-decisions.ts` on the server side is the single resolver.

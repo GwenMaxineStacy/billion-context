@@ -22,6 +22,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
     anthropicToCore,
+    parseDataUrl,
     googleToCore,
     openaiToCore,
     responsesToCore,
@@ -103,9 +104,51 @@ interface ImageSlot {
     entry: IndexedImage;
 }
 
+export const ARCHIVED_IMAGE_NOTE_PREFIX = "[bili][archived-image] ";
+
+function imageKey(mediaType: string, b64: string): string {
+    return mediaType + ":" + createHash("sha256").update(b64, "base64").digest("hex");
+}
+
+// A unique index entry is insufficient if two visible outputs can claim it
+// (e.g. a missing spill). Only re-hash visible images for repeated call ids.
+function visibleToolSlots(items: unknown[]) {
+    const first = new Map<string, unknown[]>();
+    const seen = new Set<string>();
+    const ambiguous = new Set<string>();
+    function scan(call: string, parts: unknown[]): void {
+        let ordinal = 0;
+        for (const p of parts) {
+            if (!isObj(p) || p.type !== "input_image" || typeof p.image_url !== "string" || !p.image_url.startsWith("data:")) continue;
+            const d = parseDataUrl(p.image_url);
+            if (!d?.base64) continue;
+            const key = JSON.stringify([call, ++ordinal, imageKey(d.mediaType, d.base64)]);
+            if (seen.has(key)) ambiguous.add(key);
+            seen.add(key);
+        }
+    }
+    for (const it of items) {
+        if (!isObj(it) || (it.type !== "function_call_output" && it.type !== "custom_tool_call_output")
+            || typeof it.call_id !== "string" || !it.call_id || !Array.isArray(it.output)) continue;
+        const prior = first.get(it.call_id);
+        if (!prior) { first.set(it.call_id, it.output); continue; }
+        if (prior.length) { scan(it.call_id, prior); first.set(it.call_id, []); }
+        scan(it.call_id, it.output);
+    }
+    return { ambiguous, calls: first };
+}
+
+// The JSON retry path can receive a partially archived output without any
+// in-memory provenance. A note can invalidate an ordinal, never prove one.
+export function partiallyArchivedOutput(parts: unknown[]): boolean {
+    return parts.some(p => isObj(p) && p.type === "input_text" && typeof p.text === "string"
+        && p.text.startsWith(ARCHIVED_IMAGE_NOTE_PREFIX));
+}
+
 /** User input_image parts split into independent refs. Tool outputs instead
  *  keep their images together under the call's ref, in inline-image order. */
-export function responsesImageLookup(index: Map<string, IndexedImage[]> | undefined) {
+export function responsesImageLookup(index: Map<string, IndexedImage[]> | undefined, items: unknown[]) {
+    const { ambiguous, calls } = visibleToolSlots(items);
     const byDigest = new Map<string, ImageSlot[]>();
     // A call id can recur. Only a unique (call, position, bytes) match
     // proves which original to show. A folded view may omit any occurrence.
@@ -114,7 +157,7 @@ export function responsesImageLookup(index: Map<string, IndexedImage[]> | undefi
     for (const [ref, entries] of index ?? []) {
         if (!/^m\d{5,}$/.test(ref)) continue;
         entries.forEach((entry, i) => {
-            if (entry.unpairedTool) return;
+            if (entry.unpairedTool || (entry.toolCallId && !calls.has(entry.toolCallId))) return;
             const digest = indexedDigest(entry) ?? (spillAvailable(entry) ? indexedDigest(entry) : undefined);
             if (!digest) return;
             const key = entry.mediaType + ":" + digest;
@@ -131,9 +174,11 @@ export function responsesImageLookup(index: Map<string, IndexedImage[]> | undefi
     for (const slots of byDigest.values()) slots.sort((a, b) => refNum(a.ref) - refNum(b.ref));
     return (mediaType: string, b64: string, ordinal: number, callId?: string): ImageSlot | undefined => {
         if (callId !== undefined ? !callId || !byTool.size : !byDigest.size) return undefined;
-        const key = mediaType + ":" + createHash("sha256").update(b64, "base64").digest("hex");
+        const key = imageKey(mediaType, b64);
         if (callId !== undefined) {
-            const slot = byTool.get(JSON.stringify([callId, ordinal, key]));
+            const id = JSON.stringify([callId, ordinal, key]);
+            if (ambiguous.has(id)) return undefined;
+            const slot = byTool.get(id);
             return slot && spillAvailable(slot.entry) ? slot : undefined;
         }
         const pos = used.get(key) ?? 0;

@@ -162,13 +162,35 @@ export function absorbJudgeBaseline(
     visible: readonly CoreMessage[],
     state: CompressionState,
     config: Config,
-): readonly CoreMessage[] | undefined {
-    if (!absorbEnabled(config)) return baseline;
+    renderTailStart?: number,
+): { judgeBaseline?: readonly CoreMessage[]; renderTailStart?: number } {
+    // The renderer hides recorded pairs even after prompting is disabled.
+    // Use the kernel's exchange proof again on the independent baseline, and
+    // keep both halves in the comparison if either half is still visible.
+    if (state.absorbed?.length) {
+        const shown = new Set(visible.map(m => m.id));
+        const absorbed = state.absorbed.filter(r => !shown.has(r.callMessageId) && !shown.has(r.resultMessageId));
+        const before = baseline ?? entry;
+        if (absorbed.length) {
+            const kept = hideAbsorbedMessages(before.slice(), { ...state, absorbed });
+            if (kept.length !== before.length) {
+                if (renderTailStart !== undefined) {
+                    let pos = 0;
+                    for (let i = 0; i < renderTailStart && i < before.length; i++) {
+                        if (kept[pos] === before[i]) pos++;
+                    }
+                    renderTailStart = pos;
+                }
+                baseline = kept;
+            }
+        }
+    }
+    if (!absorbEnabled(config)) return { judgeBaseline: baseline, renderTailStart };
     const candidates = new Map<string, CoreMessage>();
     for (const m of visible) {
         if (m.contentType === "tool-result" && m.text?.includes(ABSORB_PROMPT_MARKER)) candidates.set(m.id, m);
     }
-    if (!candidates.size) return baseline;
+    if (!candidates.size) return { judgeBaseline: baseline, renderTailStart };
     const source = baseline ?? entry;
     let result: CoreMessage[] | undefined;
     for (let i = 0; i < source.length; i++) {
@@ -181,7 +203,7 @@ export function absorbJudgeBaseline(
         const expected = raw + "\n\n" + buildAbsorbPrompt(ref, defaultCountTokens(raw), absorbToolName(config));
         if (shown.text === expected) (result ??= source.slice())[i] = { ...m, text: expected };
     }
-    return result ?? baseline;
+    return { judgeBaseline: result ?? baseline, renderTailStart };
 }
 
 type AbsorbExecCtx = {

@@ -5,6 +5,19 @@
 ![统一存储模块](./assets/storage.zh-CN.svg)
 （位图备选：[storage.zh-CN.png](./assets/storage.zh-CN.png)）
 
+## SQLite 写入登记、会话版本与完整副本
+
+仅使用 v1 SQLite 保存时，原始记录提交后才可从常驻视图移除内嵌图片。重新加载受支持的 Responses 图片时，只需要图片头、载荷长度和填充信息即可恢复用量估算。保存元数据时在写事务内核对会话记录的版本及顺序。导出副本时按顺序读取原文，逐项验证媒体摘要。
+
+```mermaid
+flowchart LR
+    A[SQLite] -->|media header| B[Resident view]
+    B -->|ordered transcript key| C{Current?}
+    C -->|yes| D[Save metadata]
+    C -->|no| E[Reject stale save]
+    A -->|ordered rows| F[Verify media] --> G[Replica]
+```
+
 ## 谁可以写入
 
 每次可写打开 v1 都会先在 `index.db.opens` 下独立登记，再检查维护任务。首个进程还持有兼容文件 `index.db.lock`。首个进程退出后，其他进程仍可能写入。离线修复或迁移必须排除全部参与登记的写入者。旧进程可能只识别兼容文件，维护前也要停掉。

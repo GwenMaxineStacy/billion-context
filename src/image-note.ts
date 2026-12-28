@@ -10,7 +10,7 @@
 // summarization model costs billed image tokens (#488/#496 territory) and
 // fails outright when the configured compress model has no vision support.
 
-import { estimateMessageMediaMass, extractImageMedia, hasUnrecoverableMediaPayload, type CoreMessage } from "acp-kernel";
+import { decodedBase64Length, estimateImageMediaMass, estimateMessageMediaMass, extractImageMedia, hasUnrecoverableMediaPayload, type CoreMessage, type ImageMediaItem } from "acp-kernel";
 import { decodeImageDims } from "./image-tokens.js";
 import { detachResponsesCarrier } from "./responses-tool-output.js";
 
@@ -65,7 +65,10 @@ export function imagePlaceholders(m: CoreMessage): string[] {
         }
         return [];
     }
-    return imgs.map((ref) => {
+    return imgs.map(imageNote);
+}
+
+function imageNote(ref: ImageRef): string {
         // #3398: opaque payloads have no pixels to describe — a distinct
         // `[media: …]` marker so readers don't mistake them for restorable images.
         if (ref.label && !ref.b64) return `[media: ${ref.label}]`;
@@ -76,7 +79,53 @@ export function imagePlaceholders(m: CoreMessage): string[] {
             if (dims) note += `${note ? " " : ""}${dims.w}x${dims.h}`;
         }
         return note ? `[image: ${note}]` : IMAGE_PLACEHOLDER;
-    });
+}
+
+/** A split Responses sidecar has a recoverable owner for every inline
+ * image. Read only the accounting information when the entire sidecar can
+ * be dropped. References contribute notes and mass in their original order. */
+export function projectSplitImages(
+    stored: CoreMessage,
+    read: (hash: string, limit: number) => { length: number; prefix: string; suffix: string } | undefined,
+    damaged = false,
+): CoreMessage | undefined {
+    const rec = stored as unknown as Record<string, unknown>;
+    const field = rec.rawResponseImagePart ? "rawResponseImagePart" : "rawResponsesItem";
+    if (!rec[field] || (rec.rawResponseImagePart && rec.rawResponsesItem) || rec.imageBase64 || rec.rawAnthropicBlock ||
+        rec.rawGoogleParts || rec.rawOpenaiContent || rec.rawOpenaiContentParts || stored.role === "system") return;
+    const items = extractImageMedia(stored);
+    if (!items.length) return;
+    const headers: ImageMediaItem[] = [];
+    let large = false;
+    for (const item of items) {
+        if (item.kind === "ref") {
+            headers.push(item);
+            continue;
+        }
+        if (item.kind !== "inline" || !item.base64) return;
+        const hash = /^\{\$media:([a-f0-9]{64})\}$/.exec(item.base64)?.[1];
+        if (!hash) {
+            headers.push(item);
+            continue;
+        }
+        if (damaged) {
+            headers.push({ ...item, base64: undefined, bytes: undefined });
+            continue;
+        }
+        let header = read(hash, 64);
+        if (!header) return;
+        if (header.length > LARGE_MEDIA_THRESHOLD_BYTES) large = true;
+        if (/^\/9[g-j]/.test(header.prefix) && !decodeImageDims(header.prefix)) header = read(hash, 350_000);
+        if (!header) return;
+        headers.push({ ...item, base64: header.prefix, bytes: decodedBase64Length(header.length, header.suffix) });
+    }
+    if (!large && !damaged) return;
+    const copy = { ...rec };
+    delete copy[field];
+    if (damaged || hasUnrecoverableMediaPayload(stored)) copy.strippedUnrecoverableMedia = true;
+    copy.strippedMediaMass = estimateImageMediaMass(headers);
+    copy.strippedImageNotes = headers.map(image => imageNote({ mediaType: image.mediaType, b64: image.base64 }));
+    return copy as unknown as CoreMessage;
 }
 
 const LARGE_MEDIA_THRESHOLD_BYTES = 4096;

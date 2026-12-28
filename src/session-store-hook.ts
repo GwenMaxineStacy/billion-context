@@ -6,8 +6,8 @@ type FileStorageMode = "legacy" | "shadow" | "full";
 interface SessionStorePort {
     readonly enabled: boolean;
     boot(opts?: { maxSessions?: number; maxBytes?: number }): Promise<Map<string, Session>>;
-    loadSync(id: string, meta?: { protocol?: string; upstreamOrigin?: string; label?: string }): Session | null;
-    loadAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string; label?: string }): Promise<Session | null>;
+    loadSync(id: string, meta?: { protocol?: string; upstreamOrigin?: string; label?: string }, target?: "complete" | "resident"): Session | null;
+    loadAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string; label?: string }, target?: "complete" | "resident"): Promise<Session | null>;
     unifiedCcrFor(id: string): MessageContentStore | null;
     loadContentStore(session: Session): MessageContentStore | null;
     persistForkSession(parentId: string, session: Session): Promise<void>;

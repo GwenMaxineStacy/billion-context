@@ -763,6 +763,12 @@ export type Session = {
      *  stripped >4 KiB inline media sidecars from `lastMessages` mid-turn
      *  while keeping the unpruned message sequence intact (#6947/#6780). */
     lastMessagesMediaSpilled?: boolean;
+    /** A lossy resident view depends on this exact SQLite transcript,
+     * even when folding subsequently removes every image from memory. */
+    residentTranscript?: string;
+    /** SQLite generation read or committed by this session. A new client
+     * snapshot replaces the payload, but still writes against this base. */
+    transcriptBase?: string;
     pluginSnapshot?: CoreMessage[];
     /** #3301: original message decompositions supplied by an external state
      *  converter (e.g. opencode-acp migration) at import time. Transient
@@ -1676,7 +1682,7 @@ export function getSession(id: string, meta?: SessionMeta): Session {
     // Memory miss: try reload from disk (e.g. after LRU eviction).
     const store = getStore();
     makeResidentRoom();
-    return adoptOrCreate(id, meta, store.loadSync(id, meta));
+    return adoptOrCreate(id, meta, store.loadSync(id, meta, "resident"));
 }
 
 /** #4942: async twin of getSession for the request path — on network storage
@@ -1699,7 +1705,7 @@ export async function getSessionAsync(id: string, meta?: SessionMeta): Promise<S
     makeResidentRoom();
     let pending = pendingSessionLoads.get(id);
     if (!pending) {
-        pending = (async () => adoptOrCreate(id, meta, await store.loadAsync(id, meta)))()
+        pending = (async () => adoptOrCreate(id, meta, await store.loadAsync(id, meta, "resident")))()
             .finally(() => { pendingSessionLoads.delete(id); });
         pendingSessionLoads.set(id, pending);
     }
@@ -1939,6 +1945,8 @@ export function snapshotMessages(session: Session, messages: CoreMessage[]): voi
         const wasFolded = session.lastMessagesFolded === true;
         session.lastMessagesFolded = false;
         session.lastMessagesMediaSpilled = false;
+        session.transcriptBase = session.residentTranscript ?? session.transcriptBase;
+        session.residentTranscript = undefined;
         delete session.metadata.handoffResponse;
         if (wasFolded) getStore().onRawTailRestored(session);
     }

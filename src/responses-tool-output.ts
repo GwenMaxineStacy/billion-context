@@ -21,27 +21,7 @@ export function detachResponsesCarrier(message: CoreMessage): CoreMessage {
     return copy;
 }
 
-export function responsesToolImageParts(item: unknown): ResponseContentPart[] | undefined {
-    if (typeof item !== "object" || item === null) return undefined;
-    const raw = item as Record<string, unknown>;
-    if (raw.type !== "function_call_output" && raw.type !== "custom_tool_call_output") return undefined;
-    if (!Array.isArray(raw.output)) return undefined;
-    let hasImage = false;
-    for (const part of raw.output) {
-        if (typeof part !== "object" || part === null) return undefined;
-        if (part.type === "input_text" && typeof part.text === "string") continue;
-        if (part.type === "input_image" && typeof part.image_url === "string") {
-            hasImage = true;
-            continue;
-        }
-        return undefined;
-    }
-    return hasImage ? raw.output : undefined;
-}
-
-function outputText(parts: ResponseContentPart[]): string {
-    return parts.filter((part) => part.type === "input_text").map((part) => part.text).join("\n");
-}
+export { responsesToolImageParts } from "acp-kernel/wire";
 
 export function responsesToCoreWithToolImages(body: ResponsesRequestBody, options?: Parameters<typeof responsesToCore>[1]): ResponsesProjection {
     const projection = responsesToCore(body, options);
@@ -62,38 +42,7 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, option
             if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
         });
     }
-    for (const message of projection.msgs) {
-        const parts = responsesToolImageParts(message.rawResponsesItem);
-        // Keep the codec's original content-derived id so persisted refs still
-        // identify the same image-bearing message after the text-only repair.
-        if (parts) message.text = outputText(parts);
-    }
     return projection;
-}
-
-function rebuildToolImages(message: CoreMessage): ResponseInputItem | undefined {
-    if (message.role !== "tool" || message.contentType !== "tool-result") return undefined;
-    const raw = (message as BiliMessage).rawResponsesItem as ResponseInputItem | undefined;
-    const parts = responsesToolImageParts(raw);
-    if (!raw || !parts) return undefined;
-    const text = message.text ?? "";
-    if (text === outputText(parts) && message.toolCallId === raw.call_id) return raw;
-    let written = false;
-    const output: ResponseContentPart[] = [];
-    for (const part of parts) {
-        if (part.type !== "input_text") {
-            output.push(part);
-            continue;
-        }
-        if (!written) {
-            if (text.length > 0) output.push({ ...part, text });
-            written = true;
-        }
-        // Drop overflow input_text parts rather than emitting { text: "" }
-        // (strict Responses backends reject empty input_text.text with 400, #3089).
-    }
-    if (!written && text) output.unshift({ type: "input_text", text });
-    return { ...raw, call_id: message.toolCallId ?? raw.call_id, output };
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -271,23 +220,11 @@ function groupUnboundSplitUserMessages(projection: ResponsesProjection, messages
     return out;
 }
 
-// Decode image-bearing results in the host. Give the pure wire codec only
-// data, keyed by the exact occurrence after grouping (call ids can repeat).
-function toolImageOverrides(messages: readonly CoreMessage[]): ReadonlyMap<CoreMessage, ResponseInputItem> | undefined {
-    let items: Map<CoreMessage, ResponseInputItem> | undefined;
-    for (const message of messages) {
-        if (message.contentType !== "tool-result") continue;
-        const item = rebuildToolImages(message);
-        if (item) (items ??= new Map()).set(message, item);
-    }
-    return items;
-}
-
 export function patchResponsesInputWithToolImages(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
     const voiced = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
     const bound = boundProjection(projection, voiced);
     const grouped = groupUnboundSplitUserMessages(bound, voiced);
-    const input = patchResponsesInput(bound, grouped, toolImageOverrides(grouped));
+    const input = patchResponsesInput(bound, grouped);
     return typeof input === "string" ? input : mergeAdjacentConfigurationUpdates(input);
 }
 
@@ -316,7 +253,7 @@ export function coreToResponsesWithToolImages(messages: CoreMessage[], customToo
     };
     const flushBatch = (): void => {
         if (batch.length === 0) return;
-        pushAll(out, coreToResponses(batch, customToolCallIds, toolImageOverrides(batch)));
+        pushAll(out, coreToResponses(batch, customToolCallIds));
         batch = [];
     };
     for (const message of systemToUser(messages, (m) => isRenderedSummaryMessage(m))) {

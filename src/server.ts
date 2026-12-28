@@ -110,7 +110,7 @@ import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, 
 import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
 import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
 import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
-import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
+import { armEventLoopWatchdog, isSupervisedStandalone, notifySupervisor } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl } from "./loop/cache-control.js";
@@ -1509,6 +1509,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         // The event-loop watchdog was armed at startServer entry (#4762):
         // arming only here would leave startup-phase wedges unwatched.
         engine.markBootReady();
+        void notifySupervisor("ready");
     };
     // #2941: after a successful bind, verify we are the SOLE owner of the
     // port before registering. Where socket semantics tolerate a concurrent
@@ -1541,6 +1542,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (outcome.kind === "die") {
                     log("error", `listen failed: ${outcome.message}`);
                     shuttingDown = true;
+                    await notifySupervisor("bind-error");
                     server.close();
                     void (async () => {
                         await withExitDeadline("die-path storage flushes", (async () => {
@@ -1556,8 +1558,14 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         })();
     };
     const attemptListen = (port: number): void => {
+        if (shuttingDown) return;
         lastTriedPort = port;
-        server.listen(port, opts.host);
+        try {
+            server.listen(port, opts.host);
+        } catch (err) {
+            if (!isSupervisedStandalone()) throw err;
+            void handleListenError(err as NodeJS.ErrnoException);
+        }
     };
     // Listen errors (EADDRINUSE port taken, EACCES privileged port, EAFNOSUPPORT
     // bad host) surface as an 'error' event on the server. Without a listener
@@ -1572,6 +1580,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         void handleListenError(err);
     });
     const handleListenError = async (err: NodeJS.ErrnoException): Promise<void> => {
+        if (shuttingDown) return;
         const id = generation;
         const cancelled = () => shuttingDown || id !== generation;
         try {
@@ -1679,6 +1688,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (launchToken !== undefined) writeSpawnPortLog(opts.port, `${logTimestamp()} [error] [v=${VERSION}] ${diagLine}`);
             }
             shuttingDown = true;
+            await notifySupervisor("bind-error");
             server.close();
             void (async () => {
                 await withExitDeadline("busy-port storage flushes", (async () => {
@@ -1693,6 +1703,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // cleanly instead of leaving a dead listener running.
             log("error", `listen-error handling crashed: ${String(e)}`);
             shuttingDown = true;
+            await notifySupervisor("bind-error");
             server.close();
             void (async () => {
                 await withExitDeadline("crash-path storage flushes", (async () => {
@@ -1772,6 +1783,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     const shutdown = (sig: string) => {
         if (shuttingDown) return;
         shuttingDown = true;
+        void notifySupervisor("stopping");
         log("info", `${sig} received — flushing sessions…`);
         // Stop accepting new requests BEFORE flushing, otherwise a late request
         // could mutate state after its snapshot is taken and be lost.
@@ -1856,7 +1868,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         // the process would die with unflushed compression state. Keep them
         // until the process actually exits; a closed embedded server that never
         // shut down (port-ladder retry path) still cleans up normally.
-        if (shuttingDown) return;
+        if (shuttingDown || isSupervisedStandalone()) return;
         processHandlersInstalled = false;
         process.removeListener("uncaughtException", onUncaughtException);
         process.removeListener("unhandledRejection", onUnhandledRejection);
@@ -1888,8 +1900,14 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         peerTimer = undefined;
         if (shuttingDown) defaultSummarizationCoordinator.shutdown();
         else {
-            watchdog?.stop();
-            watchdog = undefined;
+            if (isSupervisedStandalone()) {
+                // A restart may roll back onto this same Server. Stay reachable
+                // while drained, but require a fresh markBootReady after listen.
+                void notifySupervisor("rebinding");
+            } else {
+                watchdog?.stop();
+                watchdog = undefined;
+            }
             servedWriter?.dispose();
             servedWriter = undefined;
             markPortReleased(instanceId);

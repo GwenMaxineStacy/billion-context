@@ -22,6 +22,7 @@ other, #2838). If neither is importable the discovery fails open to an empty whi
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -56,6 +57,7 @@ HEALTH_PROBE_TIMEOUT_S = 2.0
 SPAWN_WAIT_S = 10.0
 SPAWN_POLL_S = 0.1
 STARTING_MARKER_TTL_S = 90.0
+SPAWN_LEASE_CREATE_GRACE_S = 2.0
 # The host caps a plugin's import + register() at `plugins.load_timeout_seconds` (default 10s) and
 # abandons the load on timeout (later registrations are ignored). register() blocks at most this
 # long for a fast bootstrap and hands a slow one to the background thread.
@@ -322,9 +324,18 @@ def http_post_json(url: str, payload: Dict[str, Any], timeout: float) -> Tuple[O
         return None, None
 
 
-def probe_proxy(origin: str) -> bool:
-    manifest = http_get_json(origin.rstrip("/") + "/__bili/plugin/manifest", HEALTH_PROBE_TIMEOUT_S)
-    return isinstance(manifest, dict) and bool(manifest.get("version"))
+def _probe_budget(deadline: Optional[float]) -> float:
+    if deadline is None:
+        return HEALTH_PROBE_TIMEOUT_S
+    return max(0.0, min(HEALTH_PROBE_TIMEOUT_S, deadline - time.monotonic()))
+
+
+def probe_proxy(origin: str, deadline: Optional[float] = None) -> bool:
+    timeout = _probe_budget(deadline)
+    if not timeout:
+        return False
+    manifest = http_get_json(origin.rstrip("/") + "/__bili/plugin/manifest", timeout)
+    return bool(_probe_budget(deadline) and isinstance(manifest, dict) and manifest.get("version"))
 
 
 def config_file_path() -> Path:
@@ -429,6 +440,7 @@ def _normalize_instance(data: Any) -> Optional[Dict[str, Any]]:
         "model_windows": windows if isinstance(windows, dict) else None,
         "model_max_outputs": max_outputs if isinstance(max_outputs, dict) else None,
         "started_at": started_at if isinstance(started_at, (int, float)) else 0,
+        "released": type(data.get("portReleasedAt")) in (int, float),
     }
 
 
@@ -481,7 +493,11 @@ def read_registry_entries() -> List[Dict[str, Any]]:
                     entries.append(entry)
     except Exception:
         pass
-    return entries
+    # Per-instance markers supersede instances.json, including a port release.
+    unique: Dict[str, Dict[str, Any]] = {}
+    for entry in entries:
+        unique.setdefault(entry["instance_id"] or entry["origin"], entry)
+    return list(unique.values())
 
 
 def _find_spawned_in_registry(child_pid: Optional[int]) -> Optional[Dict[str, Any]]:
@@ -490,38 +506,71 @@ def _find_spawned_in_registry(child_pid: Optional[int]) -> Optional[Dict[str, An
     machine-wide, so a concurrent bring-up registering AFTER our child overwrites it with a
     foreign launchToken and starves the shared-pointer match for the whole budget — but the
     registry omits the launcher-private token and is keyed per instance, so it cannot be
-    clobbered that way; the pid WE spawned is the reliable identity proof (a concurrent writer
-    cannot fake it). If several markers carry that pid — a stale one from a previous run whose
-    dead pid the OS later reused for our child — the newest registration wins: our child's own
-    marker always postdates the stale one (the TS twin closes the same corner with a
-    responder-pid check, src/launcher.ts #2954). The caller still health-probes the returned
-    origin before trusting it."""
+    clobbered that way. The newest matching PID is only a candidate: before our child
+    registers, a stale marker can be the only match. Verify the actual responder below."""
     if not isinstance(child_pid, int) or child_pid <= 1:
         return None
     best: Optional[Dict[str, Any]] = None
     for entry in read_registry_entries():
-        if entry.get("pid") == child_pid and entry.get("origin"):
+        if entry.get("pid") == child_pid and entry.get("origin") and not entry.get("released"):
             if best is None or entry.get("started_at", 0) > best.get("started_at", 0):
                 best = entry
     return best
 
 
-def pid_alive(pid: Optional[int]) -> bool:
-    if not isinstance(pid, int) or pid <= 1:
+def _probe_spawned(inst: Dict[str, Any], child: subprocess.Popen, deadline: float) -> bool:
+    """Require the live child at this origin, even if a recycled PID matched a stale marker."""
+    if not _valid_pid(child.pid) or inst.get("pid") != child.pid or child.poll() is not None:
         return False
-    if os.name == "nt":
-        # os.kill() on Windows calls TerminateProcess — never usable as a liveness probe.
-        # Unknown => assume alive; the HTTP health probe is the real gate.
+    timeout = _probe_budget(deadline)
+    if not timeout or _stopped():
+        return False
+    origin = inst["origin"]
+    health = http_get_json(origin + "/__bili/health", timeout)
+    if (not isinstance(health, dict) or health.get("ok") is not True
+            or not _valid_pid(health.get("pid")) or health["pid"] != child.pid
+            or (inst.get("instance_id") and health.get("instanceId") != inst["instance_id"])):
+        return False
+    return not _stopped() and probe_proxy(origin, deadline) and child.poll() is None
+
+
+def _valid_pid(pid: Any) -> bool:
+    return type(pid) is int and 0 < pid <= 0x7fffffff
+
+
+def pid_alive(pid: Optional[int]) -> bool:
+    if not _valid_pid(pid):
+        return False
+    if pid == os.getpid():
         return True
+    if os.name == "nt":
+        # os.kill(pid, 0) terminates processes on Windows. A SYNCHRONIZE-only
+        # handle lets us check for exit without requesting termination rights.
+        try:
+            import ctypes
+            from ctypes import wintypes
+            api = ctypes.WinDLL("kernel32", use_last_error=True)
+            api.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            api.OpenProcess.restype = wintypes.HANDLE
+            api.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            api.WaitForSingleObject.restype = wintypes.DWORD
+            api.CloseHandle.argtypes = (wintypes.HANDLE,)
+            handle = api.OpenProcess(0x100000, False, pid)
+            if not handle:
+                return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no such PID
+            try:
+                return api.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0: exited
+            finally:
+                api.CloseHandle(handle)
+        except Exception:
+            return True
     try:
         os.kill(pid, 0)
         return True
     except ProcessLookupError:
         return False
-    except PermissionError:
-        return True
     except Exception:
-        return False
+        return True
 
 
 def _sha256_file(path: str) -> Optional[str]:
@@ -570,7 +619,8 @@ def _refuse(origin: str, message: str) -> None:
 
 
 def discover_instance(script: str, deadline: Optional[float] = None,
-                      stop: Optional[threading.Event] = None) -> Optional[str]:
+                      stop: Optional[threading.Event] = None,
+                      draining: Optional[List[int]] = None) -> Optional[str]:
     """#2905: lane-aware attach discovery — the Python twin of probeLiveInstances +
     pickAttachable (src/launcher.ts). Candidates come from EVERY live registry marker plus
     the single proxy-origin file (registry wins id collisions, mirroring probeLiveInstances).
@@ -580,6 +630,11 @@ def discover_instance(script: str, deadline: Optional[float] = None,
     `bili start`, the 8787 global) ALWAYS last. The #1335 lifecycle gate still applies —
     except to the user zone (#1660): an unarmed daemon the user maintains deliberately is a
     legitimate LAST-resort target, unlike a session proxy whose watchdog drifted away."""
+    def active() -> bool:
+        return not _stopped() and not (stop and stop.is_set()) and _probe_budget(deadline) > 0
+
+    if not active():
+        return None
     candidates: Dict[str, Dict[str, Any]] = {}
     file_inst = read_instance_file()
     if file_inst:
@@ -595,22 +650,33 @@ def discover_instance(script: str, deadline: Optional[float] = None,
     best_key: Optional[Tuple[int, int]] = None
     best: Optional[Dict[str, Any]] = None
     for inst in candidates.values():
-        if _stopped() or (stop is not None and stop.is_set()) or (deadline is not None and time.monotonic() >= deadline):
+        if not active():
             return None
         origin = inst["origin"]
         if inst["pid"] is not None and not pid_alive(inst["pid"]):
             continue
+        writer = inst["lane"] == AGENT_NAME and inst["pid"] is not None and draining is not None
+        if inst.get("released"):
+            if writer:
+                draining.append(inst["pid"])
+            continue
         reason = _attach_reason(inst, fingerprint, want_domains, foreign_lanes)
         if reason is not None:
             _refuse(origin, _REFUSAL_TEXT.get(reason, reason))
+            if not writer:
+                continue
+        if not active():
+            return None
+        health = http_get_json(origin + "/__bili/health", _probe_budget(deadline))
+        if (not isinstance(health, dict) or health.get("ok") is not True
+                or health.get("instanceId", inst["instance_id"]) != inst["instance_id"]
+                or health.get("pid", inst["pid"]) != inst["pid"]):
+            if writer:
+                draining.append(inst["pid"])
             continue
-        if not probe_proxy(origin):
-            continue
-        health = http_get_json(origin.rstrip("/") + "/__bili/health", HEALTH_PROBE_TIMEOUT_S)
-        if not isinstance(health, dict) or health.get("ok") is not True:
-            continue
-        hid = health.get("instanceId")
-        if isinstance(hid, str) and hid != inst["instance_id"]:
+        # An incompatible but healthy peer keeps the existing config-drift
+        # behavior. A silent or draining writer must finish before we spawn.
+        if reason is not None or not active() or not probe_proxy(origin, deadline):
             continue
         wd = health.get("watchdog")
         armed = wd.get("armed") if isinstance(wd, dict) and isinstance(wd.get("armed"), bool) else None
@@ -633,7 +699,7 @@ def discover_instance(script: str, deadline: Optional[float] = None,
         key = (cls, -inst["started_at"])
         if best_key is None or key < best_key:
             best_key, best = key, inst
-    if best is None:
+    if best is None or not active():
         return None
     _state["instance_id"] = best["instance_id"]
     return best["origin"]
@@ -645,77 +711,205 @@ def _marker_path() -> Path:
     return state_dir() / "proxy-starting"
 
 
-def _marker_is_stale(marker: Dict[str, Any]) -> bool:
-    pid = marker.get("pid")
-    if isinstance(pid, int) and pid > 1 and not pid_alive(pid):
-        return True
-    started_at = marker.get("startedAt")
-    if isinstance(started_at, (int, float)):
-        if time.time() - started_at / 1000.0 > STARTING_MARKER_TTL_S:
-            return True
-    return False
+def _lease_path() -> Path:
+    return state_dir() / f"spawn-lease-{AGENT_NAME}.lock"
+
+
+def _claim_record(raw: bytes) -> Dict[str, Any]:
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (ValueError, UnicodeError):
+        return {}
 
 
 def _read_marker() -> Optional[Dict[str, Any]]:
     try:
-        data = json.loads(_marker_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
+        return _claim_record(_marker_path().read_bytes()) or None
+    except OSError:
         return None
 
 
+def _marker_is_stale(marker: Dict[str, Any]) -> bool:
+    pid = marker.get("pid")
+    return _valid_pid(pid) and not pid_alive(pid)
+
+
+def _release_path(path: Path, raw: bytes) -> Path:
+    # Same byte-for-byte publication identity as src/write-all.ts.
+    return path.with_name(path.name + ".released-" + hashlib.sha256(raw).hexdigest())
+
+
+def _stale_claim(path: Path, raw: bytes, grace: float) -> bool:
+    record = _claim_record(raw)
+    if _valid_pid(record.get("pid")):
+        return _marker_is_stale(record) or _release_path(path, raw).exists()
+    # Only unfinished legacy publications have an age limit.
+    return time.time() - path.stat().st_mtime > grace
+
+
+@contextlib.contextmanager
+def _mutation_claim(path: Path):
+    """Join src/write-all.ts's publish-before-scan protocol, including same-PID contenders."""
+    prefix = "." + (path.name.lower() if os.name == "nt" else path.name) + ".claim-"
+    mine = path.with_name(f"{prefix}{os.getpid()}-{uuid.uuid4()}")
+    with mine.open("xb"):
+        pass
+    try:
+        for other in path.parent.iterdir():
+            if other == mine or not other.name.startswith(prefix):
+                continue
+            match = re.fullmatch(r"([0-9]+)-[a-f0-9-]{36}", other.name[len(prefix):])
+            if not match:
+                continue
+            retired = other.with_name(other.name + ".retired")
+            if pid_alive(int(match.group(1))) and not retired.exists():
+                raise BlockingIOError("another claim mutation is active")
+            with contextlib.suppress(OSError):
+                other.unlink()
+                retired.unlink()
+        yield
+    finally:
+        for _ in range(3):
+            try:
+                mine.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                continue
+        else:
+            # Only our unique name can be retired without a mutation claim.
+            with contextlib.suppress(OSError):
+                mine.with_name(mine.name + ".retired").touch(mode=0o600, exist_ok=False)
+
+
+def _publish_claim(path: Path, record: Dict[str, Any], mode: int) -> bool:
+    """Publish complete bytes. On linkless volumes all publishers serialize the rename."""
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4()}.tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(path):
+        return False
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(json.dumps(record).encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        with _mutation_claim(path):
+            if os.path.lexists(path):
+                return False
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                return False
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EXDEV, errno.EINVAL) \
+                        and getattr(exc, "winerror", None) not in (1, 50, 1314):
+                    raise
+                if os.path.lexists(path):
+                    return False
+                os.rename(tmp, path)
+            return True
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def _remove_stale(path: Path, grace: float) -> bool:
+    try:
+        raw = path.read_bytes()
+        if not _stale_claim(path, raw, grace):
+            return False
+        with _mutation_claim(path):
+            if path.read_bytes() != raw or not _stale_claim(path, raw, grace):
+                return False
+            path.unlink()
+            with contextlib.suppress(OSError):
+                _release_path(path, raw).unlink()
+            return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _owns(path: Path, token: str) -> bool:
+    try:
+        record = _claim_record(path.read_bytes())
+        return record.get("token") == token and record.get("pid") == os.getpid()
+    except OSError:
+        return False
+
+
+def _release_claim(path: Path, token: str) -> None:
+    for attempt in range(2):
+        try:
+            raw = path.read_bytes()
+            owner = _claim_record(raw)
+            if owner.get("token") != token or owner.get("pid") != os.getpid():
+                return
+            try:
+                with _mutation_claim(path):
+                    if path.read_bytes() == raw:
+                        path.unlink()
+                    return
+            except OSError:
+                if attempt:
+                    # A live host may outlast this bootstrap indefinitely.
+                    _release_path(path, raw).touch(mode=0o600, exist_ok=False)
+        except FileNotFoundError:
+            return
+        except OSError:
+            continue
+
+
 def claim_starting_marker(token: str, port: int, lane: Optional[str] = None) -> bool:
-    """Pure O_EXCL claim (#707). A live holder — of ANY lane — wins; the caller inspects the
-    marker and decides between waiting, removing a stale one, or spawning without coordinating
-    (#1225 lane semantics)."""
-    path = _marker_path()
-    marker: Dict[str, Any] = {"token": token, "pid": os.getpid(), "host": "127.0.0.1", "port": port,
-                              "startedAt": int(time.time() * 1000)}
+    marker = {"token": token, "pid": os.getpid(), "host": "127.0.0.1", "port": port,
+              "startedAt": int(time.time() * 1000)}
     if lane:
-        # #1225: declare our lane so OTHER lanes' launchers can tell our bring-up from theirs
-        # instead of stalling behind it for the whole TTL.
         marker["lane"] = lane
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(marker))
-        return True
-    except FileExistsError:
-        return False
-    except Exception:
+        return _publish_claim(_marker_path(), marker, 0o644)
+    except OSError:
         return False
 
 
 def remove_stale_marker() -> bool:
-    """Unlink ONLY when the holder is verified dead/TTL-expired or unreadable. While any marker
-    file exists, O_EXCL bars a newer claimant, so this can never clobber a live coordinator."""
-    cur = _read_marker()
-    if cur is not None and not _marker_is_stale(cur):
-        return False
-    try:
-        _marker_path().unlink()
-        return True
-    except FileNotFoundError:
-        return True
-    except Exception:
-        return False
+    return _remove_stale(_marker_path(), STARTING_MARKER_TTL_S)
 
 
-def _marker_lane_matches(marker: Dict[str, Any]) -> bool:
-    """#1225: an undeclared lane wildcards on both sides — only two DIFFERENT declared lanes are
-    mutually invisible to each other's starting markers."""
-    lane = marker.get("lane")
-    return not isinstance(lane, str) or lane == "" or lane == AGENT_NAME
+def _foreign_starter() -> bool:
+    marker = _read_marker()
+    return bool(marker and _valid_pid(marker.get("pid")) and not _marker_is_stale(marker)
+                and isinstance(marker.get("token"), str) and marker["token"]
+                and type(marker.get("startedAt")) in (int, float)
+                and isinstance(marker.get("lane"), str) and marker["lane"] not in ("", AGENT_NAME))
 
 
 def clear_starting_marker(token: str) -> None:
+    _release_claim(_marker_path(), token)
+
+
+def _claim_spawn_lease(token: str) -> bool:
+    path = _lease_path()
+    if not _remove_stale(path, SPAWN_LEASE_CREATE_GRACE_S):
+        return False
     try:
-        cur = _read_marker()
-        if cur is not None and cur.get("token") == token:
-            _marker_path().unlink()
-    except Exception:
-        pass
+        return _publish_claim(path, {"pid": os.getpid(), "lane": AGENT_NAME, "token": token,
+                                     "acquiredAt": int(time.time() * 1000)}, 0o600)
+    except BlockingIOError:
+        return False
+
+
+def _can_spawn(token: str, claimed: bool, deadline: float) -> bool:
+    if not _owns(_lease_path(), token):
+        return False
+    if claimed:
+        allowed = _owns(_marker_path(), token)
+    else:
+        allowed = _foreign_starter() or not os.path.lexists(_marker_path())
+    return allowed and not _stopped() and time.monotonic() < deadline
 
 
 def pick_port() -> Optional[int]:
@@ -1106,7 +1300,8 @@ def context_window_for(model: Any, base_url: Any = None) -> Optional[int]:
     return host_context_length(name, base_url)
 
 
-def _spawn_child(sidecar: Dict[str, str], port: int, token: str) -> Optional[subprocess.Popen]:
+def _spawn_child(sidecar: Dict[str, str], port: int, token: str,
+                 claimed: bool, deadline: float) -> Optional[subprocess.Popen]:
     log_path = os.path.join(tempfile.gettempdir(), f"bili-proxy-{port}.log")
     env = {k: v for k, v in os.environ.items() if k not in _PROXY_ENV_KEYS}
     env["BILI_LAUNCH_TOKEN"] = token
@@ -1117,12 +1312,13 @@ def _spawn_child(sidecar: Dict[str, str], port: int, token: str) -> Optional[sub
         env["BILI_MITM_DOMAINS"] = ",".join(domains)
     argv = [sidecar["node"], sidecar["script"], "start", "--port", str(port)]
     try:
-        log_fh = open(log_path, "ab")
-        proc = subprocess.Popen(
-            argv, env=env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
-            start_new_session=True, close_fds=True,
-        )
-        log_fh.close()
+        with open(log_path, "ab") as log_fh:
+            if not _can_spawn(token, claimed, deadline):
+                return None
+            proc = subprocess.Popen(
+                argv, env=env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+                start_new_session=True, close_fds=True,
+            )
         return proc
     except Exception as exc:
         logger.warning("billion-context: failed to spawn the proxy (%s)", exc)
@@ -1177,21 +1373,26 @@ def ensure_origin(sidecar: Dict[str, str], deadline: Optional[float] = None) -> 
         # probe). Poll it for the shared budget instead of declaring it dead and spawning a
         # second proxy that would compete for the same session store.
         attach_wait = min(max(0.0, deadline - time.monotonic()), ATTACH_WAIT_S)
-        attach_deadline = time.monotonic() + attach_wait
-        while True:
+        attach_deadline = min(deadline, time.monotonic() + attach_wait)
+        while time.monotonic() < attach_deadline:
             if _stopped():
                 return None
-            if probe_proxy(attach):
+            if probe_proxy(attach, attach_deadline) and not _stopped():
                 return _attach(attach)
-            if time.monotonic() >= attach_deadline:
-                break
-            time.sleep(SPAWN_POLL_S)
+            time.sleep(max(0.0, min(SPAWN_POLL_S, attach_deadline - time.monotonic())))
         logger.warning("billion-context: %s %s is not healthy after %.0fs — falling back to local bootstrap",
                        ATTACH_ENV, attach, attach_wait)
 
-    found = discover_instance(sidecar["script"], deadline=deadline, stop=_state.get("stop_event"))
-    if found:
+    def discover(draining: Optional[List[int]] = None) -> Optional[str]:
+        found = discover_instance(sidecar["script"], deadline=deadline, stop=_state.get("stop_event"),
+                                  draining=draining)
+        if not found or _stopped() or time.monotonic() >= deadline:
+            return None
         return _attach(found)
+
+    found = discover()
+    if found or _stopped() or time.monotonic() >= deadline:
+        return found
 
     # #8002: Python twin of the attach-only gate in src/launcher.ts — hosts
     # without real child processes make a spawn fatal to the host (the shim's
@@ -1214,42 +1415,32 @@ def ensure_origin(sidecar: Dict[str, str], deadline: Optional[float] = None) -> 
     if port is None:
         return None
     token = uuid.uuid4().hex
-    claimed = claim_starting_marker(token, port, AGENT_NAME)
-    if not claimed:
-        holder = _read_marker()
-        if holder is not None and not _marker_is_stale(holder):
-            if _marker_lane_matches(holder):
-                # A same-lane starter may produce an instance we can attach to: honor its
-                # bring-up instead of double-spawning over the same session store (#707).
-                while time.monotonic() < deadline:
-                    if _stopped():
-                        return None
-                    found = discover_instance(sidecar["script"], deadline=deadline,
-                                              stop=_state.get("stop_event"))
-                    if found:
-                        return _attach(found)
-                    marker = _read_marker()
-                    if marker is None or _marker_is_stale(marker) or not _marker_lane_matches(marker):
-                        break
-                    time.sleep(SPAWN_POLL_S)
-                # Final discovery pass closes the deadline-boundary sliver (#707, mirrors
-                # waitForStarterInstance in src/launcher.ts): the starter's own poll window ends
-                # ~now and its success path clears the marker — without one last look, an attach
-                # landing right at the boundary looks like a failure bail and double-spawns.
-                found = discover_instance(sidecar["script"], stop=_state.get("stop_event"))
-                if found:
-                    return _attach(found)
-                claimed = claim_starting_marker(token, port, AGENT_NAME)
-            # A live DIFFERENT-lane holder can never produce an instance this lane may attach to
-            # (#1225): spawn without coordinating, and leave its marker ALONE — removing it would
-            # break THAT starter's coordination with its own same-lane launches.
-        elif remove_stale_marker():
-            # Stale or unreadable (crash mid-write): safe to remove — retry once to take the slot.
-            claimed = claim_starting_marker(token, port, AGENT_NAME)
-        # Still unclaimed (unwritable state dir, or lost the retry race): degrade to pre-#707
-        # behavior — spawn without coordinating; the token-guarded clear below becomes a no-op.
+    claimed = leased = False
     try:
-        child = _spawn_child(sidecar, port, token)
+        while not _stopped() and time.monotonic() < deadline:
+            # A live foreign starter keeps its marker. It cannot serialize
+            # two Hermes launches, so both still need the shared lane lease.
+            if not claimed and remove_stale_marker():
+                claimed = claim_starting_marker(token, port, AGENT_NAME)
+            if claimed or _foreign_starter():
+                leased = _claim_spawn_lease(token)
+
+            # Re-read even on the first successful claim and after a retry.
+            # Every probe consumes the original budget, including the last.
+            draining: List[int] = []
+            found = discover(draining)
+            if found or _stopped() or time.monotonic() >= deadline:
+                return found
+            if leased:
+                if draining:
+                    logger.warning("billion-context: refusing to start over a draining or unresponsive "
+                                   "Hermes writer (pid %s)", draining[0])
+                    return None
+                break
+            time.sleep(max(0.0, min(SPAWN_POLL_S, deadline - time.monotonic())))
+        if not leased or not _can_spawn(token, claimed, deadline):
+            return None
+        child = _spawn_child(sidecar, port, token, claimed, deadline)
         if child is None:
             return None
         _state["child"] = child
@@ -1257,27 +1448,28 @@ def ensure_origin(sidecar: Dict[str, str], deadline: Optional[float] = None) -> 
             if _stopped():
                 return None
             inst = read_instance_file()
-            if inst and inst.get("launch_token") == token and probe_proxy(inst["origin"]):
-                _state.update(origin=inst["origin"], mode="spawn")
+            if (not inst or inst.get("launch_token") != token or inst.get("released")
+                    or inst.get("pid") != child.pid):
+                inst = _find_spawned_in_registry(child.pid)
+            if inst and _probe_spawned(inst, child, deadline) and not _stopped():
+                _state.update(origin=inst["origin"], mode="spawn",
+                              instance_id=inst.get("instance_id") or None)
                 return inst["origin"]
-            mine = _find_spawned_in_registry(child.pid)
-            if mine and probe_proxy(mine["origin"]):
-                _state.update(origin=mine["origin"], mode="spawn",
-                              instance_id=mine.get("instance_id") or None)
-                return mine["origin"]
             if child.poll() is not None:
                 logger.warning("billion-context: proxy child exited before becoming healthy "
                                "(code %s); log: %s", child.returncode,
                                os.path.join(tempfile.gettempdir(), f"bili-proxy-{port}.log"))
                 return None
-            time.sleep(SPAWN_POLL_S)
+            time.sleep(max(0.0, min(SPAWN_POLL_S, deadline - time.monotonic())))
         logger.warning("billion-context: proxy did not become healthy within its startup budget")
-        try:
-            child.terminate()
-        except Exception:
-            pass
+        _reap_unready_child()
+        return None
+    except OSError as exc:
+        logger.warning("billion-context: could not coordinate proxy startup (%s)", exc)
         return None
     finally:
+        if leased:
+            _release_claim(_lease_path(), token)
         if claimed:
             clear_starting_marker(token)
 

@@ -1,8 +1,9 @@
 import http from "node:http";
 import type { Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { renderNudgeText } from "acp-kernel";
+import { buildBlockOpsSystemPrompt, renderNudgeText } from "acp-kernel";
 import type { ProxyOptions } from "../config.js";
 import {
+    buildAbsorbSystemPrompt,
     buildAcpTagsOnlyPrompt,
     buildCompressHybridSystemPrompt,
     buildCompressSystemPrompt,
@@ -12,6 +13,8 @@ import {
     withProjectAttribution,
     withSummaryBudgetNote,
 } from "../compress-tool.js";
+import { absorbToolName } from "../absorb.js";
+import { GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { withBreakerRescueSuffix } from "../compress-breaker.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../core-estimate.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
@@ -74,6 +77,72 @@ export function buildTagsOnlyStandingPrompt(
         prompts,
         messageTimestampSections(surface?.promptSections, protocolKind === "hybrid" ? "hybrid" : undefined),
     );
+}
+
+interface CompressionSurfaceOptions<T> extends StandingPromptOptions {
+    clientTools: T[] | undefined;
+    /** Only proxy-owned tables have a builder. Never read a plugin's tool overrides. */
+    buildTools?: () => T[];
+    prompt: "standing" | "tags" | "none";
+    includeToolNotes: boolean;
+    /** Responses diagnostics can suppress the wire table independently of the loop. */
+    loopWithoutTools?: boolean;
+    requireSuccess: boolean;
+    sessionId: string;
+    log: (level: string, msg: string) => void;
+}
+
+/** Stage both fallible builders before processTurn: if either fails, even the
+ *  history renderer must avoid new absorb instructions and CCR placeholders.
+ *  Keep the client's head out of this transaction. The lane attaches the
+ *  committed sections in its native shape, once, at its egress boundary. */
+export function stageCompressionSurface<T>(opts: CompressionSurfaceOptions<T>) {
+    const { clientTools, buildTools, config } = opts;
+    let staged: { tools: T[] | undefined; prefix: string[]; suffix: string[] } | undefined;
+    try {
+        if (buildTools && clientTools !== undefined && !Array.isArray(clientTools)) {
+            throw new TypeError("expected tools array");
+        }
+        const tools = buildTools ? buildTools() : clientTools;
+        const prefix: string[] = [];
+        if (opts.prompt === "standing") {
+            prefix.push(buildStandingCompressPrompt(opts));
+        } else if (opts.prompt === "tags") {
+            // #1881: the NEVER-echo prohibition follows the rendered tags.
+            const tags = buildTagsOnlyStandingPrompt(opts.prompts, opts.surface, opts.protocolKind);
+            if (tags) prefix.push(tags);
+        }
+        const suffix: string[] = [];
+        if (opts.includeToolNotes) {
+            if (config.absorb?.enabled) suffix.push(buildAbsorbSystemPrompt(absorbToolName(config)));
+            if (opts.blockOpsActive) suffix.push(buildBlockOpsSystemPrompt(opts.protocolKind ?? "function"));
+        }
+        staged = { tools, prefix, suffix };
+    } catch (err) {
+        // Authority and incremental callers cannot silently accept a partial transform.
+        if (opts.requireSuccess) throw err;
+        opts.log("warn", `[${opts.sessionId}] compression injection failed, keeping client head and tools: ${String(err)}`);
+    }
+    return {
+        ready: staged !== undefined,
+        loopConfig: staged ? config : { ...config, absorb: undefined, ccr: undefined },
+        commit(willInjectNudge: boolean, generationBoundary: (hasPrompt: boolean) => boolean) {
+            if (!staged) {
+                return { parts: [], tools: clientTools, compressInjected: false, willInjectNudge: false };
+            }
+            // #4305 depends on the processed history. Preserve its byte position
+            // between the standing section and the optional tool instructions.
+            const parts = [...staged.prefix];
+            if (generationBoundary(parts.length > 0)) parts.push(GENERATION_BOUNDARY_NOTE);
+            parts.push(...staged.suffix);
+            return {
+                parts,
+                tools: staged.tools,
+                compressInjected: buildTools !== undefined || opts.loopWithoutTools === true,
+                willInjectNudge,
+            };
+        },
+    };
 }
 
 type TurnNudgeOutcome = "injected" | "vetoed" | "skipped" | "gated" | undefined;

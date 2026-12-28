@@ -11,6 +11,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { acquireSpawnLease } from "../src/supervisor/proxy-lease.ts";
 import {
     claimStartingMarker,
     readStartingMarker,
@@ -24,6 +25,7 @@ import { resolveNonHttpProviders } from "../src/config.js";
 import { dataDirName } from "../src/paths.js";
 import {
     LAUNCHER_DEFAULT_HOST,
+    parseListenerPid,
     findLiveAttachableInstance,
     isLaunchClient,
     baseClientName,
@@ -182,6 +184,20 @@ after(() => {
     }
     if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = prevXdgState;
+});
+
+test("#5955 listener proof requires a unique PID and exact numeric socket", () => {
+    const endpoint = "127.0.0.1:18765";
+    const row = `p4321\nn${endpoint}\n`;
+    assert.equal(parseListenerPid(row, endpoint), 4321);
+    assert.equal(parseListenerPid(`p4321\nf17\nn${endpoint}\n`, endpoint), 4321);
+    assert.equal(parseListenerPid("p4321\r\nn[::1]:18765\r\n", "[::1]:18765"), 4321);
+    for (const invalid of [
+        "", "p4321", "n" + endpoint, row + row, row + "p9876\nn" + endpoint,
+        row.replace("4321", "0"), row.replace("4321", "4321x"),
+        row.replace("127.0.0.1", "*"), row.replace("127.0.0.1", "127.0.0.2"),
+        row.replace("18765", "18766"), row + "warning",
+    ]) assert.equal(parseListenerPid(invalid, endpoint), undefined, invalid);
 });
 
 test("isLaunchClient: pi/claude/codex/omp/opencode/pi-test true, others false", () => {
@@ -1396,7 +1412,7 @@ test("ensureProxyRunning: attaches a late-publishing instance after the spawned 
             spawnImpl: () => makeFastExitChild(1),
             fetchImpl: async () => ({ ok: true }),
             fetchHealthInfo: async (origin) => origin === late.origin ? { ok: true, instanceId: late.instanceId, pid: late.pid } : undefined,
-            readInstanceFile: () => (++reads > 1 ? late : undefined),
+            readInstanceFile: () => (++reads > 2 ? late : undefined),
             now: () => t,
             sleep: async (ms) => { t += ms; },
             registerWatcher: async (origin, pid) => { registrations.push([origin, pid]); return "refused"; },
@@ -1413,7 +1429,7 @@ test("ensureProxyRunning: attaches a late-publishing instance after the spawned 
     assert.equal(handle.origin, late.origin);
     assert.equal(handle.refusedWatcher, true, "manual daemon refuses watchers — #1322 flag carried through the retry path");
     assert.deepEqual(registrations, [[late.origin, process.pid]]);
-    assert.equal(reads, 2, "initial snapshot missed it; the FIRST re-discovery tick caught it");
+    assert.equal(reads, 3, "both pre-spawn reads missed it and the first post-exit tick caught it");
 });
 
 test("ensureProxyRunning: throws the original child-death error when nothing republishes within the budget (#1903)", async () => {
@@ -1436,9 +1452,9 @@ test("ensureProxyRunning: throws the original child-death error when nothing rep
         ),
         /exited before becoming healthy \(code 1\)/,
     );
-    // exactly one initial discovery + POST_EXIT_REDISCOVERY_MS / HEALTH_POLL_INTERVAL_MS
+    // Initial and under-lease discovery + POST_EXIT_REDISCOVERY_MS / HEALTH_POLL_INTERVAL_MS
     // re-discovery ticks — the budget is bounded and honored under the injected clock
-    assert.equal(reads, 1 + Math.round(3000 / 200));
+    assert.equal(reads, 2 + Math.round(3000 / 200));
 });
 
 test("ensureProxyRunning: attaches to a compatible healthy instance instead of doubling (#394)", async () => {
@@ -2676,26 +2692,21 @@ test("ensureProxyRunning: stale starting marker (dead owner) → removed, then s
     }
 });
 
-test("ensureProxyRunning: expired starting marker (hung owner) → spawns (#707)", async () => {
+test("ensureProxyRunning: TTL cannot evict a live starter (#707)", async () => {
     try {
         claimStartingMarker({ token: "starter-c", pid: process.pid, host: "127.0.0.1", port: 8789, startedAt: Date.now() - 95_000 }); // #2187: past the extended 90s marker TTL
-        let spawnCalls = 0;
-        const handle = await ensureProxyRunning(
+        let elapsed = 0;
+        await assert.rejects(ensureProxyRunning(
             { host: "127.0.0.1", port: 8787, passthrough: false, debug: false },
             {
-                spawnImpl: () => {
-                    spawnCalls++;
-                    return makeFakeChild(42452);
-                },
-                fetchImpl: async () => ({ ok: true }),
-                fetchHealthInfo: async () => ({ ok: true, pid: 42452 }),
+                spawnImpl: () => { throw new Error("stole a live starter"); },
                 readInstanceFile: () => undefined,
-                sleep: () => Promise.resolve(),
+                now: () => elapsed,
+                sleep: async () => { elapsed += 10_000; },
             },
-        );
-        assert.equal(spawnCalls, 1);
-        assert.ok(handle.child);
-        assert.equal(readStartingMarker(), undefined);
+        ), /starting marker still busy/);
+        assert.equal(elapsed, 60_000);
+        assert.equal(readStartingMarker()?.token, "starter-c");
     } finally {
         removeStartingMarker();
     }
@@ -2790,7 +2801,7 @@ test("ensureProxyRunning: starter clears marker when the child exits pre-bind (#
     }
 });
 
-test("ensureProxyRunning: incompatible bring-up (modelWindows) is not attached — spawns anyway (#707)", async () => {
+test("ensureProxyRunning: incompatible bring-up (modelWindows) spawns after the starter finishes (#707)", async () => {
     try {
         claimStartingMarker({ token: "starter-g", pid: process.pid, host: "127.0.0.1", port: 8791, startedAt: Date.now() });
         let spawnCalls = 0;
@@ -2808,6 +2819,7 @@ test("ensureProxyRunning: incompatible bring-up (modelWindows) is not attached �
                     readInstanceFile: () => recordedInstance(),
                     now: () => ticks * 1000,
                     sleep: () => {
+                        if (!ticks) removeStartingMarker();
                         ticks += 10;
                         return Promise.resolve();
                     },
@@ -2821,8 +2833,126 @@ test("ensureProxyRunning: incompatible bring-up (modelWindows) is not attached �
     }
 });
 
+for (const mode of ["peer-ready", "peer-busy", "between-probes"] as const) {
+    test("ensureProxyRunning: a foreign global marker cannot bypass a busy same-lane lease " + mode, async () => {
+        const dir = path.dirname(startingMarkerPath());
+        const marker = { lane: "codex", token: "foreign", pid: process.pid, host: "127.0.0.1", port: 9000, startedAt: Date.now() };
+        assert.ok(claimStartingMarker(marker));
+        const owner = acquireSpawnLease(dir, "pi");
+        assert.ok(owner);
+        try {
+            let ticks = 0;
+            let ready = false;
+            const launch = ensureProxyRunning(
+                { host: "127.0.0.1", port: 8788, lane: "pi", passthrough: false, debug: false },
+                {
+                    spawnImpl: () => { throw new Error("double spawn under a live pi lease"); },
+                    acquireSpawnLease: (root, lane) => {
+                        assert.equal(root, dir);
+                        assert.equal(lane, "pi");
+                        if (mode === "between-probes") { owner.release(); ready = true; }
+                        return acquireSpawnLease(root, lane);
+                    },
+                    fetchImpl: async () => ({ ok: true }),
+                    fetchHealthInfo: async () => ({ ok: true, instanceId: "peer", watchdog: { armed: true } }),
+                    readInstanceFile: () => ready ? recordedInstance({ lane: "pi", instanceId: "peer", origin: "http://127.0.0.1:8788", port: 8788 }) : undefined,
+                    now: () => marker.startedAt + ticks * 5000,
+                    sleep: async () => { if (++ticks === 4 && mode === "peer-ready") ready = true; },
+                    registerWatcher: async () => "ok" as const,
+                    scriptPath: FP_SCRIPT,
+                },
+            );
+            if (mode === "peer-busy") await assert.rejects(launch, /spawn lease.*pi/);
+            else assert.equal((await launch).attached, true);
+            assert.equal(readStartingMarker()?.token, "foreign");
+            assert.equal(fs.existsSync(owner.lockPath), mode !== "between-probes");
+        } finally { owner.release(); removeStartingMarker(); }
+    });
+}
+
+test("a global marker cannot authorize spawning after a lane lease storage error", async () => {
+    await assert.rejects(ensureProxyRunning(
+        { host: "127.0.0.1", port: 8788, lane: "pi", passthrough: false, debug: false },
+        {
+            spawnImpl: () => { throw new Error("duplicate spawn"); },
+            acquireSpawnLease: () => { throw new Error("lease I/O error"); },
+            readInstanceFile: () => undefined,
+            scriptPath: FP_SCRIPT,
+        },
+    ), /lease I\/O error/);
+    assert.equal(readStartingMarker(), undefined);
+});
+
+test("spawn lease release cannot unlink its same-process successor", () => {
+    const dir = path.dirname(startingMarkerPath());
+    const old = acquireSpawnLease(dir, "lease-test", { now: 10 });
+    assert.ok(old);
+    assert.equal(acquireSpawnLease(dir, "lease-test", { now: 100010, staleMs: 1 }), null);
+    assert.ok(old.isCurrent(), "a live owner survives TTL");
+    fs.unlinkSync(old.lockPath); // simulate an external replacement in the same process
+    const current = acquireSpawnLease(dir, "lease-test", { now: 100010 });
+    assert.ok(current);
+    try {
+        assert.equal(old.isCurrent(), false);
+        assert.equal(current.isCurrent(), true);
+        old.release();
+        assert.equal(fs.existsSync(current.lockPath), true);
+    } finally { current.release(); }
+});
+
+test("ensureProxyRunning: a legacy writer can complete a partial marker before reclaim", async () => {
+    const file = startingMarkerPath();
+    try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '{"token":');
+        let finished = false;
+        let polls = 0;
+        const handle = await ensureProxyRunning(
+            { host: "127.0.0.1", port: 8787, passthrough: false, debug: false },
+            {
+                spawnImpl: () => { throw new Error("double spawn during marker publication"); },
+                fetchImpl: async () => ({ ok: true }),
+                fetchHealthInfo: async () => ({ ok: true, instanceId: "inst-9", watchdog: { armed: true } }),
+                readInstanceFile: () => finished ? recordedInstance({ instanceId: "inst-9", origin: "http://127.0.0.1:8788", port: 8788 }) : undefined,
+                sleep: async () => {
+                    if (finished || ++polls < 4) return;
+                    assert.equal(fs.readFileSync(file, "utf8"), '{"token":');
+                    fs.writeFileSync(file, JSON.stringify({ token: "peer", pid: process.pid, startedAt: Date.now() }));
+                    finished = true;
+                },
+                registerWatcher: async () => "ok" as const,
+                scriptPath: FP_SCRIPT,
+            },
+        );
+        assert.equal(handle.attached, true);
+        assert.equal(readStartingMarker()?.token, "peer");
+    } finally { removeStartingMarker(); }
+});
+
+test("ensureProxyRunning: a partial starting marker bounds waiting without spawning or deleting", async () => {
+    const file = startingMarkerPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    try {
+        fs.writeFileSync(file, "");
+        let ticks = 0;
+        await assert.rejects(ensureProxyRunning(
+            { host: "127.0.0.1", port: 8787, passthrough: false, debug: false },
+            {
+                spawnImpl: () => { throw new Error("duplicate spawn"); },
+                fetchImpl: async () => ({ ok: true }),
+                readInstanceFile: () => undefined,
+                now: () => ticks * 1000,
+                sleep: async () => { ticks += 10; },
+            },
+        ), /starting marker.*unreadable/);
+        assert.ok(ticks > 0 && ticks <= 70);
+        assert.equal(fs.readFileSync(file, "utf8"), "");
+    } finally { removeStartingMarker(); }
+});
+
 test("ensureProxyRunning: unreadable starting marker is self-healed — removed, slot re-claimed (#707)", async () => {
     try {
+        fs.mkdirSync(path.dirname(startingMarkerPath()), { recursive: true });
         fs.writeFileSync(startingMarkerPath(), "{{{garbage");
         let spawnCalls = 0;
         let childToken = "";
@@ -2881,7 +3011,7 @@ test("ensureProxyRunning: instance appearing at the wait deadline is attached, n
     }
 });
 
-test("ensureProxyRunning: hung starter (marker never clears) is bounded — waits max twice, then spawns (#707)", async () => {
+test("ensureProxyRunning: a live starter is bounded by one wait budget and remains the owner (#707)", async () => {
     try {
         claimStartingMarker({ token: "starter-j", pid: process.pid, host: "127.0.0.1", port: 8793, startedAt: Date.now() });
         let spawnCalls = 0;
@@ -2904,9 +3034,10 @@ test("ensureProxyRunning: hung starter (marker never clears) is bounded — wait
                     },
                 },
             ),
-            /did not become healthy/,
+            /starting marker still busy/,
         );
-        assert.equal(spawnCalls, 1, "bounded waits end in a spawn attempt, never an infinite loop");
+        assert.equal(spawnCalls, 0);
+        assert.equal(ticks, 60);
         assert.equal(readStartingMarker()?.token, "starter-j", "foreign marker left untouched");
     } finally {
         removeStartingMarker();
@@ -8532,7 +8663,7 @@ test("recovery-path attach announcement goes through the host-safe channel; chil
                 spawnImpl: () => makeFastExitChild(1),
                 fetchImpl: async () => ({ ok: true }),
                 fetchHealthInfo: async (origin) => origin === late.origin ? { ok: true, instanceId: late.instanceId, pid: late.pid } : undefined,
-                readInstanceFile: () => (++reads > 1 ? late : undefined),
+                readInstanceFile: () => (++reads > 2 ? late : undefined),
                 now: () => t,
                 sleep: async (ms) => { t += ms; },
                 registerWatcher: async () => "ok",
@@ -8545,7 +8676,7 @@ test("recovery-path attach announcement goes through the host-safe channel; chil
         );
         assert.equal(handle.attached, true, "attached to the late publisher via the recovery path");
         assert.equal(handle.origin, late.origin);
-        assert.equal(reads, 2, "initial snapshot missed it; the FIRST re-discovery tick caught it");
+        assert.equal(reads, 3, "initial and under-lease reads missed it before the first post-exit tick");
         assert.equal(stderrWrites.length, 1, `stderr was: ${JSON.stringify(stderrWrites)}`);
         assert.ok(stderrWrites[0]!.includes("spawned proxy exited before becoming healthy"), stderrWrites[0]);
         assert.ok(!stderrWrites.some((m) => m.includes("attached to")), "success announcement must not reach the terminal");

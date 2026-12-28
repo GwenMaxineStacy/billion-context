@@ -7,6 +7,7 @@ import {
   canonicalToolArgs,
   deriveCanonicalMessageId,
   imageMediaFingerprint,
+  multipartToolId,
 } from "./identity.js";
 import type { ConversationIdentity } from "./util.js";
 import { hashId } from "./util.js";
@@ -49,7 +50,7 @@ export type ResponseFunctionCallOutput = {
   type: "function_call_output";
   /** Codex named notifications are standalone external context. */
   call_id?: string;
-  output: string;
+  output: string | ResponseContentPart[];
   [key: string]: unknown;
 };
 
@@ -353,6 +354,72 @@ function reasoningText(item: ResponseInputItem): string {
   return (
     fromParts(content, "reasoning_text") || fromParts(summary, "summary_text")
   );
+}
+
+/** Captions are editable text. Image bytes stay on the original occurrence.
+ * Unknown output shapes keep the opaque codec path. */
+export function responsesToolImageParts(item: unknown): ResponseContentPart[] | undefined {
+  if (typeof item !== "object" || item === null) return undefined;
+  const raw = item as Record<string, unknown>;
+  if (raw.type !== "function_call_output" && raw.type !== "custom_tool_call_output") return undefined;
+  if (!Array.isArray(raw.output)) return undefined;
+  let hasImage = false;
+  for (const part of raw.output) {
+    if (typeof part !== "object" || part === null) return undefined;
+    if (part.type === "input_text" && typeof part.text === "string") continue;
+    if (part.type === "input_image" && typeof part.image_url === "string") {
+      hasImage = true;
+      continue;
+    }
+    return undefined;
+  }
+  return hasImage ? raw.output : undefined;
+}
+
+function outputText(parts: ResponseContentPart[]): string {
+  return parts.filter((part) => part.type === "input_text").map((part) => part.text).join("\n");
+}
+
+// Older projections carried the compact JSON itself as text. Compare one
+// part at a time to avoid allocating a second copy of a large output.
+function isSerializedOutput(text: string, parts: readonly unknown[]): boolean {
+  if (!text.startsWith("[") || !text.endsWith("]")) return false;
+  let offset = 1;
+  for (let i = 0; i < parts.length; i++) {
+    if (i && text[offset++] !== ",") return false;
+    const part = JSON.stringify(parts[i]) ?? "null";
+    if (!text.startsWith(part, offset)) return false;
+    offset += part.length;
+  }
+  return offset === text.length - 1;
+}
+
+function rebuildToolOutput(message: CoreMessage): ResponseInputItem | undefined {
+  if (message.role !== "tool" || message.contentType !== "tool-result") return undefined;
+  const raw = (message as BiliMessage).rawResponsesItem as ResponseInputItem | undefined;
+  if (!raw || (raw.type !== "function_call_output" && raw.type !== "custom_tool_call_output") || !Array.isArray(raw.output)) return undefined;
+  const parts = responsesToolImageParts(raw);
+  const text = message.text ?? "";
+  const item = message.toolCallId === undefined || message.toolCallId === raw.call_id
+    ? raw : { ...raw, call_id: message.toolCallId };
+  if ((parts && text === outputText(parts)) || isSerializedOutput(text, raw.output)) return item;
+  if (!parts) return { ...item, output: text };
+  let written = false;
+  const output: ResponseContentPart[] = [];
+  for (const part of parts) {
+    if (part.type !== "input_text") {
+      output.push(part);
+      continue;
+    }
+    if (!written) {
+      if (text.length > 0) output.push({ ...part, text });
+      written = true;
+    }
+    // Drop overflow input_text parts rather than emitting { text: "" }
+    // (strict Responses backends reject empty input_text.text with 400, #3089).
+  }
+  if (!written && text) output.unshift({ type: "input_text", text });
+  return { ...item, output };
 }
 
 export function responsesToCore(
@@ -662,26 +729,26 @@ export function responsesToCore(
         toolNames.set(call.call_id, call.name);
         break;
       }
+      case "custom_tool_call_output":
       case "function_call_output": {
-        const output = item as ResponseFunctionCallOutput;
-        const name =
-          output.call_id === undefined
-            ? undefined
-            : toolNames.get(output.call_id);
-        const text =
-          typeof output.output === "string"
-            ? output.output
-            : JSON.stringify(output.output);
+        const custom = item.type === "custom_tool_call_output";
+        const output = item as { call_id?: string; output?: unknown };
+        const callId = output.call_id;
+        if (custom && callId !== undefined) customToolCallIds.add(callId);
+        const name = callId === undefined ? undefined : toolNames.get(callId);
+        const parts = responsesToolImageParts(item);
+        const text = parts ? outputText(parts)
+          : typeof output.output === "string" ? output.output
+          : JSON.stringify(custom ? output.output ?? "" : output.output);
         coreId = clusters.next(
-          deriveCanonicalMessageId("tool", "tool-result", text, {
-            toolName: name,
-          }),
+          parts ? multipartToolId(parts, name)
+            : deriveCanonicalMessageId("tool", "tool-result", text, { toolName: name }),
         );
         msgs.push({
           id: coreId,
           role: "tool",
           contentType: "tool-result",
-          toolCallId: output.call_id,
+          toolCallId: callId,
           text,
           ...(name ? { toolName: name } : {}),
           rawResponsesItem: item,
@@ -774,31 +841,6 @@ export function responsesToCore(
           rawResponsesItem: item,
         });
         toolNames.set(callId, ctc.name ?? "custom");
-        break;
-      }
-      case "custom_tool_call_output": {
-        const ctco = item as { call_id?: string; output?: string };
-        const callId = ctco.call_id ?? `call_${idx}`;
-        customToolCallIds.add(callId);
-        const outText =
-          typeof ctco.output === "string"
-            ? ctco.output
-            : JSON.stringify(ctco.output ?? "");
-        coreId = clusters.next(
-          deriveCanonicalMessageId("tool", "tool-result", outText, {
-            toolName: toolNames.get(callId),
-          }),
-        );
-        const name = toolNames.get(callId);
-        msgs.push({
-          id: coreId,
-          role: "tool",
-          contentType: "tool-result",
-          toolCallId: callId,
-          text: outText,
-          ...(name ? { toolName: name } : {}),
-          rawResponsesItem: item,
-        });
         break;
       }
       default:
@@ -1028,7 +1070,7 @@ export function patchResponsesInput(
     const source = sourceById.get(slot.coreId);
     const next = nextById.get(slot.coreId);
     if (source && next) {
-      const override = next.contentType === "tool-result" ? toolResults?.get(next) : undefined;
+      const override = next.contentType === "tool-result" ? toolResults?.get(next) ?? rebuildToolOutput(next) : undefined;
       out.push(override ?? patchOriginalItem(slot.original, source, next));
     }
   });
@@ -1362,7 +1404,7 @@ export function coreToResponses(
     } else if (message.role === "tool") {
       // Render at this exact occurrence, before a copy severs raw object
       // identity. A call_id can be absent or re-used elsewhere in the log.
-      const override = toolResults?.get(message);
+      const override = toolResults?.get(message) ?? rebuildToolOutput(message);
       if (override) {
         out.push(override);
         continue;

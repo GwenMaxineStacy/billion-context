@@ -5,6 +5,24 @@
 ![Host lanes module](./assets/lanes.en.svg)
 (ビットマップフォールバック: [lanes.en.png](./assets/lanes.en.png))
 
+## ホストの識別と Windows プロキシの監視
+
+Windows の単独起動では親プロセスが自ら起動した子のハンドルを保持します。稼働中の期限をハートビートで延長できるのは起動完了後です。起動と再バインドには別の期限があります。明示的な停止で監視も終了します。ランチャー配下のプロセスは引き続きランチャーが管理します。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Starting
+    Starting --> Ready
+    Ready --> Rebinding
+    Rebinding --> Ready
+    Starting --> Backoff: crash or timeout
+    Rebinding --> Backoff: crash or timeout
+    Ready --> Backoff: crash or timeout
+    Backoff --> Starting
+    Ready --> [*]: shutdown
+    Starting --> [*]: invalid configuration
+```
+
 ## 責務
 
 このモジュールは、リクエストごとに3つの質問に答える。誰がそれを運んできたか（どのホスト、どのプラグイン）、どのアイデンティティに属するか（セッション、ペルソナ、メッセージ）、そしてどの処理レーンを通るかである。`src/agent/` はホストプロセス内で実行されるホストごとのプラグインコードを保持し、サーバー側の `lane-decisions.ts` は単一の解決器（resolver）である。

@@ -160,6 +160,8 @@ function applyAdoptedLegacyLane(
     target.blockContents = source.blockContents;
     target.lastMessages = source.lastMessages;
     target.lastMessagesFolded = source.lastMessagesFolded;
+    target.lastMessagesMediaSpilled = source.lastMessagesMediaSpilled;
+    target.residentTranscript = source.residentTranscript;
     target.pluginSnapshot = source.pluginSnapshot;
     target.decompositionLog = source.decompositionLog;
     target.contentStore = source.contentStore;

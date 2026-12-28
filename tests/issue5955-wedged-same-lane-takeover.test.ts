@@ -174,7 +174,7 @@ function makeDeps(w: World, holder: ProxyInstanceFile): Deps {
         fetchImpl: async (url: string) => ({ ok: url.startsWith(ORIGIN) }),
         fetchHealthInfo: async (origin: string) => (origin === holder.origin ? undefined : { ok: false }),
         readInstanceFile: () => holder,
-        listRegistryInstances: () => [mineMarker()],
+        listRegistryInstances: () => w.spawnCalls ? [mineMarker()] : [],
         spawnImpl: (_command: string, _args: readonly string[], _options: Parameters<SpawnFn>[2]): SpawnChild => {
             w.spawnCalls += 1;
             w.order.push("spawn");
@@ -219,6 +219,7 @@ function makeDeps(w: World, holder: ProxyInstanceFile): Deps {
         // Deterministic birth stamp: stable per pid within a world unless a row
         // overrides the seam to simulate PID REUSE.
         processBirthStamp: async (pid: number) => `stamp-${pid}`,
+        listenerPid: () => holder.pid,
         attachDiag: (msg: string) => { w.diagMsgs.push(msg); },
     };
 }
@@ -444,7 +445,126 @@ test("#5955 escalation pays a SHORT BUSY budget, not the graceful ladder", async
     assert.ok(escalationMs <= 6_000, `worst-case takeover staging bounded to ~6s (got ${escalationMs}ms)`);
 });
 
-test("#5955 tree termination signals a live target only once and reports genuine failures", () => {
+for (const stage of ["shutdown", "term"]) {
+    test("#5955 listener starts draining during " + stage + " identity check", async () => {
+        const w = makeWorld({ gracefulShutdown: false, killReleases: false });
+        const holder = wedgedHolder();
+        const deps = {
+            processBirthStamp: async () => {
+                if (stage === "term" ? w.signalCalls.length : w.shutdownCalls.length) w.connectable = false;
+                return "original";
+            },
+        };
+        for (let n = 0; n < 6 && !w.shutdownCalls.length; n++) {
+            if (n > 0) w.clock.advance(GAP_MS);
+            await assert.rejects(runCycle(w, holder, { deps }), /refusing to spawn/);
+        }
+        assert.equal(w.shutdownCalls.length, 1);
+        assert.equal(w.signalCalls.length, stage === "term" ? 1 : 0);
+        assert.equal(w.killCalls.length, 0, "do not interrupt a final flush");
+        assert.equal(w.spawnCalls, 0);
+    });
+}
+
+for (const scenario of ["different-pid", "unknown", "query-error", "changed-after-term"]) {
+    test("#5955 stable registry PID and reachable TCP need listener proof: " + scenario, async () => {
+        const holder = wedgedHolder();
+        const w = makeWorld({ gracefulShutdown: false, killReleases: false });
+        const start = w.clock.now();
+        const probes: Array<[string, number]> = [];
+        const deps = {
+            listenerPid: (origin: string, port: number) => {
+                probes.push([origin, port]);
+                if (scenario === "query-error") throw new Error("access denied");
+                if (scenario === "unknown") return undefined;
+                if (scenario === "changed-after-term" && !w.signalCalls.length) return holder.pid;
+                return holder.pid + 1;
+            },
+        };
+        for (let n = 0; n < 6 && !w.shutdownCalls.length; n++) {
+            if (n > 0) w.clock.advance(GAP_MS);
+            await assertRejectsSecondWriter(w, holder, { deps });
+        }
+        assert.ok(w.clock.now() - start > WEDGED_TAKEOVER_WINDOW_MS);
+        assert.equal(w.shutdownCalls.length, 1);
+        assert.equal(w.connectable, true);
+        const changed = scenario === "changed-after-term";
+        assert.deepEqual(probes, changed ? [[ORIGIN, PORT], [ORIGIN, PORT]] : [[ORIGIN, PORT]]);
+        assert.deepEqual(w.signalCalls, changed ? [holder.pid] : []);
+        assert.deepEqual(w.killCalls, []);
+        assert.equal(w.spawnCalls, 0);
+    });
+}
+
+for (const when of ["no-stamp", "shutdown", "term", "probe-failed"]) {
+    test("#5955 stop escalation on uncertain ownership at " + when, async () => {
+        const holder = wedgedHolder();
+        const w = makeWorld({ gracefulShutdown: false, killReleases: false });
+        const deps = {
+            processBirthStamp: async () => {
+                if (when === "no-stamp" || (when === "probe-failed" && w.shutdownCalls.length)) return undefined;
+                if (when === "shutdown" && w.shutdownCalls.length) return "replacement";
+                if (when === "term" && w.signalCalls.length) return "replacement";
+                return "original";
+            },
+        };
+        for (let n = 0; n < 6 && !w.shutdownCalls.length; n++) {
+            if (n > 0) w.clock.advance(GAP_MS);
+            await assertRejectsSecondWriter(w, holder, { deps });
+        }
+        assert.equal(w.shutdownCalls.length, 1);
+        assert.equal(w.signalCalls.length, when === "term" ? 1 : 0);
+        assert.equal(w.killCalls.length, 0);
+        assert.equal(w.spawnCalls, 0);
+    });
+}
+
+test("#5955 Windows fallback rechecks the listener after taskkill fails", async () => {
+    const holder = wedgedHolder();
+    const w = makeWorld({ gracefulShutdown: false, killReleases: false });
+    let owner = holder.pid;
+    const order: string[] = [];
+    const deps = {
+        listenerPid: () => { order.push("probe"); return owner; },
+        killWedgedHolder: async (pid: number, sameHolder: () => Promise<boolean>) => {
+            assert.equal(pid, holder.pid);
+            // The fixture registry uses process.pid, so use a safe dummy for the mocked tree.
+            await hardKillProxyTree(pid + 100, "test", {
+                win32: true,
+                tree: () => { order.push("tree"); owner++; return { status: 1 }; },
+                direct: () => assert.fail("listener changed before fallback"),
+            }, sameHolder);
+        },
+    };
+    for (let n = 0; n < 6 && !w.shutdownCalls.length; n++) {
+        if (n > 0) w.clock.advance(GAP_MS);
+        await assertRejectsSecondWriter(w, holder, { deps });
+    }
+    assert.deepEqual(order, ["probe", "probe", "tree", "probe"]);
+    assert.equal(w.spawnCalls, 0);
+});
+
+test("#5955 refuses unsafe PID targets before any signal or Windows tree operation", async () => {
+    for (const pid of [-1, 0, 1, process.pid, Number.NaN]) {
+        await hardKillProxyTree(pid, "test", {
+            win32: true,
+            tree: () => assert.fail("must not invoke taskkill"),
+            direct: () => assert.fail("must not send a signal"),
+        });
+    }
+});
+
+test("#5955 a failed Windows tree kill cannot target a replacement process", async () => {
+    const order: string[] = [];
+    await hardKillProxyTree(process.pid + 100, "test", {
+        win32: true,
+        tree: () => { order.push("tree"); return { status: 1 }; },
+        direct: () => { order.push("direct"); return true as const; },
+    }, async () => { order.push("check"); return false; });
+    assert.deepEqual(order, ["tree", "check"]);
+});
+
+test("#5955 tree termination signals a live target only once and reports genuine failures", async () => {
     const lines: string[] = [];
     const target = process.pid + 100;
     let direct = 0;
@@ -459,17 +579,17 @@ test("#5955 tree termination signals a live target only once and reports genuine
     });
     setLogCapture((level, msg) => { lines.push(`${level}:${msg}`); });
     try {
-        hardKillProxyTree(target, "test", ops(0, "ESRCH"));
+        await hardKillProxyTree(target, "test", ops(0, "ESRCH"));
         assert.equal(direct, 0, "a released pid may have been recycled");
         assert.equal(lines.length, 0);
-        hardKillProxyTree(target, "test", ops(1, "ESRCH"));
+        await hardKillProxyTree(target, "test", ops(1, "ESRCH"), async () => true);
         assert.equal(direct, 1);
         assert.equal(lines.filter(l => l.includes("taskkill")).length, 1);
         assert.equal(lines.filter(l => l.includes("direct SIGKILL")).length, 0);
-        hardKillProxyTree(target, "test", ops(1, "EPERM"));
+        await hardKillProxyTree(target, "test", ops(1, "EPERM"), async () => true);
         assert.equal(direct, 2);
         assert.equal(lines.filter(l => l.includes("direct SIGKILL") && l.includes("EPERM")).length, 1);
-        hardKillProxyTree(target, "test", { ...ops(1, "ESRCH"), win32: false });
+        await hardKillProxyTree(target, "test", { ...ops(1, "ESRCH"), win32: false });
         assert.equal(direct, 3);
         assert.equal(lines.filter(l => l.includes("taskkill")).length, 2);
         assert.equal(lines.filter(l => l.includes("ESRCH")).length, 0);

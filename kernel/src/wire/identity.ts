@@ -89,6 +89,26 @@ export function __setMessageIdSaltForTests(salt: string | null): void {
     idSalt = salt;
 }
 
+function identityPrefix(role: string, contentType: string, toolName?: string): string {
+  return `${idSalt ? idSalt + "|" : ""}${role}|${contentType}||${toolName ?? ""}|`;
+}
+
+/** Feed the exact compact JSON of an array of wire parts into the existing
+ * tool-result identity. A part is a complete JSON value, so UTF-8 encoding
+ * never splits a surrogate pair. No whole output string survives the hash. */
+export function multipartToolId(parts: readonly object[], toolName?: string): string {
+  function* seed(): Generator<string> {
+    yield identityPrefix("tool", "tool-result", toolName);
+    yield "[";
+    for (let i = 0; i < parts.length; i++) {
+      if (i) yield ",";
+      yield JSON.stringify(parts[i]);
+    }
+    yield "]";
+  }
+  return "h_" + hashId(seed());
+}
+
 export function deriveCanonicalMessageId(
   role: string,
   contentType: string,
@@ -96,7 +116,7 @@ export function deriveCanonicalMessageId(
   options: { toolName?: string; mediaFingerprint?: string } = {},
 ): string {
   const seed =
-    `${idSalt ? idSalt + "|" : ""}${role}|${contentType}||${options.toolName ?? ""}|${text}` +
+    identityPrefix(role, contentType, options.toolName) + text +
     (options.mediaFingerprint !== undefined ? `|${options.mediaFingerprint}` : "");
   return "h_" + hashId(seed);
 }

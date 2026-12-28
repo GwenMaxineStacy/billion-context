@@ -1,7 +1,7 @@
 import http from "node:http";
 import { transcriptDigests } from "../storage/identity.js";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { defaultCountTokens, buildBlockOpsSystemPrompt, viableRanges } from "acp-kernel";
+import { defaultCountTokens, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
@@ -28,14 +28,14 @@ import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../compress-breaker.js";
 import { absorbAbortedTurnGrowth, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { recordConflict } from "../conflict-watch.js";
-import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, retrieveToolsFor } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, retrieveToolsFor } from "../compress-tool.js";
 import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
-import { absorbJudgeBaseline, absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
+import { absorbJudgeBaseline, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, retrieveToolName, snapshotPendingRetrievals } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { externalSummaryEnabled } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
-import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
+import { detectGenerationBoundary } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../core-estimate.js";
@@ -50,19 +50,29 @@ import { reconcilePluginFoldCallIds } from "../plugin.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
 import { egressPlaneGateOn, imageRescaleEnabled, imageRescaleMaxDim, imageRetentionMaxImages, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore, getStore } from "../persist.js";
+import { inSyncPhase } from "../event-loop-watchdog.js";
 import { dehydrateOlderImagesResponsesItems } from "../image-dehydrate.js";
 import { applyImageRescaleItems } from "../image-rescale.js";
 import { refreshIncomingImageIndexFromCores } from "../image-restore.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, modelVisibleTools } from "./budget.js";
-import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
+import { FORCE_TEXT_PROTOCOL, injectResponsesTool } from "./inject.js";
 import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { reconcileDshCheckpoint, reconcilePostTurnCompaction, reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./compaction-lifecycle.js";
 import { evaluateNudgePolicy, resolveInitialTakeoverConfig } from "./nudge-policy.js";
 import { pluginAgentHeader } from "../plugin.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { egressAuthorityArmed, requiresAuthorityTransform, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
-import { buildStandingCompressPrompt, buildTagsOnlyStandingPrompt, recordOutboundTurnMetrics, resolveTurnNudge } from "./turn-prep-engine.js";
+import { recordOutboundTurnMetrics, resolveTurnNudge, stageCompressionSurface } from "./turn-prep-engine.js";
+
+function previousToolNames(messages: readonly CoreMessage[], end = messages.length): Map<string, string> {
+    const names = new Map<string, string>();
+    for (let i = 0; i < end; i++) {
+        const m = messages[i]!;
+        if (m.contentType === "tool-call" && m.toolCallId && m.toolName) names.set(m.toolCallId, m.toolName);
+    }
+    return names;
+}
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -149,6 +159,9 @@ export async function prepareResponses(
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let renderTailStart: number | undefined;
+    let historyRebuilt = false;
+    let egressArmed = false;
+    let compressInjected = false;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
@@ -363,7 +376,7 @@ export async function prepareResponses(
                 envSpliced = { prefixEls };
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
-                    const tailConv = responsesToCore({ ...parsed, input: entries });
+                    const tailConv = responsesToCore({ ...parsed, input: entries }, { prefixToolNames: previousToolNames(prefix) });
                     envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
                 }
                 parsed.input = [...coreToResponses(prefix), ...entries];
@@ -392,16 +405,9 @@ export async function prepareResponses(
         if (prefix && !prefix.ok) throw new SnapshotAnchorFallbackError(prefix.reason);
         const anchoredBase = cachedAnchored ?? prefix;
         const prefixIds = anchoredBase?.prefixIds;
-        const prefixToolNames = new Map<string, string>();
-        if (anchoredBase) {
-            // Re-prepare caches the tail too. Only earlier calls can supply a
-            // delayed result's name. Calls in the delta win in wire order.
-            for (let i = 0; i < anchoredBase.tailStart; i++) {
-                const m = anchoredBase.view[i]!;
-                if (m.contentType === "tool-call" && m.toolCallId && m.toolName) prefixToolNames.set(m.toolCallId, m.toolName);
-            }
-        }
-        const projection = responsesToCore(parsed, prefixIds ? { prefixIds, prefixToolNames } : undefined);
+        // The cached view also includes the delta. Only earlier calls give delayed results their names.
+        const prefixToolNames = anchoredBase ? previousToolNames(anchoredBase.view, anchoredBase.tailStart) : undefined;
+        const projection = inSyncPhase("responses-project", () => responsesToCore(parsed, prefixIds ? { prefixIds, prefixToolNames } : undefined));
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
             const covered = coveredRealHistoryIds(session.state.blocks);
             const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
@@ -477,6 +483,8 @@ export async function prepareResponses(
             convBound: session.metadata["egressAuthority"] === true ? (typeof session.metadata["pluginAgent"] === "string" && session.metadata["pluginAgent"] !== "") : undefined,
             log,
         });
+        const egressSide = isCompactionTrigger || egressTinyBudget(parsed);
+        egressArmed = egressAuthorityArmed({ session, pluginMode, pinned: s0.pinned !== null, sideRequest: egressSide });
         if (s0.pinned !== null) {
             msgs = s0.pinned;
             originalMessages = msgs;
@@ -560,11 +568,43 @@ export async function prepareResponses(
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !responsesTextProtocol;
         const codexLane = !isCompactionTrigger && isCodexHost(req.headers);
-        const loopConfig = resolveInitialTakeoverConfig(
-            session,
-            ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined }),
-            { codexLane },
-        );
+        const standingPrompt = compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt();
+        const injectWireTools = standingPrompt && injectTools && !knobNoInjectTool();
+        const compression = stageCompressionSurface({
+            prompts, surface, visibilityMarkers,
+            mcpDialectNote: laneDecisions.mcpDialect,
+            blockOpsActive,
+            protocolKind: responsesTextProtocol ? "hybrid" : "function",
+            prompt: standingPrompt ? "standing"
+                : !compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt() && !knobRenderNone() ? "tags" : "none",
+            includeToolNotes: standingPrompt,
+            clientTools: parsed.tools,
+            buildTools: injectWireTools ? () => {
+                // #1712: only CCR sessions support range-based decompression.
+                const ccrOn = ccrEnabled(session);
+                const declarations = responsesTextProtocol ? [
+                    ...(ccrOn ? BILI_ACP_READONLY_TOOLS_RESPONSES : BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE),
+                    ...(blockOpsActive ? blockOps.responses : []),
+                ] : [
+                    ...(ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE),
+                    ...(absorbActive ? [absorbTools.responses] : []),
+                    ...(rulesActive ? [RULE_TOOL_RESPONSES] : []),
+                    ...(ccrOn ? [retrieveToolsFor(retrieveToolName(session)).responses] : []),
+                    ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []),
+                    ...(blockOpsActive ? blockOps.responses : []),
+                ];
+                return injectResponsesTool(parsed.tools, declarations, surface?.toolPrompts, externalSummaryEnabled(config), parsed);
+            } : undefined,
+            loopWithoutTools: injectTools && !injectWireTools && !isCompactionTrigger && !nativeCompactPrompt,
+            config: resolveInitialTakeoverConfig(
+                session,
+                ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined }),
+                { codexLane },
+            ),
+            requireSuccess: !!wsAnchored || requiresAuthorityTransform(session, pluginMode, egressArmed, envRaw),
+            sessionId, log,
+        });
+        const { loopConfig } = compression;
         const dshLane = !isCompactionTrigger && laneDecisions.profile.compactsClientSide; // #3417 registry property (dsh native compaction, #2432)
         if ((codexLane || dshLane) && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
@@ -619,7 +659,7 @@ export async function prepareResponses(
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = wsAnchored
             ? undefined
-            : reconcileFoldCoverage(session, canonicalMsgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, canonicalMsgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+            : inSyncPhase("fold-reconcile", () => reconcileFoldCoverage(session, canonicalMsgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, canonicalMsgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) }));
         // On anchored WS delta turns where instructions/system items were
         // omitted from the delta body, keep the session's established system
         // prompt fingerprint intact instead of flapping 18739 -> 2 -> 18739.
@@ -658,10 +698,10 @@ export async function prepareResponses(
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
+        const turn = inSyncPhase("process-turn", () => core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) }));
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
-        if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
+        if (nudgeHeldAfterReject || !compression.ready) restoreNudgeStamps(session, nudgeStampsBefore);
         adoptContentStore(session, turn.contentStore);
         // In-request ledger flush: the transcript up to THIS user message is
         // durable before the model call (#3397 durability-before-render) and
@@ -723,7 +763,7 @@ export async function prepareResponses(
         storeEffectiveBlockOps(session, loopConfig);
         storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
-        judgeBaseline = absorbJudgeBaseline(judgeBaseline, originalMessages, turn.messages, session.state, loopConfig);
+        ({ judgeBaseline, renderTailStart } = absorbJudgeBaseline(judgeBaseline, originalMessages, turn.messages, session.state, loopConfig, renderTailStart));
         turn.messages = attachSubagentSessions(turn.messages, session);
         if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
         nudge = turn.nudge;
@@ -740,7 +780,7 @@ export async function prepareResponses(
             loopConfig,
             tokenCount,
             injectNudge: opts.compress.injectNudge,
-            compressSurfaceOn,
+            compressSurfaceOn: compression.ready && compressSurfaceOn,
             compactionTrigger: isCompactionTrigger,
             nudgeHeldAfterReject,
             decide,
@@ -901,12 +941,10 @@ export async function prepareResponses(
         // #7574: the swap (server authority) is armed by the ONE shared rule
         // (egressAuthorityArmed — same as the OpenAI lane). Every other main
         // turn is only recorded.
-        const egressSide = isCompactionTrigger || egressTinyBudget(parsed);
         if (!egressSide && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                const armed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: egressSide })
-                    || (pluginMode && session.metadata["egressAuthority"] === true);
+                const armed = egressArmed;
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCore, log, armed });
                 const recState = { ok: false };
                 const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session), armed, envDebug?.cmd === "create", recState);
@@ -915,6 +953,7 @@ export async function prepareResponses(
             }
         }
         rebuiltInput = patchResponsesInput(projection, laneCore);
+        historyRebuilt = true;
         if (Array.isArray(rebuiltInput)) {
             const hoisted = hoistTrappedToolItems(rebuiltInput);
             if (hoisted !== rebuiltInput) {
@@ -929,14 +968,14 @@ export async function prepareResponses(
         // their mNNNNN ref for lossless restore and stable prefix caching.
         if (!isCompactionTrigger && Array.isArray(rebuiltInput) && (imageRetentionMaxImages() > 0 || imageRescaleEnabled())) {
             if (originalMessages.length > 0) {
-                session.incomingImageIndex = refreshIncomingImageIndexFromCores(
+                session.incomingImageIndex = inSyncPhase("image-index", () => refreshIncomingImageIndexFromCores(
                     originalMessages,
                     session.state,
                     sessionId,
                     session.incomingImageIndex,
-                );
+                ));
             }
-            const toolArmedForImages = imageRescaleToolArmed(session);
+            const toolArmedForImages = compression.ready && imageRescaleToolArmed(session);
             if (imageRetentionMaxImages() > 0) {
                 rebuiltInput = dehydrateOlderImagesResponsesItems(rebuiltInput as unknown[], {
                     session,
@@ -988,46 +1027,19 @@ export async function prepareResponses(
             }
         }
         injectedForgedSummaries = forgedSummaries;
-        // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
-        const tagsOnlyPrompt = !compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt() && !knobRenderNone()
-            ? buildTagsOnlyStandingPrompt(prompts, surface, responsesTextProtocol ? "hybrid" : "function")
-            : "";
-        // #4305: standing generation-boundary note — byte-stable once detected;
-        // never on a compaction-trigger passthrough (renderTags="none" there).
-        const genBoundaryActive = detectGenerationBoundary(session, processedMessages, log);
-        if (compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt()) {
-            const prompt = buildStandingCompressPrompt({
-                prompts,
-                surface,
-                config,
-                visibilityMarkers,
-                mcpDialectNote: laneDecisions.mcpDialect,
-                blockOpsActive,
-                protocolKind: responsesTextProtocol ? "hybrid" : "function",
-            });
-            const devParts = [...projection.systemParts, ...forgedSummaries, prompt];
-            if (genBoundaryActive) devParts.push(GENERATION_BOUNDARY_NOTE);
-            if (absorbActive) devParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
-            if (blockOpsActive) devParts.push(buildBlockOpsSystemPrompt(responsesTextProtocol ? "hybrid" : "function"));
-            const devContent = joinResponsesSystemSections(devParts);
-            responsesDevContent = devContent;
+        // The projection and any recovered handoff belong to the conversation,
+        // so they survive a failed prompt or tool build. Join and insert once.
+        const clientParts = [...projection.systemParts, ...forgedSummaries];
+        const committed = compression.commit(willInjectNudge, hasPrompt =>
+            detectGenerationBoundary(session, processedMessages, log) && !isCompactionTrigger && (hasPrompt || clientParts.length > 0));
+        const head = [...clientParts, ...committed.parts];
+        if (head.length > 0) {
+            const devContent = joinResponsesSystemSections(head);
             if (forgedSummaries.length > 0) log("debug", `[${sessionId}] [inject] ${forgedSummaries.length} captured summary block(s) re-injected into developer message`);
             rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput, devContent, projection.headRole ?? "developer", projection.headInsertAfterDirectives);
-            if (!knobNoInjectTool() && injectTools) {
-                // #1712: decompress's startId/endId execute only on CCR-armed
-                // sessions (#1179) — serve the no-range schema otherwise.
-                const ccrOn = ccrEnabled(session);
-                const respExtra = [...(absorbActive ? [absorbTools.responses] : []), ...(rulesActive ? [RULE_TOOL_RESPONSES] : []), ...(ccrOn ? [retrieveToolsFor(retrieveToolName(session)).responses] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []), ...(blockOpsActive ? blockOps.responses : [])];
-                toolsOut = responsesTextProtocol
-                    ? injectResponsesTool(parsed.tools, [...(ccrOn ? BILI_ACP_READONLY_TOOLS_RESPONSES : BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE), ...(blockOpsActive ? blockOps.responses : [])], surface?.toolPrompts, externalSummaryEnabled(config), parsed)
-                    : injectResponsesTool(parsed.tools, respExtra.length > 0 ? [...(ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), ...respExtra] : (ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), surface?.toolPrompts, externalSummaryEnabled(config), parsed);
-            }
-        } else if (tagsOnlyPrompt !== "" || projection.systemParts.length > 0 || forgedSummaries.length > 0) {
-            const devContent = joinResponsesSystemSections([...projection.systemParts, ...forgedSummaries, ...(tagsOnlyPrompt !== "" ? [tagsOnlyPrompt] : []), ...(genBoundaryActive && !isCompactionTrigger ? [GENERATION_BOUNDARY_NOTE] : [])]);
             responsesDevContent = devContent;
-            if (forgedSummaries.length > 0) log("debug", `[${sessionId}] [inject] ${forgedSummaries.length} captured summary block(s) re-injected into developer message`);
-            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput, devContent, projection.headRole ?? "developer", projection.headInsertAfterDirectives);
         }
+        ({ tools: toolsOut, compressInjected, willInjectNudge } = committed);
         if (sysNotes.length > 0) {
             const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                 ? [{ type: "message", role: "user", content: rebuiltInput }]
@@ -1119,10 +1131,31 @@ export async function prepareResponses(
             throw new SnapshotAnchorFallbackError("anchor-transform-failed");
         }
         egressTurnRecorded = false;
-        log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
-        processedMessages = [];
-        judgeBaseline = undefined;
-        renderTailStart = undefined;
+        // The caller may supply only a delta. A failed transform cannot
+        // serve those bytes as a complete conversation or acknowledge it.
+        if (requiresAuthorityTransform(session, pluginMode, egressArmed, envRaw)) throw err;
+        // Before reconstruction, stripping a native chain ID could silently
+        // turn a delta into the entire upstream conversation (#1954).
+        if (!historyRebuilt && !knobKeepResponseId() && typeof parsed.previous_response_id === "string" && parsed.previous_response_id.length > 0) throw err;
+        log("warn", `[${sessionId}] kernel transform failed, forwarding ${historyRebuilt ? "rebuilt" : "original"} history: ${String(err)}`);
+        if (!historyRebuilt) {
+            processedMessages = [];
+            judgeBaseline = undefined;
+            renderTailStart = undefined;
+        }
+        // The top-level instructions field is stripped below. Lift input
+        // directives only if the normal injection did not run to completion.
+        if (responsesDevContent === undefined) {
+            const head = historyRebuilt && responsesProjection
+                ? joinResponsesSystemSections(responsesProjection.systemParts)
+                : parsed.instructions;
+            if (typeof head === "string" && head.trim()) {
+                rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput, head,
+                    historyRebuilt ? responsesProjection?.headRole ?? "developer" : "developer",
+                    historyRebuilt ? responsesProjection?.headInsertAfterDirectives : undefined);
+                responsesDevContent = head;
+            }
+        }
     }
 
     // E2 compaction forms were already evaluated and fast-returned inside the
@@ -1264,7 +1297,7 @@ export async function prepareResponses(
         judgeBaseline,
         renderTailStart,
         ...(responsesDevContent !== undefined ? { injectedHead: {
-            role: responsesProjection?.headRole ?? "developer", content: responsesDevContent,
+            role: historyRebuilt ? responsesProjection?.headRole ?? "developer" : "developer", content: responsesDevContent,
         } } : {}),
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
@@ -1280,7 +1313,9 @@ export async function prepareResponses(
         systemNotes: sysNotes,
         protocol: "responses",
         stream,
-        compressInjected: injectTools && !isCompactionTrigger && !nativeCompactPrompt,
+        // Keep the normal text protocol and no-tool knob semantics on
+        // successful transforms. A failed injection must not arm a loop.
+        compressInjected,
         pluginMode,
         mcpDialectNote: laneDecisions.mcpDialect,
         responsesTextProtocol,
@@ -1363,12 +1398,12 @@ export function prepareResponsesCompact(
     // foreign compaction blob.
     let transformOk = false;
     try {
-        const projection = responsesToCore(forgeBody);
+        const projection = inSyncPhase("responses-project", () => responsesToCore(forgeBody));
         // The forged handoff is one-shot with no tool channel: strip absorb so
         // no [ACP absorb] instruction bakes into the forged history, and run
         // the absorb view so absorbed pairs stay hidden in it (wire parity).
         const compactConfig = ccrLoopConfig(session, { ...config, absorb: undefined });
-        const turn = core.processTurn({ messages: projection.msgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        const turn = inSyncPhase("process-turn", () => core.processTurn({ messages: projection.msgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) }));
         session.state = turn.state;
         adoptContentStore(session, turn.contentStore);
         transformOk = true;

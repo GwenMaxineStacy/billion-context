@@ -6,18 +6,17 @@
  * from the 29-client launcher CLI.
  *
  * Key hardening:
- *  - Atomic `O_CREAT | O_EXCL` spawn lease lockfile with stale-PID self-heal
+ *  - Exclusive spawn lease publication with stale-PID self-heal
  *    prevents concurrent multi-client launches from racing on `proxy-origin`.
- *  - Fast `processBirthStamp(pid)`: checks `isPidAlive(pid)` synchronously
- *    first (0ms on dead PIDs), caches live PID stamps in-process for 60s, and
- *    caps the Windows PowerShell fallback to 3s instead of blocking launch for
- *    30s on a wedged host.
+ *  - Recheck live PID birth stamps without caching across observations.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { isPidAlive } from "../instance.js";
+import { randomUUID } from "node:crypto";
+import { claimOwnerAlive, FileClaimBusy, publicationReleased, publishExclusiveSync, releasePublication, removeFileIfUnchanged } from "../write-all.js";
 
 /** #5955 escalation thresholds (kept identical to launcher.ts contracts). */
 export const WEDGED_TAKEOVER_WINDOW_MS = 600_000; // 10 min = 2x event-loop watchdog
@@ -32,7 +31,6 @@ export interface WedgedLedgerEntry {
 }
 
 const WIN32_BIRTH_STAMP_TIMEOUT_MS = 30_000;
-const SPAWN_LEASE_DEFAULT_STALE_MS = 90_000;
 const SPAWN_LEASE_CREATE_GRACE_MS = 2_000;
 
 function runCommandCapture(command: string, args: readonly string[], timeoutMs: number): Promise<string> {
@@ -98,12 +96,12 @@ interface SpawnLeaseHandle {
     readonly lockPath: string;
     readonly lane: string;
     readonly pid: number;
+    isCurrent(): boolean;
     release(): void;
 }
 
-/** Acquire an atomic per-lane spawn lease lockfile (`O_CREAT | O_EXCL`).
- *  Self-heals stale locks whose owning PID is dead or older than `staleMs`.
- *  Returns `null` if another live process currently holds the spawn lease. */
+/** A live owner keeps its lease even if suspended past the startup budget.
+ * Age only applies to malformed legacy publications without a usable PID. */
 export function acquireSpawnLease(
     lockDir: string,
     lane: string,
@@ -112,56 +110,36 @@ export function acquireSpawnLease(
     const safeLane = lane.replace(/[^a-zA-Z0-9._-]/g, "_") || "default";
     const lockPath = path.join(lockDir, `spawn-lease-${safeLane}.lock`);
     const ownerPid = opts?.pid ?? process.pid;
-    const staleMs = opts?.staleMs ?? SPAWN_LEASE_DEFAULT_STALE_MS;
     const now = opts?.now ?? Date.now();
     fs.mkdirSync(lockDir, { recursive: true });
 
-    const tryCreate = (): boolean => {
-        try {
-            const fd = fs.openSync(lockPath, "wx", 0o600);
-            try {
-                fs.writeFileSync(fd, JSON.stringify({ pid: ownerPid, lane: safeLane, acquiredAt: now }));
-            } finally {
-                fs.closeSync(fd);
-            }
-            return true;
-        } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    const token = randomUUID();
+    const content = JSON.stringify({ pid: ownerPid, lane: safeLane, acquiredAt: now, token });
+    const tryCreate = () => {
+        try { return publishExclusiveSync(lockPath, content, 0o600); }
+        catch (err) {
+            if (err instanceof FileClaimBusy) return false;
             throw err;
         }
     };
 
+    // An unreadable lease is not evidence of a dead peer. Legacy writers
+    // publish in place, so keep the creation grace for partial JSON.
+    const stale = (text: string): boolean => {
+        try {
+            const raw = JSON.parse(text);
+            if (Number.isSafeInteger(raw?.pid) && raw.pid > 0 && raw.pid <= 0x7fffffff) {
+                return !claimOwnerAlive(raw.pid) || publicationReleased(lockPath, text);
+            }
+        } catch { /* partial legacy writer */ }
+        return now - fs.statSync(lockPath).mtimeMs >= (opts?.staleMs ?? SPAWN_LEASE_CREATE_GRACE_MS);
+    };
     if (!tryCreate()) {
-        // Check whether existing holder is stale (dead PID or expired TTL).
-        // Treat freshly created empty/partial lockfiles within the creation
-        // grace window as busy rather than stale to prevent TOCTOU lock theft.
-        let stale = false;
         try {
-            const text = fs.readFileSync(lockPath, "utf8").trim();
-            if (text.length === 0) {
-                const ageMs = now - fs.statSync(lockPath).mtimeMs;
-                stale = ageMs >= SPAWN_LEASE_CREATE_GRACE_MS;
-            } else {
-                const raw = JSON.parse(text) as { pid?: number; acquiredAt?: number };
-                const holderPid = typeof raw.pid === "number" ? raw.pid : 0;
-                const acquiredAt = typeof raw.acquiredAt === "number" ? raw.acquiredAt : 0;
-                if ((holderPid > 0 && !isPidAlive(holderPid)) || now - acquiredAt >= staleMs) {
-                    stale = true;
-                }
-            }
-        } catch {
-            try {
-                const ageMs = now - fs.statSync(lockPath).mtimeMs;
-                stale = ageMs >= SPAWN_LEASE_CREATE_GRACE_MS;
-            } catch {
-                stale = true;
-            }
-        }
-        if (!stale) return null;
-        try {
-            fs.unlinkSync(lockPath);
-        } catch {
-            /* lost race */
+            const raw = fs.readFileSync(lockPath, "utf8");
+            if (!stale(raw) || !removeFileIfUnchanged(lockPath, raw, stale)) return null;
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
         }
         if (!tryCreate()) return null;
     }
@@ -171,15 +149,15 @@ export function acquireSpawnLease(
         lockPath,
         lane: safeLane,
         pid: ownerPid,
+        isCurrent(): boolean {
+            if (released) return false;
+            try { return fs.readFileSync(lockPath, "utf8") === content; }
+            catch { return false; }
+        },
         release(): void {
             if (released) return;
             released = true;
-            try {
-                const raw = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number };
-                if (raw.pid === ownerPid) fs.unlinkSync(lockPath);
-            } catch {
-                /* already removed */
-            }
+            releasePublication(lockPath, raw => raw === content);
         },
     };
 }

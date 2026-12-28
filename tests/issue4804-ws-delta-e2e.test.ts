@@ -20,7 +20,7 @@ import type { ResponseInputItem } from "acp-kernel/wire";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { peekSession } from "../src/session.ts";
+import { _resetSessionsForTest, peekSession } from "../src/session.ts";
 import { queuePluginRegister } from "../src/plugin.ts";
 import { patchResponsesInputWithToolImages, responsesToCoreWithToolImages } from "../src/responses-tool-output.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -403,6 +403,50 @@ for (const lane of ["late-registration", "side", "compact"] as const) {
         } finally { await f.close(); }
     });
 }
+
+test("a 62-block Codex handoff survives repeated truncated replays and a cold session reload", { timeout: 30000 }, async t => {
+    const env = process.env;
+    process.env = { ...env, BILI_CODEX_COMPACT: "intercept" };
+    t.after(() => { process.env = env; });
+    const f = await fixture();
+    try {
+        await f.probe();
+        const summaries = Array.from({ length: 62 }, (_, i) => "SUMMARY_" + String(i).padStart(2, "0") + "_END");
+        const prefix = summaries.map((_, i) => user("original " + i + " " + "x".repeat(1024)));
+        const first = completed(await f.turn(prefix));
+        const session = peekSession(f.sid)!;
+        const rows = getStore().unifiedMessageIdRows(f.sid)!;
+        assert.equal(rows.length, summaries.length);
+        for (const [i, summary] of summaries.entries()) {
+            const covered = rows[i]!.msgId;
+            session.state.blocks.push({
+                blockId: "b" + (i + 1), runId: "r1", tier: 1, summary,
+                active: true, generation: "young", createdAt: Date.now(), survivedCount: 0,
+                directMessageIds: [covered], effectiveMessageIds: [covered], directBlockIds: [], compressedTokens: 200,
+            });
+        }
+        session.state.nextBlockId = 63;
+        const forged = completed(await f.continueTurn(String(first.id), [{ type: "compaction_trigger" }]));
+        assert.match(String(forged.id), /^resp_bili/);
+        assert.equal(f.rows.length, 2);
+        const echoed = [...forged.output as Item[], user("KEPT_TAIL")];
+        for (let i = 0; i < 4; i++) {
+            if (i === 3) {
+                await getStore().writeNow(peekSession(f.sid)!);
+                _resetSessionsForTest();
+                assert.equal(peekSession(f.sid), undefined);
+            }
+            echoed.push(user("TURN_" + i));
+            const response = completed(await f.turn(echoed));
+            const input = f.rows.at(-1)!.request.input as Item[];
+            const wire = JSON.stringify(input);
+            for (const summary of summaries) assert.equal(wire.split(summary).length, 2, summary + " in turn " + i);
+            assert.ok(orderedIn(f.rows.at(-1)!.request, ...summaries, "KEPT_TAIL", "TURN_" + i));
+            assert.ok(!wire.includes("fc_bili_"));
+            echoed.push(...response.output as Item[]);
+        }
+    } finally { await f.close(); }
+});
 
 for (const anchorOnly of [false, true]) {
     test(`local compact cannot certify input absent from the transcript (anchorOnly=${anchorOnly})`, { timeout: 30000 }, async t => {

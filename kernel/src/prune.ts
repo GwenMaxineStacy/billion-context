@@ -135,8 +135,8 @@ export interface PruneOptions {
    * Chronological head anchoring for views with NO provider prefix cache at
    * stake (session handoff/restore docs). Default (false) is the pin-safe
    * placement: an anchor whose ids are absent from the input parks before
-   * the newest user message (never at the tail, #3640), and no summary may
-   * precede the first user message — the pin is the provider prefix-cache
+   * the newest user message (never at the tail, #3640), and no resolved summary
+   * may precede the first user message — the pin is the provider prefix-cache
    * head (#2733).
    */
   headSummaryAnchors?: boolean;
@@ -147,6 +147,55 @@ export interface PruneOptions {
    * call still awaiting its result is deleted while its bare-name twin survives.
    */
   isCompressTool?: (toolName: string) => boolean;
+}
+
+// Build a private union once. Keep coveredSeqIntervals in block order for
+// callers inspecting claims, and keep isCoveredBySeq valid on unsorted input.
+function seqCoverage(state: CompressionState): (seq: number | undefined) => boolean {
+  const claims = coveredSeqIntervals(state);
+  if (claims.length < 2) return seq => isCoveredBySeq(seq, claims);
+  claims.sort((a, b) => a.start - b.start);
+  const ranges: typeof claims = [];
+  for (const claim of claims) {
+    const last = ranges[ranges.length - 1];
+    if (last && claim.start <= last.end) last.end = Math.max(last.end, claim.end);
+    else ranges.push(claim);
+  }
+  return seq => {
+    if (typeof seq !== "number" || !Number.isInteger(seq)) return false;
+    let lo = 0, hi = ranges.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (ranges[mid]!.end < seq) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < ranges.length && ranges[lo]!.start <= seq;
+  };
+}
+
+// The first wire position crossing any threshold must set a new high,
+// even with duplicate, missing or out-of-order stamps. Scan only as far
+// as needed by the largest threshold encountered so far.
+function seqAnchors(messages: CoreMessage[]): (start: number) => number | null {
+  const highs: Array<{ seq: number; index: number }> = [];
+  let cursor = 0, high = -Infinity;
+  return start => {
+    while (cursor < messages.length && high < start) {
+      const index = cursor++;
+      const seq = messages[index]?.ledgerSeq;
+      if (typeof seq === "number" && seq > high) {
+        highs.push({ seq, index });
+        high = seq;
+      }
+    }
+    let lo = 0, hi = highs.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (highs[mid]!.seq < start) lo = mid + 1;
+      else hi = mid;
+    }
+    return highs[lo]?.index ?? null;
+  };
 }
 
 export function prune(
@@ -177,6 +226,16 @@ export function prune(
   for (let i = messages.length - 1; i >= 0; i--) {
     if (messages[i]!.role === "user" && !isRetrievedMessage(messages[i]!)) {
       lastUserIndex = i;
+      // The question can span multiple cores (e.g. text + images).
+      // Park before the complete wire message, never between its parts.
+      const wire = wireIndexOf(messages[i]!);
+      if (wire !== undefined) {
+        while (lastUserIndex > 0) {
+          const prior = messages[lastUserIndex - 1]!;
+          if (prior.role !== "user" || wireIndexOf(prior) !== wire) break;
+          lastUserIndex--;
+        }
+      }
       break;
     }
   }
@@ -206,6 +265,7 @@ export function prune(
         messages,
         baseIndexById,
         summaryIndexById,
+        firstUserIndex,
         options.headSummaryAnchors
           ? 0
           : lastUserIndex >= 0
@@ -233,7 +293,7 @@ export function prune(
           messages,
           coveredBases,
           // #4316 layer 3: positional claims, built once per prune pass.
-          coveredSeqIntervals(state),
+          seqCoverage(state),
           firstUserIndex,
           anchors,
           knownSummaryIds,
@@ -266,6 +326,7 @@ function collectSummaryAnchors(
   messages: CoreMessage[],
   baseIndexById: Map<string, number>,
   summaryIndexById: Map<string, number>,
+  firstUserIndex: number,
   fallbackIndex: number,
   // #4311: call ids of compress exchanges visible in the current view;
   // blocks created by one of these skip their anchor render (see the
@@ -273,6 +334,7 @@ function collectSummaryAnchors(
   visibleCompressCallIds: Set<string>,
 ): SummaryAnchor[] {
   const anchors: SummaryAnchor[] = [];
+  const firstAtOrAfter = seqAnchors(messages);
   for (const block of activeBlocks(state)) {
     // #5765 retire: the user marked this block out of the resident view — its
     // summary is intentionally NOT re-rendered here. Its folded messages stay
@@ -291,7 +353,9 @@ function collectSummaryAnchors(
     // previously-pruned view): keeps the summary stable in place instead of
     // jumping to index 0 when the raw ids are no longer in the input.
     const existingIndex = summaryIndexById.get(summaryMessageId(block.blockId));
-    if (existingIndex !== undefined) {
+    // An existing summary ahead of the pin might be a #3640 fallback.
+    // Recheck its anchor before deciding whether the first-user pin applies.
+    if (existingIndex !== undefined && existingIndex >= firstUserIndex) {
       anchors.push({
         blockId: block.blockId,
         summary: block.summary,
@@ -333,13 +397,7 @@ function collectSummaryAnchors(
       typeof block.endSeq === "number" &&
       block.endSeq >= block.startSeq
     ) {
-      for (let i = 0; i < messages.length; i++) {
-        const seq = messages[i]?.ledgerSeq;
-        if (typeof seq === "number" && seq >= block.startSeq) {
-          earliest = i;
-          break;
-        }
-      }
+      earliest = firstAtOrAfter(block.startSeq);
     }
     anchors.push({
       blockId: block.blockId,
@@ -349,7 +407,7 @@ function collectSummaryAnchors(
       // newest user message — see prune() for the #3640/#2733 reasoning.
       // Tail-parking (the pre-#3640 behavior) let stale summaries land after
       // the user's current question, which the model then answered instead.
-      insertAt: earliest ?? fallbackIndex,
+      insertAt: existingIndex ?? earliest ?? fallbackIndex,
       unresolved: earliest === null,
     });
   }
@@ -480,7 +538,7 @@ function rebuildMessages(
   coveredBases: Set<string>,
   // #4316 layer 3: exact ledger-interval claims of active blocks (positional
   // coverage, immune to id churn), threaded from prune().
-  seqIntervals: Array<{ start: number; end: number }>,
+  coveredSeq: (seq: number | undefined) => boolean,
   firstUserIndex: number,
   anchors: SummaryAnchor[],
   knownSummaryIds: Set<string>,
@@ -532,7 +590,8 @@ function rebuildMessages(
       // (firstUserPinEnd), so an anchor can never land between the opening
       // message's split parts either.
       insertAt: headAnchors
-        ? anchor.insertAt
+        ? (anchor.insertAt > firstUserIndex && anchor.insertAt < firstUserPinEnd
+            ? firstUserIndex : anchor.insertAt)
         : Math.max(
             anchor.insertAt,
             anchor.unresolved === true ? firstUserIndex : firstUserPinEnd,
@@ -540,11 +599,11 @@ function rebuildMessages(
     }))
     .sort((left, right) => left.insertAt - right.insertAt);
   const result: CoreMessage[] = [];
-  const pending = [...safeAnchors];
+  let nextAnchor = 0;
 
   for (let index = 0; index < messages.length; index++) {
-    while (pending.length > 0 && pending[0]!.insertAt === index) {
-      result.push(renderSummary(pending.shift()!));
+    while (safeAnchors[nextAnchor]?.insertAt === index) {
+      result.push(renderSummary(safeAnchors[nextAnchor++]!));
     }
     // First-user-message pin: the session's opening user message survives
     // prune even when covered by an active block. This check deliberately
@@ -564,7 +623,7 @@ function rebuildMessages(
     // active block's exact ledger interval is covered even when its id was
     // re-minted (the id check above just missed it by construction). Runs
     // after the pin and the id path so unstamped behavior is untouched.
-    if (isCoveredBySeq(messages[index]!.ledgerSeq, seqIntervals)) continue;
+    if (coveredSeq(messages[index]!.ledgerSeq)) continue;
     // A stale copy of a block's summary from a previously-pruned view:
     // the freshly rendered one above replaces it. Active blocks re-render
     // at their anchor; consumed blocks (chain re-fold) are covered by their
@@ -580,8 +639,8 @@ function rebuildMessages(
     result.push(messages[index]!);
   }
 
-  while (pending.length > 0) {
-    result.push(renderSummary(pending.shift()!));
+  while (nextAnchor < safeAnchors.length) {
+    result.push(renderSummary(safeAnchors[nextAnchor++]!));
   }
 
   return result;

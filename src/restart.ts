@@ -23,7 +23,9 @@
  *    version flap can never loop-restart. A successful re-exec cannot
  *    re-trigger either way: the child runs the new version and is not stale.
  *
- * The replacement always inherits env (BILI_PARENT_PID / BILI_LAUNCH_TOKEN, so
+ * Supervised standalone asks its persistent owner to spawn and reap the
+ * replacement. The original server still verifies the port before handoff.
+ * For direct spawns the replacement inherits env (BILI_PARENT_PID / BILI_LAUNCH_TOKEN, so
  * the launcher liveness watcher keeps working). Spawn options are split by
  * platform (#2095): on win32 the child is spawned DETACHED + windowsHide with
  * ignored stdio — a NON-detached child of a console-attached parent rides
@@ -57,6 +59,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { cacheDir } from "./paths.js";
 import type { Logger } from "./logger.js";
 import { exitAfterLoggerClose, withExitDeadline } from "./exit-deadline.js";
+import { isSupervisedStandalone, notifySupervisor, requestSupervisorUpgrade, supervisorStopping } from "./event-loop-watchdog.js";
 import { flushAllSessions, totalInFlight } from "./session.js";
 import { wsBridgeActiveCount } from "./ws-bridge.js";
 import { flushConversations } from "./plugin.js";
@@ -235,6 +238,16 @@ type SelfRestartResult = { ok: boolean; error?: string; childPid?: number };
  */
 export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRestartResult> {
     const { server, host, port, log } = deps;
+    const supervised = isSupervisedStandalone();
+    const stopped = { ok: false, error: "shutting-down" };
+    if (supervisorStopping()) return stopped;
+    // A surviving Windows owner can launch a newer entry after a crash.
+    // Keep serving until that owner confirms it can coordinate the handoff.
+    if (supervised && !(await requestSupervisorUpgrade("upgrade-probe")).ok) {
+        if (supervisorStopping()) return stopped;
+        log("warn", "[restart] owner did not confirm upgrade support, keeping the current listener");
+        return { ok: false, error: "supervisor-upgrade-unavailable" };
+    }
     const baseInFlight = deps.inFlightProvider ?? totalInFlight;
     const countInFlight = (): number => baseInFlight() + wsBridgeActiveCount(server);
     const settleMs = deps.settleMs ?? SETTLE_MS;
@@ -250,6 +263,8 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     // Stop accepting NEW connections; existing ones keep draining. Requests
     // arriving now get connection-refused and retry — clients reconnect once
     // the replacement binds the same port (#806 verified this recovers).
+    if (supervisorStopping()) return stopped;
+    if (supervised) void notifySupervisor("rebinding");
     let closed = false;
     server.close(() => { closed = true; });
     log("info", `[restart] stopped accepting new connections; waiting for in-flight requests to drain (up to ${settleMs / 1000}s)`);
@@ -257,6 +272,7 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     const settleDeadline = Date.now() + settleMs;
     let settled = false;
     while (Date.now() < settleDeadline) {
+        if (supervisorStopping()) return stopped;
         if (countInFlight() === 0) {
             if (closed) { settled = true; break; }
             // Zero in-flight but sockets linger (idle keep-alives carry no
@@ -281,6 +297,7 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
         }
         await sleep(POLL_MS);
     }
+    if (supervisorStopping()) return stopped;
     if (!settled) {
         log("warn", `[restart] aborted: ${countInFlight()} request(s) still in flight after ${settleMs / 1000}s — resuming service`);
         resumeListening(server, host, port, log);
@@ -303,7 +320,9 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     // Point of no return: past sanity check and drain. The marker throttles
     // any future attempt for RESTART_COOLDOWN_MS even if the spawn below
     // fails and we resume (a flapping install must not loop-restart).
+    if (supervisorStopping()) return stopped;
     await writeLastRestart(Date.now(), deps.runningVersion, deps.diskVersion);
+    if (supervisorStopping()) return stopped;
 
     const entry = process.argv[1];
     if (!entry) {
@@ -313,35 +332,36 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     }
 
     log("info", `[restart] spawning replacement v${deps.diskVersion} on port ${port}...`);
-    let child: ChildProcess;
+    let child: ChildProcess | undefined;
+    let childPid: number | undefined;
+    let exitReason: string | undefined;
     try {
-        // Platform-split (#2095): win32 detaches so the replacement outlives our
-        // exit (a non-detached child rides libuv's kill-on-job-close job object);
-        // posix stays non-detached so the launcher's stopProxy() group kill still
-        // reaches it (#414). Full rationale in selfRestartSpawnOptions.
-        const baseOptions = selfRestartSpawnOptions(deps.platform ?? process.platform);
-        child = (deps.spawnImpl ?? spawn)(
-            process.execPath,
-            [entry, ...process.argv.slice(2)],
-            {
+        if (supervised) {
+            const result = await requestSupervisorUpgrade("upgrade-spawn");
+            if (supervisorStopping()) return stopped;
+            if (!result.ok) throw new Error("standalone owner declined replacement");
+            childPid = result.pid;
+        } else {
+            // #2095: only direct spawns must outlive this process on Windows.
+            const baseOptions = selfRestartSpawnOptions(deps.platform ?? process.platform);
+            child = (deps.spawnImpl ?? spawn)(process.execPath, [entry, ...process.argv.slice(2)], {
                 ...baseOptions,
                 // #3044: mark the replacement so it binds-or-dies on exactly this
                 // port instead of inheriting the launcher's +1 ladder rights.
                 env: { ...(baseOptions.env as NodeJS.ProcessEnv), [UPGRADE_REPLACEMENT_ENV]: "1" },
-            },
-        );
+            });
+            childPid = child.pid;
+            child.unref?.();
+            child.once("exit", (code, signal) => {
+                exitReason = code !== null ? `exited code ${code}` : signal ? `killed by ${signal}` : "exited";
+            });
+            child.once("error", (err) => { exitReason = String(err); });
+        }
     } catch (e) {
         log("error", `[restart] spawn failed: ${String(e)} — resuming service`);
         resumeListening(server, host, port, log);
         return { ok: false, error: String(e) };
     }
-    child.unref?.();
-
-    let exitReason: string | undefined;
-    child.once("exit", (code, signal) => {
-        exitReason = code !== null ? `exited code ${code}` : signal ? `killed by ${signal}` : "exited";
-    });
-    child.once("error", (err) => { exitReason = String(err); });
 
     // One probe for all claims on the socket. Re-read after the await: even a
     // matching owner may have released the port while its reply was in flight.
@@ -350,7 +370,6 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
         | { kind: "misplaced"; boundPort: number }
         | { kind: "superseded"; peerPid: number }
         | { kind: "not-ready"; exitReason?: string };
-    const childPid = child.pid;
     const origin = holderProbeOrigin(probeHostFor(host), port);
     const liveRecords = () => listInstances().filter((e) => e.port === port && e.pid !== process.pid && isPidAlive(e.pid));
     const verifiedOwner = async (final: boolean) => {
@@ -367,6 +386,12 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     const readyDeadline = Date.now() + readyTimeoutMs;
     let outcome: HandoverOutcome = { kind: "not-ready", exitReason };
     while (Date.now() < readyDeadline) {
+        if (supervised) {
+            const status = await requestSupervisorUpgrade("upgrade-status");
+            if (supervisorStopping()) return stopped;
+            if (!status.ok || !childPid || status.pid !== childPid) exitReason = "owned replacement exited";
+            else if (!status.ready) { await sleep(POLL_MS); continue; }
+        }
         if (exitReason !== undefined) { outcome = { kind: "not-ready", exitReason }; break; }
         const ownRecord = childPid !== undefined ? listInstances().find((e) => e.pid === childPid) : undefined;
         if (ownRecord?.portReleasedAt !== undefined) break;
@@ -393,6 +418,12 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
         }
         await sleep(POLL_MS);
     }
+    if (supervisorStopping()) return stopped;
+    if (outcome.kind === "ready" && supervised) {
+        const committed = await requestSupervisorUpgrade("upgrade-commit");
+        if (supervisorStopping()) return stopped;
+        if (!committed.ok) outcome = { kind: "not-ready", exitReason: "replacement lost before handoff" };
+    }
     if (outcome.kind === "ready") {
         log("info", `[restart] replacement is up (pid ${childPid ?? "?"}) — handing over v${deps.runningVersion} -> v${deps.diskVersion}, exiting`);
         (deps.finish ?? defaultFinish)();
@@ -405,13 +436,22 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     } else {
         log("warn", `[restart] aborted: replacement did not become ready within ${readyTimeoutMs / 1000}s${outcome.exitReason ? ` (${outcome.exitReason})` : ""}`);
     }
-    await killAndVerify(child, childPid, deps.killVerifyMs ?? KILL_VERIFY_MS, log);
+    if (child) {
+        await killAndVerify(child, childPid, deps.killVerifyMs ?? KILL_VERIFY_MS, log);
+    } else {
+        // Only the owner can cancel a sibling. Never rebind on an ambiguous
+        // reply: the owner still has the bounded rebind deadline.
+        const cancelled = await requestSupervisorUpgrade("upgrade-cancel");
+        if (supervisorStopping()) return stopped;
+        if (!cancelled.ok) return { ok: false, error: "replacement-cancel-failed" };
+    }
     // Terminal decision (#3044): if another LIVE bili instance now owns our
     // port, resuming THIS old-code copy would ladder-drift it onto a fresh
     // port nobody routes to — the zombie half of the reported leak. The
     // upgrade effectively landed elsewhere; exit cleanly instead. A foreign
     // non-bili squatter keeps today's resume behavior.
     const biliPeer = await verifiedOwner(true);
+    if (supervisorStopping()) return stopped;
     if (biliPeer) {
         log("warn", `[restart] port ${port} is served by bili instance pid ${biliPeer.pid} — exiting instead of resuming (a resumed old-code copy would drift to a new port and leak, #3044)`);
         (deps.finish ?? defaultFinish)();
@@ -457,10 +497,12 @@ async function killAndVerify(child: ChildProcess, pid: number | undefined, verif
 }
 
 function resumeListening(server: http.Server, host: string, port: number, log: Logger): void {
+    if (supervisorStopping()) return;
     try {
         server.listen(port, host);
     } catch (e) {
         log("error", `[restart] failed to resume listening on ${host}:${port}: ${String(e)}`);
+        if (isSupervisedStandalone() && server.listenerCount("error")) server.emit("error", e);
     }
 }
 
@@ -503,24 +545,28 @@ type AutoRestartHandlerConfig = {
     destroyLingeringSockets?: () => number;
 };
 
+// Update and advisory each install their own callback on the same listener.
+const restartingServers = new WeakSet<http.Server>();
+
 /** Build the stale-install hook passed as UpdateOptions.onStaleInstall
  *  (#811). Returns a fire-and-forget callback: each notification runs the
  *  pure gate, and only a green decision touches the listener. Deferrals are
  *  logged once per distinct reason (the notification repeats every check
  *  interval while the state persists). */
 export function createAutoRestartHandler(cfg: AutoRestartHandlerConfig): (info: StaleInstallInfo) => void {
-    let restarting = false;
     let lastDeferredReason: string | undefined;
     return (info) => {
         void (async () => {
+            const lastRestartMs = await readLastRestart();
+            if (supervisorStopping()) return;
             const decision = decideAutoRestart({
                 enabled: cfg.enabled,
                 runningVersion: info.runningVersion,
                 diskVersion: info.diskVersion,
                 inFlight: totalInFlight(),
-                restarting,
+                restarting: restartingServers.has(cfg.server),
                 nowMs: Date.now(),
-                lastRestartMs: await readLastRestart(),
+                lastRestartMs,
                 cooldownMs: RESTART_COOLDOWN_MS,
             });
             if (!decision.go) {
@@ -530,12 +576,12 @@ export function createAutoRestartHandler(cfg: AutoRestartHandlerConfig): (info: 
                 }
                 return;
             }
-            restarting = true;
+            restartingServers.add(cfg.server);
             try {
                 const installDir = await findInstallDir(cfg.packageName);
                 if (!installDir) {
                     cfg.log("warn", "[restart] deferred: cannot locate the install directory");
-                    restarting = false;
+                    restartingServers.delete(cfg.server);
                     return;
                 }
                 const result = await performSelfRestart({
@@ -548,9 +594,9 @@ export function createAutoRestartHandler(cfg: AutoRestartHandlerConfig): (info: 
                     log: cfg.log,
                     destroyLingeringSockets: cfg.destroyLingeringSockets,
                 });
-                if (!result.ok) restarting = false;
+                if (!result.ok) restartingServers.delete(cfg.server);
             } catch (e) {
-                restarting = false;
+                restartingServers.delete(cfg.server);
                 cfg.log("warn", `[restart] unexpected failure: ${String(e)} — keeping the current process`);
             }
         })();

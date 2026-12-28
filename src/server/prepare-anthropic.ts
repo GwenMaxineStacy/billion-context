@@ -24,7 +24,7 @@ import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, coveredReal
 import { getStore } from "../persist.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, retrieveToolsFor } from "../compress-tool.js";
 import { absorbJudgeBaseline, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
-import { storeEffectiveBlockOps } from "../acp-block-ops.js";
+import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, dropRetrievals, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { autoFoldEngaged, autoFoldFloor, externalSummaryEnabled, growthFoldingArmed } from "../external-summary-surface.js";
@@ -46,18 +46,18 @@ import { isAutoModeClassifier } from "../auto-mode-forge.js";
 import { countSystemAndToolsTokens, projectThinkingMass } from "./budget.js";
 import { effectiveAbsorbBlock } from "./prepare-responses.js";
 import { effectiveBlockOpsEnabled } from "./prepare-responses.js";
-import { injectSystem, injectTool } from "./inject.js";
+import { injectTool } from "./inject.js";
 import { resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { reconcileDshCheckpoint, reconcilePostTurnCompaction, reconcilePreTurnCompaction, shouldPreserveStateOnEmptyTurn } from "./compaction-lifecycle.js";
 import { evaluateNudgePolicy } from "./nudge-policy.js";
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { classifyMsgIdList, tryIncrementalPin } from "../snapshot/stage0.js";
-import { recordOutboundTurnMetrics, resolveTurnNudge } from "./turn-prep-engine.js";
+import { recordOutboundTurnMetrics, resolveTurnNudge, stageCompressionSurface } from "./turn-prep-engine.js";
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
-import { currentCalibrationFactor } from "../util.js";
+import { appendSystemText, currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { egressAuthorityArmed, requiresAuthorityTransform, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { serializeBodySafe } from "../large-json.js";
@@ -198,6 +198,9 @@ export async function prepareAnthropic(
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let renderTailStart: number | undefined;
+    let historyRebuilt = false;
+    let egressArmed = false;
+    let compressInjected = false;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
@@ -214,7 +217,7 @@ export async function prepareAnthropic(
     // #1085: sticky head-system anchor — freeze the client's own `system` text
     // at first sight and forward it byte-stable; detected changes ride as
     // trailing user notes. Mutating parsed.system in place makes every
-    // downstream consumer (injectSystem, Prepared.anthropicSystem → loop)
+    // downstream consumer (the outbound head, Prepared.anthropicSystem → loop)
     // inherit the anchor, and the failure path below keeps forwarding it too.
     let sysNotes: string[] = [];
     // [#1930-3] The client's own system captured BEFORE the anchor
@@ -368,6 +371,8 @@ export async function prepareAnthropic(
                 log("info", `[${sessionId}] [msgid] biliMsgIds present but pluginLaneServerHistory rollout is off for this install — field stripped, ids not pinned (#4491)`);
             }
         }
+        const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
+        egressArmed = egressAuthorityArmed({ session, pluginMode, pinned: msgidPinMode === "incremental", sideRequest: anthropicTitleGen });
         // #6785 review fix: "incremental" is gated on the flag (the upgrade
         // never travels while it is off); the "full" DOWNGRADE travels even
         // when the flag is off — the rollback self-heal (an already upgraded
@@ -443,7 +448,29 @@ export async function prepareAnthropic(
         // BEFORE absorb (ID-reference wins over distill); armed policy is
         // stamped per-request — strip `ccr` from the loop config when disarmed
         // (plugin mode / no tool channel) so placeholders never hit the wire.
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
+        const compression = stageCompressionSurface({
+            prompts, surface, visibilityMarkers,
+            mcpDialectNote: laneDecisions.mcpDialect,
+            // Match injectSystem's resolved block-ops setting on the Anthropic wire.
+            blockOpsActive: blockOpsEnabled(config),
+            prompt: laneDecisions.compressSurfaceOn ? "standing" : renderStrategy !== "none" ? "tags" : "none",
+            includeToolNotes: opts.compress.injectTool,
+            clientTools: parsed.tools,
+            buildTools: injectTools ? () => {
+                const ccrOn = ccrEnabled(session);
+                return injectTool(parsed.tools, [
+                    ...(absorbActive ? [absorbTools.anthropic] : []),
+                    ...(rulesActive ? [RULE_TOOL] : []),
+                    ...(ccrOn ? [retrieveToolsFor(retrieveToolName(session)).anthropic] : []),
+                    ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL] : []),
+                    ...(blockOpsActive ? blockOps.anthropic : []),
+                ], surface?.toolPrompts, ccrOn, externalSummaryEnabled(config));
+            } : undefined,
+            config: ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined }),
+            requireSuccess: requiresAuthorityTransform(session, pluginMode, egressArmed, envRaw),
+            sessionId, log,
+        });
+        const { loopConfig } = compression;
         // #2432/#2658: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly and
         // manual /compact / idle-session paths have no ALS attribution, so the
@@ -470,7 +497,6 @@ export async function prepareAnthropic(
             anthropicRebased = true;
             log("info", `[${sessionId}] [acp-gen-boundary] ref ledger belongs to a previous generation — ACP compression state rebased onto the current one`);
         }
-        const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
         const dshRebased = !anthropicTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some(b => b.active)
             && reconcileDshCheckpoint(session, msgs, knownRefsBefore, log);
         // [#1921] re-anchor fold coverage onto churned-but-same messages
@@ -511,7 +537,7 @@ export async function prepareAnthropic(
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
-        if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
+        if (nudgeHeldAfterReject || !compression.ready) restoreNudgeStamps(session, nudgeStampsBefore);
         adoptContentStore(session, turn.contentStore);
         snapshotMessages(session, originalMessages);
         snapFlush = await SessionStore.flushOrSkip(session);
@@ -525,7 +551,7 @@ export async function prepareAnthropic(
         storeEffectiveBlockOps(session, loopConfig);
         storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
-        judgeBaseline = absorbJudgeBaseline(judgeBaseline, originalMessages, turn.messages, session.state, loopConfig);
+        ({ judgeBaseline, renderTailStart } = absorbJudgeBaseline(judgeBaseline, originalMessages, turn.messages, session.state, loopConfig, renderTailStart));
         turn.messages = attachSubagentSessions(turn.messages, session);
         if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
         nudge = turn.nudge;
@@ -542,7 +568,7 @@ export async function prepareAnthropic(
             loopConfig,
             tokenCount,
             injectNudge: opts.compress.injectNudge,
-            compressSurfaceOn: laneDecisions.compressSurfaceOn,
+            compressSurfaceOn: compression.ready && laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
             nudgeHeldAfterReject,
             decide,
@@ -603,7 +629,7 @@ export async function prepareAnthropic(
         }
         // Rolling old-image dehydration (outbound copies only; originals stay
         // indexed on disk for lossless acp_read_original_image restore).
-        const toolArmedForImages = imageRescaleToolArmed(session);
+        const toolArmedForImages = compression.ready && imageRescaleToolArmed(session);
         if (originalMessages.length > 0 && imageRetentionMaxImages() > 0) {
             session.incomingImageIndex = refreshIncomingImageIndexFromCores(originalMessages, session.state, sessionId, session.incomingImageIndex);
         }
@@ -612,15 +638,19 @@ export async function prepareAnthropic(
         // stay in session state/persistence untouched.
         let egressMessages = await applyImageRescalePass(dehydratedMessages, { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: toolArmedForImages });
         // #7398 all-lanes (ruling 7439-4): the egress round-trip for this
-        // lane runs AFTER injectSystem below — the recorded system row must
+        // lane runs AFTER system assembly below — the recorded system row must
         // be the lane's OUTBOUND system, post-injection (a pre-injection
         // client head would make the +U-visible system drift meaningless);
         // the pre-injection core is captured here so the record sees this
         // turn's messages regardless of the serve swap.
         const laneCoreForRecord = egressMessages;
         rebuiltMessages = coreToAnthropic(egressMessages, anthropicCacheMarks ?? clientCacheControls);
+        historyRebuilt = true;
 
-        systemOut = injectSystem(parsed, opts, prompts, loopConfig, surface, visibilityMarkers, laneDecisions.compressSurfaceOff, laneDecisions.mcpDialect, detectGenerationBoundary(session, processedMessages, log));
+        const committed = compression.commit(willInjectNudge, hasPrompt =>
+            detectGenerationBoundary(session, processedMessages, log) && hasPrompt);
+        systemOut = committed.parts.length ? appendSystemText(committed.parts.join("\n\n"), parsed.system) : parsed.system;
+        ({ tools: toolsOut, compressInjected, willInjectNudge } = committed);
         // #7398 all-lanes (ruling 7439-4/5): the single shared authority
         // seam (egress-lane-io). This lane sits POST-kernel: the swapped
         // core becomes the outbound rebuild and the recorded bytes. Turn 1
@@ -638,8 +668,7 @@ export async function prepareAnthropic(
             if (st) {
                 // #8098: session-latch arming (KDD#25) — once latched, degraded
                 // turns stay gated (see the identical note in prepare-openai).
-                const armed = egressAuthorityArmed({ pluginMode, pinned: msgidPinMode === "incremental", sideRequest: anthropicTitleGen })
-                    || (pluginMode && session.metadata["egressAuthority"] === true);
+                const armed = egressArmed;
                 // The reject check sits AFTER processTurn here (the openai
                 // lane has it pre-kernel, prepare-openai.ts:384): the decision
                 // does not depend on the turn content, but the record needs
@@ -661,14 +690,15 @@ export async function prepareAnthropic(
             rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, sysNotes.map((text) => ({ role: "user" as const, content: text })));
         }
         // #1637: stamp the steady body's system. NOTE: parsed.system stays the
-        // #1085 frozen CLIENT head (injectSystem's in-place view) — the round-2
+        // #1085 frozen CLIENT head — the round-2
         // adapter consumes that frozen head and stamps its own rebuild, so NO
         // write-back here (writing the full systemOut back would double-append
         // the compress prompt on round-2, the exact F2 seam the matrix pins).
-        systemOut = stampAnthropicSystemCacheControl(systemOut, anthropicCacheMarks !== undefined);
-        if (injectTools) {
-            toolsOut = injectTool(parsed.tools, [...(absorbActive ? [absorbTools.anthropic] : []), ...(rulesActive ? [RULE_TOOL] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).anthropic] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL] : []), ...(blockOpsActive ? blockOps.anthropic : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
-        }
+        // A client-only head can alias parsed.system. Keep cache stamps on the wire copy.
+        systemOut = stampAnthropicSystemCacheControl(
+            systemOut === parsed.system && Array.isArray(systemOut) ? [...systemOut] : systemOut,
+            anthropicCacheMarks !== undefined,
+        );
         // Nudge as a separate trailing user message (cache-friendly): the
         // system block stays byte-stable so the prefix cache survives.
         // Injected in BOTH modes (#451): in plugin mode the agent supplies the
@@ -735,11 +765,16 @@ export async function prepareAnthropic(
         if (err instanceof EgressAuthorityRejectError) throw err;
         if (err instanceof EgressInvariantFaultError) throw err;
         egressTurnRecorded = false;
-        log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
-        if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
-        processedMessages = [];
-        judgeBaseline = undefined;
-        renderTailStart = undefined;
+        // The caller may supply only a delta. A failed transform cannot
+        // serve those bytes as a complete conversation or acknowledge it.
+        if (requiresAuthorityTransform(session, pluginMode, egressArmed, envRaw)) throw err;
+        log("warn", `[${sessionId}] kernel transform failed, forwarding ${historyRebuilt ? "rebuilt" : "original"} history: ${String(err)}`);
+        if (!historyRebuilt) {
+            if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
+            processedMessages = [];
+            judgeBaseline = undefined;
+            renderTailStart = undefined;
+        }
     }
     // #532: measure the outbound system+tools overhead for the status panel's
     // SysPrompt row — the kernel breakdown classifies messages only, and on
@@ -824,7 +859,7 @@ export async function prepareAnthropic(
         const ack = buildAck(sessionId);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, renderTailStart, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    return { body: serializeBodySafe(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, renderTailStart, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }
 
 export const TRAILING_ASSISTANT_NUDGE = "[bili] Earlier context was compressed above. Continue the task.";

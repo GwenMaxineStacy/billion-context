@@ -579,6 +579,65 @@ test("missing result name still respects the paired call's exclusions", () => {
   assert.equal(denied.state, state);
 });
 
+test("absorbed records prove two unique endpoints in the same exchange", () => {
+  const messages = [toolCall("c", "x"), bigResult("r", "x"), toolCall("c2", "x"), smallResult("r2", "x")];
+  const config = defaultConfig(200000, { absorb: absorbConfig() });
+  const state = stateWithRefs(messages);
+  const input = { messages, state, config, ref: state.messageRefs.byRaw.r!, summary: "ok" };
+  const valid = applyAbsorb(input).state;
+  const record = valid.absorbed![0]!;
+  for (const patch of [{ callMessageId: "c2" }, { callMessageId: "" }, { toolCallId: "y" }, { callMessageId: "r" }]) {
+    const stale = { ...valid, absorbed: [{ ...record, ...patch }] };
+    assert.deepEqual(hideAbsorbedMessages(messages, stale), messages);
+    assert.equal(appendAbsorbPrompts(messages, stale, config, 10000, countTokens).promptedCount, 1);
+    const retry = applyAbsorb({ ...input, state: stale });
+    assert.ok(retry.ok);
+    assert.equal(retry.state.absorbed!.length, 1, "repair replaces the stale record");
+    assert.equal(retry.state.stats.absorbedTokens, valid.stats.absorbedTokens);
+    assert.deepEqual(hideAbsorbedMessages(messages, retry.state), messages.slice(2));
+  }
+  assert.deepEqual(hideAbsorbedMessages(messages.slice(1), valid), messages.slice(1));
+  const again = applyAbsorb({ ...input, state: valid, messages: hideAbsorbedMessages(messages, valid) });
+  assert.ok(again.ok);
+  assert.equal(again.state, valid);
+});
+
+test("a partial view cannot rebind an absorbed result to a previous call with the same tool id", () => {
+  const full = [toolCall("c1", "x"), smallResult("r1", "x"), toolCall("c2", "x"), bigResult("r2", "x")];
+  const config = defaultConfig(200000, { absorb: absorbConfig() });
+  const initial = stateWithRefs(full);
+  const input = { config, ref: initial.messageRefs.byRaw.r2!, summary: "ok" };
+  const { state } = applyAbsorb({ ...input, messages: full, state: initial });
+  assert.equal(state.absorbed![0]!.callMessageId, "c2");
+  const messages = [full[0]!, full[3]!];
+  const retry = applyAbsorb({ ...input, messages, state });
+  assert.equal(retry.ok, false);
+  assert.equal(retry.state, state);
+  assert.deepEqual(hideAbsorbedMessages(messages, retry.state), messages);
+  assert.deepEqual(hideAbsorbedMessages(full, retry.state), full.slice(0, 2));
+  assert.equal(appendAbsorbPrompts(messages, state, config, 10000, countTokens).promptedCount, 0);
+});
+
+test("absorb never hides an orphan, an ambiguous exchange, a signed call or plain text", () => {
+  const c = toolCall("c", "x");
+  const r = bigResult("r", "x");
+  const config = defaultConfig(200000, { absorb: absorbConfig() });
+  const state = stateWithRefs([c, r]);
+  const input = { state, config, ref: state.messageRefs.byRaw.r!, summary: "ok" };
+  const valid = applyAbsorb({ ...input, messages: [c, r] }).state;
+  const user: CoreMessage = { id: "c", role: "user", contentType: "text", text: "retain me" };
+  const cases: CoreMessage[][] = [
+    [r], [r, c], [user, r], [c, r, user], [c, r, { ...user, id: "r" }],
+    [c, toolCall("c2", "x"), r], [c, r, smallResult("r2", "x")],
+    [Object.assign({ ...c }, { googleThoughtSignature: "signed" }), r],
+  ];
+  for (const messages of cases) {
+    assert.deepEqual(hideAbsorbedMessages(messages, valid), messages);
+    assert.equal(applyAbsorb({ ...input, messages }).ok, false);
+    assert.equal(appendAbsorbPrompts(messages, state, config, 10000, countTokens).promptedCount, 0);
+  }
+});
+
 test("ambiguous call overlap cannot hide either call", () => {
   const messages = [toolCall("c1", "x"), toolCall("c2", "x"), bigResult("r", "x")];
   const state = stateWithRefs(messages);

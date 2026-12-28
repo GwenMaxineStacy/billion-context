@@ -101,7 +101,12 @@ export function parseInlineDataUrl(
 export function decodedBase64Bytes(b64: string): number {
   const len = b64.length;
   if (len === 0) return 0;
-  const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return decodedBase64Length(len, b64);
+}
+
+/** A CAS reader only needs the encoded size and final two characters. */
+export function decodedBase64Length(len: number, suffix: string): number {
+  const pad = suffix.endsWith("==") ? 2 : suffix.endsWith("=") ? 1 : 0;
   return Math.max(0, Math.floor(len / 4) * 3 - pad);
 }
 
@@ -603,6 +608,12 @@ export function estimateMessageMediaMass(msg: CoreMessage): MessageMediaMass {
     const stripped = (msg as CoreMessage & { strippedMediaMass?: MessageMediaMass }).strippedMediaMass;
     return stripped && stripped.count > 0 ? stripped : ZERO_MEDIA_MASS;
   }
+  return estimateImageMediaMass(items);
+}
+
+/** The supplied byte count may describe a larger blob than the header
+ * available to parseImageDims. No caller needs to synthesize pixels. */
+export function estimateImageMediaMass(items: readonly ImageMediaItem[]): MessageMediaMass {
   let tokens = 0;
   let inlineBytes = 0;
   for (const item of items) {
